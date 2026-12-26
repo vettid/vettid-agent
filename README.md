@@ -224,12 +224,19 @@ pairing's name (1 to 32 lowercase letters, digits or hyphens) and
 
 **Before you start.**
 
-- The member must be a local standard account: not an administrator, not
+- The member must be a standard account: not an administrator, not
   in Administrators (directly or through a group), and holding none of
   the privileges that let a program act as another account (for example
-  through Backup Operators). Domain and work (Entra ID) accounts are
-  refused in this version. Make a standard account for daily use and the
+  through Backup Operators). Make a standard account for daily use and the
   agent if you don't have one.
+- A domain account is checked against its own sign-in token, with every
+  group the domain gives it: for that, install runs a check as SYSTEM, in
+  a service of its own (`vettid-agent-member-check`) that is removed as
+  soon as it ends, and the domain must be reachable. If the token can't
+  be built (no domain controller reached, a policy that refuses it), the
+  install is refused and says why. Work accounts (Entra ID) are refused
+  in this version: whether such an account is an administrator can't be
+  checked yet.
 - User Account Control must be on. Install from an administrator account
   through its consent prompt: SYSTEM is refused as an installer, and so
   is the built-in Administrator unless Admin Approval Mode is on for it.

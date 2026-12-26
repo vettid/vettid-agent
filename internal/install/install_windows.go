@@ -157,6 +157,10 @@ var (
 	// accountLeftovers names what the service's account has left
 	// from an earlier install: a profile, or rights through LSA.
 	accountLeftovers = realAccountLeftovers
+	// removeLeftCheck is RemoveMemberCheckService.
+	removeLeftCheck = RemoveMemberCheckService
+	// checkMemberToken is CheckMemberToken.
+	checkMemberToken = CheckMemberToken
 	// adminOnlyFolders is the program folder's check (run.AdminOnlyFolders).
 	adminOnlyFolders = run.AdminOnlyFolders
 	// adminOnlyAncestors is the check of the folders above
@@ -281,6 +285,10 @@ func installLocked(o Options, in *Installed) error {
 // preflight refuses, before anything is changed, a name that is in use
 // and a shared folder another account could change.
 func preflight(n string, in Installed) error {
+	// A member-check service an interrupted install left is removed.
+	if err := removeLeftCheck(); err != nil {
+		return fmt.Errorf("%w: removing the member-check service %s an earlier install left: %v", ErrInstallFailed, MemberCheckService, err)
+	}
 	exists, err := serviceExists(in.Service)
 	if err != nil {
 		return fmt.Errorf("%w: looking for the service %s: %v", ErrInstallFailed, in.Service, err)
@@ -501,6 +509,13 @@ func runSteps(steps []step) error {
 				left = append(left, fmt.Sprintf("%s (%v)", steps[j].name(), uerr))
 			}
 		}
+		// The member's refusal, from the check of its own token, is the
+		// refusal itself once every step before it was undone: as if
+		// CheckMember had refused.
+		var refused *memberRefused
+		if errors.As(err, &refused) && len(left) == 0 {
+			return refused.err
+		}
 		msg := fmt.Sprintf("%s: %v", s.what, err)
 		var own *cleanupError
 		switch {
@@ -516,6 +531,13 @@ func runSteps(steps []step) error {
 	}
 	return nil
 }
+
+// memberRefused marks a step's error as the member's refusal
+// (CheckMemberToken).
+type memberRefused struct{ err error }
+
+func (e *memberRefused) Error() string { return e.err.Error() }
+func (e *memberRefused) Unwrap() error { return e.err }
 
 // realSteps are Install's changes on this computer.
 func realSteps(o Options, in *Installed) ([]step, error) {
@@ -634,6 +656,17 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			return nil
 		},
 		undo: removeProgram,
+	}, {
+		// A domain member's own token, checked as SYSTEM by the program
+		// just put in its administrator-only folder; nothing for a local
+		// member, whose groups CheckMember read.
+		what: "the check of the member's own token",
+		do: func() error {
+			if err := checkMemberToken(o.Member, in.Program); err != nil {
+				return &memberRefused{err}
+			}
+			return nil
+		},
 	}, {
 		what: "the shared folder " + agentDir,
 		do: func() error {

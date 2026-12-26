@@ -82,10 +82,16 @@ var (
 
 // implicitGroups are the well-known groups a member's token can hold
 // without its being added to them, by how it signed in: their rights are
-// the member's too. Everyone, LOCAL, CONSOLE LOGON, NETWORK, BATCH,
-// INTERACTIVE, REMOTE INTERACTIVE LOGON, Authenticated Users, This
-// Organization, NTLM Authentication, Local account, Users. The account
-// domain's own group of every account (RID 513) is added by checkAccount.
+// the member's too, and one of them in Administrators makes the member an
+// administrator once signed in. Everyone (S-1-1-0), LOCAL (S-1-2-0),
+// CONSOLE LOGON (S-1-2-1), NETWORK (S-1-5-2), BATCH (S-1-5-3),
+// INTERACTIVE (S-1-5-4), REMOTE INTERACTIVE LOGON (S-1-5-14),
+// Authenticated Users (S-1-5-11), This Organization (S-1-5-15), NTLM
+// Authentication (S-1-5-64-10), Local account (S-1-5-113), Users
+// (S-1-5-32-545). An S4U token, built for a network logon, lacks the
+// ones of an interactive sign-in (LOCAL, CONSOLE LOGON, INTERACTIVE...):
+// they are checked here by this list. The account domain's own group of
+// every account (RID 513) is added by checkAccount.
 var implicitGroups = []string{"S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-2", "S-1-5-3", "S-1-5-4", "S-1-5-14", "S-1-5-11", "S-1-5-15", "S-1-5-64-10", "S-1-5-113", "S-1-5-32-545"}
 
 // ridAllAccounts is the RID of an account domain's group of all its
@@ -253,17 +259,26 @@ func checkUAC() error {
 // checkAccount refuses m:
 //   - when it is the built-in Administrator (RID 500 of the computer's or
 //     a domain's accounts; ErrAdministrator);
-//   - when it is not an account of this computer (ErrNotLocal; chosen, not
-//     in the spec): a domain or Entra ID account's administrator rights
-//     can come through groups the local lookup does not see;
+//   - when it is an Entra ID account (ErrEntraID; chosen, not in the
+//     spec): its token can lack the cloud groups and roles that can be in
+//     Administrators, so a token built for it proves nothing yet;
+//   - when it is a domain account whose own token can't be built
+//     (ErrTokenNotBuilt) or shows it an administrator (checkTokenFacts, in
+//     CheckMemberToken, which Install, Upgrade and Repair run):
+//     its administrator rights can come through domain groups that a
+//     lookup on this computer does not see, so its token, built by
+//     Windows from the domain, is checked instead (owner b, GC #27772);
+//     nothing falls back to the lookup by name;
 //   - when its SID no longer names the account m names, or the other way
 //     round (ErrNotChecked): the account was renamed or replaced since it
 //     was resolved; checked again after its groups are read;
 //   - when Administrators holds a service account (SYSTEM, LOCAL SERVICE,
 //     NETWORK SERVICE, an NT SERVICE account...; ErrServiceInAdministrators,
 //     naming it; chosen, not in the spec);
-//   - when Administrators has a well-known or built-in group as a member
-//     (Everyone, Authenticated Users, Local account, a BUILTIN group...),
+//   - when Administrators holds a group a signed-in member's token holds
+//     by how it signed in (implicitGroups: INTERACTIVE, CONSOLE LOGON...;
+//     ErrAdministrator), or another well-known or built-in group (a
+//     BUILTIN group...),
 //     or the computer's group of every account (RID 513): every account
 //     in it is an administrator, and the member's own group list does not
 //     show it (ErrAdministrator);
@@ -291,8 +306,16 @@ func checkAccount(m Member) error {
 	if err != nil {
 		return fmt.Errorf("%w: this computer's accounts: %v", ErrNotChecked, err)
 	}
+	kind := kindLocal
 	if !inDomain(sid, local) {
-		return fmt.Errorf("%w: %s", ErrNotLocal, m.Name)
+		switch {
+		case entraAccount(sid):
+			return fmt.Errorf("%w: %s", ErrEntraID, m.Name)
+		case domainUser(sid):
+			kind = kindDomain
+		default:
+			return fmt.Errorf("%w: %s is neither an account of this computer nor of a domain", ErrNotChecked, m.Name)
+		}
 	}
 	if err := bound(sid, m.Name); err != nil {
 		return err
@@ -315,9 +338,17 @@ func checkAccount(m Member) error {
 				entry = n + ", " + entry
 			}
 			return fmt.Errorf("%w: %s", ErrServiceInAdministrators, entry)
+		case implicitGroup(s):
+			return fmt.Errorf("%w: Administrators holds %s, which a signed-in member's token holds", ErrAdministrator, s)
 		case wellKnownGroup(s), s.Equals(everyAccount):
 			return fmt.Errorf("%w: Administrators holds %s, which every account may be in", ErrAdministrator, s)
 		}
+	}
+	if kind != kindLocal {
+		// Its own token is checked by CheckMemberToken, in a service
+		// running as SYSTEM, once the program is in its folder: Install,
+		// Upgrade and Repair run it themselves.
+		return nil
 	}
 	groups, err := memberGroups(m.Name)
 	if err != nil {
@@ -338,6 +369,13 @@ func checkAccount(m Member) error {
 		}
 		holders = append(holders, g)
 	}
+	return refuseRights(sid, holders)
+}
+
+// refuseRights refuses (ErrPrivileged) when the member sid, one of
+// holders, or one of implicitGroups holds a privilege of
+// PrivilegesRefused in the LSA policy.
+func refuseRights(sid *windows.SID, holders []*windows.SID) error {
 	for _, s := range implicitGroups {
 		g, err := windows.StringToSid(s)
 		if err != nil {
@@ -362,6 +400,91 @@ func checkAccount(m Member) error {
 		}
 	}
 	return nil
+}
+
+// checkTokenFacts checks a domain member by its own token (owner b, GC
+// #27772): built by an S4U logon (memberToken), it holds every group the
+// domain and this computer give the account. It runs in the check
+// service (MemberCheckCode). It refuses:
+//   - when the token is another account's, or holds no group
+//     (ErrNotChecked);
+//   - when the member, or one of its groups, is a direct member of
+//     Administrators, or one of its groups is Administrators, in any
+//     state, deny-only included (ErrAdministrator);
+//   - when the token, the member, one of its groups or one of
+//     implicitGroups holds a privilege of PrivilegesRefused
+//     (ErrPrivileged);
+//   - when the name no longer gives the member, or the other way round
+//     (ErrNotChecked), checked again after the token was built.
+//
+// members is Administrators' direct members, read before.
+func checkTokenFacts(m Member, sid *windows.SID, facts tokenFacts, members []*windows.SID) error {
+	if facts.User == nil || !facts.User.Equals(sid) {
+		return fmt.Errorf("%w: the token built for %s is another account's (%v)", ErrNotChecked, m.Name, facts.User)
+	}
+	if len(facts.Groups) == 0 {
+		return fmt.Errorf("%w: the token built for %s holds no group", ErrNotChecked, m.Name)
+	}
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrNotChecked, err)
+	}
+	for _, a := range members {
+		if a.Equals(sid) {
+			return fmt.Errorf("%w: in Administrators", ErrAdministrator)
+		}
+	}
+	holders := []*windows.SID{sid}
+	for _, g := range facts.Groups {
+		if g.SID == nil || !g.SID.IsValid() {
+			return fmt.Errorf("%w: the token built for %s holds a group that can't be read", ErrNotChecked, m.Name)
+		}
+		if g.SID.Equals(admins) {
+			return fmt.Errorf("%w: in Administrators, by its own token", ErrAdministrator)
+		}
+		for _, a := range members {
+			if g.SID.Equals(a) {
+				return fmt.Errorf("%w: in Administrators, through %s", ErrAdministrator, g.SID)
+			}
+		}
+		holders = append(holders, g.SID)
+	}
+	for _, p := range facts.Privileges {
+		for _, refused := range PrivilegesRefused {
+			if strings.EqualFold(p, refused) {
+				return fmt.Errorf("%w: %s, in its own token", ErrPrivileged, refused)
+			}
+		}
+	}
+	if err := refuseRights(sid, holders); err != nil {
+		return err
+	}
+	// The token was built by name: the name must still be the member's.
+	return bound(sid, m.Name)
+}
+
+// entraAccount reports whether sid is an Entra ID account (S-1-12-1-...).
+func entraAccount(sid *windows.SID) bool {
+	return sid.IdentifierAuthority() == windows.SidIdentifierAuthority{Value: [6]byte{0, 0, 0, 0, 0, 12}} &&
+		sid.SubAuthorityCount() >= 1 && sid.SubAuthority(0) == 1
+}
+
+// domainUser reports whether sid has the form of a domain's account,
+// S-1-5-21-<three>-<rid>: an account of a domain other than this
+// computer's.
+func domainUser(sid *windows.SID) bool {
+	return sid.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY && sid.SubAuthorityCount() == 5 &&
+		sid.SubAuthority(0) == 21
+}
+
+// implicitGroup reports whether s is one of implicitGroups.
+func implicitGroup(s *windows.SID) bool {
+	for _, g := range implicitGroups {
+		if s.String() == g {
+			return true
+		}
+	}
+	return false
 }
 
 // bound checks that sid still names the account name names, and name

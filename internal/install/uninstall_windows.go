@@ -167,6 +167,10 @@ func Uninstall(o UninstallOptions) (Uninstalled, error) {
 	if uerr != nil {
 		u.Left = append(u.Left, uerr.Error())
 	}
+	// A member-check service an interrupted install left.
+	if err := removeLeftCheck(); err != nil {
+		u.Left = append(u.Left, "the member-check service "+MemberCheckService+" ("+err.Error()+")")
+	}
 	// %ProgramData%\VettID, if nothing else is in it: another install may
 	// hold or have made it since, which leaves it.
 	if rerr := removeIfThere(vettidPD); rerr != nil && !inUse(rerr) {
