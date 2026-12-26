@@ -765,7 +765,7 @@ func TestCwdEntriesBusy(t *testing.T) {
 
 // TestCwdEntriesDenied: a working folder with entries none of which can
 // be held is refused, never run unheld (owner decision a, GC #24385; and,
-// 0.1.8, one holding only junctions):
+// 0.1.8, one holding only junctions the runner may not open):
 // entries the runner may not open, all of them, at StepCwdEntriesDenied
 // with NoEntryDenied; with one of them held open for delete by another
 // handle, at StepCwdEntriesBusy with NoEntryBusy. No program, an empty
@@ -780,16 +780,16 @@ func TestCwdEntriesDenied(t *testing.T) {
 	}{
 		{"all denied", false, false, StepCwdEntriesDenied, NoEntryDenied},
 		{"busy and denied", true, false, StepCwdEntriesBusy, NoEntryBusy},
-		// 0.1.8: a folder holding only reparse points is refused, never
-		// run unheld.
-		{"only junctions", false, true, StepCwdEntriesDenied, NoEntryDenied},
+		// 0.1.8: a folder holding only links holds one; with none the
+		// runner may open, it is refused, never run unheld.
+		{"only junctions, denied", false, true, StepCwdEntriesDenied, NoEntryDenied},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := filepath.Join(w.root, "denied-"+randHex(t, 4))
 			w.mkdir(dir, w.readList())
 			if c.links {
 				for _, n := range []string{"j1", "j2"} {
-					w.mkdir(filepath.Join(dir, n), w.readList())
+					w.mkdir(filepath.Join(dir, n), deny)
 					if err := setJunction(filepath.Join(dir, n), w.work, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
 						t.Fatal(err)
 					}

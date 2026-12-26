@@ -1309,9 +1309,12 @@ func TestHoldLinkRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	me := u.User.Sid.String()
+	// The links lead to an empty folder of the test's own.
+	target := filepath.Join(longTempDir(t), "target")
+	mustMkdir(t, target)
 	junction := func(p string) {
 		mustMkdir(t, p)
-		if err := setJunction(p, os.TempDir(), windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+		if err := setJunction(p, target, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1391,7 +1394,9 @@ func TestCwdLinkCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	other := filepath.Join(longTempDir(t), "other")
+	// The links lead to empty folders of the test's own.
+	target, other := filepath.Join(longTempDir(t), "target"), filepath.Join(longTempDir(t), "other")
+	mustMkdir(t, target)
 	mustMkdir(t, other)
 	for _, c := range []struct {
 		name   string
@@ -1417,11 +1422,22 @@ func TestCwdLinkCheck(t *testing.T) {
 			mustMkdir(t, dir)
 			link := filepath.Join(dir, "l")
 			mustMkdir(t, link)
-			if err := setJunction(link, os.TempDir(), windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+			if err := setJunction(link, target, windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
 				t.Fatal(err)
 			}
 			id := mustLinkID(t, link)
-			proc, _, _, rep := startHolding(t, tok, self, dir, nil)
+			proc, _, job, rep := startHolding(t, tok, self, dir, nil)
+			// Before the folders' removal: the program ended (its copy of
+			// the link closed), then the link removed as itself.
+			t.Cleanup(func() {
+				_ = windows.TerminateJobObject(job, 1)
+				if ev, err := windows.WaitForSingleObject(proc, 10_000); ev != windows.WAIT_OBJECT_0 {
+					t.Errorf("the program did not end: %d, %v", ev, err)
+				}
+				if err := os.Remove(link); err != nil {
+					t.Errorf("removing the link: %v", err)
+				}
+			})
 			if rep.CwdEntryKind != EntryLink || rep.CwdEntryID != id {
 				t.Fatalf("the report: kind %q, id %s; want %q, %s", rep.CwdEntryKind, rep.CwdEntryID, EntryLink, id)
 			}
