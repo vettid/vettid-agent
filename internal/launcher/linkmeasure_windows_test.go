@@ -74,11 +74,14 @@ const (
 // The classes, holds, operations and actors measured.
 var (
 	lmClasses = []string{"file-symlink", "folder-symlink", "junction", "mount-point"}
-	lmHolds   = []string{"none", "H1", "HS", "H3"}
-	lmOps     = []string{
+	lmHolds   = []string{"none", "H1", "HS", "H3", "HR"}
+	// lmMemberHolds are the holds measured on a link the member made.
+	lmMemberHolds = []string{"none", "HS", "HR"}
+	lmOps         = []string{
 		"delete", "delete-posix", "delete-on-close", "disposition-on-close",
 		"rename", "rename-posix", "move-out",
-		"rename-onto", "rename-onto-posix", "link-onto", "link-onto-posix",
+		"rename-onto", "rename-onto-posix", "rename-onto-file", "rename-onto-file-posix",
+		"link-onto", "link-onto-posix",
 		"folder-junction", "reparse-delete-chain",
 		"delete-second-link",
 		"set-target", "delete-reparse", "set-target-wa", "delete-reparse-wa",
@@ -93,15 +96,49 @@ var (
 var lmJudged = map[string]bool{
 	"delete": true, "delete-posix": true, "delete-on-close": true, "disposition-on-close": true,
 	"rename": true, "rename-posix": true, "move-out": true,
-	"rename-onto": true, "rename-onto-posix": true, "link-onto": true, "link-onto-posix": true,
+	"rename-onto": true, "rename-onto-posix": true, "rename-onto-file": true, "rename-onto-file-posix": true,
+	"link-onto": true, "link-onto-posix": true,
 	"folder-junction": true, "reparse-delete-chain": true,
+}
+
+// lmNotApplicable names why a judged operation does not apply to a
+// class, keyed by the operation and the control's one outcome (every
+// actor, all N): only these count as not applicable; any other control
+// that is not done N of N leaves the class unclear.
+var lmNotApplicable = map[string]string{
+	"disposition-on-close|set-0x9:error-50": "FILE_DISPOSITION_ON_CLOSE cannot be set on a link: ERROR_NOT_SUPPORTED without a hold",
+	"rename-onto|access-denied":             "a rename with replace (MoveFileEx) never replaces a folder: access denied without a hold",
+	"rename-onto-file|access-denied":        "a rename with replace (MoveFileEx) never replaces a folder: access denied without a hold",
+	"rename-onto-posix|not-a-directory":     "an empty folder renamed onto a folder link with POSIX semantics: STATUS_NOT_A_DIRECTORY without a hold",
+	"link-onto|access-denied":               "a hard link with replace and without POSIX semantics never replaces a folder: access denied without a hold",
+}
+
+// lmRefusal says whether r is the refusal a hold is expected to cause
+// for op: a sharing violation or access denied, at the operation or at
+// its open (for the junction and the chain: at the delete, and then the
+// junction refused because the folder is not empty). Any other outcome
+// but done or a delete pending is unclear.
+func lmRefusal(op, r string) bool {
+	plain := func(x string) bool {
+		x = strings.TrimPrefix(x, "open:")
+		return x == "sharing-violation" || x == "access-denied"
+	}
+	switch op {
+	case "folder-junction":
+		d, j, ok := strings.Cut(strings.TrimPrefix(r, "delete:"), ",junction:")
+		return ok && strings.HasPrefix(r, "delete:") && plain(d) && j == "not-empty"
+	case "reparse-delete-chain":
+		parts := strings.Split(r, ",")
+		return len(parts) == 3 && plain(strings.TrimPrefix(parts[1], "2:")) && strings.HasPrefix(parts[1], "2:") && parts[2] == "3:not-empty"
+	}
+	return plain(r)
 }
 
 // lmDeletes are the operations whose "done" while held, with the name
 // still there, is a delete pending.
 var lmDeletes = map[string]bool{"delete": true, "delete-posix": true, "delete-on-close": true, "disposition-on-close": true}
 
-type lmKey struct{ class, hold, op, actor string }
+type lmKey struct{ owner, class, hold, op, actor string }
 
 func TestLinkMeasure(t *testing.T) {
 	if os.Getenv(lmHelperEnv) != "" {
@@ -191,13 +228,43 @@ func TestLinkMeasure(t *testing.T) {
 		}
 	}
 
+	runnerHelper := helpers[actors[len(actors)-1]]
+	if !local {
+		runnerHelper = helpers["runner"]
+	}
+	owners := []string{"admin"}
+	if !local {
+		owners = append(owners, "member")
+	}
+
 	iter := 0
-	fresh := func(class, sddl string) *lmLink {
+	// fresh makes a link in a new folder, by the administrator (this
+	// process) or, for owner "member", by the member's own account; nil
+	// with the reason when the member cannot make it.
+	fresh := func(class, sddl, owner string) (*lmLink, string) {
 		iter++
-		l, err := makeLink(filepath.Join(base, fmt.Sprintf("i%06d", iter)), class, vol, sddl)
-		if err != nil {
-			t.Fatalf("%s: making the link: %v", class, err)
+		dir := filepath.Join(base, fmt.Sprintf("i%06d", iter))
+		if owner != "member" {
+			l, err := makeLink(dir, class, vol, sddl)
+			if err != nil {
+				t.Fatalf("%s: making the link: %v", class, err)
+			}
+			return l, ""
 		}
+		l := lmPaths(dir, class)
+		if r := helpers["member"].do(t, "make", l, vol); r != "done" {
+			if err := safeRemove(dir); err != nil {
+				t.Fatalf("removing %s: %v", dir, err)
+			}
+			return nil, r
+		}
+		if err := l.record(); err != nil {
+			t.Fatalf("%s: the member's link: %v", class, err)
+		}
+		return l, ""
+	}
+	mustFresh := func(class, sddl string) *lmLink {
+		l, _ := fresh(class, sddl, "admin")
 		return l
 	}
 	done := func(l *lmLink) {
@@ -205,45 +272,127 @@ func TestLinkMeasure(t *testing.T) {
 			t.Fatalf("removing %s: %v", l.dir, err)
 		}
 	}
+	// hold takes hold of l; HR is HS reduced to the program's copy: the
+	// launcher's handle duplicated into the runner's process with
+	// FILE_READ_ATTRIBUTES|SYNCHRONIZE, then closed, as after the
+	// launcher has exited. The returned function ends the hold.
+	hold := func(l *lmLink, hold string) (func(), error) {
+		h, err := holdLink(l, map[bool]string{true: "HS", false: hold}[hold == "HR"])
+		if err != nil {
+			return nil, err
+		}
+		if hold != "HR" {
+			return func() { windows.CloseHandle(h) }, nil
+		}
+		dup, err := runnerHelper.dupInto(h, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE)
+		windows.CloseHandle(h)
+		if err != nil {
+			return nil, err
+		}
+		return func() {
+			if r := runnerHelper.do(t, "closehandle", l, strconv.FormatUint(uint64(dup), 10)); r != "done" {
+				t.Fatalf("closing the program's copy: %s", r)
+			}
+		}, nil
+	}
 
-	// 1. The holds against the operations.
+	// 1. The holds against the operations, for a link made by the
+	// administrator and one made by the member.
 	results := map[lmKey]map[string]int{}
 	after := map[lmKey]map[string]int{}
+	owned := map[string]string{} // owner+class -> the links' owner SIDs, or why none was made
 	add := func(m map[lmKey]map[string]int, k lmKey, r string) {
 		if m[k] == nil {
 			m[k] = map[string]int{}
 		}
 		m[k][r]++
 	}
-	for _, class := range classes {
-		for _, hold := range lmHolds {
-			for _, op := range lmOps {
-				for _, actor := range actors {
-					k := lmKey{class, hold, op, actor}
-					for range n {
-						l := fresh(class, "")
-						if err := l.prepare(op); err != nil {
-							add(results, k, "setup:"+errName(err))
-							done(l)
-							continue
-						}
-						var h windows.Handle
-						if hold != "none" {
-							if h, err = holdLink(l, hold); err != nil {
-								add(results, k, "hold-failed:"+errName(err))
+	for _, owner := range owners {
+		holds := lmHolds
+		if owner == "member" {
+			holds = lmMemberHolds
+		}
+		for _, class := range classes {
+			sids := map[string]bool{}
+			for _, hd := range holds {
+				for _, op := range lmOps {
+					for _, actor := range actors {
+						k := lmKey{owner, class, hd, op, actor}
+						for range n {
+							l, why := fresh(class, "", owner)
+							if l == nil {
+								owned[owner+" "+class] = "not made: " + why
+								add(results, k, "not-made")
+								continue
+							}
+							sids[ownerSID(l.path)] = true
+							if err := l.prepare(op); err != nil {
+								add(results, k, "setup:"+errName(err))
 								done(l)
 								continue
 							}
+							var end func()
+							if hd != "none" {
+								var err error
+								if end, err = hold(l, hd); err != nil {
+									add(results, k, "hold-failed:"+errName(err))
+									done(l)
+									continue
+								}
+							}
+							r := helpers[actor].do(t, op, l, "")
+							if end != nil && r == "done" && lmDeletes[op] && exists(l.path) {
+								r = "delete-pending"
+							}
+							add(results, k, r)
+							if end != nil {
+								end()
+								add(after, k, l.afterHold())
+							}
+							done(l)
 						}
-						r := helpers[actor].do(t, op, l, "")
-						if h != 0 && r == "done" && lmDeletes[op] && exists(l.path) {
-							r = "delete-pending"
+					}
+				}
+			}
+			if len(sids) > 0 {
+				var ss []string
+				for sid := range sids {
+					ss = append(ss, sid)
+				}
+				sort.Strings(ss)
+				owned[owner+" "+class] = strings.Join(ss, ",")
+			}
+		}
+	}
+
+	// 1b. A runner with only the member-folder grant on the link (its
+	// working folder protected: SYSTEM and Administrators full control,
+	// the runner 0x1200a9, inherited by the link), without a hold and
+	// with HS.
+	narrow := map[string]map[string]int{}
+	if !local {
+		sddl := fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;%#x;;;%s)", lmMemberGrant, runnerSID)
+		for _, class := range classes {
+			for _, hd := range []string{"none", "HS"} {
+				for _, op := range []string{"set-target", "delete-reparse", "set-target-wa", "delete-reparse-wa", "delete", "rename"} {
+					key := fmt.Sprintf("%-15s %-4s %s", class, hd, op)
+					for range n {
+						l := mustFresh(class, sddl)
+						var end func()
+						if hd != "none" {
+							var err error
+							if end, err = hold(l, hd); err != nil {
+								t.Fatalf("the hold: %v", err)
+							}
 						}
-						add(results, k, r)
-						if h != 0 {
-							windows.CloseHandle(h)
-							add(after, k, l.afterHold())
+						r := runnerHelper.do(t, op, l, "")
+						if end != nil {
+							end()
 						}
+						if narrow[key] == nil {
+							narrow[key] = map[string]int{}
+						}
+						narrow[key][r+" | after: "+l.afterHold()]++
 						done(l)
 					}
 				}
@@ -265,13 +414,9 @@ func TestLinkMeasure(t *testing.T) {
 		}
 		m[k][r]++
 	}
-	runnerHelper := helpers[actors[len(actors)-1]]
-	if !local {
-		runnerHelper = helpers["runner"]
-	}
 	for _, class := range classes {
 		for range n {
-			l := fresh(class, "")
+			l := mustFresh(class, "")
 			h, err := holdLink(l, "HS")
 			if err != nil {
 				t.Fatalf("%s: the hold: %v", class, err)
@@ -280,11 +425,11 @@ func TestLinkMeasure(t *testing.T) {
 			if err != nil {
 				t.Fatalf("duplicating the hold into the runner's process: %v", err)
 			}
-			for _, part := range strings.Split(runnerHelper.do(t, "relopen", l, strconv.FormatUint(uint64(dup), 10)), ";") {
+			for _, part := range strings.Split(runnerHelper.do(t, "relopen", l, strconv.FormatUint(uint64(dup), 10)+"|"+l.id), ";") {
 				name, r, _ := strings.Cut(part, "=")
 				inc(relopen, class+" "+name, r)
 			}
-			for _, part := range lmRelOpens(h, l.path, l.child, "service-hold") {
+			for _, part := range lmRelOpens(h, l.path, l.child, "service-hold", l.id) {
 				name, r, _ := strings.Cut(part, "=")
 				inc(relopen, class+" "+name, r)
 			}
@@ -315,7 +460,7 @@ func TestLinkMeasure(t *testing.T) {
 			done(l)
 
 			if runnerTok != 0 {
-				l = fresh(class, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;%#x;;;%s)", lmMemberGrant, runnerSID))
+				l = mustFresh(class, fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;%#x;;;%s)", lmMemberGrant, runnerSID))
 				if h, err = holdLink(l, "HS"); err != nil {
 					inc(access, class, "hold-failed:"+errName(err))
 				} else {
@@ -339,7 +484,7 @@ func TestLinkMeasure(t *testing.T) {
 		for _, hold := range []string{"H1", "HS", "H3"} {
 			for _, target := range []string{"missing", "locked"} {
 				for range n {
-					l := fresh(class, "")
+					l := mustFresh(class, "")
 					var lock windows.Handle
 					var before time.Time
 					switch target {
@@ -373,24 +518,37 @@ func TestLinkMeasure(t *testing.T) {
 		}
 	}
 
-	t.Log(lmReport(n, classes, actors, results, after, relopen, svcread, access, followed))
+	t.Log(lmReport(n, owners, classes, actors, results, after, owned, narrow, relopen, svcread, access, followed))
 }
 
 // lmReport is the tables and the verdicts.
-func lmReport(n int, classes, actors []string, results, after map[lmKey]map[string]int, relopen, svcread, access, followed map[string]map[string]int) string {
+func lmReport(n int, owners, classes, actors []string, results, after map[lmKey]map[string]int, owned map[string]string, narrow, relopen, svcread, access, followed map[string]map[string]int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\nMEASUREMENT (a), N=%d per cell. Outcomes as counts; actors a=admin r=runner m=member (\"all\" when the same)\n", n)
-	fmt.Fprintf(&b, "%-15s %-4s %-21s %-70s | %s\n", "class", "hold", "operation", "outcome", "after the hold ends")
-	for _, class := range classes {
-		for _, hold := range lmHolds {
-			for _, op := range lmOps {
-				var rs, as []string
-				for _, actor := range actors {
-					k := lmKey{class, hold, op, actor}
-					rs = append(rs, counts(results[k]))
-					as = append(as, counts(after[k]))
+	fmt.Fprintf(&b, "Holds: H1 = FILE_READ_ATTRIBUTES|SYNCHRONIZE; HS = %#x sharing read and write; H3 = HS sharing read only; HR = HS reduced to the program's copy (FILE_READ_ATTRIBUTES|SYNCHRONIZE in the runner's process), the launcher's handle closed\n", lmSpecRights)
+	fmt.Fprintf(&b, "\nLINK OWNERS (the owner SID of each link made, per class)\n")
+	for _, owner := range owners {
+		for _, class := range classes {
+			fmt.Fprintf(&b, "made by %-7s %-15s %s\n", owner, class, owned[owner+" "+class])
+		}
+	}
+	fmt.Fprintf(&b, "\n%-6s %-15s %-4s %-23s %-70s | %s\n", "made", "class", "hold", "operation", "outcome", "after the hold ends")
+	for _, owner := range owners {
+		holds := lmHolds
+		if owner == "member" {
+			holds = lmMemberHolds
+		}
+		for _, class := range classes {
+			for _, hold := range holds {
+				for _, op := range lmOps {
+					var rs, as []string
+					for _, actor := range actors {
+						k := lmKey{owner, class, hold, op, actor}
+						rs = append(rs, counts(results[k]))
+						as = append(as, counts(after[k]))
+					}
+					fmt.Fprintf(&b, "%-6s %-15s %-4s %-23s %-70s | %s\n", owner, class, hold, op, byActor(actors, rs), byActor(actors, as))
 				}
-				fmt.Fprintf(&b, "%-15s %-4s %-21s %-70s | %s\n", class, hold, op, byActor(actors, rs), byActor(actors, as))
 			}
 		}
 	}
@@ -405,66 +563,135 @@ func lmReport(n int, classes, actors []string, results, after map[lmKey]map[stri
 			fmt.Fprintf(&b, "%-58s %s\n", k, counts(m[k]))
 		}
 	}
-	section("OPENS RELATIVE TO THE PROGRAM'S COPY (FILE_READ_ATTRIBUTES|SYNCHRONIZE, as the runner) and to the service's hold, vs BY PATH (as the runner); hold HS", relopen)
+	section(fmt.Sprintf("THE RUNNER WITH ONLY THE MEMBER-FOLDER GRANT (%#x) ON THE LINK, as the actor (outcome | after the hold ends)", lmMemberGrant), narrow)
+	section("OPENS RELATIVE TO THE PROGRAM'S COPY (FILE_READ_ATTRIBUTES|SYNCHRONIZE, as the runner) and to the service's hold, vs BY PATH (as the runner); hold HS. \"the-link\": the object opened has the link's file id", relopen)
 	section("THE SERVICE'S DUPLICATE OF THE HOLD (HS)", svcread)
 	section(fmt.Sprintf("ACCESSCHECK FOR THE RUNNER UNDER THE MEMBER-FOLDER GRANT (%#x, inherited); the hold's rights %#x", lmMemberGrant, lmSpecRights), access)
 	section("NEVER FOLLOWED: the hold of a link whose target is missing, or open with no sharing", followed)
 
-	// The verdicts, by the pass rules: a hold passes for a class when
-	// every judged operation is refused (not done, not a delete pending)
-	// in all N by every actor, the link is unchanged and deletable after
-	// each of those holds (for reparse-delete-chain: still there, as the
-	// link or made ordinary), and (but the mount point) both targets open.
-	// An operation the control cannot do for a class (not done N of N
-	// without a hold) does not apply to it, and is listed with the
-	// control's outcome as the reason.
-	fmt.Fprintf(&b, "\nVERDICTS\n")
+	// The verdicts. For each judged operation and actor:
+	//   - the control (no hold, same owner) done N of N: the operation
+	//     applies, and every held try must be the expected refusal
+	//     (lmRefusal): a done or a delete pending fails the hold; any other
+	//     outcome leaves it unclear. After the hold the link must be
+	//     unchanged (data, id, parent, name) and deletable; for the chain,
+	//     still there with the same id, parent and name, made ordinary or
+	//     not;
+	//   - otherwise it is not applicable only with a named reason
+	//     (lmNotApplicable), else unclear.
+	// And (H1, HS, H3, but the mount point) both targets open N of N.
+	fmt.Fprintf(&b, "\nVERDICTS (PASS: every applicable operation refused as expected, N of N, by every actor; FAIL: one done or a delete pending; UNCLEAR: anything else)\n")
 	var judged []string
 	for _, op := range lmOps {
 		if lmJudged[op] {
 			judged = append(judged, op)
 		}
 	}
-	for _, class := range classes {
-		var na []string
-		for _, op := range judged {
-			for _, actor := range actors {
-				if c := results[lmKey{class, "none", op, actor}]; c["done"] != n {
-					na = append(na, fmt.Sprintf("%s by %s (control: %s)", op, actor, counts(c)))
-				}
-			}
+	for _, owner := range owners {
+		holds := lmHolds[1:]
+		if owner == "member" {
+			holds = lmMemberHolds[1:]
 		}
-		for _, hold := range []string{"H1", "HS", "H3"} {
-			var why []string
+		for _, class := range classes {
+			if strings.HasPrefix(owned[owner+" "+class], "not made") {
+				fmt.Fprintf(&b, "made by %-7s %-15s no link: %s\n", owner, class, owned[owner+" "+class])
+				continue
+			}
+			na := map[string]string{} // op -> reason
+			unclearNA := map[string]string{}
 			for _, op := range judged {
+				var ctl []string
+				one := ""
 				for _, actor := range actors {
-					if c := results[lmKey{class, "none", op, actor}]; c["done"] != n {
-						continue // does not apply
+					c := results[lmKey{owner, class, "none", op, actor}]
+					if c["done"] == n {
+						continue
 					}
-					k := lmKey{class, hold, op, actor}
-					c := results[k]
-					if c["done"]+c["delete-pending"] > 0 || total(c) != n || prefixed(c, "hold-failed") > 0 {
-						why = append(why, fmt.Sprintf("%s by %s: %s", op, actor, counts(c)))
-					} else if a := after[k]; a["unchanged,deleted"] != n && !(op == "reparse-delete-chain" && a["unchanged,deleted"]+a["not-a-link,deleted"] == n) {
-						why = append(why, fmt.Sprintf("%s by %s, after: %s", op, actor, counts(a)))
+					ctl = append(ctl, actor+": "+counts(c))
+					if len(c) == 1 {
+						for k := range c {
+							if one == "" || one == k {
+								one = k
+							} else {
+								one = "mixed"
+							}
+						}
+					} else {
+						one = "mixed"
 					}
 				}
-			}
-			if class != "mount-point" {
-				for _, target := range []string{"missing", "locked"} {
-					if c := followed[class+" "+hold+" target "+target]; c["opened"] != n {
-						why = append(why, fmt.Sprintf("target %s: %s", target, counts(c)))
-					}
+				if len(ctl) == 0 {
+					continue
+				}
+				if reason, ok := lmNotApplicable[op+"|"+one]; ok && len(ctl) == len(actors) {
+					na[op] = reason
+				} else {
+					unclearNA[op] = "control " + strings.Join(ctl, "; ")
 				}
 			}
-			v := "PASS"
-			if len(why) > 0 {
-				v = fmt.Sprintf("FAIL (%d): %s", len(why), strings.Join(why, "; "))
+			for _, hold := range holds {
+				var fails, unclear []string
+				for _, op := range judged {
+					if _, skip := na[op]; skip {
+						continue
+					}
+					if why, ok := unclearNA[op]; ok {
+						unclear = append(unclear, op+": "+why)
+						continue
+					}
+					for _, actor := range actors {
+						k := lmKey{owner, class, hold, op, actor}
+						c := results[k]
+						refused := 0
+						for r, m := range c {
+							if lmRefusal(op, r) {
+								refused += m
+							}
+						}
+						switch {
+						case c["done"]+c["delete-pending"] > 0:
+							fails = append(fails, fmt.Sprintf("%s by %s: %s", op, actor, counts(c)))
+						case refused != n:
+							unclear = append(unclear, fmt.Sprintf("%s by %s: %s", op, actor, counts(c)))
+						default:
+							a := after[k]
+							ok := a["unchanged,deleted"] == n
+							if op == "reparse-delete-chain" {
+								ok = a["unchanged,deleted"]+a["not-a-link,deleted"] == n
+							}
+							if !ok {
+								unclear = append(unclear, fmt.Sprintf("%s by %s, after: %s", op, actor, counts(a)))
+							}
+						}
+					}
+				}
+				if class != "mount-point" && hold != "HR" && owner == "admin" {
+					for _, target := range []string{"missing", "locked"} {
+						if c := followed[class+" "+hold+" target "+target]; c["opened"] != n {
+							unclear = append(unclear, fmt.Sprintf("target %s: %s", target, counts(c)))
+						}
+					}
+				}
+				v := "PASS"
+				switch {
+				case len(fails) > 0:
+					v = fmt.Sprintf("FAIL (%d): %s", len(fails), strings.Join(fails, "; "))
+					if len(unclear) > 0 {
+						v += fmt.Sprintf(" || UNCLEAR (%d): %s", len(unclear), strings.Join(unclear, "; "))
+					}
+				case len(unclear) > 0:
+					v = fmt.Sprintf("UNCLEAR (%d): %s", len(unclear), strings.Join(unclear, "; "))
+				}
+				fmt.Fprintf(&b, "made by %-7s %-15s %-4s %s\n", owner, class, hold, v)
 			}
-			fmt.Fprintf(&b, "%-15s %-4s %s\n", class, hold, v)
-		}
-		if len(na) > 0 {
-			fmt.Fprintf(&b, "%-15s does not apply: %s\n", class, strings.Join(na, "; "))
+			var ops []string
+			for op := range na {
+				ops = append(ops, op)
+			}
+			sort.Strings(ops)
+			for _, op := range ops {
+				fmt.Fprintf(&b, "made by %-7s %-15s not applicable: %s: %s\n", owner, class, op, na[op])
+			}
 		}
 	}
 	return b.String()
@@ -558,62 +785,136 @@ type lmLink struct {
 	src     string // what is renamed or linked onto the link's name
 	second  string // a second hard link of a file link
 	orig    []byte // the link's reparse data as made
+	id      string // its file id as made
+	fpath   string // its final path as made (parent and name)
 }
 
-func makeLink(dir, class, vol, workSDDL string) (*lmLink, error) {
+// lmPaths is the link's paths in dir, nothing made yet.
+func lmPaths(dir, class string) *lmLink {
 	l := &lmLink{class: class, dir: dir, work: filepath.Join(dir, "work"), out: filepath.Join(dir, "out")}
 	l.path = filepath.Join(l.work, "L")
 	l.jtarget, l.target2 = filepath.Join(dir, "j"), filepath.Join(dir, "t2")
-	for _, d := range []string{dir, l.out, filepath.Join(dir, "t"), l.target2, l.jtarget} {
-		if err := os.Mkdir(d, 0o700); err != nil {
-			return nil, err
-		}
-	}
-	if err := mkdirSDDL(l.work, workSDDL); err != nil {
-		return nil, fmt.Errorf("the working folder: %w", err)
-	}
 	switch class {
 	case "file-symlink":
 		l.target, l.child = filepath.Join(dir, "t", "f.txt"), "x"
-		if err := os.WriteFile(l.target, []byte("target"), 0o600); err != nil {
-			return nil, err
-		}
-		if err := os.Symlink(l.target, l.path); err != nil {
-			return nil, err
-		}
 	case "folder-symlink", "junction":
 		l.isDir, l.target, l.child = true, filepath.Join(dir, "t"), "x"
+	case "mount-point":
+		l.isDir, l.child = true, "Windows"
+	}
+	return l
+}
+
+// makeLink makes the link and its folders in dir, as the caller acts,
+// and records it (record).
+func makeLink(dir, class, vol, workSDDL string) (*lmLink, error) {
+	l := lmPaths(dir, class)
+	if err := l.create(vol, workSDDL); err != nil {
+		return nil, err
+	}
+	return l, l.record()
+}
+
+// create makes l's folders, target and link.
+func (l *lmLink) create(vol, workSDDL string) error {
+	dir, class := l.dir, l.class
+	for _, d := range []string{dir, l.out, filepath.Join(dir, "t"), l.target2, l.jtarget} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			return err
+		}
+	}
+	if err := mkdirSDDL(l.work, workSDDL); err != nil {
+		return fmt.Errorf("the working folder: %w", err)
+	}
+	switch class {
+	case "file-symlink":
+		if err := os.WriteFile(l.target, []byte("target"), 0o600); err != nil {
+			return err
+		}
+		if err := os.Symlink(l.target, l.path); err != nil {
+			return err
+		}
+	case "folder-symlink", "junction":
 		if err := os.WriteFile(filepath.Join(l.target, "x"), []byte("child"), 0o600); err != nil {
-			return nil, err
+			return err
 		}
 		if class == "folder-symlink" {
 			if err := os.Symlink(l.target, l.path); err != nil {
-				return nil, err
+				return err
 			}
 			break
 		}
 		if err := os.Mkdir(l.path, 0o700); err != nil {
-			return nil, err
+			return err
 		}
 		if err := setReparse(l.path, mountPointData(l.target)); err != nil {
-			return nil, fmt.Errorf("the junction: %w", err)
+			return fmt.Errorf("the junction: %w", err)
 		}
 	case "mount-point":
-		l.isDir, l.child = true, "Windows"
 		if err := os.Mkdir(l.path, 0o700); err != nil {
-			return nil, err
+			return err
 		}
 		p, _ := windows.UTF16PtrFromString(l.path + `\`)
 		v, _ := windows.UTF16PtrFromString(vol)
 		if err := windows.SetVolumeMountPoint(p, v); err != nil {
-			return nil, fmt.Errorf("SetVolumeMountPoint: %w", err)
+			return fmt.Errorf("SetVolumeMountPoint: %w", err)
 		}
 	}
+	return nil
+}
+
+// record reads the link as made: its reparse data, file id and final
+// path (its parent and name).
+func (l *lmLink) record() error {
 	var err error
 	if l.orig, err = getReparse(l.path); err != nil {
-		return nil, fmt.Errorf("reading the link back: %w", err)
+		return fmt.Errorf("reading the link back: %w", err)
 	}
-	return l, nil
+	if l.id, l.fpath, err = linkIdentity(l.path); err != nil {
+		return fmt.Errorf("the link's identity: %w", err)
+	}
+	return nil
+}
+
+// linkIdentity is the file id and final path of the link itself.
+func linkIdentity(path string) (string, string, error) {
+	h, err := openForReparse(path, windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
+		return "", "", err
+	}
+	defer windows.CloseHandle(h)
+	return handleIdentity(h)
+}
+
+func handleIdentity(h windows.Handle) (string, string, error) {
+	id, err := fileID(h)
+	if err != nil {
+		return "", "", err
+	}
+	buf := make([]uint16, 1024)
+	m, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0)
+	if err != nil {
+		return "", "", err
+	}
+	return id, strings.TrimPrefix(windows.UTF16ToString(buf[:m]), `\\?\`), nil
+}
+
+// ownerSID is the link's owner.
+func ownerSID(path string) string {
+	h, err := openForReparse(path, windows.READ_CONTROL)
+	if err != nil {
+		return "error:" + errName(err)
+	}
+	defer windows.CloseHandle(h)
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return "error:" + errName(err)
+	}
+	o, _, err := sd.Owner()
+	if err != nil {
+		return "error:" + errName(err)
+	}
+	return o.String()
 }
 
 // mkdirSDDL makes a folder, with the descriptor sddl if it is given.
@@ -631,17 +932,17 @@ func mkdirSDDL(path, sddl string) error {
 }
 
 // prepare makes what op needs before the hold: what is renamed or linked
-// onto the name (a file, or for rename-onto of a folder-like link a
+// onto the name (a file; for rename-onto of a folder-like link an empty
 // folder), or a second hard link of the link.
 func (l *lmLink) prepare(op string) error {
 	switch op {
 	case "rename-onto", "rename-onto-posix":
 		l.src = filepath.Join(l.out, "X")
 		if l.isDir {
-			return os.Mkdir(l.src, 0o700)
+			return os.Mkdir(l.src, 0o700) // an empty folder
 		}
 		return os.WriteFile(l.src, []byte("x"), 0o600)
-	case "link-onto", "link-onto-posix":
+	case "rename-onto-file", "rename-onto-file-posix", "link-onto", "link-onto-posix":
 		l.src = filepath.Join(l.out, "X")
 		return os.WriteFile(l.src, []byte("x"), 0o600)
 	case "delete-second-link":
@@ -654,15 +955,38 @@ func (l *lmLink) prepare(op string) error {
 }
 
 // afterHold is the check after the hold ended: the link unchanged (its
-// reparse data as made), then deleted by the administrator.
+// reparse data, file id, parent and name as made), then deleted by the
+// administrator. An entry made ordinary is "not-a-link", with its id,
+// parent and name checked too.
 func (l *lmLink) afterHold() string {
+	var diffs []string
+	d, err := getReparse(l.path)
+	switch {
+	case errors.Is(err, windows.ERROR_NOT_A_REPARSE_POINT):
+		diffs = append(diffs, "not-a-link")
+	case err != nil:
+		diffs = append(diffs, "gone")
+	case string(d) != string(l.orig):
+		diffs = append(diffs, "data-changed")
+	}
+	if err == nil || errors.Is(err, windows.ERROR_NOT_A_REPARSE_POINT) {
+		if id, fp, ierr := linkIdentity(l.path); ierr != nil {
+			diffs = append(diffs, "identity-error:"+errName(ierr))
+		} else {
+			if id != l.id {
+				diffs = append(diffs, "id-changed")
+			}
+			if !strings.EqualFold(filepath.Dir(fp), filepath.Dir(l.fpath)) {
+				diffs = append(diffs, "parent-changed")
+			}
+			if !strings.EqualFold(filepath.Base(fp), filepath.Base(l.fpath)) {
+				diffs = append(diffs, "name-changed")
+			}
+		}
+	}
 	state := "unchanged"
-	if d, err := getReparse(l.path); errors.Is(err, windows.ERROR_NOT_A_REPARSE_POINT) {
-		state = "not-a-link"
-	} else if err != nil {
-		state = "gone"
-	} else if string(d) != string(l.orig) {
-		state = "changed"
+	if len(diffs) > 0 {
+		state = strings.Join(diffs, "+")
 	}
 	if err := deleteLink(l.path, l.isDir); err != nil {
 		return state + ",delete-refused:" + errName(err)
@@ -1111,10 +1435,10 @@ func lmDo(a lmArgs) string {
 	case "move-out":
 		q, _ := windows.UTF16PtrFromString(filepath.Join(a.out, "L"))
 		return lmRes(windows.MoveFileEx(p, q, 0))
-	case "rename-onto":
+	case "rename-onto", "rename-onto-file":
 		s, _ := windows.UTF16PtrFromString(a.src)
 		return lmRes(windows.MoveFileEx(s, p, windows.MOVEFILE_REPLACE_EXISTING))
-	case "rename-onto-posix":
+	case "rename-onto-posix", "rename-onto-file-posix":
 		h, err := openForReparse(a.src, windows.DELETE)
 		if err != nil {
 			return "open-source:" + errName(err)
@@ -1161,10 +1485,17 @@ func lmDo(a lmArgs) string {
 	case "delete-reparse", "delete-reparse-wa":
 		return lmRes(deleteReparseWith(a.path, lmTag(a.class), writeRights(a.op == "delete-reparse-wa")))
 	case "relopen":
-		v, _ := strconv.ParseUint(a.extra, 10, 64)
+		hs, id, _ := strings.Cut(a.extra, "|")
+		v, _ := strconv.ParseUint(hs, 10, 64)
 		root := windows.Handle(v)
 		defer windows.CloseHandle(root)
-		return strings.Join(lmRelOpens(root, a.path, a.child, "program"), ";")
+		return strings.Join(lmRelOpens(root, a.path, a.child, "program", id), ";")
+	case "closehandle":
+		v, _ := strconv.ParseUint(a.extra, 10, 64)
+		return lmRes(windows.CloseHandle(windows.Handle(v)))
+	case "make":
+		// The link made by this process's account (the member's).
+		return lmRes(lmPaths(filepath.Dir(a.work), a.class).create(a.extra, ""))
 	}
 	return "unknown-op"
 }
@@ -1173,7 +1504,7 @@ func lmDo(a lmArgs) string {
 // the same by path: a child's name and the empty name, with and without
 // FILE_OPEN_REPARSE_POINT, for FILE_GENERIC_READ and for
 // FILE_READ_ATTRIBUTES|SYNCHRONIZE.
-func lmRelOpens(root windows.Handle, path, child, who string) []string {
+func lmRelOpens(root windows.Handle, path, child, who, linkID string) []string {
 	var parts []string
 	for _, name := range []string{"", child} {
 		for _, rp := range []bool{true, false} {
@@ -1190,9 +1521,9 @@ func lmRelOpens(root windows.Handle, path, child, who string) []string {
 				} else {
 					label += ",READ_ATTRIBUTES"
 				}
-				parts = append(parts, fmt.Sprintf("%s relative(%s)=%s", label, who, lmRelOpen(root, name, rp, rights)))
+				parts = append(parts, fmt.Sprintf("%s relative(%s)=%s", label, who, lmRelOpen(root, name, rp, rights, linkID)))
 				if who == "program" {
-					parts = append(parts, fmt.Sprintf("%s by-path=%s", label, lmPathOpen(filepath.Join(path, name), rp, rights)))
+					parts = append(parts, fmt.Sprintf("%s by-path=%s", label, lmPathOpen(filepath.Join(path, name), rp, rights, linkID)))
 				}
 			}
 		}
@@ -1202,7 +1533,7 @@ func lmRelOpens(root windows.Handle, path, child, who string) []string {
 
 // lmRelOpen opens name relative to root, with or without
 // FILE_OPEN_REPARSE_POINT.
-func lmRelOpen(root windows.Handle, name string, rp bool, rights uint32) string {
+func lmRelOpen(root windows.Handle, name string, rp bool, rights uint32, linkID string) string {
 	n, err := windows.NewNTUnicodeString(name)
 	if err != nil {
 		return errName(err)
@@ -1219,11 +1550,11 @@ func lmRelOpen(root windows.Handle, name string, rp bool, rights uint32) string 
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN, opts, 0, 0); err != nil {
 		return errName(err)
 	}
-	windows.CloseHandle(h)
-	return "opened"
+	defer windows.CloseHandle(h)
+	return "opened:" + whichObject(h, linkID)
 }
 
-func lmPathOpen(path string, rp bool, rights uint32) string {
+func lmPathOpen(path string, rp bool, rights uint32, linkID string) string {
 	p, _ := windows.UTF16PtrFromString(path)
 	flags := uint32(windows.FILE_FLAG_BACKUP_SEMANTICS)
 	if rp {
@@ -1234,6 +1565,18 @@ func lmPathOpen(path string, rp bool, rights uint32) string {
 	if err != nil {
 		return errName(err)
 	}
-	windows.CloseHandle(h)
-	return "opened"
+	defer windows.CloseHandle(h)
+	return "opened:" + whichObject(h, linkID)
+}
+
+// whichObject says whether h is the link itself (its file id).
+func whichObject(h windows.Handle, linkID string) string {
+	id, err := fileID(h)
+	switch {
+	case err != nil:
+		return "id-error"
+	case id == linkID:
+		return "the-link"
+	}
+	return "another-object"
 }
