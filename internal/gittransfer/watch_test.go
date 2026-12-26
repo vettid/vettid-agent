@@ -205,3 +205,30 @@ func TestSizeWatchStopWaitsForItsWalker(t *testing.T) {
 		t.Fatal("the folder's walker outlived the stop")
 	}
 }
+
+// A measurement that ends at or after its deadline is not a success,
+// even while its context does not say so yet; a walk's own error is
+// returned as it is.
+func TestMeasureJudgedByTheDeadline(t *testing.T) {
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "f"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Hour)
+	t.Cleanup(func() { measureNow = time.Now })
+	measureNow = func() time.Time { return deadline }
+	if _, err := measureUntil(context.Background(), work, maxWork, deadline); !errors.Is(err, errUnmeasured) {
+		t.Fatalf("done at the deadline: %v", err)
+	}
+	measureNow = time.Now
+	if n, err := measureUntil(context.Background(), work, maxWork, deadline); err != nil || n != 1 {
+		t.Fatalf("in time: %d, %v", n, err)
+	}
+	old := lstat
+	t.Cleanup(func() { lstat = old })
+	denied := errors.New("a read refused")
+	lstat = func(string) (os.FileInfo, error) { return nil, denied }
+	if _, err := measureUntil(context.Background(), work, maxWork, deadline); !errors.Is(err, denied) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a walk's own error: %v", err)
+	}
+}

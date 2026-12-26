@@ -702,19 +702,28 @@ func measure(ctx context.Context, dir string, limit int64) (int64, error) {
 	return measureUntil(ctx, dir, limit, time.Now().Add(measureWithin))
 }
 
+// measureNow is the clock a measurement's end is judged by; a test
+// sets it.
+var measureNow = time.Now
+
 // measureUntil is measure with its deadline given.
 func measureUntil(ctx context.Context, dir string, limit int64, deadline time.Time) (int64, error) {
 	mctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	z := &sizer{ctx: mctx, limit: limit}
 	err := z.walk(dir)
+	// Judged by the deadline itself: the context's own error can still
+	// be nil just after it.
+	inTime := measureNow().Before(deadline)
 	switch {
 	case errors.Is(err, errTooLarge):
-	case err == nil && mctx.Err() == nil:
+	case err == nil && inTime && mctx.Err() == nil:
 	case ctx.Err() != nil:
 		err = ctx.Err()
 	case mctx.Err() != nil:
 		err = errors.Join(errUnmeasured, mctx.Err())
+	case err == nil: // done, but at or after the deadline
+		err = errors.Join(errUnmeasured, context.DeadlineExceeded)
 	}
 	return z.n, err
 }
