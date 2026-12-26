@@ -1066,17 +1066,29 @@ func lmDo(a lmArgs) string {
 	switch a.op {
 	case "delete":
 		return lmRes(lmDeleteName(a.path, a.isDir))
-	case "delete-posix", "disposition-on-close":
+	case "delete-posix":
 		h, err := openForReparse(a.path, windows.DELETE)
 		if err != nil {
 			return "open:" + errName(err)
 		}
 		defer windows.CloseHandle(h)
 		flags := uint32(0x1 | 0x2) // FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS
-		if a.op == "disposition-on-close" {
-			flags = 0x1 | 0x8 // FILE_DISPOSITION_DELETE | FILE_DISPOSITION_ON_CLOSE
-		}
 		return lmRes(windows.SetFileInformationByHandle(h, lmFileDispositionEx, (*byte)(unsafe.Pointer(&flags)), 4))
+	case "disposition-on-close":
+		// FILE_DISPOSITION_ON_CLOSE is taken only on a handle opened for
+		// delete on close: open so, clear the state, set it again, close.
+		h, err := windows.CreateFile(p, windows.DELETE|windows.SYNCHRONIZE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+			windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_DELETE_ON_CLOSE, 0)
+		if err != nil {
+			return "open:" + errName(err)
+		}
+		defer windows.CloseHandle(h)
+		for _, flags := range []uint32{0x8, 0x1 | 0x8} { // ON_CLOSE (clear), DELETE|ON_CLOSE (set)
+			if err := windows.SetFileInformationByHandle(h, lmFileDispositionEx, (*byte)(unsafe.Pointer(&flags)), 4); err != nil {
+				return fmt.Sprintf("set-%#x:%s", flags, errName(err))
+			}
+		}
+		return "done"
 	case "delete-on-close":
 		h, err := windows.CreateFile(p, windows.DELETE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
 			windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_DELETE_ON_CLOSE, 0)
