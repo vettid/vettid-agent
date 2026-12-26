@@ -518,10 +518,11 @@ func TestSizeWatchStopsBetweenEntries(t *testing.T) {
 	for i := range 40 {
 		os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%02d", i)), []byte("x"), 0o600)
 	}
-	old := lstat
-	t.Cleanup(func() { lstat = old })
-	// Each entry is readable only on its fifth read: 80 ms of waits each,
-	// about 3.2 s for the 40.
+	old, within := lstat, measureWithin
+	t.Cleanup(func() { lstat, measureWithin = old, within })
+	measureWithin = time.Minute
+	// Each entry is readable only on its fifth read: 300 ms of waits
+	// each, about 12 s for the 40.
 	var mu sync.Mutex
 	reads := map[string]int{}
 	lstat = func(q string) (os.FileInfo, error) {
@@ -562,5 +563,82 @@ func TestRereadAfter(t *testing.T) {
 	}
 	if total < 900*time.Millisecond || total > 2*time.Second {
 		t.Fatalf("the rereads wait %v in all", total)
+	}
+}
+
+// TestMeasureWithin: one measurement has measureWithin in all, its
+// rereads included: entries that each stay unreadable for a while make
+// it end not measured, at about that time, not after each entry's own
+// rereads in turn.
+func TestMeasureWithin(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 40 {
+		os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%02d", i)), []byte("x"), 0o600)
+	}
+	old, within := lstat, measureWithin
+	t.Cleanup(func() { lstat, measureWithin = old, within })
+	measureWithin = 200 * time.Millisecond
+	var mu sync.Mutex
+	reads := map[string]int{}
+	lstat = func(q string) (os.FileInfo, error) {
+		mu.Lock()
+		reads[q]++
+		n := reads[q]
+		mu.Unlock()
+		if q == dir || n > 4 {
+			return old(q)
+		}
+		return nil, &os.PathError{Op: "GetFileAttributesEx", Path: q, Err: os.ErrPermission}
+	}
+	start := time.Now()
+	_, err := dirSize(context.Background(), dir)
+	if !errors.Is(err, errUnmeasured) {
+		t.Fatalf("a measurement past its time: %v", err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("it took %v with %v allowed", took, measureWithin)
+	}
+	// An entry that stays unreadable: the measurement's end cuts its
+	// waits short (about 1.1 s of them in all).
+	clear(reads)
+	lstat = func(q string) (os.FileInfo, error) {
+		if q == dir {
+			return old(q)
+		}
+		return nil, &os.PathError{Op: "GetFileAttributesEx", Path: q, Err: os.ErrPermission}
+	}
+	measureWithin = 100 * time.Millisecond
+	start = time.Now()
+	if _, err := dirSize(context.Background(), dir); !errors.Is(err, errUnmeasured) {
+		t.Fatalf("an entry never readable: %v", err)
+	}
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Fatalf("an entry's waits went on %v past a measurement of %v", took, measureWithin)
+	}
+}
+
+// TestMeasureStopsOverTheLimit: a measurement stops as soon as what it
+// counted passes the limit, without reading the rest.
+func TestMeasureStopsOverTheLimit(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 40 {
+		os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%02d", i)), make([]byte, 10), 0o600)
+	}
+	old := lstat
+	t.Cleanup(func() { lstat = old })
+	reads := 0
+	lstat = func(q string) (os.FileInfo, error) {
+		reads++
+		return old(q)
+	}
+	n, err := measure(context.Background(), dir, 55)
+	if !errors.Is(err, errTooLarge) || n != 60 {
+		t.Fatalf("over the limit: %d, %v; want errTooLarge at 60", n, err)
+	}
+	if reads != 6 {
+		t.Fatalf("%d files read; want it stopped at the sixth", reads)
+	}
+	if n, err := measure(context.Background(), dir, 400); err != nil || n != 400 {
+		t.Fatalf("at the limit: %d, %v", n, err)
 	}
 }

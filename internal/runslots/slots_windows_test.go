@@ -1454,3 +1454,138 @@ func normal(t *testing.T, sddl string) string {
 	}
 	return n
 }
+
+// A run's end that panics in EndOne and again in its fallback (Done)
+// leaves the slot out of use, never in use under a lease that is done,
+// and the lock free; Tidy ends the run later and frees the slot.
+func TestEndOneSecondPanic(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	orig := endRun
+	t.Cleanup(func() { endRun = orig })
+	calls := 0
+	endRun = func(*runstart.Run) (runstart.EndResult, error) {
+		calls++
+		if calls <= 2 {
+			panic("an end that panics")
+		}
+		return runstart.EndResult{JobEmpty: true, JobEnded: true}, nil
+	}
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.EndOne(&runstart.Run{}, nil, nil); !errors.Is(err, ErrEndNotConfirmed) {
+		t.Fatalf("EndOne: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("%d ends; want EndOne's and Done's", calls)
+	}
+	wantState(t, s, 1, OutOfUse)
+	if err := l.Arm(); err == nil {
+		t.Fatal("the lease was armed after its end")
+	}
+	if st := s.Tidy()[0]; st.State != Free || calls != 3 {
+		t.Fatalf("after Tidy: %v (%s), %d ends", st.State, st.Reason, calls)
+	}
+}
+
+// A panic in Tidy's end of a run keeps the slot out of use, for the next
+// Tidy.
+func TestTidyEndPanics(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	calls := failEnds(t, 1)
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Done(&runstart.Run{}, nil); err == nil {
+		t.Fatal("Done freed a slot whose run's end failed")
+	}
+	orig := endRun
+	endRun = func(r *runstart.Run) (runstart.EndResult, error) {
+		*calls++
+		panic("an end that panics")
+	}
+	if st := s.Tidy()[0]; st.State != OutOfUse {
+		t.Fatalf("after a panicking Tidy: %v", st.State)
+	}
+	endRun = orig
+	if st := s.Tidy()[0]; st.State != Free {
+		t.Fatalf("after Tidy: %v (%s)", st.State, st.Reason)
+	}
+}
+
+// Done without a run, for a lease whose run was marked started and never
+// ended (its caller stopped between the start and the end), ends that
+// run: the slot is never freed while it may run.
+func TestDoneEndsAStartedRun(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	orig := endRun
+	t.Cleanup(func() { endRun = orig })
+	run := &runstart.Run{}
+	var ended []*runstart.Run
+	endRun = func(r *runstart.Run) (runstart.EndResult, error) {
+		ended = append(ended, r)
+		return runstart.EndResult{JobEmpty: true, JobEnded: true}, nil
+	}
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Started(run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Done(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(ended) != 1 || ended[0] != run {
+		t.Fatalf("ended %v; want the started run once", ended)
+	}
+	// After an EndOne that confirmed it, Done ends nothing more.
+	l, err = s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Started(run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.EndOne(run, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Done(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(ended) != 2 {
+		t.Fatalf("%d ends; want EndOne's only", len(ended))
+	}
+}
+
+// A panic in the work after a run's end keeps the slot out of use, with
+// the lock free.
+func TestAfterEndPanics(t *testing.T) {
+	c := config(t)
+	s := open(t, c)
+	orig := endRun
+	t.Cleanup(func() { endRun = orig })
+	endRun = func(*runstart.Run) (runstart.EndResult, error) {
+		return runstart.EndResult{JobEmpty: true, JobEnded: true}, nil
+	}
+	l, err := s.Take(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.AfterEnd(func(*runfolders.Run) { panic("a copy-back that panics") })
+	if _, err := l.Done(&runstart.Run{}, nil); err == nil {
+		t.Fatal("Done freed the slot")
+	}
+	st := wantState(t, s, 1, OutOfUse)
+	if !strings.Contains(st.Reason, "panicked") {
+		t.Fatalf("the reason: %s", st.Reason)
+	}
+	if st := s.Tidy()[0]; st.State != OutOfUse {
+		t.Fatalf("after Tidy: %v", st.State)
+	}
+}

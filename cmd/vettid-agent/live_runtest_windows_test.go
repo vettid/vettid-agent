@@ -58,6 +58,9 @@ func TestHostLiveJobFromSlots(t *testing.T) {
 	if err != nil || len(lv.Jobs) != 1 || lv.Jobs[0].PID != 4321 {
 		t.Errorf("the sweep's reading of it: %+v, %v", lv, err)
 	}
+	// The stand-in run can't be ended: its mark is cleared, as a
+	// confirmed end does, before Done.
+	_ = l.Started(nil)
 	if _, err := l.Done(nil, nil); err != nil {
 		t.Fatal(err)
 	}

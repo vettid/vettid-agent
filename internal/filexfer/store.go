@@ -46,21 +46,27 @@ const (
 	MaxPending = 2
 )
 
-// Stall ends an upload that sent nothing for this long, and TTL is how
-// long a whole upload not yet taken is kept; variables for the tests.
+// Stall ends an upload that sent nothing for this long; TTL bounds an
+// upload from its reservation: it must be whole by then, and one not yet
+// taken is removed then. RetryEvery is how often a file whose delete
+// failed is tried again while the store is idle. Variables for the
+// tests.
 var (
-	Stall = 60 * time.Second
-	TTL   = 10 * time.Minute
+	Stall      = 60 * time.Second
+	TTL        = 10 * time.Minute
+	RetryEvery = 30 * time.Second
 )
 
 // The refusals, as codes the channel's answer carries.
 var (
-	ErrTooLarge    = errors.New("file_too_large")
-	ErrTooMany     = errors.New("too_many_files")
-	ErrNoRoom      = errors.New("no_room")
-	ErrMismatch    = errors.New("file_mismatch")
-	ErrUnknownRef  = errors.New("unknown_ref")
-	ErrStalled     = errors.New("upload_stalled")
+	ErrTooLarge   = errors.New("file_too_large")
+	ErrTooMany    = errors.New("too_many_files")
+	ErrNoRoom     = errors.New("no_room")
+	ErrMismatch   = errors.New("file_mismatch")
+	ErrUnknownRef = errors.New("unknown_ref")
+	ErrStalled    = errors.New("upload_stalled")
+	// ErrExpired: an upload not whole within TTL of its reservation.
+	ErrExpired     = errors.New("upload_expired")
 	ErrUnknownKind = errors.New("unknown_kind")
 	// ErrCleared: the pairing went (Clear) while the file was under way.
 	ErrCleared = errors.New("cleared")
@@ -91,8 +97,10 @@ type entry struct {
 	// entry was removed, so its file goes when the last reader closes.
 	readers int
 	gone    bool
-	// timer removes an upload not taken within TTL of its publishing.
-	timer *time.Timer
+	// deadline is an upload's: TTL from its reservation. timer removes
+	// it then, if it is whole and not yet taken.
+	deadline time.Time
+	timer    *time.Timer
 }
 
 // op is a file operation under way: Clear ends it.
@@ -125,6 +133,12 @@ func (o *op) isEnded() bool {
 	return o.ended
 }
 
+// MinFree is the free space an upload or a fetched bundle must leave on
+// the store's volume, after the files under way: a full disk would stop
+// the service's state and logs, and the run's own work folder (chosen;
+// not in the spec).
+const MinFree = 512 << 20
+
 // Store is the files of one pairing's service.
 type Store struct {
 	dir string
@@ -132,6 +146,9 @@ type Store struct {
 	now     func() time.Time
 	free    func(dir string) (uint64, error)
 	maxSize int64
+	// minFree is the free space a new file must leave on the store's
+	// volume, after the files under way (MinFree).
+	minFree uint64
 	// remove deletes a file (os.Remove); replaced by tests.
 	remove func(string) error
 	// beforePublish, set by tests only, runs as publish begins.
@@ -141,8 +158,9 @@ type Store struct {
 	gen           uint64
 	ops           map[*op]struct{}
 	// retry holds the files whose delete failed: tried again at every
-	// sweep, and by the timer.
-	retry []string
+	// sweep, and by retryTimer while any is left.
+	retry      []string
+	retryTimer *time.Timer
 }
 
 // Open makes a store in dir, the service's own folder (made if absent),
@@ -162,7 +180,7 @@ func Open(dir string) (*Store, error) {
 			return nil, fmt.Errorf("emptying %s: %w", dir, err)
 		}
 	}
-	return &Store{dir: dir, now: time.Now, free: freeSpace, maxSize: MaxBundle, remove: os.Remove,
+	return &Store{dir: dir, now: time.Now, free: freeSpace, maxSize: MaxBundle, minFree: MinFree, remove: os.Remove,
 		files: map[string]*entry{}, ops: map[*op]struct{}{}}, nil
 }
 
@@ -179,10 +197,27 @@ func newRef() (string, error) {
 func (s *Store) deleteLocked(path string) {
 	if err := s.remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		s.retry = append(s.retry, path)
+		s.armRetryLocked()
 	}
 }
 
-// sweep tries the failed deletes again. The caller holds mu.
+// armRetryLocked starts the retry timer while a failed delete is left
+// and none is running: a file whose delete failed is tried again every
+// RetryEvery, also when the store is idle. The caller holds mu.
+func (s *Store) armRetryLocked() {
+	if len(s.retry) == 0 || s.retryTimer != nil {
+		return
+	}
+	s.retryTimer = time.AfterFunc(RetryEvery, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.retryTimer = nil
+		s.sweep()
+	})
+}
+
+// sweep tries the failed deletes again, and keeps the retry timer
+// running while any is left. The caller holds mu.
 func (s *Store) sweep() {
 	left := s.retry[:0:0]
 	for _, p := range s.retry {
@@ -191,6 +226,7 @@ func (s *Store) sweep() {
 		}
 	}
 	s.retry = left
+	s.armRetryLocked()
 }
 
 // removeLocked removes ref's entry and, unless a reader holds it, its
@@ -233,19 +269,39 @@ func (s *Store) reserved() uint64 {
 	return n
 }
 
+// anyGen, as a channel's generation, is the store's current one: the
+// service's own uses (OfferFile) and Receive and Send called directly.
+const anyGen = ^uint64(0)
+
+// Gen is the store's generation: Clear (the pairing goes) starts a new
+// one. A file channel takes it at its admission (ServeFor).
+func (s *Store) Gen() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
+}
+
+// ofGen says whether gen (a channel's) is the store's current one. The
+// caller holds mu.
+func (s *Store) ofGen(gen uint64) bool { return gen == anyGen || gen == s.gen }
+
 // reserve checks the limits for a new file of size and makes its entry,
-// under way (its path empty), with an op Clear can end.
-func (s *Store) reserve(dir Direction, user string, size int64) (string, *entry, *op, error) {
+// under way (its path empty), with an op Clear can end; for a channel of
+// another generation than the store's, ErrCleared.
+func (s *Store) reserve(gen uint64, dir Direction, user string, size int64) (string, *entry, *op, error) {
 	if size < 0 || size > s.maxSize {
 		return "", nil, nil, ErrTooLarge
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sweep()
+	if !s.ofGen(gen) {
+		return "", nil, nil, ErrCleared
+	}
 	if dir == Up && s.pending() >= MaxPending {
 		return "", nil, nil, ErrTooMany
 	}
-	if free, err := s.free(s.dir); err != nil || free < s.reserved()+uint64(size) {
+	if free, err := s.free(s.dir); err != nil || free < s.reserved()+uint64(size)+s.minFree {
 		return "", nil, nil, ErrNoRoom
 	}
 	ref, err := newRef()
@@ -253,6 +309,9 @@ func (s *Store) reserve(dir Direction, user string, size int64) (string, *entry,
 		return "", nil, nil, err
 	}
 	e := &entry{dir: dir, user: user, size: size, gen: s.gen}
+	if dir == Up {
+		e.deadline = s.now().Add(TTL)
+	}
 	s.files[ref] = e
 	o := &op{}
 	s.ops[o] = struct{}{}
@@ -261,8 +320,9 @@ func (s *Store) reserve(dir Direction, user string, size int64) (string, *entry,
 
 // publish makes e's whole file at path usable, under the lock and only
 // if the entry is still there and of this generation; otherwise the file
-// is deleted and the answer is ErrCleared. An upload gets its TTL timer.
-func (s *Store) publish(ref string, e *entry, o *op, path string, sum [32]byte) error {
+// is deleted and the answer is ErrCleared. Likewise if ctx is done (the
+// answer is then its error). An upload gets its timer, to its deadline.
+func (s *Store) publish(ctx context.Context, ref string, e *entry, o *op, path string, sum [32]byte) error {
 	if s.beforePublish != nil {
 		s.beforePublish(ref)
 	}
@@ -274,9 +334,22 @@ func (s *Store) publish(ref string, e *entry, o *op, path string, sum [32]byte) 
 		s.removeLocked(ref, e)
 		return ErrCleared
 	}
+	if err := ctx.Err(); err != nil {
+		s.deleteLocked(path)
+		s.removeLocked(ref, e)
+		return err
+	}
+	// An upload's deadline is decided here, under the lock, not by its
+	// timer (which only tidies up): one whole only at or after it is
+	// never published.
+	if e.dir == Up && !s.now().Before(e.deadline) {
+		s.deleteLocked(path)
+		s.removeLocked(ref, e)
+		return ErrExpired
+	}
 	e.path, e.sum = path, sum
 	if e.dir == Up {
-		e.timer = time.AfterFunc(TTL, func() {
+		e.timer = time.AfterFunc(max(e.deadline.Sub(s.now()), 0), func() {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if s.files[ref] == e && !e.taken {
@@ -306,12 +379,18 @@ type deadliner interface {
 }
 
 // Receive takes an upload of exactly size bytes whose SHA-256 is sum,
-// from user, read from r; each read must bring bytes within Stall (when
-// r can set a deadline). It answers the file's reference; on any
-// failure, Clear included, the bytes are thrown away and no reference is
-// given.
+// from user, read from r; each read must bring bytes within Stall, and
+// the whole upload must be in within TTL of its reservation (when r can
+// set a deadline; otherwise both are checked between reads). It answers
+// the file's reference; on any failure, Clear included, the bytes are
+// thrown away and no reference is given.
 func (s *Store) Receive(user string, size int64, sum [32]byte, r io.Reader) (string, error) {
-	ref, e, o, err := s.reserve(Up, user, size)
+	return s.receive(anyGen, user, size, sum, r)
+}
+
+// receive is Receive for a channel of generation gen.
+func (s *Store) receive(gen uint64, user string, size int64, sum [32]byte, r io.Reader) (string, error) {
+	ref, e, o, err := s.reserve(gen, Up, user, size)
 	if err != nil {
 		return "", err
 	}
@@ -338,8 +417,18 @@ func (s *Store) Receive(user string, size int64, sum [32]byte, r io.Reader) (str
 			rerr = ErrCleared
 			break
 		}
+		now := s.now()
+		if !now.Before(e.deadline) {
+			o.mu.Unlock()
+			rerr = ErrExpired
+			break
+		}
 		if d != nil {
-			_ = d.SetReadDeadline(s.now().Add(Stall))
+			until := now.Add(Stall)
+			if e.deadline.Before(until) {
+				until = e.deadline
+			}
+			_ = d.SetReadDeadline(until)
 		}
 		o.mu.Unlock()
 		k, err := r.Read(buf[:min(int64(len(buf)), size-n)])
@@ -369,6 +458,9 @@ func (s *Store) Receive(user string, size int64, sum [32]byte, r io.Reader) (str
 	case ended:
 		s.fail(ref, e, o, path)
 		return "", ErrCleared
+	case errors.Is(rerr, ErrExpired) || rerr != nil && n < size && errors.Is(rerr, os.ErrDeadlineExceeded) && !s.now().Before(e.deadline):
+		s.fail(ref, e, o, path)
+		return "", ErrExpired
 	case rerr != nil && n < size:
 		s.fail(ref, e, o, path)
 		if errors.Is(rerr, os.ErrDeadlineExceeded) {
@@ -381,8 +473,11 @@ func (s *Store) Receive(user string, size int64, sum [32]byte, r io.Reader) (str
 	case got != sum:
 		s.fail(ref, e, o, path)
 		return "", ErrMismatch
+	case !s.now().Before(e.deadline):
+		s.fail(ref, e, o, path)
+		return "", ErrExpired
 	}
-	if err := s.publish(ref, e, o, path, sum); err != nil {
+	if err := s.publish(context.Background(), ref, e, o, path, sum); err != nil {
 		return "", err
 	}
 	return ref, nil
@@ -411,7 +506,10 @@ func (s *Store) drop(ref string) {
 }
 
 // usable is ref's entry if it is whole, of this generation, of dir and
-// for user. The caller holds mu.
+// for user. The caller holds mu. Its generation check, like publish's
+// checks of the generation and of an ended operation, is a second
+// guard: Clear removes every entry too, so an entry of an older
+// generation is not found in the first place.
 func (s *Store) usable(ref, user string, dir Direction) *entry {
 	e := s.files[ref]
 	if e == nil || e.dir != dir || e.user != user || e.path == "" || e.gen != s.gen {
@@ -428,6 +526,12 @@ func (s *Store) Take(ref, user string) (*Taken, error) {
 	s.sweep()
 	e := s.usable(ref, user, Up)
 	if e == nil || e.taken {
+		return nil, ErrUnknownRef
+	}
+	// Past its deadline an upload is gone, whether or not its timer has
+	// removed it yet.
+	if !s.now().Before(e.deadline) {
+		s.removeLocked(ref, e)
 		return nil, ErrUnknownRef
 	}
 	e.taken = true
@@ -452,10 +556,12 @@ func (s *Store) Discard(ref, user string) {
 // fetch's bundle in the run's work\out: runfolders.Run.OpenOutput) into
 // a new file of the store's own, for user to download, and answers its
 // reference. Exactly size bytes are copied, and nothing may follow them;
-// otherwise nothing is kept (ErrMismatch). It stops with ctx, and with
-// Clear. The file lives until Forget or Clear. The caller closes f.
+// otherwise nothing is kept (ErrMismatch); a read that fails, the last
+// one too, keeps nothing either. It stops with ctx, checked up to the
+// publication, and with Clear; a read already blocked is not
+// interrupted. The file lives until Forget or Clear. The caller closes f.
 func (s *Store) OfferFile(ctx context.Context, user string, f io.Reader, size int64) (string, error) {
-	ref, e, o, err := s.reserve(Down, user, size)
+	ref, e, o, err := s.reserve(anyGen, Down, user, size)
 	if err != nil {
 		return "", err
 	}
@@ -499,7 +605,11 @@ func (s *Store) OfferFile(ctx context.Context, user string, f io.Reader, size in
 	extra := 0
 	if cerr == nil {
 		var one [1]byte
-		extra, _ = io.ReadFull(f, one[:])
+		var err error
+		extra, err = io.ReadFull(f, one[:])
+		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+			cerr = err
+		}
 	}
 	if werr := out.Close(); cerr == nil {
 		cerr = werr
@@ -513,7 +623,7 @@ func (s *Store) OfferFile(ctx context.Context, user string, f io.Reader, size in
 	}
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
-	if err := s.publish(ref, e, o, path, sum); err != nil {
+	if err := s.publish(ctx, ref, e, o, path, sum); err != nil {
 		return "", err
 	}
 	return ref, nil
@@ -531,8 +641,18 @@ type Download struct {
 // often as asked until it is forgotten; a forgotten or cleared file goes
 // when its last reader closes, and Clear ends the readers under way.
 func (s *Store) Send(ref, user string) (*Download, error) {
+	return s.send(anyGen, ref, user)
+}
+
+// send is Send for a channel of generation gen: one of another
+// generation than the store's gets ErrCleared.
+func (s *Store) send(gen uint64, ref, user string) (*Download, error) {
 	s.mu.Lock()
 	s.sweep()
+	if !s.ofGen(gen) {
+		s.mu.Unlock()
+		return nil, ErrCleared
+	}
 	e := s.usable(ref, user, Down)
 	if e == nil {
 		s.mu.Unlock()

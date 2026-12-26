@@ -135,12 +135,15 @@ func useRealGit(t *testing.T) *realGit {
 			return rg.exits[r], nil
 		}
 	}
-	leaseEndOne = func(_ *runslots.Lease, r *runstart.Run, startErr, _ error) (runstart.EndResult, error) {
+	leaseEndOne = func(l *runslots.Lease, r *runstart.Run, startErr, _ error) (runstart.EndResult, error) {
 		rg.mu.Lock()
 		defer rg.mu.Unlock()
 		var err error
 		if rg.endErr != nil && r != nil {
 			err = rg.endErr(last[r])
+		}
+		if err == nil {
+			standInEnded(l)
 		}
 		rg.ends = append(rg.ends, err)
 		return runstart.EndResult{JobEmpty: err == nil, JobEnded: err == nil}, err

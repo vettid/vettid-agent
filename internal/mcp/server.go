@@ -303,6 +303,10 @@ func validID(raw json.RawMessage) bool {
 	return false
 }
 
+// ValidID is validID, for the stub, which checks a call's id as the
+// service will before it opens a local file for it.
+func ValidID(raw json.RawMessage) bool { return validID(raw) }
+
 func isNull(raw json.RawMessage) bool {
 	return len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
@@ -465,6 +469,7 @@ func (s *Server) call(ctx context.Context, id, params json.RawMessage) {
 	_, dup := s.calls[key]
 	s.mu.Unlock()
 	if dup {
+		s.dropBundle(ctx, t, args)
 		s.writeError(id, codeInvalidRequest, "a request with this id is in progress")
 		return
 	}
@@ -481,6 +486,7 @@ func (s *Server) call(ctx context.Context, id, params json.RawMessage) {
 	// in the read loop, which writes their refusals itself (it blocks
 	// while the client does not read).
 	if ok, wait := s.limit.take(); !ok {
+		s.dropBundle(ctx, t, args)
 		out := rateLimited(s.o.Now(), wait)
 		out.textOnly = out.textOnly || t.textOnly
 		s.log.Info("tool call", "tool", t.def.Name, "outcome", out.logCode)
@@ -490,6 +496,7 @@ func (s *Server) call(ctx context.Context, id, params json.RawMessage) {
 	select {
 	case s.slots <- struct{}{}:
 	default:
+		s.dropBundle(ctx, t, args)
 		out := tooManyInFlight()
 		out.textOnly = out.textOnly || t.textOnly
 		s.log.Info("tool call", "tool", t.def.Name, "outcome", out.logCode)
@@ -514,7 +521,9 @@ func (s *Server) call(ctx context.Context, id, params json.RawMessage) {
 		out.textOnly = out.textOnly || t.textOnly
 		defer out.wipe()
 		if cctx.Err() != nil {
-			// Cancelled by the client, or the session ended: no answer.
+			// Cancelled by the client, or the session ended: no answer,
+			// and a bundle uploaded for it and not taken goes now.
+			s.dropBundle(ctx, t, args)
 			s.log.Info("tool call canceled", "tool", t.def.Name)
 			return
 		}
@@ -527,6 +536,7 @@ func (s *Server) call(ctx context.Context, id, params json.RawMessage) {
 func (s *Server) runTool(ctx context.Context, t *tool, args json.RawMessage) *toolOut {
 	if t.check != nil {
 		if out := t.check(args); out != nil {
+			s.dropBundle(ctx, t, args)
 			return out
 		}
 	}

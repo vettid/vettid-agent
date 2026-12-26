@@ -281,7 +281,9 @@ func inheritedEntry(ace string) bool {
 // transfers are off the folder is not judged, as before them. A folder
 // without such entries is only read; one that can't be opened or read
 // is left as it is (the error says why). The folder is opened without
-// following a link.
+// following a link. An entry is known as a stat entry by its form alone
+// (a plain allow of 0x80 for one local account, not inherited): one
+// that an administrator wrote in the same form is removed too.
 func RemoveRunsEntries(path string) error {
 	if !cleanDrivePath(path) {
 		return fmt.Errorf("the slots' folder %q is not a clean absolute path on a drive", path)

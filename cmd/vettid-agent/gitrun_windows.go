@@ -79,7 +79,20 @@ type gitLease struct {
 	// runner is the slot's runner SID, as the last command's spec gave
 	// it: the owner a fetched bundle must have.
 	runner string
+	// inFlight: a command's start began (the lease armed), and no end of
+	// it is confirmed yet: a job of it may exist. pendingErr is its
+	// refusal when the start was refused with something left (started or
+	// its cleanup pending). Close frees the slot only once that end is
+	// confirmed; one it can't tell (a panic during the start) leaves the
+	// lease taken until the service's next start.
+	inFlight   bool
+	pendingErr error
 }
+
+// errGitStartNotEnded: a git command's start did not end cleanly (a
+// panic during it), so a process of it may be left in a job nobody
+// holds; its slot stays taken until the service's next start.
+var errGitStartNotEnded = errors.New("a git command's start did not end cleanly; its slot stays taken until the service's next start")
 
 // runnerSID is the slot's runner SID ("" before any command started).
 func (g *gitLease) runnerSID() string {
@@ -179,18 +192,43 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 	}
 	ss := g.ss
 	lease, slot := g.rr.lease, g.rr.lease.Slot()
-
-	ss.mu.RLock()
-	if err := lease.Arm(); err != nil {
-		ss.mu.RUnlock()
-		if errors.Is(err, runslots.ErrHeldForShare) {
-			err = errors.Join(errShareInProgress, err)
-		}
-		return nil, err
+	// The hold is read before every command, as before every run: one
+	// that began during the transfer (another slot's run found a run
+	// account not denied scheduled tasks) stops it here.
+	if why, held := ss.taskHeld(); held {
+		g.mu.Lock()
+		g.held = true
+		g.mu.Unlock()
+		return nil, errors.New(why)
 	}
-	marked := false
-	spec, slotBad, err := ss.runSpec(lease, g.rr.launcher, g.rr.prog.Path, c.Args[1:], g.rr.vol, g.rr.idx, g.rr.gen, &marked)
-	ss.mu.RUnlock()
+
+	// The arming and the spec under the service's read lock, released
+	// however they end (a panic there would otherwise keep stopRuns
+	// waiting for good).
+	marked, starting := false, false
+	defer func() {
+		// Unwound (a panic) after runSpec began this command's logon
+		// attempt mark and before the starter: no logon was tried, so
+		// the mark goes, as an interrupted run's arming clears its own.
+		// Only that mark: an older one may be a logon's.
+		if marked && !starting {
+			marked = false
+			if err := ss.endChecked(g.rr.gen, slot, ""); err != nil {
+				ss.log.Warn("an interrupted git command's logon attempt mark could not be cleared", "slot", slot, "err", err)
+			}
+		}
+	}()
+	spec, slotBad, err := func() (runstart.Spec, bool, error) {
+		ss.mu.RLock()
+		defer ss.mu.RUnlock()
+		if err := lease.Arm(); err != nil {
+			if errors.Is(err, runslots.ErrHeldForShare) {
+				err = errors.Join(errShareInProgress, err)
+			}
+			return runstart.Spec{}, false, err
+		}
+		return ss.runSpec(lease, g.rr.launcher, g.rr.prog.Path, c.Args[1:], g.rr.vol, g.rr.idx, g.rr.gen, &marked)
+	}()
 	if err != nil {
 		if slotBad {
 			g.mu.Lock()
@@ -211,7 +249,12 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 		spec.Way, spec.Value = runstart.WayStdin, stdin
 	}
 	spec.Limit = time.Until(deadline)
-	spec.Stop = ctx.Done()
+	// The set-up stops with the transfer's context and with the
+	// service's own end, as a run's start does.
+	stopCtx, stopSetup := context.WithCancel(ctx)
+	defer stopSetup()
+	defer context.AfterFunc(ss.runCtx, stopSetup)()
+	spec.Stop = stopCtx.Done()
 
 	logonSeen := false
 	spec.AfterLogon = func(code uint32, err error) {
@@ -224,7 +267,39 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 	}
 	out := &gitOutput{}
 	spec.Output = func(stdout, stderr *os.File) { out.start(stdout, stderr, c.Stdout, c.Stderr) }
+	if armHook != nil {
+		armHook(&spec)
+	}
+	// From here a job of this command may exist until its end is
+	// confirmed (endOne): Close frees nothing before. Set right before
+	// the starter, so a panic before it costs no slot.
+	g.mu.Lock()
+	g.inFlight, g.pendingErr = true, nil
+	g.mu.Unlock()
+	starting = true // from here the logon's outcome or endChecked below ends the mark
 	r, err := startProgram(spec)
+	// What the starter returned is recorded before anything else is
+	// done: the run, marked started (from here the lease's Done ends it
+	// even if nothing else of this command does); a refusal with
+	// something left, which Close hands to Done if no Wait or End does;
+	// or a refusal with nothing left, so no job of it exists and a panic
+	// in what follows doesn't keep the slot until the next start.
+	var re *runstart.Error
+	left := err != nil && errors.As(err, &re) && (re.Started || re.Pending)
+	switch {
+	case err == nil:
+		if serr := lease.Started(r); serr != nil {
+			ss.log.Warn("a git command's start could not be marked", "slot", slot, "err", serr)
+		}
+	case left:
+		g.mu.Lock()
+		g.pendingErr = err
+		g.mu.Unlock()
+	default:
+		g.mu.Lock()
+		g.inFlight = false
+		g.mu.Unlock()
+	}
 	if !logonSeen {
 		if why := ss.endChecked(g.rr.gen, slot, ""); why != nil {
 			g.mu.Lock()
@@ -239,8 +314,7 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 			g.unusable, g.held = errors.Join(g.unusable, why), true
 			g.mu.Unlock()
 		}
-		var re *runstart.Error
-		if errors.As(err, &re) && (re.Started || re.Pending) {
+		if left {
 			// The program may have run, or something of it is left: a
 			// process, never a start error.
 			return &gitProc{g: g, startErr: err, out: out}, nil
@@ -251,9 +325,6 @@ func (g *gitLease) Start(ctx context.Context, c gittransfer.Command) (gittransfe
 			return nil, errors.Join(err, eerr)
 		}
 		return nil, err
-	}
-	if err := lease.Started(r); err != nil {
-		ss.log.Warn("a git command's start could not be marked", "slot", slot, "err", err)
 	}
 	out.start(r.Stdout, r.Stderr, c.Stdout, c.Stderr)
 	return &gitProc{g: g, run: r, ctx: ctx, out: out}, nil
@@ -270,11 +341,17 @@ func (g *gitLease) endOne(r *runstart.Run, startErr error) (res runstart.EndResu
 	}
 	defer func() {
 		if p := recover(); p != nil {
-			err = errors.Join(runslots.ErrEndNotConfirmed, fmt.Errorf("a git command's end panicked: %v", p))
+			// The panic's type and its calls only: its value could hold
+			// anything.
+			g.ss.log.Error("a git command's end panicked", "panic", fmt.Sprintf("%T", p), "stack", runslots.PanicStack())
+			err = errors.Join(runslots.ErrEndNotConfirmed, fmt.Errorf("a git command's end panicked (%T)", p))
 		}
 		if err != nil {
 			g.over, g.unconfirmed = true, err
+			return
 		}
+		// The command's end is confirmed: nothing of it is left.
+		g.inFlight, g.pendingErr = false, nil
 	}()
 	return leaseEndOne(g.rr.lease, r, startErr, g.unusable)
 }
@@ -296,11 +373,33 @@ func (g *gitLease) Close() error {
 	defer g.ss.runs.Done()
 	defer time.AfterFunc(answerKept, g.h.Release)
 	defer g.rr.prog.Close()
+	// A command whose end isn't confirmed: Done ends what it knows of it
+	// (the run marked started, or the refusal with its cleanup pending)
+	// and frees the slot only once that end is confirmed. A start that
+	// left nothing Done can end (a panic during it) is left as an
+	// ordinary run's interrupted start is: the lease stays taken, armed,
+	// until the service's next start, since a process of it may be left
+	// in a job nobody holds; no run starts in that slot and a share is
+	// refused meanwhile.
+	startErr := error(nil)
+	if g.inFlight {
+		startErr = g.pendingErr
+		if startErr == nil && !g.over && !g.rr.lease.HasStarted() {
+			g.over = true
+			g.ss.log.Error("a git command's start did not end cleanly; its slot stays taken until the service's next start", "slot", g.rr.lease.Slot())
+			return errGitStartNotEnded
+		}
+	}
+	unusable := g.unusable
 	if g.over {
+		// An end not confirmed has done the lease already, and a second
+		// Done is refused; after a panic in a command's end it may not
+		// have, and Done ends the lease, with the run marked started.
+		_, _ = g.ss.done(g.rr.lease, nil, startErr, unusable)
 		return g.unconfirmed
 	}
 	g.over = true
-	_, err := g.ss.done(g.rr.lease, nil, nil, g.unusable)
+	_, err := g.ss.done(g.rr.lease, nil, startErr, unusable)
 	return err
 }
 
@@ -381,6 +480,10 @@ func (p *gitProc) Wait() error {
 	p.waiting.Lock()
 	defer p.waiting.Unlock()
 	if p.run == nil {
+		// A refusal after the resume, or with its cleanup pending: its
+		// cleanup ends the job first, which ends any process still
+		// holding the outputs, then they are finished, as for a stop.
+		p.endLocked()
 		p.out.finish(readerWait)
 		return p.startErr
 	}

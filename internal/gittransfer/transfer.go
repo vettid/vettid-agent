@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/redact"
@@ -520,16 +522,21 @@ func stopped(ctx context.Context) (string, string, bool) {
 	}
 }
 
-// rereadTries and rereadWait: how often, and after how long, dirSize
-// looks again at a folder it could not list or a file it could not
-// read; each wait is twice the one before, at most rereadMax, about a
-// second in all (a file being deleted stays unreadable while another
-// handle, such as a scanner's, holds it).
+// rereadTries and rereadWait: how often, and after how long, a
+// measurement looks again at a folder it could not list or a file it
+// could not read; each wait is twice the one before, at most rereadMax,
+// about a second in all (a file being deleted stays unreadable while
+// another handle, such as a scanner's, holds it).
 const (
 	rereadTries = 8
 	rereadWait  = 20 * time.Millisecond
 	rereadMax   = 200 * time.Millisecond
 )
+
+// measureWithin bounds one whole measurement of work/, its rereads
+// included: one not done by then counts as not measured, which ends the
+// run (chosen; not in the spec). A variable for the tests.
+var measureWithin = 10 * time.Second
 
 // rereadAfter is the wait before try i (from 0).
 func rereadAfter(i int) time.Duration {
@@ -542,41 +549,142 @@ var (
 )
 
 // watch ends the run when work/ passes maxWork, or can't be measured,
-// checked once a second (AGENT-PLAN §4.9: during every step). The
-// returned stop ends the watch and waits for it.
+// checked once a second (AGENT-PLAN §4.9: during every step). A
+// measurement stops as soon as what it has counted passes maxWork, and
+// has until one deadline, measureWithin from when the watch began to
+// want it, the same for its timer and its answer: the watch ends the
+// run at that deadline without waiting for it (one call that hangs, on
+// a file a filter holds, say, would hold it), and what that measurement
+// answers later does not count. One measurement of a work folder runs
+// at a time, across watches (walkers): a tick while one runs starts
+// none, and one still hung from an earlier transfer in the same folder
+// counts against this watch's deadline. Between two measurements work/
+// can grow unseen for up to measureWithin and a tick, about 11 s, by
+// what git writes in that time. The returned stop ends the watch and
+// waits for it, and up to stopWait for a measurement under way to end
+// (one that ends there leaves no folder open for the run's cleanup), not
+// for one still hung in a call.
 func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	every := t.interval
 	if every == 0 {
 		every = time.Second
 	}
+	var mine atomic.Pointer[chan struct{}] // the walker this watch started, until it ends
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		tk := time.NewTicker(every)
 		defer tk.Stop()
+		// results has room for the one measurement this watch starts,
+		// which never waits to give its answer, read or not.
+		results := make(chan error, 1)
+		var deadline time.Time
+		var timer *time.Timer
+		var late <-chan time.Time
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-tk.C:
-				n, err := dirSize(ctx, t.Work)
+				if mine.Load() != nil {
+					continue // ours is under way
+				}
+				if late == nil {
+					deadline = time.Now().Add(measureWithin)
+					timer = time.NewTimer(time.Until(deadline))
+					late = timer.C
+				}
+				done, ok := walkers.start(t.Work)
+				if !ok {
+					continue // an earlier one is still under way there
+				}
+				mine.Store(&done)
+				go func(deadline time.Time) {
+					defer walkers.end(t.Work, done)
+					_, err := measureUntil(ctx, t.Work, maxWork, deadline)
+					results <- err
+				}(deadline)
+			case <-late:
+				cancel(errUnmeasured)
+				return
+			case err := <-results:
+				mine.Store(nil)
+				timer.Stop()
+				timer, late = nil, nil
 				switch {
+				case ctx.Err() != nil:
+					return
+				case errors.Is(err, errTooLarge):
+					cancel(errTooLarge)
+					return
 				case err != nil:
 					cancel(errUnmeasured)
-					return
-				case n > maxWork:
-					cancel(errTooLarge)
 					return
 				}
 			}
 		}
 	}()
-	return ctx, func() { cancel(nil); wg.Wait() }
+	return ctx, func() {
+		cancel(nil)
+		wg.Wait()
+		if d := mine.Load(); d != nil {
+			select {
+			case <-*d:
+			case <-time.After(stopWait):
+			}
+		}
+	}
 }
 
-// dirSize is the bytes of the files under dir. Each size is read from
+// stopWait is how long a watch's stop waits for its measurement under
+// way to end (it stops between entries once the watch's context ends).
+var stopWait = time.Second
+
+// walkers is the measurement under way in each work folder, across
+// watches: a measurement hung in a call outlives its watch, and the
+// next transfer in that folder starts none while it lasts.
+var walkers = &walkerSet{m: map[string]chan struct{}{}}
+
+type walkerSet struct {
+	mu sync.Mutex
+	m  map[string]chan struct{}
+}
+
+// start claims dir for one measurement: done closes when it ends (end).
+// ok false: one is under way there.
+func (w *walkerSet) start(dir string) (done chan struct{}, ok bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, busy := w.m[dir]; busy {
+		return nil, false
+	}
+	done = make(chan struct{})
+	w.m[dir] = done
+	return done, true
+}
+
+func (w *walkerSet) end(dir string, done chan struct{}) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.m[dir] == done {
+		delete(w.m, dir)
+	}
+	close(done)
+}
+
+// dirSize is measure with no limit.
+func dirSize(ctx context.Context, dir string) (int64, error) {
+	return measure(ctx, dir, math.MaxInt64)
+}
+
+// measure is the bytes of the files under dir. Each size is read from
 // the file itself (os.Lstat), never from the folder listing, which on
 // Windows shows a file still being written as it was when opened
 // (measured: 0 bytes for 50 MiB written). An entry gone between the
@@ -586,13 +694,74 @@ func (t *Transfer) watch(ctx context.Context) (context.Context, func()) {
 // reason is looked at again: gone, it counts as nothing; still there, it
 // is measured again, up to rereadTries times (on Windows an entry being
 // deleted can't be opened for a moment before it is gone). An error
-// that stays, or dir itself missing, is an error.
-func dirSize(ctx context.Context, dir string) (int64, error) {
-	var n int64
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+// that stays, or dir itself missing, is an error. It stops with
+// errTooLarge as soon as the bytes counted pass limit, and with
+// errUnmeasured when the whole measurement passes measureWithin: an
+// answer that comes after it (its last call was slow) does not count.
+func measure(ctx context.Context, dir string, limit int64) (int64, error) {
+	return measureUntil(ctx, dir, limit, time.Now().Add(measureWithin))
+}
+
+// measureNow is the clock a measurement's end is judged by; a test
+// sets it.
+var measureNow = time.Now
+
+// measureUntil is measure with its deadline given.
+func measureUntil(ctx context.Context, dir string, limit int64, deadline time.Time) (int64, error) {
+	mctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	z := &sizer{ctx: mctx, limit: limit}
+	err := z.walk(dir)
+	// Judged by the deadline itself: the context's own error can still
+	// be nil just after it.
+	inTime := measureNow().Before(deadline)
+	switch {
+	case errors.Is(err, errTooLarge):
+	case err == nil && inTime && mctx.Err() == nil:
+	case ctx.Err() != nil:
+		err = ctx.Err()
+	case mctx.Err() != nil:
+		err = errors.Join(errUnmeasured, mctx.Err())
+	case err == nil: // done, but at or after the deadline
+		err = errors.Join(errUnmeasured, context.DeadlineExceeded)
+	}
+	return z.n, err
+}
+
+// sizer is one measurement: its context (with measureWithin), its limit
+// and what it has counted.
+type sizer struct {
+	ctx   context.Context
+	limit int64
+	n     int64
+}
+
+// add counts size; past the limit, errTooLarge.
+func (z *sizer) add(size int64) error {
+	z.n += size
+	if z.n > z.limit {
+		return errTooLarge
+	}
+	return nil
+}
+
+// sleep waits d, or until the measurement ends.
+func (z *sizer) sleep(d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-z.ctx.Done():
+		return z.ctx.Err()
+	}
+}
+
+func (z *sizer) walk(dir string) error {
+	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		// A stop ends the walk between entries: its waits add up.
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if z.ctx.Err() != nil {
+			return z.ctx.Err()
 		}
 		if err != nil {
 			if p == dir {
@@ -602,15 +771,22 @@ func dirSize(ctx context.Context, dir string) (int64, error) {
 				if errors.Is(err, fs.ErrNotExist) {
 					return nil
 				}
-				time.Sleep(rereadAfter(i))
+				if serr := z.sleep(rereadAfter(i)); serr != nil {
+					return serr
+				}
 				if _, err = lstat(p); err != nil {
 					continue
 				}
-				var m int64
-				if m, err = dirSize(ctx, p); err == nil {
-					n += m
+				// What a failed walk of p counted is taken back before p
+				// is walked again.
+				before := z.n
+				if err = z.walk(p); err == nil {
 					return fs.SkipDir
 				}
+				if errors.Is(err, errTooLarge) || z.ctx.Err() != nil {
+					return err
+				}
+				z.n = before
 			}
 			return err
 		}
@@ -621,7 +797,9 @@ func dirSize(ctx context.Context, dir string) (int64, error) {
 		for i := 0; err != nil && !errors.Is(err, fs.ErrNotExist) && i < rereadTries; i++ {
 			// A file being deleted can't be read for a moment (access
 			// denied on Windows) before it is gone.
-			time.Sleep(rereadAfter(i))
+			if serr := z.sleep(rereadAfter(i)); serr != nil {
+				return serr
+			}
 			fi, err = lstat(p)
 		}
 		if errors.Is(err, fs.ErrNotExist) {
@@ -630,10 +808,8 @@ func dirSize(ctx context.Context, dir string) (int64, error) {
 		if err != nil {
 			return err
 		}
-		n += fi.Size()
-		return nil
+		return z.add(fi.Size())
 	})
-	return n, err
 }
 
 // discovery turns git's failure to reach the server, before anything was

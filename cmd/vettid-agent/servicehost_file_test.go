@@ -133,6 +133,52 @@ func TestFileUploadEndsWithThePairing(t *testing.T) {
 	}
 }
 
+// TestFileOpBoundToItsPairing: no file channel is admitted while pair or
+// forget runs or waits; one admitted before a pair or forget, whose
+// request comes after it, is answered cleared and leaves no file, before
+// a byte of the upload is read.
+func TestFileOpBoundToItsPairing(t *testing.T) {
+	for _, op := range []channel.Op{channel.OpForget, channel.OpPair} {
+		t.Run(string(op), func(t *testing.T) {
+			th := startHost(t, time.Hour)
+			dir := filepath.Join(t.TempDir(), "files")
+			st, err := filexfer.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			th.h.Files = st
+			th.h.mu.Lock()
+			th.h.exclusive = true
+			th.h.mu.Unlock()
+			if a := th.connectAs(t, channel.OpFile, "S-1-5-21-1-1001").waitAnswer(t); a != channel.ErrInUse.Error() {
+				t.Fatalf("during pair or forget: %q", a)
+			}
+			th.h.releaseExclusive()
+			fc := th.connectAs(t, channel.OpFile, "S-1-5-21-1-1001")
+			if a := fc.waitAnswer(t); a != "accept" {
+				t.Fatalf("answer %q", a)
+			}
+			adm := th.connect(t, op)
+			if a := adm.waitAnswer(t); a != "accept" {
+				t.Fatalf("%s: %q", op, a)
+			}
+			body := []byte("abc")
+			_ = fc.SetDeadline(time.Now().Add(10 * time.Second))
+			req := `{"kind":"bundle","dir":"up","length":3,"sha256":"` + filexfer.SumHex(sha256.Sum256(body)) + `"}` + "\n"
+			if _, err := fc.Write([]byte(req)); err != nil {
+				t.Fatal(err)
+			}
+			line, err := bufio.NewReader(fc).ReadString('\n')
+			if err != nil || !strings.Contains(line, `"error":"cleared"`) {
+				t.Fatalf("a request after the %s: %q, %v; want cleared", op, line, err)
+			}
+			if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+				t.Fatalf("files left: %v", ents)
+			}
+		})
+	}
+}
+
 // TestFileOpRefusesAnAdministrator: a member found an administrator is
 // refused the file operation before anything is read, and what the
 // store holds for it goes, as with the pairing.
@@ -154,5 +200,39 @@ func TestFileOpRefusesAnAdministrator(t *testing.T) {
 	}
 	if _, err := st.Send(ref, "S-1-5-21-1-1001"); !errors.Is(err, filexfer.ErrUnknownRef) {
 		t.Fatalf("the store kept the member's bundle: %v", err)
+	}
+}
+
+// TestFileOpGenerationAtAdmission: the store's generation is read before
+// the look for pair or forget: one that clears the store after that look
+// and before the channel is accepted still has the channel's request
+// answered cleared, never served in the next pairing.
+func TestFileOpGenerationAtAdmission(t *testing.T) {
+	th := startHost(t, time.Hour)
+	dir := filepath.Join(t.TempDir(), "files")
+	st, err := filexfer.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	th.h.Files = st
+	// The member check runs after the look and before the accept: a
+	// pairing that ends there clears the store.
+	th.h.MemberAdmin = func() bool { st.Clear(); return false }
+	fc := th.connectAs(t, channel.OpFile, "S-1-5-21-1-1001")
+	if a := fc.waitAnswer(t); a != "accept" {
+		t.Fatalf("answer %q", a)
+	}
+	body := []byte("abc")
+	_ = fc.SetDeadline(time.Now().Add(10 * time.Second))
+	req := `{"kind":"bundle","dir":"up","length":3,"sha256":"` + filexfer.SumHex(sha256.Sum256(body)) + `"}` + "\n"
+	if _, err := fc.Write(append([]byte(req), body...)); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(fc).ReadString('\n')
+	if err != nil || !strings.Contains(line, `"error":"cleared"`) {
+		t.Fatalf("a channel admitted before a clear: %q, %v; want cleared", line, err)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+		t.Fatalf("files left: %v", ents)
 	}
 }

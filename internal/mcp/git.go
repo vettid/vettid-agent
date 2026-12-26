@@ -75,6 +75,10 @@ type GitTransfers interface {
 	// Status answers leash.check_status for a transfer Transfer returned
 	// pending for, when GitTransfers keeps it (known).
 	Status(ctx context.Context, requestID string) (o *GitOutcome, known bool, err error)
+	// Discard drops the upload ref of this session's caller if it is not
+	// yet taken: a push refused before Transfer (its form, the rate
+	// limit, the calls in flight) never uses its bundle.
+	Discard(ctx context.Context, ref string)
 }
 
 // GitCall is a leash.git_transfer call, checked against the schema and
@@ -118,6 +122,24 @@ type GitAnswer struct {
 // (InService) and only with GitTransfers, which the service sets only
 // when transfers are switched on.
 func (s *Server) gitHere() bool { return s.o.InService && s.o.GitTransfers != nil }
+
+// dropBundle drops the bundle a git_transfer call refused before
+// Transfer named (bundle_ref, in its form), at once rather than at its
+// deadline: it was uploaded for this call only. Any other call, or one
+// whose reference can't be read, is left alone.
+func (s *Server) dropBundle(ctx context.Context, t *tool, args json.RawMessage) {
+	if t.def.Name != ToolGitTransfer || !s.gitHere() {
+		return
+	}
+	var a struct {
+		Ref json.RawMessage `json:"bundle_ref"`
+	}
+	var ref string
+	if json.Unmarshal(args, &a) != nil || json.Unmarshal(a.Ref, &ref) != nil || !bundleRefRE.MatchString(ref) {
+		return
+	}
+	s.o.GitTransfers.Discard(ctx, ref)
+}
 
 // checkGitTransfer is git_transfer's check before BeforeCall and
 // GitTransfers (tool.check).

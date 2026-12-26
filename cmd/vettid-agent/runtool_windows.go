@@ -1094,6 +1094,9 @@ func (t *toolRuns) refusal(err error) error {
 		return &request.Error{Code: runs.CodeRunFailed, Text: TextSlotOutOfUse}
 	case errors.Is(err, errShareInProgress):
 		return &request.Error{Code: runs.CodeRunFailed, Text: TextShareInProgress}
+	case errors.Is(err, runstart.ErrStoppedBeforeResume):
+		// A stop during the set-up, answered as one before the launch.
+		return &request.Error{Code: runs.CodeRunFailed, Text: TextRunFailed}
 	case errors.As(err, &se):
 		if text, ok := se.Text(); ok {
 			return &request.Error{Code: runs.CodeRunFailed, Text: text}

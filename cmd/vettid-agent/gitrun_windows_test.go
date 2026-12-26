@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -68,10 +69,17 @@ func useGitStandIn(t *testing.T) *gitStandIn {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.ends = append(s.ends, startErr)
+		if s.endErr == nil {
+			standInEnded(l)
+		}
 		return runstart.EndResult{JobEmpty: true, JobEnded: true}, s.endErr
 	}
 	return s
 }
+
+// standInEnded does for a stand-in of a confirmed EndOne what the real
+// one does to the lease: its run is no longer the one a later Done ends.
+func standInEnded(l *runslots.Lease) { _ = l.Started(nil) }
 
 func gitCtx(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -475,9 +483,16 @@ func TestGitLeaseTaskDenyHolds(t *testing.T) {
 			t.Fatalf("missing %v: the refused command started", missing)
 		}
 		s.refuse = nil
-		_, err := g.Start(ctx, c)
+		p, err := g.Start(ctx, c)
 		if (err != nil) != missing {
 			t.Errorf("missing %v: a second command: %v", missing, err)
+		}
+		if p != nil {
+			// Ended as a transfer ends each command.
+			p.Wait()
+			if err := p.End(); err != nil {
+				t.Errorf("missing %v: the second command's end: %v", missing, err)
+			}
 		}
 		cancel()
 		work := g.Work()
@@ -533,8 +548,9 @@ func TestGitProcStopEndsBeforeOutputs(t *testing.T) {
 		}
 	}
 	ended := false
-	leaseEndOne = func(_ *runslots.Lease, _ *runstart.Run, startErr, _ error) (runstart.EndResult, error) {
+	leaseEndOne = func(l *runslots.Lease, _ *runstart.Run, startErr, _ error) (runstart.EndResult, error) {
 		ended = true
+		standInEnded(l)
 		held.Close() // the job's end ends the child
 		return runstart.EndResult{JobEmpty: true, JobEnded: true}, nil
 	}
@@ -560,5 +576,172 @@ func TestGitProcStopEndsBeforeOutputs(t *testing.T) {
 	}
 	if err := p.End(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A command started and never ended (its caller stopped between the
+// start and the end), and a command whose end panics: after Close the
+// slot is neither in use nor free while the command's run may still
+// run; the lease's Done ended it (here a stand-in run, whose end can't
+// be confirmed).
+func TestGitLeaseCloseEndsAStartedCommand(t *testing.T) {
+	for _, panics := range []bool{false, true} {
+		f := newRunFixture(t)
+		useGitStandIn(t)
+		var logged bytes.Buffer
+		if panics {
+			leaseEndOne = func(*runslots.Lease, *runstart.Run, error, error) (runstart.EndResult, error) {
+				panic("an end that panics")
+			}
+			f.ss.log = slog.New(slog.NewTextHandler(&logged, nil))
+		}
+		g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+		if !ok {
+			t.Fatal("reserveGit")
+		}
+		ctx := gitCtx(t)
+		c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "init", "-q"}, Env: []string{"PATH=x"}, Dir: g.Work()}
+		p, err := g.Start(ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if panics {
+			p.Wait()
+			if err := p.End(); !errors.Is(err, runslots.ErrEndNotConfirmed) {
+				t.Fatalf("an end that panics: %v", err)
+			}
+			// Its type and its calls, from the panic's site; never its value.
+			if l := logged.String(); !strings.Contains(l, "stack=") || !strings.Contains(l, "gitrun_windows_test.go:") || strings.Contains(l, "an end that panics") {
+				t.Errorf("the end's panic was logged as %q", l)
+			}
+		}
+		g.Close()
+		if st := f.ss.slots.Status()[g.rr.lease.Slot()-1].State; st != runslots.OutOfUse {
+			t.Errorf("panics %v: after Close the slot is %v; want out of use", panics, st)
+		}
+	}
+}
+
+// The same order for a start refused after the resume with its cleanup
+// pending, whose job holds a process keeping standard output open: Wait
+// finishes the refusal's cleanup first (which ends that process), then
+// the outputs, well within the readers' wait.
+func TestGitProcRefusalEndsBeforeOutputs(t *testing.T) {
+	f := newRunFixture(t)
+	s := useGitStandIn(t)
+	var held *os.File
+	startProgram = func(spec runstart.Spec) (*runstart.Run, error) {
+		clear(spec.Password)
+		spec.AfterLogon(0, nil)
+		outR, outW, _ := os.Pipe()
+		errR, errW, _ := os.Pipe()
+		errW.Close()
+		held = outW // a child still holds standard output
+		spec.Output(outR, errR)
+		s.mu.Lock()
+		s.specs = append(s.specs, spec)
+		s.mu.Unlock()
+		return nil, &runstart.Error{Step: runstart.StepCwdAfterResume, Started: true, Pending: true, Err: errors.New("a check after the resume")}
+	}
+	ended := false
+	leaseEndOne = func(l *runslots.Lease, _ *runstart.Run, startErr, _ error) (runstart.EndResult, error) {
+		ended = true
+		standInEnded(l)
+		held.Close() // the cleanup's end of the job ends the child
+		return runstart.EndResult{JobEmpty: true, JobEnded: true}, nil
+	}
+	g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatal("reserveGit")
+	}
+	defer g.Close()
+	c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "fetch"}, Env: []string{"PATH=x"}, Dir: g.Work(), Stdout: io.Discard, Stderr: io.Discard}
+	p, err := g.Start(gitCtx(t), c)
+	if err != nil || p == nil {
+		t.Fatalf("a refusal after the resume: %v; want a process", err)
+	}
+	start := time.Now()
+	werr := p.Wait()
+	if d := time.Since(start); d > readerWait/2 {
+		t.Fatalf("Wait took %v; the cleanup was not finished first", d)
+	}
+	if werr == nil || !ended {
+		t.Fatalf("Wait: %v, ended %v", werr, ended)
+	}
+	if err := p.End(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A hold that begins during a transfer (another slot's run) is read
+// before the next command: it does not start, nor any after it, and the
+// lease ends at Close.
+func TestGitLeaseReadsTheHoldEachCommand(t *testing.T) {
+	f := newRunFixture(t)
+	s := useGitStandIn(t)
+	g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatal("reserveGit")
+	}
+	ctx := gitCtx(t)
+	c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "init", "-q"}, Env: []string{"PATH=x"}, Dir: g.Work()}
+	if werr, eerr := runCmd(t, g, ctx, c); werr != nil || eerr != nil {
+		t.Fatalf("the first command: %v, %v", werr, eerr)
+	}
+	f.ss.heldMu.Lock()
+	f.ss.held = "runs are held: a run account is not denied scheduled tasks"
+	f.ss.heldMu.Unlock()
+	t.Cleanup(func() {
+		f.ss.heldMu.Lock()
+		f.ss.held = ""
+		f.ss.heldMu.Unlock()
+	})
+	starts := len(s.specs)
+	if _, err := g.Start(ctx, c); err == nil || !strings.HasPrefix(err.Error(), "runs are held: ") {
+		t.Fatalf("a command after the hold: %v", err)
+	}
+	f.ss.heldMu.Lock()
+	f.ss.held = ""
+	f.ss.heldMu.Unlock()
+	if _, err := g.Start(ctx, c); !errors.Is(err, errGitLeaseOver) {
+		t.Fatalf("a command after the hold was lifted: %v", err)
+	}
+	if len(s.specs) != starts {
+		t.Fatal("a command was started")
+	}
+	g.Close()
+	if st := f.ss.slots.Status()[g.rr.lease.Slot()-1].State; st == runslots.InUse {
+		t.Fatalf("after Close the slot is %v", st)
+	}
+}
+
+// A transfer's link that closed refuses the next command with
+// errGitLinkClosed, before anything of it is started; a lease with no
+// link, or a live one, starts it.
+func TestGitLeaseLinkClosed(t *testing.T) {
+	f := newRunFixture(t)
+	s := useGitStandIn(t)
+	g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
+	if !ok {
+		t.Fatal("reserveGit")
+	}
+	defer g.Close()
+	ctx := gitCtx(t)
+	c := gittransfer.Command{Path: g.Git(), Args: []string{g.Git(), "init", "-q"}, Env: []string{"PATH=x"}, Dir: g.Work()}
+	if werr, eerr := runCmd(t, g, ctx, c); werr != nil || eerr != nil {
+		t.Fatalf("with no link: %v, %v", werr, eerr)
+	}
+	link, closeLink := context.WithCancel(context.Background())
+	g.setLink(link)
+	if werr, eerr := runCmd(t, g, ctx, c); werr != nil || eerr != nil {
+		t.Fatalf("with a live link: %v, %v", werr, eerr)
+	}
+	closeLink()
+	starts := len(s.specs)
+	if _, err := g.Start(ctx, c); !errors.Is(err, errGitLinkClosed) {
+		t.Fatalf("after the link closed: %v", err)
+	}
+	if len(s.specs) != starts {
+		t.Fatal("a command was started after the link closed")
 	}
 }

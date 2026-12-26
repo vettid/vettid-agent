@@ -233,7 +233,10 @@ func (c ctxReader) Read(p []byte) (int, error) {
 // offer reads the fetched bundle on a checked handle (a regular file of
 // the runner's, link count 1) into the store, for the caller, within
 // ctx. Its size is the handle's; over maxFetched it is
-// errFetchedTooLarge. The file itself is left to the run's cleanup.
+// errFetchedTooLarge. The file itself is left to the run's cleanup. The
+// store's room (no_room) is known only here, after git has downloaded
+// the bundle from the server: the answer is then bundle_missing, whose
+// text says to fetch again.
 func (j *gitJob) offer(ctx context.Context) (string, error) {
 	f, size, err := j.g.rr.lease.Folders.OpenOutput(gitFetchName, j.g.runnerSID())
 	if err != nil {

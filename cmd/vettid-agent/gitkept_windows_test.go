@@ -323,6 +323,33 @@ func TestGitToolRefusalDiscards(t *testing.T) {
 	}
 }
 
+// Discard (a push the MCP layer refused before Transfer) drops only an
+// upload of this caller's: not another caller's, not one without a
+// caller, and not one already taken.
+func TestGitToolDiscard(t *testing.T) {
+	x := newGitTool(t)
+	ref := x.upload(t, []byte("b"))
+	x.gits.Discard(context.Background(), ref)
+	x.gits.Discard(withCaller(context.Background(), "S-1-5-21-9"), ref)
+	if n := x.storeFiles(t); n != 1 {
+		t.Fatalf("%d files after another caller's discard; want 1", n)
+	}
+	taken := x.upload(t, []byte("c"))
+	tk, err := x.store.Take(taken, testMemberSID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tk.Release()
+	x.gits.Discard(x.ctx, taken)
+	if n := x.storeFiles(t); n != 2 {
+		t.Fatalf("%d files after discarding a taken upload; want 2", n)
+	}
+	x.gits.Discard(x.ctx, ref)
+	if n := x.storeFiles(t); n != 1 {
+		t.Fatalf("%d files after the caller's discard; want 1", n)
+	}
+}
+
 // A referred transfer on a link that closed while the vault was asked
 // answers stopped, never pending: nothing is kept to start it.
 func TestGitToolKeepOnClosedLink(t *testing.T) {

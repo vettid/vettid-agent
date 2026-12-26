@@ -167,6 +167,38 @@ func TestStubPushByReference(t *testing.T) {
 
 func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
+// TestStubPushEnvelopeFirst: a push whose envelope the service would
+// refuse (jsonrpc not "2.0" or absent; an id that is not a
+// string or a number, or too long) passes byte for byte and no local
+// file is opened for it: its bundle doesn't exist, which an open would
+// have answered itself.
+func TestStubPushEnvelopeFirst(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.bundle")
+	good := gitCall("7", pushArgs(missing))
+	for _, line := range []string{
+		strings.Replace(good, `"jsonrpc":"2.0"`, `"jsonrpc":"1.0"`, 1),
+		strings.Replace(good, `"jsonrpc":"2.0",`, ``, 1),
+		strings.Replace(good, `"jsonrpc":"2.0"`, `"jsonrpc":2`, 1),
+		gitCall("true", pushArgs(missing)),
+		gitCall(`{"a":1}`, pushArgs(missing)),
+		gitCall(`[7]`, pushArgs(missing)),
+		gitCall(`"`+strings.Repeat("i", mcp.MaxIDLength)+`"`, pushArgs(missing)),
+	} {
+		h := newStubHarness(t)
+		h.run(t, context.Background(), line)
+		if got := h.toSvc.next(t); got != line {
+			t.Errorf("sent\n%s\nwant it unchanged:\n%s", got, line)
+		}
+		h.toClient.none(t, 50*time.Millisecond)
+	}
+	// The good envelope does open it, and answers that it can't.
+	h := newStubHarness(t)
+	h.run(t, context.Background(), good)
+	if got := h.toClient.next(t); !strings.Contains(got, "can't be opened") {
+		t.Fatalf("the good envelope: %s", got)
+	}
+}
+
 // TestStubPassesOtherLines: every other line passes byte for byte, a
 // batch holding a git_transfer with a path and a line over the limit
 // included; a fetch passes unchanged.
@@ -178,7 +210,7 @@ func TestStubPassesOtherLines(t *testing.T) {
 		`{ "jsonrpc" : "2.0", "method" : "notifications/initialized" }` + "\n",
 		"[" + strings.TrimSuffix(gitCall("2", pushArgs(`C:\b\x.bundle`)), "\n") + "]\n",
 		gitCall("3", `{"item_id":"`+testItemID+`","field_id":"token","op":"fetch","url":"https://git.example.com/o/r.git","branch":"main"}`),
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"Name":"leash.git_transfer","arguments":{"bundle":"C:\\b"}}}` + "\n",
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"x","arguments":{"Bundle":"C:\\b"}}}` + "\n",
 		"not json\n",
 		`{"jsonrpc":"2.0","id":5,"method":"ping"}`,
 	}
@@ -484,12 +516,16 @@ func TestStubTidy(t *testing.T) {
 	now := time.Now()
 	ref := func(c string) string { return strings.Repeat(c, 32) }
 	files := map[string]time.Duration{ // name: age
-		ref("a") + ".bundle":      25 * time.Hour,
-		ref("b") + ".bundle":      23 * time.Hour,
-		ref("c") + ".bundle.part": partUnused + time.Minute,
-		ref("d") + ".bundle.part": partUnused - time.Minute,
-		"notes.txt":               48 * time.Hour,
-		ref("E") + ".bundle":      48 * time.Hour,
+		ref("a") + ".bundle":                       25 * time.Hour,
+		ref("b") + ".bundle":                       23 * time.Hour,
+		ref("c") + ".bundle.part":                  partUnused + time.Minute,
+		ref("d") + ".bundle.part":                  partUnused - time.Minute,
+		ref("f") + ".bundle.0123456789abcdef.part": partUnused + time.Minute,
+		ref("9") + ".bundle.0123456789abcdef.part": partUnused - time.Minute,
+		ref("8") + ".bundle.0123456789ABCDEF.part": partUnused + time.Minute,
+		ref("7") + ".bundle.0123.part":             partUnused + time.Minute,
+		"notes.txt":                                48 * time.Hour,
+		ref("E") + ".bundle":                       48 * time.Hour,
 	}
 	for name, age := range files {
 		p := filepath.Join(dir, name)
@@ -501,7 +537,7 @@ func TestStubTidy(t *testing.T) {
 		}
 	}
 	g.tidy(now)
-	gone := map[string]bool{ref("a") + ".bundle": true, ref("c") + ".bundle.part": true}
+	gone := map[string]bool{ref("a") + ".bundle": true, ref("c") + ".bundle.part": true, ref("f") + ".bundle.0123456789abcdef.part": true}
 	for name := range files {
 		_, err := os.Lstat(filepath.Join(dir, name))
 		if gone[name] != os.IsNotExist(err) {
@@ -849,4 +885,181 @@ func (c *deadlineConn) deadlines() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.n
+}
+
+// fetchable offers body in h's store and answers a fetch's answer naming
+// it.
+func (h *stubHarness) fetchable(t *testing.T, body []byte) mcp.GitAnswer {
+	t.Helper()
+	ref, err := h.store.OfferFile(context.Background(), stubUser, bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mcp.GitAnswer{Op: "fetch", OK: true, Tip: strings.Repeat("ab", 20), BundleRef: ref}
+}
+
+// TestStubDownloadPartOfItsOwn: a part file a stopped download left
+// under the bundle's old name, and one of the new form, aren't in the
+// way; an old one is removed at the download, a recent one is left (it
+// may be another download's); no bundle is removed by a download.
+func TestStubDownloadPartOfItsOwn(t *testing.T) {
+	h := newStubHarness(t)
+	body := []byte("a fetched bundle")
+	a := h.fetchable(t, body)
+	if err := os.MkdirAll(h.g.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-partUnused - time.Minute)
+	leftovers := map[string]bool{ // name: removed at the download
+		a.BundleRef + ".bundle.part":                  true,
+		a.BundleRef + ".bundle.00000000000000aa.part": false,
+		strings.Repeat("c", 32) + ".bundle":           false,
+	}
+	for name, gone := range leftovers {
+		p := filepath.Join(h.g.dir, name)
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if gone || strings.HasSuffix(name, ".bundle") {
+			if err := os.Chtimes(p, old.Add(-48*time.Hour), old.Add(-48*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	got := h.g.download(context.Background(), a)
+	if !got.OK || got.Bundle != filepath.Join(h.g.dir, a.BundleRef+".bundle") {
+		t.Fatalf("with part files left: %+v", got)
+	}
+	if b, err := os.ReadFile(got.Bundle); err != nil || !bytes.Equal(b, body) {
+		t.Fatalf("the bundle: %q, %v", b, err)
+	}
+	for name, gone := range leftovers {
+		_, err := os.Lstat(filepath.Join(h.g.dir, name))
+		if gone != os.IsNotExist(err) {
+			t.Errorf("%s: removed %v, want %v", name, os.IsNotExist(err), gone)
+		}
+	}
+	if parts := partFiles(t, h.g.dir); len(parts) != 1 {
+		t.Errorf("part files after the download: %v, want only the recent one left", parts)
+	}
+}
+
+func partFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parts []string
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), ".part") {
+			parts = append(parts, e.Name())
+		}
+	}
+	return parts
+}
+
+// TestStubDownloadAgain: a second download of a bundle already in place
+// (the same answer twice, or two at the same time) answers the file
+// there when it is that bundle, byte for byte, without replacing it,
+// even while it is held open; any other file under its name is
+// bundle_missing, and is left as it is.
+func TestStubDownloadAgain(t *testing.T) {
+	h := newStubHarness(t)
+	body := []byte("a fetched bundle")
+	a := h.fetchable(t, body)
+	first := h.g.download(context.Background(), a)
+	if !first.OK {
+		t.Fatalf("the first download: %+v", first)
+	}
+	before, err := os.Stat(first.Bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := os.Open(first.Bundle) // git reading it
+	if err != nil {
+		t.Fatal(err)
+	}
+	again := h.g.download(context.Background(), a)
+	held.Close()
+	if !again.OK || again.Bundle != first.Bundle {
+		t.Fatalf("the same answer again: %+v", again)
+	}
+	if after, err := os.Stat(first.Bundle); err != nil || !os.SameFile(before, after) {
+		t.Fatalf("the file was replaced (%v)", err)
+	}
+
+	// Two at the same time: both get the one file.
+	var wg sync.WaitGroup
+	answers := make([]mcp.GitAnswer, 2)
+	b2 := []byte("another fetched bundle")
+	a2 := h.fetchable(t, b2)
+	for i := range answers {
+		wg.Add(1)
+		go func() { defer wg.Done(); answers[i] = h.g.download(context.Background(), a2) }()
+	}
+	wg.Wait()
+	for i, got := range answers {
+		if !got.OK || got.Bundle != filepath.Join(h.g.dir, a2.BundleRef+".bundle") {
+			t.Fatalf("at the same time, %d: %+v", i, got)
+		}
+	}
+
+	// Another file under its name: bundle_missing, the file kept.
+	for name, write := range map[string]func(p string) error{
+		"other bytes":   func(p string) error { return os.WriteFile(p, []byte("a fetched bundlE"), 0o600) },
+		"a longer file": func(p string) error { return os.WriteFile(p, append(slices.Clone(body), 'x'), 0o600) },
+		"a hard link": func(p string) error {
+			src := filepath.Join(t.TempDir(), "src")
+			if err := os.WriteFile(src, body, 0o600); err != nil {
+				return err
+			}
+			return os.Link(src, p)
+		},
+		"a folder": func(p string) error { return os.Mkdir(p, 0o700) },
+		// A link to the very bundle: refused (the link itself is read,
+		// never what it names). Where links need a privilege the file is
+		// left with no link, and is refused as other bytes.
+		"a symbolic link": func(p string) error {
+			src := filepath.Join(t.TempDir(), "src")
+			if err := os.WriteFile(src, body, 0o600); err != nil {
+				return err
+			}
+			if err := os.Symlink(src, p); err != nil {
+				t.Logf("no symbolic link: %v", err)
+				return os.WriteFile(p, []byte("x"), 0o600)
+			}
+			return nil
+		},
+	} {
+		h := newStubHarness(t)
+		a := h.fetchable(t, body)
+		if err := os.MkdirAll(h.g.dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		final := filepath.Join(h.g.dir, a.BundleRef+".bundle")
+		if err := write(final); err != nil {
+			t.Fatal(err)
+		}
+		was, _ := os.Readlink(final)
+		if was == "" {
+			b, _ := os.ReadFile(final)
+			was = string(b)
+		}
+		got := h.g.download(context.Background(), a)
+		if got.OK || got.Error != "bundle_missing" || got.Bundle != "" || !strings.Contains(got.Reason, "another file has its name") {
+			t.Fatalf("%s: %+v", name, got)
+		}
+		now, _ := os.Readlink(final)
+		if now == "" {
+			b, _ := os.ReadFile(final)
+			now = string(b)
+		}
+		if now != was {
+			t.Fatalf("%s: the file there was changed", name)
+		}
+		if parts := partFiles(t, h.g.dir); len(parts) != 0 {
+			t.Fatalf("%s: part files left: %v", name, parts)
+		}
+	}
 }

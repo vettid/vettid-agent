@@ -15,11 +15,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,6 +91,99 @@ func get(ms []member, name string) (json.RawMessage, int) {
 		}
 	}
 	return v, n
+}
+
+// foldAll is the values of every member named name without regard to
+// case: what the service may read, whichever of them it takes.
+func foldAll(ms []member, name string) []json.RawMessage {
+	var vs []json.RawMessage
+	for _, m := range ms {
+		if strings.EqualFold(m.name, name) {
+			vs = append(vs, m.raw)
+		}
+	}
+	return vs
+}
+
+// foldSays reports whether any member named name without regard to case
+// is the string want.
+func foldSays(ms []member, name, want string) bool {
+	for _, v := range foldAll(ms, name) {
+		if s, ok := jsonString(v); ok && s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// foldObjects is every member named name without regard to case that is
+// an object, as its members.
+func foldObjects(ms []member, name string) [][]member {
+	var objs [][]member
+	for _, v := range foldAll(ms, name) {
+		if o, ok := members(v); ok {
+			objs = append(objs, o)
+		}
+	}
+	return objs
+}
+
+// variant reports whether a member's name differs from one of known only
+// by case: the stub would not see it, and the service would read it.
+func variant(ms []member, known []string) bool {
+	for _, m := range ms {
+		for _, k := range known {
+			if m.name != k && strings.EqualFold(m.name, k) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// The names the service reads at a git_transfer call's three levels.
+var (
+	topNames    = []string{"jsonrpc", "id", "method", "params", "result", "error"}
+	paramsNames = []string{"name", "arguments"}
+	gitArgNames = []string{"item_id", "field_id", "op", "url", "branch", "id", "bundle", "bundle_ref", "have", "timeout_seconds"}
+)
+
+// caseVariantCall reports whether top may be a git_transfer call, by any
+// reading of its names, exact or without regard to case (whichever
+// member the service's decoding takes), and has a member at one of its
+// three levels named as a known one but for case. Nothing is emulated:
+// when any reading says git_transfer, every case variant is refused. id
+// is the call's id for the refusal: the exact member's, else one read
+// without regard to case ("null" if there is none).
+func caseVariantCall(top []member) (id string, ok bool) {
+	params := foldObjects(top, "params")
+	git := false
+	for _, pm := range params {
+		git = git || foldSays(pm, "name", mcp.ToolGitTransfer)
+	}
+	if !git || !foldSays(top, "method", "tools/call") {
+		return "", false
+	}
+	found := variant(top, topNames)
+	for _, pm := range params {
+		found = found || variant(pm, paramsNames)
+		for _, am := range foldObjects(pm, "arguments") {
+			found = found || variant(am, gitArgNames)
+		}
+	}
+	if !found {
+		return "", false
+	}
+	raw, n := get(top, "id")
+	if n == 0 {
+		if all := foldAll(top, "id"); len(all) > 0 {
+			raw = all[len(all)-1]
+		}
+	}
+	if id = compactID(raw); id == "" {
+		id = "null"
+	}
+	return id, true
 }
 
 func repeated(ms []member) bool {
@@ -159,11 +255,17 @@ type classified struct {
 // leash.git_transfer is read closely; anything else passes, a batch
 // included (the service refuses a path in it). A git_transfer call with
 // a member named twice at any of its three levels, a bundle_ref, or
-// both bundle and bundle_ref is refused here.
+// both bundle and bundle_ref is refused here, and so is one, as the
+// service reads it, with a member named as a known one but for case.
 func classify(line []byte) classified {
 	top, ok := members(line)
 	if !ok {
 		return classified{kind: passLine}
+	}
+	// A name the service would read and the stub would not: refused
+	// before anything of the call is read, any file included.
+	if id, ok := caseVariantCall(top); ok {
+		return classified{kind: refuseCall, id: id, why: "a member's name differs from a known one only by case"}
 	}
 	method, _ := get(top, "method")
 	m, _ := jsonString(method)
@@ -207,6 +309,13 @@ func classify(line []byte) classified {
 	if repeated(top) || repeated(pm) || repeated(am) {
 		c.kind, c.why = refuseCall, "a member is named twice"
 		return c
+	}
+	// The envelope as the service reads it, before any local file is
+	// opened for the call: jsonrpc "2.0" and an id it allows. Otherwise
+	// the line passes, and the service refuses it.
+	verRaw, _ := get(top, "jsonrpc")
+	if ver, _ := jsonString(verRaw); ver != "2.0" || !mcp.ValidID(idRaw) {
+		return classified{kind: passLine}
 	}
 	if _, n := get(am, "bundle_ref"); n > 0 {
 		c.kind, c.why = refuseCall, "bundle_ref: the connector sets it; give bundle, the file's path"
@@ -476,6 +585,11 @@ func (g *gitStub) startUpload(ctx context.Context, c classified) {
 		g.upMu.Lock()
 		defer g.upMu.Unlock()
 		if uctx.Err() != nil {
+			// Canceled: the call is not sent. A bundle the service
+			// took already is not dropped from here (the file channel
+			// has no request for that); the service removes it at its
+			// deadline (filexfer.TTL), and nobody can take it before:
+			// only a call naming its reference could.
 			return
 		}
 		delete(g.uploads, c.id)
@@ -574,9 +688,37 @@ var (
 
 // tidy removes, from g.dir, fetched bundles older than bundleKept and
 // part files not written for partUnused. Only regular files named as
-// the stub names them (<ref>.bundle, <ref>.bundle.part) are touched;
-// what can't be removed (a file another stub is writing) is left.
-func (g *gitStub) tidy(now time.Time) {
+// the stub names them (<ref>.bundle, <ref>.bundle.<tag>.part, and
+// <ref>.bundle.part, an older stub's) are touched; what can't be removed
+// (a file another stub is writing) is left.
+func (g *gitStub) tidy(now time.Time) { g.tidyFiles(now, true) }
+
+// isPartName reports whether name is a part file's, as this stub or an
+// older one names them.
+func isPartName(name string) bool {
+	if ref, ok := strings.CutSuffix(name, ".bundle.part"); ok {
+		return isRef(ref)
+	}
+	rest, ok := strings.CutSuffix(name, ".part")
+	if !ok || len(rest) != 32+len(".bundle.")+2*partTagBytes {
+		return false
+	}
+	tag, ok := strings.CutPrefix(rest[32:], ".bundle.")
+	return ok && isRef(rest[:32]) && isHex(tag)
+}
+
+func isHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// tidyFiles is tidy; with bundles false, only part files go (before a
+// download, so that a bundle the agent has is never removed by it).
+func (g *gitStub) tidyFiles(now time.Time, bundles bool) {
 	if g.dir == "" {
 		return
 	}
@@ -588,9 +730,9 @@ func (g *gitStub) tidy(now time.Time) {
 		name := e.Name()
 		var age time.Duration
 		switch {
-		case strings.HasSuffix(name, ".bundle.part") && isRef(strings.TrimSuffix(name, ".bundle.part")):
+		case isPartName(name):
 			age = partUnused
-		case strings.HasSuffix(name, ".bundle") && isRef(strings.TrimSuffix(name, ".bundle")):
+		case bundles && strings.HasSuffix(name, ".bundle") && isRef(strings.TrimSuffix(name, ".bundle")):
 			age = bundleKept
 		default:
 			continue
@@ -697,8 +839,17 @@ func (g *gitStub) download(ctx context.Context, a mcp.GitAnswer) mcp.GitAnswer {
 	if err := os.MkdirAll(g.dir, 0o700); err != nil {
 		return missing("its folder can't be made")
 	}
+	// Part files a stopped download left go once they are old enough
+	// that no download can still be writing them.
+	g.tidyFiles(time.Now(), false)
 	final := filepath.Join(g.dir, ref+".bundle")
-	part := final + ".part"
+	// A part file of its own: one left by a stopped stub, or another
+	// download of the same bundle under way, is never in the way.
+	var tag [partTagBytes]byte
+	if _, err := rand.Read(tag[:]); err != nil {
+		return missing("the file can't be named")
+	}
+	part := final + "." + hex.EncodeToString(tag[:]) + ".part"
 	f, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return missing("the file can't be made")
@@ -717,18 +868,77 @@ func (g *gitStub) download(ctx context.Context, a mcp.GitAnswer) mcp.GitAnswer {
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	defer conn.Close()
-	if _, err := filexfer.Fetch(stallConn{conn}, ref, filexfer.MaxBundle, f); err != nil {
+	// The bytes written are the ones Fetch checked against the service's
+	// length and SHA-256: their own sum is the service's.
+	h := sha256.New()
+	n, err := filexfer.Fetch(stallConn{conn}, ref, filexfer.MaxBundle, io.MultiWriter(f, h))
+	if err != nil {
 		return missing(fmt.Sprintf("%v", err))
 	}
 	if err := f.Close(); err != nil {
 		return missing("the file can't be written")
 	}
-	if err := os.Rename(part, final); err != nil {
-		os.Remove(part)
-		ok = true
+	ok = true
+	defer os.Remove(part)
+	// The file is put in place under its final name only if that name is
+	// free (placeBundle): a file already there is never replaced (the
+	// agent, or git, may have it open). One there already is answered
+	// only if it is this bundle, byte for byte, with one name. One
+	// found with two names may be another download of it still putting
+	// it in place (elsewhere than Windows), so only such a file is
+	// looked at again, for a short while (placeLooks).
+	switch err := placeBundle(part, final); {
+	case err == nil:
+	case errors.Is(err, fs.ErrExist):
+		var sum [32]byte
+		copy(sum[:], h.Sum(nil))
+		for i := 0; ; i++ {
+			same, twoNames := sameBundle(final, n, sum)
+			if same {
+				break
+			}
+			if !twoNames || i == placeLooks || ctx.Err() != nil {
+				return missing("another file has its name")
+			}
+			time.Sleep(placeWait)
+		}
+	default:
 		return missing("the file can't be put in place")
 	}
-	ok = true
 	a.Bundle = final
 	return a
 }
+
+// placeLooks and placeWait: how often, and how far apart, a download
+// whose bundle's name is taken looks again at the file there before it
+// is answered as another file (chosen; not in the spec).
+const (
+	placeLooks = 10
+	placeWait  = 20 * time.Millisecond
+)
+
+// partTagBytes: the random part of a part file's name.
+const partTagBytes = 8
+
+// sameBundle reports whether the file at path is the bundle of length n
+// and SHA-256 sum: read through a handle opened as openBundle opens a
+// push's bundle (the file itself, never a link it names; a regular file
+// with one name, on a local drive).
+func sameBundle(path string, n int64, sum [32]byte) (same, twoNames bool) {
+	f, err := openBundle(path)
+	if err != nil {
+		return false, errors.Is(err, errMoreNames)
+	}
+	defer f.Close()
+	h := sha256.New()
+	m, err := io.Copy(h, io.LimitReader(f, n+1))
+	if err != nil || m != n {
+		return false, false
+	}
+	var got [32]byte
+	copy(got[:], h.Sum(nil))
+	return got == sum, false
+}
+
+// errMoreNames: the file has more than one name (a hard link).
+var errMoreNames = errBundleForm("the bundle has more than one name (a hard link); give a file of its own")
