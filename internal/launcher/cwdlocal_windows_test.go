@@ -434,6 +434,32 @@ func TestHoldEntry(t *testing.T) {
 		}, true, "b.txt"},
 		{"only a junction", func(dir string) {
 			junctionAt(filepath.Join(dir, "a"))
+		}, true, "a"},
+		{"only junctions: .git, then folders, then rebuilt ones", func(dir string) {
+			junctionAt(filepath.Join(dir, "build"))
+			junctionAt(filepath.Join(dir, "src"))
+			junctionAt(filepath.Join(dir, ".git"))
+		}, true, ".git"},
+		{"only junctions, the first busy", func(dir string) {
+			junctionAt(filepath.Join(dir, "a"))
+			junctionAt(filepath.Join(dir, "b"))
+			busy(filepath.Join(dir, "a"))
+		}, true, "b"},
+		{"only junctions, all busy", func(dir string) {
+			junctionAt(filepath.Join(dir, "a"))
+			busy(filepath.Join(dir, "a"))
+		}, true, NoEntryBusy},
+		{"only junctions, all denied", func(dir string) {
+			junctionAt(filepath.Join(dir, "a"))
+			if err := setLinkListByPath(filepath.Join(dir, "a"), fmt.Sprintf("D:P(A;;0x120000;;;%s)", me)); err != nil {
+				t.Fatal(err)
+			}
+		}, true, NoEntryDenied},
+		{"only a link of an unmeasured class", func(dir string) {
+			mustMkdir(t, filepath.Join(dir, "a"))
+			if err := setGUIDReparse(filepath.Join(dir, "a"), 0x00001234); err != nil {
+				t.Fatal(err)
+			}
 		}, true, NoEntryDenied},
 		{".git before the others", func(dir string) {
 			mustMkdir(t, filepath.Join(dir, "a"))
@@ -475,7 +501,18 @@ func TestHoldEntry(t *testing.T) {
 			}
 			defer windows.CloseHandle(e.h)
 			entry := filepath.Join(dir, c.want)
-			if id := mustID(t, entry); e.id != id || none != "" {
+			if isReparse(t, entry) {
+				if e.kind() != EntryLink || e.rights != EntryLinkRights {
+					t.Errorf("a link held as %q with rights %#x, want %q with %#x", e.kind(), e.rights, EntryLink, EntryLinkRights)
+				}
+			} else if e.kind() == EntryLink {
+				t.Errorf("an ordinary entry held as a link")
+			}
+			wantID := mustID
+			if isReparse(t, entry) {
+				wantID = mustLinkID
+			}
+			if id := wantID(t, entry); e.id != id || none != "" {
 				t.Fatalf("held %s (none %q), want %s's id %s", e.id, none, c.want, id)
 			}
 			// Every other entry deleted: the held one keeps the folder
@@ -528,6 +565,58 @@ func TestHoldEntry(t *testing.T) {
 		})
 	}
 }
+
+// mustLinkID is the file id of the link p itself, not of what it leads
+// to.
+func mustLinkID(t *testing.T, p string) string {
+	t.Helper()
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(p), windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		t.Fatalf("opening %s: %v", p, err)
+	}
+	defer windows.CloseHandle(h)
+	id, err := fileID(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// isReparse says whether p itself is a reparse point.
+func isReparse(t *testing.T, p string) bool {
+	t.Helper()
+	a, err := windows.GetFileAttributes(windows.StringToUTF16Ptr(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+// setLinkListByPath sets a protected list on the link p itself, not on
+// what it leads to, with NtSetSecurityObject on the link's own handle:
+// SetSecurityInfo on a folder would also carry inheritance to what is
+// under it, through the link.
+func setLinkListByPath(p, sddl string) error {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(p), windows.WRITE_DAC|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	if r, _, _ := procNtSetSecurityObject.Call(uintptr(h), uintptr(windows.DACL_SECURITY_INFORMATION), uintptr(unsafe.Pointer(sd))); r != 0 {
+		return windows.NTStatus(r)
+	}
+	return nil
+}
+
+var procNtSetSecurityObject = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtSetSecurityObject")
 
 // posixLinkOnto links the file from to the name to, replacing it, with
 // POSIX semantics (FileLinkInformationEx).
@@ -597,11 +686,11 @@ func TestHoldEntryListing(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer windows.CloseHandle(h)
-		dirs, files, links, ended, err := listEntries(h, entryScanLimit, entryReadLimit)
+		l, err := listEntries(h, entryScanLimit, entryLinkLimit, entryReadLimit)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("listed %d folders, %d files and %d links, ended %v", len(dirs), len(files), links, ended)
+		t.Logf("listed %d folders, %d files and %d links, ended %v", len(l.dirs), len(l.files), l.links, l.ended)
 		e, none, _, err := holdEntry(h, tok, true)
 		if err != nil || e == nil {
 			t.Fatalf("none held: %q, %v", none, err)
@@ -621,11 +710,10 @@ func TestHoldEntryListing(t *testing.T) {
 // TestHoldEntryLinksFirst (any user): reparse points do not count toward
 // the 4,096 candidates. 4,096 junctions listed before a file: the file is
 // held. With the whole read bounded lower (entryReadLimit), junctions
-// that fill the bound before a file are refused as "not openable", never
-// "only reparse points", and the listing is said not to have ended;
-// fewer junctions than the bound, and nothing else, are refused as "not
-// openable" too, read to the end (0.1.8: a folder of only reparse points
-// is never run unheld).
+// that fill the bound before a file leave no ordinary entry seen, so a
+// junction is held (0.1.8), and the listing is said not to have ended;
+// so too with junctions only, at the bound and below it (read to the
+// end).
 func TestHoldEntryLinksFirst(t *testing.T) {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
@@ -672,20 +760,20 @@ func TestHoldEntryLinksFirst(t *testing.T) {
 	mustMkdir(t, bounded)
 	links(bounded, 100)
 	mustWrite(t, filepath.Join(bounded, "z.txt"))
-	if e, none, ended := hold(bounded); e != nil || none != NoEntryDenied || ended {
-		t.Errorf("100 junctions at a bound of 100, then a file: %v, %q, ended %v; want %q, not ended", e, none, ended, NoEntryDenied)
+	if e, none, ended := hold(bounded); e == nil || !e.link || ended {
+		t.Errorf("100 junctions at a bound of 100, then a file: %v, %q, ended %v; want a junction held, not ended", e, none, ended)
 	}
 	if err := os.Remove(filepath.Join(bounded, "z.txt")); err != nil {
 		t.Fatal(err)
 	}
-	if e, none, ended := hold(bounded); e != nil || none != NoEntryDenied || ended {
-		t.Errorf("100 junctions only, at a bound of 100: %v, %q, ended %v; want %q, not ended", e, none, ended, NoEntryDenied)
+	if e, none, ended := hold(bounded); e == nil || !e.link || ended {
+		t.Errorf("100 junctions only, at a bound of 100: %v, %q, ended %v; want a junction held, not ended", e, none, ended)
 	}
 	few := filepath.Join(longTempDir(t), "cwd")
 	mustMkdir(t, few)
 	links(few, 99)
-	if e, none, ended := hold(few); e != nil || none != NoEntryDenied || !ended {
-		t.Errorf("99 junctions only, at a bound of 100: %v, %q, ended %v; want %q, ended", e, none, ended, NoEntryDenied)
+	if e, none, ended := hold(few); e == nil || !e.link || !ended {
+		t.Errorf("99 junctions only, at a bound of 100: %v, %q, ended %v; want a junction held, ended", e, none, ended)
 	}
 }
 
@@ -1202,4 +1290,179 @@ func TestCwdReasonListability(t *testing.T) {
 			t.Errorf("%q, listable %v, ended %v: %v; want passed %v", c.none, c.listable, c.ended, err, c.pass)
 		}
 	}
+}
+
+// TestHoldLinkRules (any user): which links are held when a folder holds
+// only reparse points (0.1.8). Links of an unmeasured class listed first
+// are passed over for a junction; on another file system (its name read
+// through the held folder, not "NTFS") no link is held, "not openable";
+// only the first entryLinkLimit links of a measured class are tried, so
+// denied ones filling it refuse even with a holdable one after them.
+func TestHoldLinkRules(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	u, err := tok.GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := u.User.Sid.String()
+	junction := func(p string) {
+		mustMkdir(t, p)
+		if err := setJunction(p, os.TempDir(), windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold := func(dir string) (*heldEntry, string) {
+		h, _, _, err := holdFolder(dir, tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(h)
+		e, none, _, err := holdEntry(h, tok, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e != nil {
+			windows.CloseHandle(e.h)
+		}
+		return e, none
+	}
+
+	dir := filepath.Join(longTempDir(t), "cwd")
+	mustMkdir(t, dir)
+	for _, n := range []string{"a", "b"} {
+		mustMkdir(t, filepath.Join(dir, n))
+		if err := setGUIDReparse(filepath.Join(dir, n), 0x00001234); err != nil {
+			t.Fatal(err)
+		}
+	}
+	junction(filepath.Join(dir, "c"))
+	if e, none := hold(dir); e == nil || e.id != mustLinkID(t, filepath.Join(dir, "c")) || !e.link {
+		t.Errorf("unmeasured links, then a junction: %v, %q; want the junction held", e, none)
+	}
+
+	saved := volumeFS
+	volumeFS = func(windows.Handle) (string, error) { return "ReFS", nil }
+	e, none := hold(dir)
+	volumeFS = func(windows.Handle) (string, error) { return "", errors.New("a test fault") }
+	e2, none2 := hold(dir)
+	volumeFS = saved
+	if e != nil || none != NoEntryDenied || e2 != nil || none2 != NoEntryDenied {
+		t.Errorf("a junction on ReFS: %v, %q; with the file system unread: %v, %q; want none, %q", e, none, e2, none2, NoEntryDenied)
+	}
+
+	savedLimit := entryLinkLimit
+	defer func() { entryLinkLimit = savedLimit }()
+	entryLinkLimit = 3
+	bound := filepath.Join(longTempDir(t), "cwd")
+	mustMkdir(t, bound)
+	for _, n := range []string{"a", "b", "c"} {
+		junction(filepath.Join(bound, n))
+		if err := setLinkListByPath(filepath.Join(bound, n), fmt.Sprintf("D:P(A;;0x120000;;;%s)", me)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	junction(filepath.Join(bound, "d"))
+	if e, none := hold(bound); e != nil || none != NoEntryDenied {
+		t.Errorf("3 denied junctions at a bound of 3, then a holdable one: %v, %q; want none, %q", e, none, NoEntryDenied)
+	}
+	entryLinkLimit = 4
+	if e, none := hold(bound); e == nil || e.id != mustLinkID(t, filepath.Join(bound, "d")) {
+		t.Errorf("the same at a bound of 4: %v, %q; want d held", e, none)
+	}
+}
+
+// TestCwdLinkCheck (any user): the check before the resume for a held
+// link (0.1.8). An unchanged link passes, with kind "link" and the
+// program's copy holding FILE_READ_ATTRIBUTES|SYNCHRONIZE only; retargeted
+// (the same class) it passes; its reparse point removed (an ordinary
+// entry now, the same file id), made a link of an unmeasured class, or on
+// a file system the service reads as other than "NTFS", it is refused.
+func TestCwdLinkCheck(t *testing.T) {
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatal(err)
+	}
+	defer tok.Close()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(longTempDir(t), "other")
+	mustMkdir(t, other)
+	for _, c := range []struct {
+		name   string
+		change func(link string) error
+		fs     string
+		pass   bool
+	}{
+		{"unchanged", func(string) error { return nil }, "NTFS", true},
+		{"retargeted", func(l string) error {
+			return setJunction(l, other, windows.FILE_WRITE_DATA|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE)
+		}, "NTFS", true},
+		{"its reparse point removed", func(l string) error { return deleteMSReparse(l, windows.IO_REPARSE_TAG_MOUNT_POINT) }, "NTFS", false},
+		{"of an unmeasured class", func(l string) error {
+			if err := deleteMSReparse(l, windows.IO_REPARSE_TAG_MOUNT_POINT); err != nil {
+				return err
+			}
+			return setGUIDReparse(l, 0x00001234)
+		}, "NTFS", false},
+		{"not on NTFS", func(string) error { return nil }, "ReFS", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := filepath.Join(longTempDir(t), "cwd")
+			mustMkdir(t, dir)
+			link := filepath.Join(dir, "l")
+			mustMkdir(t, link)
+			if err := setJunction(link, os.TempDir(), windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE); err != nil {
+				t.Fatal(err)
+			}
+			id := mustLinkID(t, link)
+			proc, _, _, rep := startHolding(t, tok, self, dir, nil)
+			if rep.CwdEntryKind != EntryLink || rep.CwdEntryID != id {
+				t.Fatalf("the report: kind %q, id %s; want %q, %s", rep.CwdEntryKind, rep.CwdEntryID, EntryLink, id)
+			}
+			if got, err := grantedAccess(proc, windows.Handle(rep.CwdEntryHandle)); err != nil || got != EntryLinkRights {
+				t.Errorf("the program's copy: %#x, %v; want %#x", got, err, EntryLinkRights)
+			}
+			if err := c.change(link); err != nil {
+				t.Fatalf("the change: %v", err)
+			}
+			if c.name == "its reparse point removed" && mustLinkID(t, link) != id {
+				t.Fatal("the entry's id changed with its reparse point removed")
+			}
+			saved := volumeFS
+			volumeFS = func(windows.Handle) (string, error) { return c.fs, nil }
+			held, err := CwdBeforeResume(proc, rep)
+			volumeFS = saved
+			if held != nil {
+				if held.entryName != "l" {
+					t.Errorf("the entry's name: %q", held.entryName)
+				}
+				_ = held.Close()
+			}
+			if (err == nil) != c.pass {
+				t.Errorf("CwdBeforeResume: %v; want passed %v", err, c.pass)
+			}
+		})
+	}
+}
+
+// deleteMSReparse removes the reparse point of a Microsoft tag (a
+// REPARSE_DATA_BUFFER header only) from p.
+func deleteMSReparse(p string, tag uint32) error {
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(p), windows.FILE_WRITE_DATA|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	buf := make([]byte, 8)
+	*(*uint32)(unsafe.Pointer(&buf[0])) = tag
+	var n uint32
+	return windows.DeviceIoControl(h, 0x900ac /* FSCTL_DELETE_REPARSE_POINT */, &buf[0], uint32(len(buf)), nil, 0, &n, nil)
 }
