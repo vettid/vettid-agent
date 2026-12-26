@@ -280,4 +280,11 @@ func TestGitRefusedDropsBundle(t *testing.T) {
 	if got := g.droppedRefs(); !slices.Equal(got, []string{gitRef, other, third}) {
 		t.Fatalf("after the rate limit: %v", got)
 	}
+	// Another tool refused for the rate, with a bundle_ref member: nothing.
+	if sc, isErr := s.toolCall(11, ToolConnectionInfo, `{"bundle_ref":"`+gitRef+`"}`); !isErr || sc["code"] != "rate_limited_local" {
+		t.Fatalf("another tool over the rate: %v", sc)
+	}
+	if got := g.droppedRefs(); len(got) != 3 {
+		t.Fatalf("after another tool's refusal: %v", got)
+	}
 }
