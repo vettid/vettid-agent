@@ -1142,11 +1142,12 @@ func withPrivileges(fn func() error) error {
 // left may still hold: entries for the run accounts' SIDs (the read of
 // its attributes that git transfers set). Windows never gives a deleted
 // account's SID to a new account, so with the accounts deleted they give
-// nobody access; a new installation of the pairing sets them again for
-// its own run accounts at its service's first start.
+// nobody access; a new installation of the pairing removes them when
+// its service starts (with git transfers on, its own run accounts'
+// entries replace them; with them off, there are none).
 func runsEntriesNote(accountLeft bool) string {
 	if accountLeft {
 		return "The runs folder in the state folder that is left may still have entries for the run accounts, which let them read that folder's attributes only. A run account is left too; running uninstall again removes the rest."
 	}
-	return "The runs folder in the state folder that is left may still have entries naming the run accounts, which are deleted now: they give nobody access, and a new installation of this pairing sets them again for its own run accounts."
+	return "The runs folder in the state folder that is left may still have entries naming the run accounts, which are deleted now: they give nobody access, and a new installation of this pairing removes them when its service starts."
 }
