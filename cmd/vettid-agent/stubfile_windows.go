@@ -4,7 +4,9 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -27,6 +29,9 @@ func openBundle(path string) (*os.File, error) {
 	if err := fixedDrive(path[:2] + `\`); err != nil {
 		return nil, err
 	}
+	if err := parentsNotRemote(path); err != nil {
+		return nil, err
+	}
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, errBundleForm("the bundle's path is not in its form")
@@ -45,6 +50,89 @@ func openBundle(path string) (*os.File, error) {
 		return nil, err
 	}
 	return os.NewFile(uintptr(h), path), nil
+}
+
+// bundleLstat and bundleReadlink are os.Lstat and os.Readlink; replaced
+// by tests (a link to a share needs a privilege to make).
+var (
+	bundleLstat    = os.Lstat
+	bundleReadlink = os.Readlink
+)
+
+// parentsNotRemote reads the bundle's folders, from the drive's root
+// down, before the file is opened, so that a link among them that names
+// a network share is refused before the share is reached: each folder's
+// own entry is read, never followed, and a link's target is read as
+// written; one naming a drive or volume is judged by that drive's type
+// (fixedDrive), without going there. The walk goes as far as it can
+// without following a link: it stops at the first link (or other
+// reparse point) that names a local place, or whose target can't be
+// read. What lies past it (a further
+// link, say) is not seen here, and a share it names is reached at the
+// open; the check on the open handle (openedOnFixedDrive) is the one
+// that decides. A folder that can't be read is left to the open too.
+func parentsNotRemote(path string) error {
+	dir := filepath.Dir(path)
+	parts := strings.Split(dir[3:], `\`)
+	at := dir[:3]
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		at = filepath.Join(at, part)
+		fi, err := bundleLstat(at)
+		if err != nil {
+			return nil
+		}
+		if fi.Mode()&(fs.ModeSymlink|fs.ModeIrregular) == 0 {
+			continue
+		}
+		target, err := bundleReadlink(at)
+		if err != nil {
+			return nil
+		}
+		root, ok := targetRoot(target)
+		if !ok {
+			return errBundleForm("the bundle's path has a link to a network share or another device; give a file on a local disk")
+		}
+		if root != "" {
+			// A drive or volume the link names, by its type (a mapped
+			// network drive among them), not by going there.
+			return fixedDrive(root)
+		}
+		return nil
+	}
+	return nil
+}
+
+// targetRoot reads a link's target as written: the root of the drive
+// (C:\) or volume (\\?\Volume{...}\) it names; "" for a path from the
+// link's own drive's root (\...) or relative to its folder; ok false
+// for a share (\\server\share, \\?\UNC\...), a device, or a form not
+// known here.
+func targetRoot(target string) (root string, ok bool) {
+	t := strings.ReplaceAll(target, "/", `\`)
+	for _, p := range []string{`\\?\`, `\??\`} {
+		if rest, found := strings.CutPrefix(t, p); found {
+			if len(rest) >= 3 && isASCIILetter(rest[0]) && rest[1] == ':' && rest[2] == '\\' {
+				return rest[:3], true
+			}
+			if v, err := bundleVolumeRoot(`\\?\` + rest); err == nil {
+				return v, true
+			}
+			return "", false
+		}
+	}
+	switch {
+	case strings.HasPrefix(t, `\\`):
+		return "", false
+	case len(t) >= 2 && t[1] == ':':
+		if len(t) >= 3 && isASCIILetter(t[0]) && t[2] == '\\' {
+			return t[:3], true
+		}
+		return "", false // a drive-relative path (C:x)
+	}
+	return "", true
 }
 
 // bundlePathForm refuses a path that is not absolute on a drive letter:

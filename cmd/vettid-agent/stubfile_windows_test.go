@@ -4,9 +4,11 @@ package main
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -156,5 +158,134 @@ func TestBundleVolumeRoot(t *testing.T) {
 		if _, err := bundleVolumeRoot(p); err == nil {
 			t.Errorf("%q taken", p)
 		}
+	}
+}
+
+// fakeInfo is a folder's entry as Lstat reads it.
+type fakeInfo struct {
+	os.FileInfo
+	mode fs.FileMode
+}
+
+func (f fakeInfo) Mode() fs.FileMode { return f.mode }
+
+// A link among the bundle's folders that names a share, a device or a
+// drive that is not fixed is refused before the file is opened, without
+// anything below it being read; a link to a local place ends the walk,
+// and the open (with its check on the handle) goes on.
+func TestBundleParentsNotRemote(t *testing.T) {
+	origL, origR, origD := bundleLstat, bundleReadlink, driveType
+	t.Cleanup(func() { bundleLstat, bundleReadlink, driveType = origL, origR, origD })
+	driveType = func(root *uint16) uint32 {
+		if strings.HasPrefix(strings.ToUpper(windows.UTF16PtrToString(root)), "Z:") {
+			return windows.DRIVE_REMOTE
+		}
+		return windows.DRIVE_FIXED
+	}
+	const path = `C:\a\link\b\c\x.bundle`
+	for _, tc := range []struct {
+		target  string
+		refused bool
+	}{
+		{`\\server\share\d`, true},
+		{`\\?\UNC\server\share\d`, true},
+		{`\??\UNC\server\share\d`, true},
+		{`\\.\pipe\p`, true},
+		{`\\?\GLOBALROOT\Device\Mup\server\share`, true},
+		{`Z:\d`, true},
+		{`\\?\Z:\d`, true},
+		{`C:x`, true},
+		{`C:\d`, false},
+		{`\??\C:\d`, false},
+		{`\\?\Volume{0a1b}\d`, false},
+		{`\d`, false},
+		{`d\e`, false},
+	} {
+		var read []string
+		bundleLstat = func(p string) (fs.FileInfo, error) {
+			read = append(read, p)
+			if p == `C:\a\link` {
+				return fakeInfo{mode: fs.ModeSymlink}, nil
+			}
+			return fakeInfo{mode: fs.ModeDir}, nil
+		}
+		bundleReadlink = func(p string) (string, error) {
+			if p != `C:\a\link` {
+				t.Fatalf("read the link %q", p)
+			}
+			return tc.target, nil
+		}
+		err := parentsNotRemote(path)
+		if (err != nil) != tc.refused {
+			t.Errorf("%q: %v", tc.target, err)
+		}
+		if !slices.Equal(read, []string{`C:\a`, `C:\a\link`}) {
+			t.Errorf("%q: read %q; want nothing past the link", tc.target, read)
+		}
+	}
+	// No link: every folder read, nothing refused.
+	var read []string
+	bundleLstat = func(p string) (fs.FileInfo, error) {
+		read = append(read, p)
+		return fakeInfo{mode: fs.ModeDir}, nil
+	}
+	if err := parentsNotRemote(path); err != nil || len(read) != 4 {
+		t.Fatalf("no link: %v, read %q", err, read)
+	}
+	// Refused before the open: openBundle never reaches the file.
+	bundleLstat = func(p string) (fs.FileInfo, error) {
+		if p == `C:\a\link` {
+			return fakeInfo{mode: fs.ModeIrregular}, nil
+		}
+		return fakeInfo{mode: fs.ModeDir}, nil
+	}
+	bundleReadlink = func(string) (string, error) { return `\\server\share`, nil }
+	if _, err := openBundle(path); err == nil || !strings.Contains(err.Error(), "network share") {
+		t.Fatalf("openBundle: %v", err)
+	}
+}
+
+// A real junction among the bundle's folders is read as a link to a
+// local place: the walk reads its target, judges its drive, and stops
+// there; the file opens.
+func TestBundleParentJunction(t *testing.T) {
+	base := t.TempDir()
+	real, junction := filepath.Join(base, "real"), filepath.Join(base, "j")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junction, real).CombinedOutput(); err != nil {
+		t.Skipf("no junction: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(real, "b.bundle"), []byte("a bundle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(junction)
+	if err != nil || fi.Mode()&(fs.ModeSymlink|fs.ModeIrregular) == 0 {
+		t.Fatalf("the junction is not seen as one: %v %v", fi.Mode(), err)
+	}
+	target, err := os.Readlink(junction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root, ok := targetRoot(target); !ok || !strings.EqualFold(root, filepath.VolumeName(real)+`\`) {
+		t.Fatalf("the junction's target %q: root %q, %v", target, root, ok)
+	}
+	orig := driveType
+	t.Cleanup(func() { driveType = orig })
+	var roots []string
+	driveType = func(root *uint16) uint32 {
+		roots = append(roots, windows.UTF16PtrToString(root))
+		return orig(root)
+	}
+	f, err := openBundle(filepath.Join(junction, "b.bundle"))
+	if err != nil {
+		t.Fatalf("through a local junction: %v", err)
+	}
+	f.Close()
+	// The path's drive, the junction target's, the handle's path and its
+	// volume.
+	if len(roots) != 4 {
+		t.Fatalf("drives checked: %q", roots)
 	}
 }
