@@ -319,8 +319,9 @@ func (g *gitLease) endOne(r *runstart.Run, startErr error) (res runstart.EndResu
 	}
 	defer func() {
 		if p := recover(); p != nil {
-			// The panic's type only: its value could hold anything.
-			g.ss.log.Error("a git command's end panicked", "panic", fmt.Sprintf("%T", p))
+			// The panic's type and its calls only: its value could hold
+			// anything.
+			g.ss.log.Error("a git command's end panicked", "panic", fmt.Sprintf("%T", p), "stack", runslots.PanicStack())
 			err = errors.Join(runslots.ErrEndNotConfirmed, fmt.Errorf("a git command's end panicked (%T)", p))
 		}
 		if err != nil {

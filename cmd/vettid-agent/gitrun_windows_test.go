@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -587,10 +588,12 @@ func TestGitLeaseCloseEndsAStartedCommand(t *testing.T) {
 	for _, panics := range []bool{false, true} {
 		f := newRunFixture(t)
 		useGitStandIn(t)
+		var logged bytes.Buffer
 		if panics {
 			leaseEndOne = func(*runslots.Lease, *runstart.Run, error, error) (runstart.EndResult, error) {
 				panic("an end that panics")
 			}
+			f.ss.log = slog.New(slog.NewTextHandler(&logged, nil))
 		}
 		g, _, ok := f.ss.reserveGit(context.Background(), f.h, f.prog)
 		if !ok {
@@ -606,6 +609,10 @@ func TestGitLeaseCloseEndsAStartedCommand(t *testing.T) {
 			p.Wait()
 			if err := p.End(); !errors.Is(err, runslots.ErrEndNotConfirmed) {
 				t.Fatalf("an end that panics: %v", err)
+			}
+			// Its type and its calls, from the panic's site; never its value.
+			if l := logged.String(); !strings.Contains(l, "stack=") || !strings.Contains(l, "gitrun_windows_test.go:") || strings.Contains(l, "an end that panics") {
+				t.Errorf("the end's panic was logged as %q", l)
 			}
 		}
 		g.Close()

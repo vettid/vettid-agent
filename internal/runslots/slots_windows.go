@@ -197,14 +197,16 @@ func (s *Slots) finishOf(re *runstart.Error) (err error) {
 func (s *Slots) panicked(what string, p any) error {
 	typ := fmt.Sprintf("%T", p)
 	if s.log != nil {
-		s.log.Error("runslots: "+what+" panicked", "panic", typ, "stack", panicStack())
+		s.log.Error("runslots: "+what+" panicked", "panic", typ, "stack", PanicStack())
 	}
 	return fmt.Errorf("runslots: %s panicked (%s)", what, typ)
 }
 
-// panicStack is the panicking goroutine's calls, from the panic's site
-// out, as "function file:line" each: no argument's value.
-func panicStack() string {
+// PanicStack is the calls of the goroutine that called it, skipping its
+// caller's own frame, as "function file:line" each: no argument's value.
+// Called in a recovering deferred function, or in a function that one
+// calls, it includes the panic's site.
+func PanicStack() string {
 	pcs := make([]uintptr, 32)
 	n := runtime.Callers(3, pcs)
 	frames := runtime.CallersFrames(pcs[:n])
