@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -126,6 +127,66 @@ func isInJob(proc, job windows.Handle) (bool, error) {
 		return false, e
 	}
 	return in != 0, nil
+}
+
+// runningInJob counts the processes in the job still running. A listed
+// process already signaled has ended: Windows signals a process before
+// it leaves its job's list of active processes, so a read just after the
+// program's exit can still list it (measured). An id that now names a
+// process outside the job has ended too. A listed process that can't be
+// opened or waited on counts as running. When every listed process has
+// ended, the job is listed once more: a process one of them started
+// before it ended is in the second list only, and counts as running.
+func runningInJob(job windows.Handle) (int, error) {
+	ids, err := listJob(job)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, id := range ids {
+		if !processEnded(job, uint32(id)) {
+			n++
+		}
+	}
+	if n > 0 || len(ids) == 0 {
+		return n, nil
+	}
+	again, err := listJob(job)
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range again {
+		if !slices.Contains(ids, id) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// listJob is jobProcesses; a variable so a test can give runningInJob's
+// second list.
+var listJob = jobProcesses
+
+// processEnded says the process with id, listed in job, has ended: it
+// is gone, its id names a process outside the job, or it is signaled.
+func processEnded(job windows.Handle, id uint32) bool {
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, id)
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(h)
+	in, err := isInJob(h, job)
+	if err != nil {
+		return false
+	}
+	if !in {
+		return true
+	}
+	ev, err := windows.WaitForSingleObject(h, 0)
+	return err == nil && ev == windows.WAIT_OBJECT_0
 }
 
 // stdPipes are the run's standard handles: input from a pipe whose write
