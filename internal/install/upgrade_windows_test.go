@@ -246,6 +246,10 @@ type fakeUpgrade struct {
 	// tokenSaw is the program file's content when the token was checked,
 	// tokenAt the steps done by then.
 	tokenSaw, tokenAt []string
+	// dcAsked is the SIDs a domain controller was asked for, dcAt the
+	// steps done by then, dcErr the answer.
+	dcAsked, dcAt []string
+	dcErr         error
 }
 
 func newFakeUpgrade(t *testing.T) *fakeUpgrade {
@@ -270,8 +274,13 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 			serviceGrant, serviceGrantUndo, lsaRights, lsaAddRights, lsaRemoveRights = x, y, z1, z2, z3
 		})
 	}
-	oldToken := checkMemberToken
-	t.Cleanup(func() { checkMemberToken = oldToken })
+	oldToken, oldAsk := checkMemberToken, askDomainController
+	t.Cleanup(func() { checkMemberToken, askDomainController = oldToken, oldAsk })
+	askDomainController = func(sid *windows.SID) error {
+		f.dcAsked = append(f.dcAsked, sid.String())
+		f.dcAt = append(f.dcAt, strings.Join(f.log, " "))
+		return f.dcErr
+	}
 	checkMemberToken = func(m Member, program string) (string, error) {
 		f.tokenChecked = append(f.tokenChecked, m.SID+" "+program)
 		b, err := os.ReadFile(program)
@@ -1608,5 +1617,89 @@ func TestUpgradeErrorText(t *testing.T) {
 		if c.not != "" && strings.Contains(got, c.not) {
 			t.Errorf("%s: %q has %q", c.name, got, c.not)
 		}
+	}
+}
+
+// An upgrade for a domain member asks first whether a domain controller
+// answers for its domain: "no such domain" refuses with text A before
+// anything is held, disabled or stopped; any other answer goes on to the
+// token check. A repair, whose token check comes before any change, and
+// a local member are not asked.
+func TestUpgradeAsksDomainControllerFirst(t *testing.T) {
+	f := newFakeUpgrade(t)
+	if _, err := f.upgrade(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.dcAsked) != 1 || f.dcAsked[0] != "S-1-5-21-1-2-3-1001" || f.dcAt[0] != "lock check member" {
+		t.Errorf("asked for %q after %q, want the member before anything else", f.dcAsked, f.dcAt)
+	}
+
+	f = newFakeUpgrade(t)
+	f.dcErr = fmt.Errorf("no domain controller answered for vt.lab: %w", windowsError{code: errNoSuchDomainCode, err: windows.Errno(errNoSuchDomainCode)})
+	u, err := f.upgrade()
+	if !errors.Is(err, ErrUpgradeStopped) || !errors.Is(err, ErrTokenNotBuilt) {
+		t.Fatalf("refused: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock check member unlock" {
+		t.Errorf("did %q, want nothing past the member's check", got)
+	}
+	if len(f.tokenChecked) != 0 {
+		t.Errorf("the token was checked too: %q", f.tokenChecked)
+	}
+	f.programIs(t, "x")
+	f.holdIs(t, false)
+	r := MemberRefusal(err)
+	if r == nil || !strings.Contains(RefusalFor(r, u.Member, ActUpgrade), "no domain controller could be reached (no domain controller answered for vt.lab") {
+		t.Errorf("as a refusal: %q", RefusalFor(r, u.Member, ActUpgrade))
+	}
+
+	// A repair is not asked.
+	f = newFakeUpgrade(t)
+	if _, err := f.repair(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.dcAsked) != 0 {
+		t.Errorf("a repair asked: %q", f.dcAsked)
+	}
+}
+
+// askBeforeUpgrade: only a domain member is asked, and only "no such
+// domain" refuses.
+func TestAskBeforeUpgrade(t *testing.T) {
+	f := install(t)
+	_ = f
+	old := askDomainController
+	t.Cleanup(func() { askDomainController = old })
+	var asked []string
+	answer := error(nil)
+	askDomainController = func(s *windows.SID) error { asked = append(asked, s.String()); return answer }
+	if err := askBeforeUpgrade(std); err != nil || len(asked) != 0 {
+		t.Errorf("a local member: %v, asked %q", err, asked)
+	}
+	if err := askBeforeUpgrade(dom); err != nil || len(asked) != 1 {
+		t.Errorf("a domain member answered: %v, asked %q", err, asked)
+	}
+	answer = windowsError{code: errNoSuchDomainCode, err: windows.Errno(errNoSuchDomainCode)}
+	if err := askBeforeUpgrade(dom); !errors.Is(err, ErrTokenNotBuilt) || !noDomainController(err) {
+		t.Errorf("no such domain: %v", err)
+	}
+	if err := askBeforeUpgrade(Member{Name: `AzureAD\bob`, SID: "S-1-12-1-1-2-3-4"}); err != nil {
+		t.Errorf("an Entra ID member: %v", err)
+	}
+	if d, err := accountDomainOf(mustSID(t, dom.SID)); err != nil || d.String() != "S-1-5-21-7-8-9" {
+		t.Errorf("the domain of %s: %v, %v", dom.SID, d, err)
+	}
+}
+
+// Windows' own answer for a domain that can't exist is "no such domain";
+// and this computer's question for a domain account it doesn't know asks
+// nothing that could refuse.
+func TestAskByNameReal(t *testing.T) {
+	err := askByName("vettid-no-such-domain.invalid", dsIsDNSName)
+	if !noDomainController(fmt.Errorf("%w: %w", ErrTokenNotBuilt, err)) || tokenCode(err) != errNoSuchDomainCode {
+		t.Errorf("a domain that can't exist: %v", err)
+	}
+	if err := askByName("VETTIDNOSUCH", dsIsFlatName); tokenCode(err) != errNoSuchDomainCode {
+		t.Errorf("a short name that can't exist: %v", err)
 	}
 }

@@ -167,7 +167,8 @@ var (
 //  1. checks, with nothing changed if one fails: the service is the one
 //     install makes, its configuration reads and its member passes the
 //     member checks again (for a repair, a domain member's own token
-//     too, by the installed program), the program folder and the folders above it
+//     too, by the installed program; for an upgrade, a domain controller
+//     answering for a domain member's domain), the program folder and the folders above it
 //     are ones only an administrator can change, the run accounts are as
 //     specified with the SIDs install recorded, and the new program and
 //     launcher are read, without following a link, from a folder only an
@@ -297,6 +298,15 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	}
 	if err := check(m); err != nil {
 		return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, &memberRefused{err})
+	}
+	// An upgrade for a domain member asks first whether a domain
+	// controller answers for its domain: off the domain's network the
+	// token check at step 4 could only refuse, after the service was
+	// stopped and its runs ended.
+	if !o.repair {
+		if err := askBeforeUpgrade(m); err != nil {
+			return stop("the member account %s (%s) could not be checked: %w", m.Name, m.SID, &memberRefused{err})
+		}
 	}
 	vettidPF := filepath.Dir(u.ProgramDir)
 	for _, d := range []string{vettidPF, u.ProgramDir} {
