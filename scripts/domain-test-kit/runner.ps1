@@ -395,8 +395,12 @@ try {
         $r = Invoke-Agent 'vtlocaladm' "install --name $n --member VTLAB\vt-std --yes"
         if ("$($r.Code)" -ne '0') { throw "the install failed: exit $($r.Code): $($r.Text)" }
         try {
+            # An unpaired connector's service stops itself after 5 idle
+            # minutes (defaultIdleStop): its state is read again just
+            # before the upgrade, and a service already stopped then is
+            # its own reason, not the upgrade's.
             Start-Service $svc
-            $before = Get-CimInstance Win32_Service -Filter "Name='$svc'"
+            $started = Get-Date
             $w = New-Object System.IO.FileSystemWatcher $dir
             $w.IncludeSubdirectories = $false
             Register-ObjectEvent $w Renamed -SourceIdentifier vtlab-renamed-dc | Out-Null
@@ -404,6 +408,8 @@ try {
             New-NetFirewallRule -DisplayName vtlab-no-dc -Direction Outbound -RemoteAddress 10.77.1.10 -Action Block | Out-Null
             try {
                 & klist.exe -li 0x3e7 purge | Out-Null
+                $before = Get-CimInstance Win32_Service -Filter "Name='$svc'"
+                if ($before.State -ne 'Running') { throw "service not running before the upgrade ($($before.State), $([int]((Get-Date) - $started).TotalSeconds) s after it was started)" }
                 $u = Invoke-Agent 'vtlocaladm' "install --upgrade --name $n" $true $Exe2
             } finally {
                 Remove-NetFirewallRule -DisplayName vtlab-no-dc
@@ -417,8 +423,10 @@ try {
             $prog = Get-Hash "$dir\vettid-agent.exe"
             $same = $after.State -eq 'Running' -and $after.ProcessId -eq $before.ProcessId -and $after.StartMode -eq $before.StartMode
             $ok = $prog -eq $AgentSha256 -and $same -and $renames.Count -eq 0
+            $took = [int]((Get-Date) - $started).TotalSeconds
+            $idleNote = if (-not $same -and $after.State -ne 'Running' -and $took -ge 290) { "; $took s since the start, past the service's 5-minute idle stop" } else { '' }
             Add-Result 'dc-unreachable-upgrade' 'VTLAB\vt-std' 'vtlocaladm' $noDc $u (Get-Left $n) '' 'controller blocked; upgrade to the second build' $null `
-                @{ ok = $ok; why = "program $prog; service $($before.State) pid $($before.ProcessId) start $($before.StartMode), after $($after.State) pid $($after.ProcessId) start $($after.StartMode); renames: $($renames -join ', ')" }
+                @{ ok = $ok; why = "program $prog; service $($before.State) pid $($before.ProcessId) start $($before.StartMode), after $($after.State) pid $($after.ProcessId) start $($after.StartMode)$idleNote; renames: $($renames -join ', ')" }
         } finally {
             try { Stop-Service $svc -Force } catch { }
             $x = Invoke-Agent 'vtlocaladm' "uninstall --name $n --yes"
