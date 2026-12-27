@@ -53,9 +53,9 @@ type fake struct {
 	toErr     error
 	// linked: the member is linked to a Microsoft account; onLinked, if
 	// not nil, runs when that is asked.
-	linked    bool
-	linkedErr error
-	onLinked  func()
+	linked     bool
+	linkedErr  error
+	onLinked   func()
 	holdersErr error
 }
 
