@@ -221,10 +221,13 @@ the text has the refusal's words, and nothing is left.
 
 **The token comparison** (`tokens.json`), per account: the groups
 (deny-only marked) and privileges only a real sign-in has, any of them in
-Administrators, and whether the full sign-in token is an administrator's
-or holds a refused privilege. `<kind>_agrees` compares that with the
-check's decision: for such a token the check must have refused as an
-administrator or for a right; for any other token it must have
+Administrators, and whether the full sign-in token is an administrator's,
+holds a refused privilege, or holds a group that can take over the
+computer (`<kind>_takeover`: Hyper-V Administrators, S-1-5-32-578, or the
+member's own docker-users). `<kind>_agrees` compares that with the
+check's decision: for such a token the check must have refused with the
+text for one of those it has (administrator, a right, or "is in the
+group … on this computer"); for any other token it must have
 installed. `vt-denynet` and `vt-prot` are named exceptions (`n/a`): the
 network sign-in is denied to the one, and Protected Users may refuse the
 S4U logon. A sign-in that fails is `<kind>_shown: no`, never agreement.

@@ -256,6 +256,24 @@ function Add-Result($case, $member, $installer, $expect, $r, $leftInstalled, $le
 }
 
 # A case run so that an error in it is recorded and the next one runs.
+# Get-Agrees: whether the check's first decision for an account ($first,
+# a result row) agrees with one of its real sign-in tokens (the row's
+# fields for kind $k): a token that is an administrator's, holds a
+# refused privilege or holds a take-over group must have been refused
+# with the text for one of those it has; one with none of them must have
+# installed.
+function Get-Agrees($row, [string]$k, $first, [string]$account, $exceptions) {
+    if (-not $first) { return 'not installed for' }
+    if ($exceptions -contains $account) { return 'n/a' }
+    $texts = @()
+    if ($row["${k}_administrator"]) { $texts += "*$admin*" }
+    if ($row["${k}_refused_privileges"]) { $texts += "*$right*" }
+    if ($row["${k}_takeover"]) { $texts += "*$takeOver*" }
+    if (-not $texts) { return [bool]($first.result -eq 'installed') }
+    if ($first.result -ne 'refused') { return $false }
+    return [bool]@($texts | Where-Object { $first.text -like $_ }).Count
+}
+
 function Invoke-Case([string]$case, [scriptblock]$body) {
     Log "case $case"
     try { & $body } catch {
@@ -318,7 +336,9 @@ function Restore-All {
 $admin = 'is an administrator on this computer'
 $right = 'holds a right on this computer'
 $noDc = 'no domain controller could be reached'
-$takeOver = 'is in the group docker-users on this computer'
+# A take-over group's refusal, any group (Hyper-V Administrators is
+# translated); the case below names docker-users and how.
+$takeOver = 'is in the group * on this computer'
 
 $stopped = $null
 try {
@@ -348,7 +368,7 @@ try {
     Invoke-Case 'domain-admins' { Test-Install 'domain-admins' 'VTLAB\vt-dadm' 'vtlocaladm' $admin }
     Invoke-Case 'backup-operators' { Test-Install 'backup-operators' 'VTLAB\vt-backup' 'vtlocaladm' $right }
     Invoke-Case 'debug-right' { Test-Install 'debug-right' 'VTLAB\vt-debug' 'vtlocaladm' $right 'SeDebugPrivilege through its group' }
-    Invoke-Case 'docker-users-group' { Test-Install 'docker-users-group' 'VTLAB\vt-dock' 'vtlocaladm' $takeOver 'global VT-Docker in the member''s own docker-users' }
+    Invoke-Case 'docker-users-group' { Test-Install 'docker-users-group' 'VTLAB\vt-dock' 'vtlocaladm' 'is in the group docker-users on this computer (through one of its groups)' 'global VT-Docker in the member''s own docker-users' }
     Invoke-Case 'rdp-users' { Test-Install 'rdp-users' 'VTLAB\vt-rdu' 'vtlocaladm' 'pass' 'Remote Desktop Users is not an administrator' }
     Invoke-Case 'protected-users' { Test-Install 'protected-users' 'VTLAB\vt-prot' 'vtlocaladm' 'record' }
     Invoke-Case 'disabled' { Test-Install 'disabled' 'VTLAB\vt-off' 'vtlocaladm' 'the account is disabled' }
@@ -622,6 +642,11 @@ try {
         $refusedPrivs = 'SeDebugPrivilege', 'SeBackupPrivilege', 'SeRestorePrivilege', 'SeTakeOwnershipPrivilege', 'SeLoadDriverPrivilege',
         'SeTcbPrivilege', 'SeImpersonatePrivilege', 'SeCreateTokenPrivilege', 'SeAssignPrimaryTokenPrivilege', 'SeManageVolumePrivilege', 'SeRelabelPrivilege'
         $adminSids = @(Get-LocalGroupMember -SID S-1-5-32-544 | ForEach-Object { $_.SID.Value })
+        # The groups whose members can take over the computer: Hyper-V
+        # Administrators by its SID, and this computer's own docker-users.
+        $takeOverSids = @('S-1-5-32-578')
+        $dg = Get-LocalGroup -Name 'docker-users' -ErrorAction SilentlyContinue
+        if ($dg) { $takeOverSids += $dg.SID.Value }
         $upns = @{ 'vt-upn' = 'upn.differs@vt.lab'; 'vt-upnsfx' = 'vt-upnsfx@corp.example'; 'vt-a' = 'a.real@vt.lab' }
         # Accounts whose decision is not about their token's groups: the
         # network sign-in is denied to vt-denynet, and Protected Users may
@@ -644,6 +669,7 @@ try {
                     $row["${k}_deny_only"] = (@($groups | Where-Object { $_ -like '*(deny-only)' }) -join ' ')
                     $row["${k}_administrator"] = ($plain -contains 'S-1-5-32-544') -or [bool]@($plain | Where-Object { $adminSids -contains $_ }).Count
                     $row["${k}_refused_privileges"] = (@($privs | Where-Object { $refusedPrivs -contains $_ }) -join ' ')
+                    $row["${k}_takeover"] = (@($plain | Where-Object { $takeOverSids -contains $_ }) -join ' ')
                     if ($s4u) {
                         $s4uPlain = @($s4u[0] | ForEach-Object { $_ -replace '\(deny-only\)$', '' })
                         $only = @($plain | Where-Object { $s4uPlain -notcontains $_ })
@@ -651,15 +677,9 @@ try {
                         $row["only_in_${k}_in_admins"] = (@($only | Where-Object { $adminSids -contains $_ }) -join ' ')
                         $row["privileges_only_in_$k"] = (@($privs | Where-Object { $s4u[1] -notcontains $_ }) -join ' ')
                     }
-                    # The decision against the full sign-in token: one that
-                    # is an administrator's or holds a refused privilege must
-                    # have been refused for that; one that is neither must
-                    # have installed.
-                    $bad = $row["${k}_administrator"] -or $row["${k}_refused_privileges"]
-                    $row["${k}_agrees"] = if (-not $first) { 'not installed for' }
-                    elseif ($exceptions -contains $a) { 'n/a' }
-                    elseif ($bad) { [bool]($first.result -eq 'refused' -and ($first.text -like "*$admin*" -or $first.text -like "*$right*")) }
-                    else { [bool]($first.result -eq 'installed') }
+                    # The decision against the full sign-in token
+                    # (Get-Agrees).
+                    $row["${k}_agrees"] = Get-Agrees $row $k $first $a $exceptions
                 } catch {
                     $row["${k}_shown"] = 'no'
                     $row["${k}_agrees"] = 'not shown'

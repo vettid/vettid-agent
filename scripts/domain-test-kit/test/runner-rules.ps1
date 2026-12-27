@@ -77,6 +77,28 @@ $r = Summ @((Tok 'vt-g1' 'not installed for' 'not installed for' 'not installed 
 Check 'summary install case missing' "$($r.matches) $($r.note)" 'NO vt-g1: its install case did not run'
 $r = Summ @((Tok 'vt-std' $true $true $true)) @('vt-std', 'vt-g1')
 Check 'summary account missing' $r.matches 'NO'
+# R5: a sign-in token's decision (Get-Agrees), take-over groups too.
+$f = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Get-Agrees' }, $true)
+foreach ($x in $f) { . ([scriptblock]::Create($x.Extent.Text)) }
+foreach ($v in 'right', 'takeOver') {
+    $m = [regex]::Match($src, "(?m)^\`$$v = .*$")
+    . ([scriptblock]::Create($m.Value))
+}
+$dockRow = @{ batch_administrator = $false; batch_refused_privileges = ''; batch_takeover = 'S-1-5-21-1-2-3-1001' }
+$refusedTo = [pscustomobject]@{ result = 'refused'; text = 'VTLAB\vt-dock is in the group docker-users on this computer (through one of its groups).' }
+$refusedAdmin = [pscustomobject]@{ result = 'refused'; text = "VTLAB\vt-dock $admin." }
+$installed = [pscustomobject]@{ result = 'installed'; text = 'Installed' }
+Check 'take-over group, refused with its text' (Get-Agrees $dockRow 'batch' $refusedTo 'vt-dock' @()) $true
+Check 'take-over group, installed' (Get-Agrees $dockRow 'batch' $installed 'vt-dock' @()) $false
+Check 'take-over group, the administrator text' (Get-Agrees $dockRow 'batch' $refusedAdmin 'vt-dock' @()) $false
+$plainRow = @{ batch_administrator = $false; batch_refused_privileges = ''; batch_takeover = '' }
+Check 'nothing, installed' (Get-Agrees $plainRow 'batch' $installed 'vt-std' @()) $true
+Check 'nothing, refused' (Get-Agrees $plainRow 'batch' $refusedTo 'vt-std' @()) $false
+$adminRow = @{ batch_administrator = $true; batch_refused_privileges = ''; batch_takeover = '' }
+Check 'administrator, its text' (Get-Agrees $adminRow 'batch' $refusedAdmin 'vt-g1' @()) $true
+Check 'administrator, the take-over text' (Get-Agrees $adminRow 'batch' $refusedTo 'vt-g1' @()) $false
+Check 'no first decision' (Get-Agrees $dockRow 'batch' $null 'vt-dock' @()) 'not installed for'
+Check 'an exception' (Get-Agrees $dockRow 'batch' $installed 'vt-prot' @('vt-prot')) 'n/a'
 "failed: $bad"
 if ($bad) { exit 1 }
 exit 0
