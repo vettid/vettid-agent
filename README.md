@@ -229,6 +229,11 @@ pairing's name (1 to 32 lowercase letters, digits or hyphens) and
   the privileges that let a program act as another account (for example
   through Backup Operators). Make a standard account for daily use and the
   agent if you don't have one.
+- The member must not be in Hyper-V Administrators or in this computer's
+  docker-users group, directly or through a group (Everyone, INTERACTIVE
+  and the like included): their members can take over the computer
+  without being administrators. A docker-users group of a domain doesn't
+  count. After a change to the member's groups, sign it out and in again.
 - A domain account is checked by a token the domain builds for it
   without its password (an S4U network logon), with the groups and
   rights that token holds, and by explicit checks of what a sign-in
@@ -239,7 +244,9 @@ pairing's name (1 to 32 lowercase letters, digits or hyphens) and
   (`vettid-agent-member-check-` and a random suffix) that is removed as
   soon as it ends, and that stops by itself, without a pass, after 100
   seconds; the domain must be reachable; an upgrade and a
-  repair check again, and need the domain too. If the token can't be
+  repair check again, and need the domain too; before an upgrade
+  changes anything, it first looks for a domain controller of the
+  member's domain, by its DNS name, for up to 30 seconds. If the token can't be
   built (no domain controller reached, an account disabled, locked out
   or not allowed to access this computer from the network), the install
   is refused and says why. Groups that depend on how the account signed

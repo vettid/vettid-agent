@@ -5,6 +5,7 @@ package install
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -367,6 +368,57 @@ func TestMemberCheckServiceReal(t *testing.T) {
 			t.Errorf("note %q, %v, took %s", note, err, took)
 		}
 		checkGone(t)
+	})
+	t.Run("a member in a group that can take over the computer is refused", func(t *testing.T) {
+		// docker-users, made here as Docker makes it unless it is there,
+		// and Hyper-V Administrators where this Windows has it: the
+		// member in one is refused by the installer's check and by the
+		// check service's, the group named as Windows names it.
+		tgs, err := readTakeOverGroups()
+		if err != nil {
+			t.Fatal(err)
+		}
+		have := map[int]bool{}
+		for _, g := range tgs {
+			have[g.Index] = true
+		}
+		if !have[2] {
+			if out, err := exec.Command("net", "localgroup", "docker-users", "/add").CombinedOutput(); err != nil {
+				t.Fatalf("making docker-users: %v: %s", err, out)
+			}
+			t.Cleanup(func() {
+				if out, err := exec.Command("net", "localgroup", "docker-users", "/delete").CombinedOutput(); err != nil {
+					t.Errorf("removing docker-users: %v: %s", err, out)
+				}
+			})
+		}
+		tgs, err = readTakeOverGroups()
+		if err != nil {
+			t.Fatal(err)
+		}
+		checked := 0
+		for _, g := range tgs {
+			remove := addToGroup(t, g.SID.String(), sid)
+			var to takeOverError
+			if err := checkAccount(m); !errors.As(err, &to) || to.Group != g.Name || to.Detail != "directly" {
+				t.Errorf("%s, the installer's check: %v", g.Name, err)
+			}
+			code, _, err := runMemberCheckService(bin, m.SID)
+			if want := codeTakeOverBase | uint32(g.Index)<<8 | takeOverDirectly; err != nil || code != want {
+				t.Errorf("%s, the check service: code %#x, want %#x, %v", g.Name, code, want, err)
+			}
+			remove()
+			checkGone(t)
+			checked++
+		}
+		if !have[2] && checked == 0 {
+			t.Error("docker-users was made, but not found")
+		}
+		t.Logf("checked %d group(s); Hyper-V Administrators present: %v", checked, have[1])
+		// Out of them again, it passes.
+		if err := checkAccount(m); err != nil {
+			t.Errorf("after: %v", err)
+		}
 	})
 	t.Run("a stop gives no verdict", func(t *testing.T) {
 		var code uint32

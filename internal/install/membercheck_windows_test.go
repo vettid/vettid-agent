@@ -138,6 +138,17 @@ func TestMemberCheckCode(t *testing.T) {
 			tf.Privileges = []string{"SeBackupPrivilege"}
 			fakeToken(t, tf, nil)
 		}, codePrivilegeBase | 2},
+		{"a domain group of its token in docker-users", dom.SID, func() {
+			d := docker
+			d.members = []string{"S-1-5-21-7-8-9-513"}
+			f.takeover = []fakeTakeOver{d}
+		}, codeTakeOverBase | 2<<8 | takeOverThroughOwn},
+		{"itself in Hyper-V Administrators", dom.SID, func() {
+			hv := hyperV
+			hv.members = []string{dom.SID}
+			f.takeover = []fakeTakeOver{hv}
+		}, codeTakeOverBase | 1<<8 | takeOverDirectly},
+		{"take-over groups unreadable", dom.SID, func() { f.toErr = errors.New("5") }, codeNotChecked},
 		{"a right through a group of its token", dom.SID, func() {
 			f.rights["S-1-5-21-7-8-9-513"] = []string{"SeBackupPrivilege"}
 		}, codePrivilegeBase | privilegeThroughGroup | 2},
@@ -246,6 +257,16 @@ func TestCheckMemberToken(t *testing.T) {
 	if err := ck(dom, "p"); !errors.Is(err, ErrNotChecked) {
 		t.Errorf("code 0: %v", err)
 	}
+	// A take-over verdict is named as this computer names the group.
+	hv := hyperV
+	hv.name = "Hyper-V-Administratoren"
+	f.takeover = []fakeTakeOver{hv}
+	code = codeTakeOverBase | 1<<8 | takeOverDirectly
+	var to takeOverError
+	if err := ck(dom, "p"); !errors.As(err, &to) || to.Group != "Hyper-V-Administratoren" || to.What != dom.Name {
+		t.Errorf("take-over: %+v, %v", to, err)
+	}
+	f.takeover = nil
 	code, runErr = codePassed, errors.New("the check did not end within 2m0s")
 	if err := ck(dom, "p"); !errors.Is(err, ErrNotChecked) || !strings.Contains(err.Error(), "did not end") {
 		t.Errorf("timed out: %v", err)
@@ -572,26 +593,39 @@ func TestTakeOverToken(t *testing.T) {
 		}
 	}
 
-	// The installer names the group as Windows does, and the domain group
-	// of its members.
+	// The installer names the group as Windows does. Through one of the
+	// member's groups, it names none: which one is not known here, and an
+	// account in the group is not a group to remove.
 	f := install(t)
 	hv := hyperV
 	hv.name = "Hyper-V-Administratoren"
-	hv.members = []string{"S-1-5-21-7-8-9-1200", std.SID, "S-1-5-4"}
+	hv.members = []string{"S-1-5-21-7-8-9-1200", "S-1-5-21-7-8-9-1105"}
 	f.takeover = []fakeTakeOver{hv}
 	f.names["S-1-5-21-7-8-9-1200"] = `DOM\devs`
+	f.names["S-1-5-21-7-8-9-1105"] = `DOM\carol`
 	local := mustSID(t, "S-1-5-21-1-2-3")
 	err := nameTakeOver(verdictError(codeTakeOverBase|1<<8|takeOverThroughOwn), dom, local)
 	var to takeOverError
-	if !errors.As(err, &to) || to.Group != "Hyper-V-Administratoren" || to.Detail != `through DOM\devs` || to.What != `DOM\devs` {
-		t.Errorf("one group: %+v (%v)", to, err)
+	if !errors.As(err, &to) || to.Group != "Hyper-V-Administratoren" || to.Detail != "through one of its groups" || to.What != "" {
+		t.Errorf("through its groups: %+v (%v)", to, err)
 	}
-	hv.members = append(hv.members, "S-1-5-21-7-8-9-1201")
+	if strings.Contains(RefusalFor(err, dom.Name, ActUpgrade), "carol") || strings.Contains(RefusalFor(err, dom.Name, ActUpgrade), "devs") {
+		t.Errorf("names another account or group: %s", RefusalFor(err, dom.Name, ActUpgrade))
+	}
+	// A group every signed-in account is in: named when it is the only
+	// one of its kind in the group.
+	hv.members = []string{"S-1-5-21-7-8-9-1105", "S-1-5-4"}
 	f.takeover = []fakeTakeOver{hv}
-	f.names["S-1-5-21-7-8-9-1201"] = `DOM\ops`
-	err = nameTakeOver(verdictError(codeTakeOverBase|1<<8|takeOverThroughOwn), dom, local)
-	if !errors.As(err, &to) || to.Detail != `through one of its groups: DOM\devs or DOM\ops` || to.What != `DOM\devs or DOM\ops, whichever this account is in,` {
-		t.Errorf("two groups: %+v", to)
+	f.names["S-1-5-4"] = `NT AUTHORITY\INTERACTIVE`
+	err = nameTakeOver(verdictError(codeTakeOverBase|1<<8|takeOverThroughSign), dom, local)
+	if !errors.As(err, &to) || to.Detail != `through NT AUTHORITY\INTERACTIVE, which every signed-in account is in` || to.What != `NT AUTHORITY\INTERACTIVE` {
+		t.Errorf("one sign-in group: %+v", to)
+	}
+	hv.members = append(hv.members, "S-1-5-2")
+	f.takeover = []fakeTakeOver{hv}
+	err = nameTakeOver(verdictError(codeTakeOverBase|1<<8|takeOverThroughSign), dom, local)
+	if !errors.As(err, &to) || to.Detail != "through a group that accounts are in by how they sign in or run" || to.What != "" {
+		t.Errorf("two sign-in groups: %+v", to)
 	}
 	err = nameTakeOver(verdictError(codeTakeOverBase|2<<8|takeOverDirectly), dom, local)
 	if !errors.As(err, &to) || to.Group != "docker-users" || to.What != dom.Name {

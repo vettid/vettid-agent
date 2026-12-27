@@ -244,14 +244,16 @@ func verdictError(code uint32) error {
 		if idx < 1 || idx > len(takeOverList) || how < takeOverDirectly || how > takeOverThroughAll {
 			return fmt.Errorf("%w: the check of the member's own token gave no verdict (code %#x)", ErrNotChecked, code)
 		}
-		to := takeOverError{Group: takeOverList[idx-1].label, index: idx, how: how, What: "that group"}
+		// What to remove is left unnamed (""), except the account
+		// itself: nameTakeOver names it where it is known.
+		to := takeOverError{Group: takeOverList[idx-1].label, index: idx, how: how}
 		switch how {
 		case takeOverDirectly:
 			to.Detail, to.What = "directly", "the account"
 		case takeOverThroughOwn:
 			to.Detail = "through one of its groups"
 		case takeOverThroughSign:
-			to.Detail = "through a group every signed-in account is in"
+			to.Detail = "through a group that accounts are in by how they sign in or run"
 		case takeOverThroughAll:
 			to.Detail = "through a group every account is in"
 		}
@@ -330,22 +332,22 @@ func nameTakeOver(err error, m Member, local *windows.SID) error {
 			continue
 		}
 		to.Group = g.Name
-		if to.how != takeOverThroughOwn {
+		// A group every account, or every one that signs in a certain
+		// way, is in: named when the group holds just one of the kind the
+		// verdict names, so that it is the one. Through one of its own
+		// groups: never named, as which one is not known here.
+		if to.how != takeOverThroughSign && to.how != takeOverThroughAll {
 			break
 		}
-		var names []string
+		var found []string
+		var why string
 		for _, s := range g.Members {
-			if domainUser(s) && !inDomain(s, local) {
-				names = append(names, displayName(s))
+			if how, w := takeOverClass(s, nil); how == to.how {
+				found, why = append(found, displayName(s)), w
 			}
 		}
-		switch len(names) {
-		case 0:
-		case 1:
-			to.Detail, to.What = "through "+names[0], names[0]
-		default:
-			to.Detail = "through one of its groups: " + strings.Join(names, " or ")
-			to.What = strings.Join(names, " or ") + ", whichever this account is in,"
+		if len(found) == 1 {
+			to.Detail, to.What = "through "+found[0]+", "+why, found[0]
 		}
 	}
 	return to

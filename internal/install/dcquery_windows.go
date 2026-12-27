@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -14,10 +15,13 @@ import (
 // An upgrade for a domain member asks, before it changes anything,
 // whether a domain controller answers for the member's domain: off the
 // domain's network the token check after the files are swapped can only
-// refuse, after the service was stopped and its runs ended. Only "no such
-// domain, or none reachable" (1355) stops it there; any other answer goes
-// on to the token check, which stays the judge: an answer proves
-// nothing. (chosen; not in the spec)
+// refuse, after the service was stopped and its runs ended. It asks only
+// by the domain's DNS name, which Windows gives for its own domain and
+// the domains it trusts: by a short name alone, a network without
+// NetBIOS can say no although the check would pass. Only "no such domain,
+// or none reachable" (1355) stops it there; any other answer, or none
+// within askTimeLimit, goes on to the token check, which stays the
+// judge: an answer proves nothing. (chosen; not in the spec)
 
 var (
 	procDsGetDcNameW             = modnetapi32.NewProc("DsGetDcNameW")
@@ -37,7 +41,9 @@ const (
 // ErrTokenNotBuilt with ERROR_NO_SUCH_DOMAIN when no domain controller
 // answers for its domain (Refusal's text A); nil otherwise, and for a
 // local member.
-func askBeforeUpgrade(m Member) error {
+// say, if not nil, is told which domain is asked about, before the
+// question.
+func askBeforeUpgrade(m Member, say func(string)) error {
 	sid, err := windows.StringToSid(m.SID)
 	if err != nil {
 		return nil // CheckMember read it; the token check decides
@@ -46,27 +52,58 @@ func askBeforeUpgrade(m Member) error {
 	if err != nil || inDomain(sid, local) || !domainUser(sid) {
 		return nil
 	}
-	if err := askDomainController(sid); err != nil {
+	if err := askDomainController(sid, say); err != nil {
 		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, err)
 	}
 	return nil
 }
 
 // askDomainController asks whether a domain controller answers for the
-// domain of member, a domain account's SID; nil unless the answer is
-// ERROR_NO_SUCH_DOMAIN. A test seam.
+// domain of member, a domain account's SID, by the domain's DNS name; nil
+// unless the answer, within askTimeLimit, is ERROR_NO_SUCH_DOMAIN, and
+// nil without asking when Windows gives no DNS name. A test seam.
 var askDomainController = realAskDomainController
 
-func realAskDomainController(member *windows.SID) error {
+// askTimeLimit bounds the question: it runs under the install lock, and
+// Windows alone may take a minute. (chosen; not in the spec)
+var askTimeLimit = 30 * time.Second
+
+// domainDNSName is the DNS name of domain, member's domain, or ""; a test
+// seam.
+var domainDNSName = func(member, domain *windows.SID) string {
+	if n := primaryDNSName(domain); n != "" {
+		return n
+	}
+	return trustedDNSName(domain)
+}
+
+// askDCByName is askByName; a test seam.
+var askDCByName = askByName
+
+func realAskDomainController(member *windows.SID, say func(string)) error {
 	domain, err := accountDomainOf(member)
 	if err != nil {
 		return nil // no question to ask: the token check decides
 	}
-	name, flags := domainNameFor(member, domain)
+	name := domainDNSName(member, domain)
 	if name == "" {
 		return nil
 	}
-	return askByName(name, flags)
+	if say != nil {
+		say("Looking for a domain controller of " + name + "…")
+	}
+	answer := make(chan error, 1) // left behind, unread, past the limit
+	go func() { answer <- askDCByName(name, dsIsDNSName) }()
+	select {
+	case err := <-answer:
+		// Only "no such domain" refuses; any other answer goes on.
+		if tokenCode(err) == errNoSuchDomainCode {
+			return err
+		}
+		return nil
+	case <-time.After(askTimeLimit):
+		return nil
+	}
 }
 
 // askByName asks DsGetDcName, with forced rediscovery, for a domain
@@ -97,24 +134,6 @@ func accountDomainOf(sid *windows.SID) (*windows.SID, error) {
 		return nil, errors.New("not a domain account's SID")
 	}
 	return windows.StringToSid(s[:i])
-}
-
-// domainNameFor is the name to ask for domain by, and how it is given:
-// its DNS name when Windows gives one (this computer's own domain from
-// its policy, or a domain it trusts), otherwise the short name the
-// member's account is looked up under.
-func domainNameFor(member, domain *windows.SID) (string, uint32) {
-	if n := primaryDNSName(domain); n != "" {
-		return n, dsIsDNSName
-	}
-	if n := trustedDNSName(domain); n != "" {
-		return n, dsIsDNSName
-	}
-	_, flat, _, err := member.LookupAccount("")
-	if err != nil || flat == "" {
-		return "", 0
-	}
-	return flat, dsIsFlatName
 }
 
 // primaryDNSName is this computer's domain's DNS name, from its own
@@ -174,9 +193,17 @@ func trustedDNSName(domain *windows.SID) string {
 	if r != 0 || buf == nil {
 		return ""
 	}
-	for _, t := range unsafe.Slice(buf, count) {
+	return trustDNSName(unsafe.Slice(buf, count), domain)
+}
+
+// trustDNSName is the DNS name of domain among trusts, if one of them is
+// domain and has one; otherwise "".
+func trustDNSName(trusts []dsDomainTrusts, domain *windows.SID) string {
+	for _, t := range trusts {
 		if t.DomainSID != nil && t.DomainSID.IsValid() && t.DomainSID.Equals(domain) && t.DNSDomainName != nil {
-			return windows.UTF16PtrToString(t.DNSDomainName)
+			if n := windows.UTF16PtrToString(t.DNSDomainName); n != "" {
+				return n
+			}
 		}
 	}
 	return ""

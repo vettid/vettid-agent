@@ -68,8 +68,10 @@ func TestRunUpgrade(t *testing.T) {
 			calls := 0
 			installUpgrade = func(o installer.UpgradeOptions) (installer.Upgraded, error) {
 				calls++
-				if o.Name != "work" || o.Program != `C:\new\vettid-agent.exe` || o.SendRunners == nil || o.CheckMember == nil {
+				if o.Name != "work" || o.Program != `C:\new\vettid-agent.exe` || o.SendRunners == nil || o.CheckMember == nil || o.Say == nil {
 					t.Errorf("options %+v", o)
+				} else {
+					o.Say("Looking for a domain controller of vt.lab…")
 				}
 				return c.u, c.err
 			}
@@ -81,6 +83,9 @@ func TestRunUpgrade(t *testing.T) {
 			}
 			if calls != c.calls {
 				t.Errorf("upgrade ran %d times, want %d", calls, c.calls)
+			}
+			if calls > 0 && !strings.HasPrefix(out.String(), "Looking for a domain controller of vt.lab…\n") {
+				t.Errorf("the upgrade's line is not shown first:\n%s", out.String())
 			}
 			if !strings.Contains(out.String(), c.out) {
 				t.Errorf("out does not say %q:\n%s", c.out, out.String())

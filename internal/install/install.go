@@ -169,9 +169,20 @@ func (e takeOverError) Unwrap() error { return ErrTakeOverGroup }
 func takeOverText(e takeOverError, user string, act Action) string {
 	t := user + " is in the group " + e.Group + " on this computer (" + e.Detail + "). Its members can take over the computer, even though they are not administrators, so the connector could not protect its keys from this account."
 	if act != ActInstall {
-		return t + " The pairing was not " + act.done() + ". An administrator can remove " + e.What + " from " + e.Group + "."
+		t += " The pairing was not " + act.done() + "."
+	} else {
+		t += " It was not installed."
 	}
-	return t + " It was not installed. An administrator can remove " + e.What + " from " + e.Group + ". Or make a standard account for the agent, and run this again naming it."
+	if e.What != "" {
+		t += " An administrator can remove " + e.What + " from " + e.Group + "."
+	} else {
+		t += " An administrator can find the group through which " + user + " is in " + e.Group + ", and remove it from " + e.Group + "."
+	}
+	t += " Then sign " + user + " out and in again, and run this again."
+	if act == ActInstall {
+		t += " Or make a standard account for the agent, and run this again naming it."
+	}
+	return t
 }
 
 // laterText is the text for a refusal at an upgrade or a repair where
@@ -182,9 +193,9 @@ func laterText(err error, user string, act Action) string {
 	x := "so the pairing was not " + act.done() + "."
 	switch {
 	case errors.Is(err, ErrAdministrator):
-		return user + " is an administrator on this computer. The connector's own account protects its keys only from a standard account, " + x + " Make " + user + " a standard account again, and run this again."
+		return user + " is an administrator on this computer. The connector's own account protects its keys only from a standard account, " + x + " Make " + user + " a standard account again, then sign " + user + " out and in again, and run this again."
 	case errors.Is(err, ErrPrivileged):
-		return user + " holds a right on this computer that lets a program read or replace other accounts' files (" + detail(err) + "). The connector cannot protect its keys from such an account, " + x + " An administrator can take that right away; then run this again."
+		return user + " holds a right on this computer that lets a program read or replace other accounts' files (" + detail(err) + "). The connector cannot protect its keys from such an account, " + x + " An administrator can take that right away; then sign " + user + " out and in again, and run this again."
 	case errors.Is(err, ErrEntraID):
 		return user + " is a work account (Entra ID). The connector can't yet check whether such an account is an administrator on this computer, " + x + " To use the connector on this computer, uninstall it and install it again for a standard local account."
 	case errors.Is(err, ErrTokenNotBuilt) && noDomainController(err):

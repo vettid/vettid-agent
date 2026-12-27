@@ -32,6 +32,9 @@ type UpgradeOptions struct {
 	// CheckMember is the member's checks, as for Install the caller's
 	// (nil: CheckMember).
 	CheckMember func(Member) error
+	// Say, if not nil, is given a line to show before a step that may
+	// take a while (the question for a domain controller).
+	Say func(string)
 
 	// repair: Repair's run, with no program files (Program is unused).
 	repair bool
@@ -288,6 +291,11 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 		return stop("the configuration file could not be read: %w", err)
 	}
 	m, err := memberLookup(c.Member)
+	if errors.Is(err, ErrNotUser) {
+		// Shown in install's words, named by its SID.
+		u.Member = c.Member
+		return stop("the member account %s: %w", c.Member, &memberRefused{err})
+	}
 	if err != nil {
 		return stop("the member account %s could not be looked up: %w", c.Member, err)
 	}
@@ -304,7 +312,7 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	// token check at step 4 could only refuse, after the service was
 	// stopped and its runs ended.
 	if !o.repair {
-		if err := askBeforeUpgrade(m); err != nil {
+		if err := askBeforeUpgrade(m, o.Say); err != nil {
 			return stop("the member account %s (%s) could not be checked: %w", m.Name, m.SID, &memberRefused{err})
 		}
 	}
@@ -804,9 +812,15 @@ func lookupMember(s string) (Member, error) {
 	if err != nil {
 		return Member{}, err
 	}
-	acct, domain, _, err := sid.LookupAccount("")
+	acct, domain, typ, err := sid.LookupAccount("")
+	if errors.Is(err, windows.ERROR_NONE_MAPPED) {
+		return Member{}, fmt.Errorf("%w: no account has the SID %s", ErrNotUser, s)
+	}
 	if err != nil {
 		return Member{}, err
+	}
+	if typ != windows.SidTypeUser {
+		return Member{}, fmt.Errorf("%w: %s\\%s is of type %d", ErrNotUser, domain, acct, typ)
 	}
 	return Member{Name: domain + `\` + acct, SID: s}, nil
 }
