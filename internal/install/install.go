@@ -216,6 +216,9 @@ type msaRightError struct {
 }
 
 func (e msaRightError) Error() string {
+	if e.SID == "" {
+		return fmt.Sprintf("%v: %s, given to a Microsoft account, which may be its own", ErrPrivileged, e.Right)
+	}
 	if e.Group != "" {
 		return fmt.Sprintf("%v: %s, through %s, which holds the Microsoft account %s, which may be its own", ErrPrivileged, e.Right, e.Group, e.SID)
 	}
@@ -244,14 +247,24 @@ func msaWayOut(user, change string, act Action) string {
 	return t + " Otherwise uninstall the connector, and install it for a local standard account that isn't linked to a Microsoft account."
 }
 
-// msaRightText is the refusal for msaRightError at act.
+// msaRightText is the refusal for msaRightError at act. With no SID (a
+// check service's verdict, which doesn't carry it), the group is one of
+// this computer's.
 func msaRightText(e msaRightError, user string, act Action) string {
 	right, change := e.Right, "the right can be taken away"
-	if e.Group != "" {
+	switch {
+	case e.SID == "":
+		right += ", through one of this computer's groups"
+		change = "it can be taken out of that group"
+	case e.Group != "":
 		right += ", through " + e.Group
 		change = "it can be taken out of " + e.Group
 	}
-	return "A Microsoft account that may be " + user + "'s own, " + e.SID + ", holds a right on this computer that lets a program read or replace other accounts' files (" + right + "). If it is " + user + "'s, the connector could not protect its keys. " + actResult(act) + msaWayOut(user, change, act)
+	who := "A Microsoft account that may be " + user + "'s own, " + e.SID + ","
+	if e.SID == "" {
+		who = "A Microsoft account that may be " + user + "'s own"
+	}
+	return who + " holds a right on this computer that lets a program read or replace other accounts' files (" + right + "). If it is " + user + "'s, the connector could not protect its keys. " + actResult(act) + msaWayOut(user, change, act)
 }
 
 // msaGroupText is the refusal when the group GROUP holds a Microsoft

@@ -180,7 +180,7 @@ func TestVerdictError(t *testing.T) {
 		{codePrivilegeBase | privilegeThroughGroup | 2, ErrPrivileged, "SeBackupPrivilege, through one of its groups"},
 		{codePrivilegeBase | privilegeThroughGroup, ErrNotChecked, "no verdict"},
 		{codePrivilegeBase | privilegeOwnRight | 1, ErrPrivileged, "SeDebugPrivilege"},
-		{codePrivilegeBase | 0x300 | 1, ErrNotChecked, "no verdict"},
+		{codePrivilegeBase | 0x400 | 1, ErrNotChecked, "no verdict"},
 		{codePrivilegeBase | 0x400 | 1, ErrNotChecked, "no verdict"},
 		{codePrivilegeBase | 11, ErrPrivileged, "SeRelabelPrivilege, in its own token"},
 		{codePrivilegeBase | 12, ErrNotChecked, "no verdict"},

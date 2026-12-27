@@ -393,7 +393,33 @@ func checkAccount(m Member) error {
 	}
 	// Windows counts a member of such a group as an indirect member of
 	// Administrators: this text comes before its own groups', and before
-	// the take-over groups are read.
+	// the take-over groups are read. A Microsoft account's SID, which may
+	// not be the member's, comes after what is certain: Administrators
+	// among its own groups.
+	if viaGroup != nil && !viaMSA {
+		return viaGroup
+	}
+	var groups []*windows.SID
+	if kind == kindLocal {
+		groups, err = memberGroups(m.Name)
+		if err != nil {
+			return fmt.Errorf("%w: the account's groups: %v", ErrNotChecked, err)
+		}
+		// The groups were read by name: the name must still be the
+		// member's.
+		if err := bound(sid, m.Name); err != nil {
+			return err
+		}
+		admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrNotChecked, err)
+		}
+		for _, g := range groups {
+			if g.Equals(admins) {
+				return fmt.Errorf("%w: in Administrators", ErrAdministrator)
+			}
+		}
+	}
 	if viaGroup != nil {
 		return viaGroup
 	}
@@ -406,7 +432,7 @@ func checkAccount(m Member) error {
 		if err := takeOverRefusal(sid, m.Name, nil, nil, everyAccount, tgs); err != nil {
 			return err
 		}
-		if err := refuseMicrosoftAccountRights(false); err != nil {
+		if err := refuseMicrosoftAccountRights(sid, false); err != nil {
 			return err
 		}
 		// Its own token is checked by CheckMemberToken, in a service
@@ -414,32 +440,14 @@ func checkAccount(m Member) error {
 		// Upgrade and Repair run it themselves.
 		return nil
 	}
-	groups, err := memberGroups(m.Name)
-	if err != nil {
-		return fmt.Errorf("%w: the account's groups: %v", ErrNotChecked, err)
-	}
-	// The groups were read by name: the name must still be the member's.
-	if err := bound(sid, m.Name); err != nil {
-		return err
-	}
-	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrNotChecked, err)
-	}
-	holders := []*windows.SID{sid, everyAccount}
-	for _, g := range groups {
-		if g.Equals(admins) {
-			return fmt.Errorf("%w: in Administrators", ErrAdministrator)
-		}
-		holders = append(holders, g)
-	}
+	holders := append([]*windows.SID{sid, everyAccount}, groups...)
 	if err := takeOverRefusal(sid, m.Name, groups, groups, everyAccount, tgs); err != nil {
 		return err
 	}
 	if err := refuseRights(sid, holders, skip); err != nil {
 		return err
 	}
-	return refuseMicrosoftAccountRights(unlinked)
+	return refuseMicrosoftAccountRights(sid, unlinked)
 }
 
 // microsoftAccountSID reports whether s is a Microsoft account's SID
@@ -464,7 +472,13 @@ func knownUnlinked(m Member, sid *windows.SID) bool {
 // spec). Only a member known to be a local account that isn't linked to
 // one (unlinked, knownUnlinked) is not concerned; a domain member can be
 // linked too. No address is read.
-func refuseMicrosoftAccountRights(unlinked bool) error {
+//
+// A local group holding such a SID that holds a refused privilege is
+// refused the same way, with the group named, for a domain member too,
+// whose check service would see only a group's right; a local group the
+// member itself is in is refused as its own group's right, which is
+// certain.
+func refuseMicrosoftAccountRights(sid *windows.SID, unlinked bool) error {
 	if unlinked {
 		return nil
 	}
@@ -476,6 +490,40 @@ func refuseMicrosoftAccountRights(unlinked bool) error {
 		for _, h := range holders {
 			if microsoftAccountSID(h) {
 				return msaRightError{Right: refused, SID: h.String()}
+			}
+		}
+	}
+	groups, err := localGroups()
+	if err != nil {
+		return fmt.Errorf("%w: this computer's groups: %v", ErrNotChecked, err)
+	}
+	for _, g := range groups {
+		var msa *windows.SID
+		itself := false
+		for _, s := range g.Members {
+			switch {
+			case s.Equals(sid):
+				itself = true
+			case msa == nil && microsoftAccountSID(s):
+				msa = s
+			}
+		}
+		if msa == nil {
+			continue
+		}
+		rights, err := accountRights(g.SID)
+		if err != nil {
+			return fmt.Errorf("%w: the rights of %s: %v", ErrNotChecked, g.SID, err)
+		}
+		for _, r := range rights {
+			for _, refused := range PrivilegesRefused {
+				if !strings.EqualFold(r, refused) {
+					continue
+				}
+				if itself {
+					return fmt.Errorf("%w: %s, through %s", ErrPrivileged, refused, displayName(g.SID))
+				}
+				return msaRightError{Right: refused, SID: msa.String(), Group: displayName(g.SID)}
 			}
 		}
 	}
@@ -494,6 +542,12 @@ func refuseMicrosoftAccountRights(unlinked bool) error {
 func refuseRights(sid *windows.SID, holders []*windows.SID, skip func(*windows.SID) bool) error {
 	if skip == nil {
 		skip = func(*windows.SID) bool { return false }
+	}
+	// The groups the member is known to be in: a right through one is
+	// certain, and named so before any "may be".
+	own := map[string]bool{}
+	for _, h := range holders {
+		own[h.String()] = true
 	}
 	for _, s := range implicitGroups {
 		g, err := windows.StringToSid(s)
@@ -550,15 +604,15 @@ func refuseRights(sid *windows.SID, holders []*windows.SID, skip func(*windows.S
 					if h.Equals(sid) {
 						return fmt.Errorf("%w: %s", ErrPrivileged, refused)
 					}
-					if microsoftAccountSID(h) {
+					if microsoftAccountSID(h) && !own[h.String()] {
 						return msaRightError{Right: refused, SID: h.String()}
 					}
 					// A group every account of a kind is in is named
 					// before a Microsoft account's SID.
-					if m, ok := via[h.String()]; ok {
+					if m, ok := via[h.String()]; ok && !own[h.String()] {
 						return fmt.Errorf("%w: %s, through %s, which holds %s, a group a signed-in member's token holds", ErrPrivileged, refused, displayName(h), m)
 					}
-					if m, ok := viaMSA[h.String()]; ok {
+					if m, ok := viaMSA[h.String()]; ok && !own[h.String()] {
 						return msaRightError{Right: refused, SID: m, Group: displayName(h)}
 					}
 					return fmt.Errorf("%w: %s, through %s", ErrPrivileged, refused, displayName(h))
@@ -883,13 +937,9 @@ func takeOverRefusal(sid *windows.SID, name string, holders, in []*windows.SID, 
 				return refuse(takeOverDirectly, "directly", name)
 			}
 		}
-		// A group every account of a kind is in is named before a
-		// Microsoft account's SID.
-		for _, msa := range []bool{false, true} {
-			for _, s := range g.Members {
-				if how, why := takeOverClass(s, everyAccount); how != 0 && microsoftAccountSID(s) == msa {
-					return takeOverThrough(g, how, s, why)
-				}
+		for _, s := range g.Members {
+			if how, why := takeOverClass(s, everyAccount); how != 0 && !microsoftAccountSID(s) {
+				return takeOverThrough(g, how, s, why)
 			}
 		}
 		for _, s := range g.Members {
@@ -903,6 +953,15 @@ func takeOverRefusal(sid *windows.SID, name string, holders, in []*windows.SID, 
 		for _, s := range in {
 			if s.Equals(g.SID) {
 				return refuse(takeOverThroughOwn, "through one of its groups", "")
+			}
+		}
+	}
+	// A Microsoft account's SID, which may not be the member's, comes
+	// after all that is certain, in every group.
+	for _, g := range tgs {
+		for _, s := range g.Members {
+			if how, why := takeOverClass(s, everyAccount); how != 0 && microsoftAccountSID(s) {
+				return takeOverThrough(g, how, s, why)
 			}
 		}
 	}

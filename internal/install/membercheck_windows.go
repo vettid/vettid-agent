@@ -84,6 +84,9 @@ const (
 	// itself; neither, one found in its own token.
 	privilegeThroughGroup = 0x100
 	privilegeOwnRight     = 0x200
+	// privilegeMicrosoftAccount marks one given to a Microsoft account's
+	// SID, or a local group holding one, which may be the member's.
+	privilegeMicrosoftAccount = 0x300
 	// A refused logon with a substatus: | the status's Windows error << 12
 	// | the substatus's, both from 1 to 0xFFF. Otherwise codeTokenBase.
 	// In a take-over group: | the group's place in takeOverList << 8 |
@@ -164,7 +167,10 @@ func verdictCode(err error) uint32 {
 		return codeAdministrator
 	case errors.Is(err, ErrPrivileged):
 		if i := refusedPrivilege(err); i >= 0 {
+			var mr msaRightError
 			switch {
+			case errors.As(err, &mr):
+				return codePrivilegeBase | privilegeMicrosoftAccount | uint32(i+1)
 			case errors.Is(err, errInOwnToken):
 				return codePrivilegeBase | uint32(i+1)
 			case strings.Contains(err.Error(), ", through "):
@@ -231,9 +237,12 @@ func verdictError(code uint32) error {
 	case code == codePrivileged:
 		return fmt.Errorf("%w: a right of its own token", ErrPrivileged)
 	case code&0xFFFF0000 == codePrivilegeBase && code&0xFF >= 1 && int(code&0xFF) <= len(PrivilegesRefused) &&
-		(code&0xFF00 == 0 || code&0xFF00 == privilegeThroughGroup || code&0xFF00 == privilegeOwnRight):
+		(code&0xFF00 == 0 || code&0xFF00 == privilegeThroughGroup || code&0xFF00 == privilegeOwnRight || code&0xFF00 == privilegeMicrosoftAccount):
 		p := PrivilegesRefused[code&0xFF-1]
 		switch code & 0xFF00 {
+		case privilegeMicrosoftAccount:
+			// Which SID and group are not carried.
+			return msaRightError{Right: p}
 		case privilegeThroughGroup:
 			return fmt.Errorf("%w: %s, through one of its groups", ErrPrivileged, p)
 		case privilegeOwnRight:

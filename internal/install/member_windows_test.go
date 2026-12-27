@@ -1447,3 +1447,100 @@ func TestKnownUnlinked(t *testing.T) {
 		t.Error("the name gives another SID afterwards: known unlinked")
 	}
 }
+
+// A local group holding a Microsoft account's SID and a refused right:
+// a domain member is refused by the installer's first check with the
+// SID and the group named, at install, upgrade and repair; one that is
+// itself in that group is refused for that, which is certain.
+func TestMicrosoftAccountGroupRightDomain(t *testing.T) {
+	const msa = "S-1-11-96-1-2-3-4"
+	const backup = "S-1-5-32-551"
+	for _, act := range []Action{ActInstall, ActUpgrade, ActRepair} {
+		f := install(t)
+		f.local[backup] = []string{msa}
+		f.rights[backup] = []string{"SeBackupPrivilege"}
+		err := checkAccount(dom)
+		var mr msaRightError
+		if !errors.As(err, &mr) || mr.SID != msa || mr.Group == "" {
+			t.Fatalf("%v: %v", act, err)
+		}
+		text := RefusalFor(err, dom.Name, act)
+		if !strings.HasPrefix(text, `A Microsoft account that may be DOM\bob's own, `+msa+`, holds a right`) || !strings.Contains(text, "(SeBackupPrivilege, through ") || strings.Contains(text, `DOM\bob holds`) {
+			t.Errorf("%v: %s", act, text)
+		}
+		if !strings.Contains(text, actResult(act)) {
+			t.Errorf("%v: no result: %s", act, text)
+		}
+	}
+	f := install(t)
+	f.local[backup] = []string{msa, dom.SID}
+	f.rights[backup] = []string{"SeBackupPrivilege"}
+	var mr msaRightError
+	if err := checkAccount(dom); errors.As(err, &mr) || !errors.Is(err, ErrPrivileged) {
+		t.Errorf("itself in the group: %v", err)
+	}
+	// A linked local member in the group through its own groups: the
+	// certain reason.
+	f = install(t)
+	f.linked = true
+	f.groups = append(f.groups, backup)
+	f.local[backup] = []string{msa}
+	f.rights[backup] = []string{"SeBackupPrivilege"}
+	if err := checkAccount(std); errors.As(err, &mr) || !errors.Is(err, ErrPrivileged) || !strings.Contains(err.Error(), "through ") {
+		t.Errorf("a local member in the group: %v", err)
+	}
+}
+
+// What is certain comes first: a member in a take-over group directly or
+// through its own groups, or Administrators among its own groups, is
+// named before a Microsoft account's SID that may be its own, in any
+// group.
+func TestCertainBeforeMicrosoftAccount(t *testing.T) {
+	const msa = "S-1-11-96-1-2-3-4"
+	var to takeOverError
+	f := install(t)
+	f.linked = true
+	hv := hyperV
+	hv.members = []string{msa}
+	d := docker
+	d.members = []string{std.SID}
+	f.takeover = []fakeTakeOver{hv, d}
+	if err := checkAccount(std); !errors.As(err, &to) || to.MSA || to.how != takeOverDirectly {
+		t.Errorf("directly in docker-users, Hyper-V holds a Microsoft account: %v", err)
+	}
+	f = install(t)
+	f.linked = true
+	d.members = []string{msa, "S-1-5-21-1-2-3-1050"}
+	f.takeover = []fakeTakeOver{d}
+	f.groups = append(f.groups, "S-1-5-21-1-2-3-1050")
+	if err := checkAccount(std); !errors.As(err, &to) || to.MSA || to.how != takeOverThroughOwn {
+		t.Errorf("through its own group: %v", err)
+	}
+	f = install(t)
+	f.linked = true
+	f.admins = append(f.admins, msa)
+	f.groups = append(f.groups, "S-1-5-32-544")
+	var ag adminGroupError
+	if err := checkAccount(std); errors.As(err, &ag) || !errors.Is(err, ErrAdministrator) {
+		t.Errorf("Administrators among its groups, Administrators holds a Microsoft account: %v", err)
+	}
+}
+
+// A check service's verdict of a right through a Microsoft account's SID
+// says "may be", never "USER holds".
+func TestMicrosoftAccountRightVerdict(t *testing.T) {
+	err := msaRightError{Right: "SeDebugPrivilege", SID: "S-1-11-96-1", Group: `BUILTIN\Backup Operators`}
+	code := verdictCode(err)
+	if code != codePrivilegeBase|privilegeMicrosoftAccount|uint32(refusedPrivilege(err)+1) {
+		t.Fatalf("code %#x", code)
+	}
+	back := verdictError(code)
+	var mr msaRightError
+	if !errors.As(back, &mr) || mr.Right != "SeDebugPrivilege" {
+		t.Fatalf("back as %v", back)
+	}
+	want := `A Microsoft account that may be DOM\bob's own holds a right on this computer that lets a program read or replace other accounts' files (SeDebugPrivilege, through one of this computer's groups). If it is DOM\bob's, the connector could not protect its keys. It was not installed. An administrator can check whose it is. If it is DOM\bob's, it can be taken out of that group; then sign DOM\bob out and in again, and run this again. Otherwise make a local standard account that isn't linked to a Microsoft account, and run this again naming it.`
+	if got := RefusalFor(back, dom.Name, ActInstall); got != want {
+		t.Errorf("\n got %s\nwant %s", got, want)
+	}
+}
