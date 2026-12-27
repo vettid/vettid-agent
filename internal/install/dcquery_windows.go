@@ -80,28 +80,46 @@ var domainDNSName = func(member, domain *windows.SID) string {
 // askDCByName is askByName; a test seam.
 var askDCByName = askByName
 
+// askNow is time.Now; a test seam.
+var askNow = time.Now
+
 func realAskDomainController(member *windows.SID, say func(string)) error {
 	domain, err := accountDomainOf(member)
 	if err != nil {
 		return nil // no question to ask: the token check decides
 	}
-	name := domainDNSName(member, domain)
-	if name == "" {
+	// One deadline over all of it: finding the DNS name may ask the
+	// network too. A step not done by then, or an answer that comes
+	// after it, goes on to the token check. What is left running past it
+	// writes only to its own channel.
+	deadline := askNow().Add(askTimeLimit)
+	limit := time.NewTimer(askTimeLimit)
+	defer limit.Stop()
+	named := make(chan string, 1)
+	go func() { named <- domainDNSName(member, domain) }()
+	var name string
+	select {
+	case name = <-named:
+	case <-limit.C:
+		return nil
+	}
+	if name == "" || !askNow().Before(deadline) {
 		return nil
 	}
 	if say != nil {
 		say("Looking for a domain controller of " + name + "…")
 	}
-	answer := make(chan error, 1) // left behind, unread, past the limit
+	answer := make(chan error, 1)
 	go func() { answer <- askDCByName(name, dsIsDNSName) }()
 	select {
 	case err := <-answer:
-		// Only "no such domain" refuses; any other answer goes on.
-		if tokenCode(err) == errNoSuchDomainCode {
+		// Only "no such domain", in time, refuses; any other answer
+		// goes on.
+		if tokenCode(err) == errNoSuchDomainCode && askNow().Before(deadline) {
 			return err
 		}
 		return nil
-	case <-time.After(askTimeLimit):
+	case <-limit.C:
 		return nil
 	}
 }

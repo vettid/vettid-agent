@@ -380,7 +380,7 @@ func TestMemberCheckServiceReal(t *testing.T) {
 		}
 		have := map[int]bool{}
 		for _, g := range tgs {
-			have[g.Index] = true
+			have[g.Index] = !g.Absent
 		}
 		if !have[2] {
 			if out, err := exec.Command("net", "localgroup", "docker-users", "/add").CombinedOutput(); err != nil {
@@ -397,7 +397,12 @@ func TestMemberCheckServiceReal(t *testing.T) {
 			t.Fatal(err)
 		}
 		checked := 0
+		dockerChecked := false
 		for _, g := range tgs {
+			if g.Absent {
+				continue // not on this Windows
+			}
+			dockerChecked = dockerChecked || g.Index == 2
 			remove := addToGroup(t, g.SID.String(), sid)
 			var to takeOverError
 			if err := checkAccount(m); !errors.As(err, &to) || to.Group != g.Name || to.Detail != "directly" {
@@ -411,8 +416,8 @@ func TestMemberCheckServiceReal(t *testing.T) {
 			checkGone(t)
 			checked++
 		}
-		if !have[2] && checked == 0 {
-			t.Error("docker-users was made, but not found")
+		if !dockerChecked {
+			t.Error("docker-users was not checked")
 		}
 		t.Logf("checked %d group(s); Hyper-V Administrators present: %v", checked, have[1])
 		// Out of them again, it passes.

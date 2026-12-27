@@ -434,7 +434,7 @@ func refuseRights(sid *windows.SID, holders []*windows.SID) error {
 				return fmt.Errorf("%w: Administrators holds %s, which a signed-in member's token holds", ErrAdministrator, m)
 			}
 			if _, ok := via[g.SID.String()]; !ok && !implicitGroup(g.SID) {
-				via[g.SID.String()] = m.String()
+				via[g.SID.String()] = displayName(m)
 				holders = append(holders, g.SID)
 			}
 		}
@@ -451,9 +451,9 @@ func refuseRights(sid *windows.SID, holders []*windows.SID) error {
 						return fmt.Errorf("%w: %s", ErrPrivileged, refused)
 					}
 					if m, ok := via[h.String()]; ok {
-						return fmt.Errorf("%w: %s, through %s, which holds %s, a group a signed-in member's token holds", ErrPrivileged, refused, h, m)
+						return fmt.Errorf("%w: %s, through %s, which holds %s, a group a signed-in member's token holds", ErrPrivileged, refused, displayName(h), m)
 					}
-					return fmt.Errorf("%w: %s, through %s", ErrPrivileged, refused, h)
+					return fmt.Errorf("%w: %s, through %s", ErrPrivileged, refused, displayName(h))
 				}
 			}
 		}
@@ -649,6 +649,8 @@ type takeOverGroup struct {
 	SID     *windows.SID
 	Name    string
 	Members []*windows.SID
+	// Absent: found by its SID, but not on this Windows.
+	Absent bool
 }
 
 // takeOverGroups reads the take-over groups present here; a test seam.
@@ -671,8 +673,9 @@ func noSuchLocalGroup(err error) bool {
 
 // readTakeOverGroups reads each group of takeOverList that is on this
 // computer, and its direct members. Hyper-V Administrators is found by
-// its SID; a Windows that names that SID but has no such group (Windows
-// Home) has it absent. docker-users is looked up only among this
+// its SID, and always kept: where Windows has no such group (Windows
+// Home) it has no members, but a token or a group list holding its SID
+// still refuses. docker-users is looked up only among this
 // computer's own groups, by its qualified name, so no domain is asked;
 // once found there, it counts: a failure to read it after that is an
 // error, not an absent group. A group that isn't there is left out.
@@ -706,9 +709,13 @@ func readTakeOverGroups() ([]takeOverGroup, error) {
 			}
 			sid = s
 		}
+		// One found by its SID is kept even where Windows has no such
+		// group: a token or a group list holding the SID still refuses;
+		// only its members are not read.
 		name, err := sidName(sid)
 		switch {
 		case g.sid != "" && errors.Is(err, windows.ERROR_NONE_MAPPED):
+			out = append(out, takeOverGroup{Index: i + 1, SID: sid, Name: g.label, Absent: true})
 			continue
 		case err != nil:
 			return nil, fmt.Errorf("naming the group %s (%s): %w", g.label, sid, err)
@@ -716,6 +723,7 @@ func readTakeOverGroups() ([]takeOverGroup, error) {
 		members, err := localGroupMembers(name)
 		switch {
 		case g.sid != "" && noSuchLocalGroup(err):
+			out = append(out, takeOverGroup{Index: i + 1, SID: sid, Name: name, Absent: true})
 			continue
 		case err != nil:
 			return nil, err

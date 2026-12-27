@@ -1819,3 +1819,76 @@ func TestUpgradeMemberNotUser(t *testing.T) {
 	f.programIs(t, "x")
 	f.holdIs(t, false)
 }
+
+// A domain member's SID Windows can't name: asked as before an upgrade;
+// no domain controller gives text A, otherwise "could not check". Never
+// "not a user account".
+func TestUpgradeMemberNotNamed(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		dc    error
+		want  error
+		words string
+	}{
+		{"no domain controller", windowsError{code: errNoSuchDomainCode, err: windows.Errno(errNoSuchDomainCode)}, ErrTokenNotBuilt, "no domain controller could be reached"},
+		{"a domain controller answers", nil, ErrNotChecked, "The connector could not check S-1-5-21-7-8-9-1105's account (Windows gave no name for its SID), so the pairing was not upgraded."},
+	} {
+		f := newFakeUpgrade(t)
+		memberLookup = func(s string) (Member, error) { return Member{}, fmt.Errorf("%w: %s", errMemberNotNamed, s) }
+		f.dcErr = c.dc
+		readConfig = func(string) (channel.ServiceConfig, error) {
+			return channel.ServiceConfig{Member: "S-1-5-21-7-8-9-1105"}, nil
+		}
+		u, err := f.upgrade()
+		if !errors.Is(err, ErrUpgradeStopped) || !errors.Is(err, c.want) || errors.Is(err, ErrNotUser) {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if got := UpgradeErrorText(err, u.Member, ActUpgrade); !strings.Contains(got, c.words) {
+			t.Errorf("%s: %s", c.name, got)
+		}
+		if len(f.dcAsked) != 1 || f.dcAsked[0] != "S-1-5-21-7-8-9-1105" {
+			t.Errorf("%s: asked %q", c.name, f.dcAsked)
+		}
+		f.programIs(t, "x")
+		f.holdIs(t, false)
+	}
+}
+
+// One deadline over the whole question: a DNS name not found in time is
+// not asked about, and an answer that comes after the deadline never
+// refuses.
+func TestAskDomainControllerDeadline(t *testing.T) {
+	oldName, oldAsk, oldLimit, oldNow := domainDNSName, askDCByName, askTimeLimit, askNow
+	t.Cleanup(func() { domainDNSName, askDCByName, askTimeLimit, askNow = oldName, oldAsk, oldLimit, oldNow })
+	member := mustSID(t, "S-1-5-21-7-8-9-1105")
+	noDomain := windowsError{code: errNoSuchDomainCode, err: windows.Errno(errNoSuchDomainCode)}
+	asked := 0
+	askDCByName = func(string, uint32) error { asked++; return noDomain }
+
+	// The DNS name is late.
+	askTimeLimit = 100 * time.Millisecond
+	release := make(chan struct{})
+	domainDNSName = func(_, _ *windows.SID) string { <-release; return "vt.lab" }
+	if err := realAskDomainController(member, nil); err != nil || asked != 0 {
+		t.Errorf("a late DNS name: %v, asked %d", err, asked)
+	}
+	close(release)
+
+	// The answer "no such domain" comes, but past the deadline.
+	askTimeLimit = time.Minute
+	domainDNSName = func(_, _ *windows.SID) string { return "vt.lab" }
+	base := time.Now()
+	clock := base
+	askNow = func() time.Time { return clock }
+	askDCByName = func(string, uint32) error { clock = base.Add(2 * time.Minute); return noDomain }
+	if err := realAskDomainController(member, nil); err != nil {
+		t.Errorf("a late answer refused: %v", err)
+	}
+	// In time, it refuses.
+	clock = base
+	askDCByName = func(string, uint32) error { return noDomain }
+	if err := realAskDomainController(member, nil); tokenCode(err) != errNoSuchDomainCode {
+		t.Errorf("in time: %v", err)
+	}
+}

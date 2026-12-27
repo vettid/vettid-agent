@@ -915,6 +915,9 @@ func TestReadTakeOverGroups(t *testing.T) {
 		var s []string
 		for _, g := range tgs {
 			s = append(s, fmt.Sprint(g.Index))
+			if g.Absent {
+				s[len(s)-1] += ", absent"
+			}
 		}
 		return strings.Join(s, ",")
 	}
@@ -925,9 +928,9 @@ func TestReadTakeOverGroups(t *testing.T) {
 	}{
 		{"Hyper-V only", world{}, "1"},
 		{"both", world{docker: "S-1-5-21-1-2-3-1009", dockerType: windows.SidTypeAlias}, "1,2"},
-		{"Windows Home: the SID named, no such group", world{hvMembers: windows.Errno(1376)}, ""},
-		{"no such group, the other code", world{hvMembers: windows.Errno(2220)}, ""},
-		{"Hyper-V's SID not named", world{hvName: windows.ERROR_NONE_MAPPED}, ""},
+		{"Windows Home: the SID named, no such group", world{hvMembers: windows.Errno(1376)}, "1, absent"},
+		{"no such group, the other code", world{hvMembers: windows.Errno(2220)}, "1, absent"},
+		{"Hyper-V's SID not named", world{hvName: windows.ERROR_NONE_MAPPED}, "1, absent"},
 		{"Hyper-V's members unreadable", world{hvMembers: windows.Errno(5)}, "error"},
 		{"docker-users of another domain", world{docker: "S-1-5-21-7-8-9-1201", dockerType: windows.SidTypeAlias}, "1"},
 		{"docker-users an account", world{docker: "S-1-5-21-1-2-3-1009", dockerType: windows.SidTypeUser}, "1"},
@@ -990,5 +993,43 @@ func TestLaterTexts(t *testing.T) {
 		if RefusalFor(err, u, ActUpgrade) != Refusal(err, u) {
 			t.Errorf("%v: changed at an upgrade", err)
 		}
+	}
+}
+
+// Where Windows has no Hyper-V Administrators group, its SID in a token
+// or in the member's own groups still refuses.
+func TestTakeOverHyperVAbsent(t *testing.T) {
+	absent := []takeOverGroup{{Index: 1, SID: mustSID(t, "S-1-5-32-578"), Name: "Hyper-V Administrators", Absent: true}}
+	f := install(t)
+	tf := domFacts(t)
+	tf.Groups = append(tf.Groups, tokenGroup{SID: mustSID(t, "S-1-5-32-578"), Attributes: windows.SE_GROUP_ENABLED})
+	var to takeOverError
+	if err := checkTokenFacts(dom, mustSID(t, dom.SID), tf, nil, absent); !errors.As(err, &to) || to.index != 1 {
+		t.Errorf("in the token: %v", err)
+	}
+	f.takeover = nil
+	takeOverGroups = func() ([]takeOverGroup, error) { return absent, nil }
+	f.groups = append(f.groups, "S-1-5-32-578")
+	if err := checkAccount(std); !errors.As(err, &to) || to.index != 1 {
+		t.Errorf("among its groups: %v", err)
+	}
+}
+
+// lookupMember: "not a user account" only for one of this computer's
+// SIDs Windows has no name for, or a name that is not a user's; a
+// domain's SID with no name is not taken as gone.
+func TestLookupMember(t *testing.T) {
+	local, err := lsaAccountDomain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lookupMember(local.String() + "-99999"); !errors.Is(err, ErrNotUser) {
+		t.Errorf("this computer's SID with no account: %v", err)
+	}
+	if _, err := lookupMember("S-1-5-32-544"); !errors.Is(err, ErrNotUser) || !strings.Contains(err.Error(), "of type") {
+		t.Errorf("a group: %v", err)
+	}
+	if _, err := lookupMember("S-1-5-21-7-8-9-1105"); !errors.Is(err, errMemberNotNamed) || errors.Is(err, ErrNotUser) {
+		t.Errorf("a domain's SID with no name: %v", err)
 	}
 }
