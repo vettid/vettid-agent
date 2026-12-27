@@ -1574,3 +1574,35 @@ func TestRepairRegrants(t *testing.T) {
 		t.Errorf("upgrade: %v, steps %v", err, f.log)
 	}
 }
+
+// An upgrade's or a repair's error as shown: the member's refusal in
+// install's words; where files are left to put back or runs stay held,
+// the full error too, naming them.
+func TestUpgradeErrorText(t *testing.T) {
+	refused := &memberRefused{fmt.Errorf("%w: by its own token", ErrAdministrator)}
+	const text = `DOM\bob is an administrator on this computer.`
+	for _, c := range []struct {
+		name string
+		err  error
+		want []string
+		not  string
+	}{
+		{"not the member's", fmt.Errorf("%w: the service could not be confirmed stopped", ErrUpgradeStopped), []string{"the service could not be confirmed stopped"}, text},
+		{"stopped", fmt.Errorf("%w: the member account DOM\\bob no longer passes install's checks: %w; the old files were put back", ErrUpgradeStopped, refused), []string{text}, "old files"},
+		{"half", fmt.Errorf("%w: the member account DOM\\bob no longer passes install's checks: %w; and putting the old files back failed, so the files named may be the new or the old version: C:\\PF\\VettID\\work\\vettid-agent.exe: access denied (the old file is C:\\PF\\VettID\\work\\vettid-agent.exe.old)", ErrUpgradeHalf, refused),
+			[]string{text, "\n", `the old file is C:\PF\VettID\work\vettid-agent.exe.old`}, ""},
+		{"runs held", errors.Join(fmt.Errorf("%w: %w", ErrUpgradeStopped, refused), fmt.Errorf("%w: the hold could not be removed", ErrUpgradeRunsHeld)), []string{text, "\n", "the hold could not be removed"}, ""},
+		{"repair half", fmt.Errorf("%w: %w; the start could not be set back", ErrRepairHalf, refused), []string{text, "\n", "the start could not be set back"}, ""},
+		{"repair runs held", errors.Join(fmt.Errorf("%w: %w", ErrRepairStopped, refused), fmt.Errorf("%w: kept", ErrRepairRunsHeld)), []string{text, "\n", "kept"}, ""},
+	} {
+		got := UpgradeErrorText(c.err, `DOM\bob`)
+		for _, w := range c.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: %q lacks %q", c.name, got, w)
+			}
+		}
+		if c.not != "" && strings.Contains(got, c.not) {
+			t.Errorf("%s: %q has %q", c.name, got, c.not)
+		}
+	}
+}

@@ -85,6 +85,7 @@ type memberCheckService struct {
 // itself can't be cancelled (a logon waiting for a domain controller):
 // the process ends with it left running.
 func (s memberCheckService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<- svc.Status) (bool, uint32) {
+	start := time.Now()
 	limit := time.NewTimer(s.limit)
 	defer limit.Stop()
 	st <- svc.Status{State: svc.StartPending}
@@ -100,6 +101,11 @@ func (s memberCheckService) Execute(_ []string, reqs <-chan svc.ChangeRequest, s
 	for {
 		if verdict != nil && released {
 			st <- svc.Status{State: svc.StopPending}
+			// Its own time limit once both are in: a verdict ready at
+			// the same moment as the timer is not given.
+			if time.Since(start) >= s.limit {
+				return true, installer.MemberCheckLimitCode
+			}
 			return true, *verdict
 		}
 		select {

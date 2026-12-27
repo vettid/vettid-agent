@@ -551,6 +551,21 @@ func MemberRefusal(err error) error {
 	return nil
 }
 
+// UpgradeErrorText is an upgrade's or a repair's error as shown: a
+// refusal of the member in install's words (Refusal), any other error as
+// it is. When files are left to put back or runs stay held, the full
+// error follows the refusal, so that what is left is named.
+func UpgradeErrorText(err error, member string) string {
+	r := MemberRefusal(err)
+	switch {
+	case r == nil:
+		return err.Error()
+	case errors.Is(err, ErrUpgradeHalf), errors.Is(err, ErrUpgradeRunsHeld), errors.Is(err, ErrRepairHalf), errors.Is(err, ErrRepairRunsHeld):
+		return Refusal(r, member) + "\n" + err.Error()
+	}
+	return Refusal(r, member)
+}
+
 // realSteps are Install's changes on this computer.
 func realSteps(o Options, in *Installed) ([]step, error) {
 	// From a folder only an administrator can change, and by handles that

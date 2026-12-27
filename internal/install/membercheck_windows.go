@@ -278,13 +278,14 @@ func runMemberCheckService(program, sid string) (code uint32, note string, err e
 		}
 		deadline := time.Now().Add(memberCheckTimeout)
 		for {
-			// The time limit first: a verdict seen after it is not taken.
-			if time.Now().After(deadline) {
-				return fmt.Errorf("the check did not end within %s", memberCheckTimeout)
-			}
 			st, err := queryStatus(h)
 			if err != nil {
 				return fmt.Errorf("the check's status: %w", err)
+			}
+			// The time limit once the status is read: a verdict read
+			// after it is not taken.
+			if time.Now().After(deadline) {
+				return fmt.Errorf("the check did not end within %s", memberCheckTimeout)
 			}
 			if proc == 0 && st.CurrentState == windows.SERVICE_RUNNING && st.ProcessId != 0 {
 				if proc, err = openCheckProcess(h, st.ProcessId, program); err != nil {
