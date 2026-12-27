@@ -353,6 +353,12 @@ func noDomainController(err error) bool {
 // still follows the status (noDomainController).
 func tokenReason(err error) string {
 	var w windowsError
+	// A substatus is the domain controller's reason for refusing; with
+	// no controller reached (text A) it says nothing true, and is left
+	// out.
+	if errors.As(err, &w) && w.sub != 0 && noDomainController(err) {
+		return windowsError{code: w.code, err: w.err}.Error()
+	}
 	if errors.As(err, &w) && w.sub != 0 {
 		if r := reasonWords(w.sub); r != "" {
 			return r

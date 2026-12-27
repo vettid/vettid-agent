@@ -1892,3 +1892,22 @@ func TestAskDomainControllerDeadline(t *testing.T) {
 		t.Errorf("in time: %v", err)
 	}
 }
+
+// A repair passes Say on: the question for a domain controller is shown
+// at a repair too.
+func TestRepairSays(t *testing.T) {
+	f := newFakeUpgrade(t)
+	memberLookup = func(s string) (Member, error) { return Member{}, fmt.Errorf("%w: %s", errMemberNotNamed, s) }
+	readConfig = func(string) (channel.ServiceConfig, error) {
+		return channel.ServiceConfig{Member: "S-1-5-21-7-8-9-1105"}, nil
+	}
+	var said []string
+	askDomainController = func(_ *windows.SID, say func(string)) error {
+		say("Looking for a domain controller of vt.lab…")
+		return nil
+	}
+	_, err := Repair(RepairOptions{Name: "work", Program: filepath.Join(f.src, programName), CheckMember: f.checkMember, Say: func(l string) { said = append(said, l) }})
+	if !errors.Is(err, ErrNotChecked) || len(said) != 1 {
+		t.Errorf("said %q, %v", said, err)
+	}
+}

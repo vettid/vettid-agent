@@ -51,6 +51,10 @@ type fake struct {
 	localErr  error
 	takeover  []fakeTakeOver // the take-over groups present
 	toErr     error
+	// principal: the Microsoft account the member is linked to, or "".
+	principal    string
+	principalErr error
+	holdersErr   error
 }
 
 // fakeTakeOver is a take-over group present on the fake computer.
@@ -102,13 +106,27 @@ func install(t *testing.T) *fake {
 	oldLUA, oldElev, oldDomain, oldName, oldSID := readEnableLUA, elevationType, localAccountDomain, accountName, accountSID
 	oldAdmins, oldGroups, oldRights, oldDC, oldLocal := administratorsMembers, memberGroups, accountRights, refuseDomainController, localGroups
 	oldTO, oldLDN := takeOverGroups, localDomainNames
+	oldHolders, oldPrincipal := rightHolders, internetPrincipal
 	t.Cleanup(func() {
+		rightHolders, internetPrincipal = oldHolders, oldPrincipal
 		localDomainNames = oldLDN
 		readEnableLUA, elevationType, localAccountDomain, accountName, accountSID = oldLUA, oldElev, oldDomain, oldName, oldSID
 		administratorsMembers, memberGroups, accountRights, refuseDomainController, localGroups = oldAdmins, oldGroups, oldRights, oldDC, oldLocal
 		takeOverGroups = oldTO
 	})
 	localDomainNames = func() (string, string, error) { return "BUILTIN", "PC", nil }
+	internetPrincipal = func(string) (string, error) { return f.principal, f.principalErr }
+	rightHolders = func(right string) ([]*windows.SID, error) {
+		var out []*windows.SID
+		for h, rs := range f.rights {
+			for _, r := range rs {
+				if r == right {
+					out = append(out, mustSID(t, h))
+				}
+			}
+		}
+		return out, f.holdersErr
+	}
 	takeOverGroups = func() ([]takeOverGroup, error) {
 		if f.toErr != nil {
 			return nil, f.toErr
@@ -1031,5 +1049,61 @@ func TestLookupMember(t *testing.T) {
 	}
 	if _, err := lookupMember("S-1-5-21-7-8-9-1105"); !errors.Is(err, errMemberNotNamed) || errors.Is(err, ErrNotUser) {
 		t.Errorf("a domain's SID with no name: %v", err)
+	}
+}
+
+// A local member linked to a Microsoft account: a refused privilege given
+// to its Microsoft account's SID refuses; one given to another Microsoft
+// account's doesn't; one Windows can't name is not checked. The account's
+// name never shows.
+func TestMicrosoftAccountRights(t *testing.T) {
+	const mine, other, unnamed = "S-1-11-96-1-2-3-4-5-6", "S-1-11-96-9-9-9-9-9-9", "S-1-11-96-7-7-7-7-7-7"
+	for _, c := range []struct {
+		name      string
+		principal string
+		holders   []string
+		want      error
+	}{
+		{"its own SID holds it", "member@example.com", []string{mine}, ErrPrivileged},
+		{"named in another case", "MEMBER@example.com", []string{mine}, ErrPrivileged},
+		{"another Microsoft account's", "member@example.com", []string{other}, nil},
+		{"one Windows can't name", "member@example.com", []string{unnamed}, ErrNotChecked},
+		{"not a Microsoft account", "", []string{mine, unnamed}, nil},
+	} {
+		f := install(t)
+		f.principal = c.principal
+		f.names[mine] = `MicrosoftAccount\member@example.com`
+		f.names[other] = `MicrosoftAccount\other@example.com`
+		for _, h := range c.holders {
+			f.rights[h] = []string{"SeBackupPrivilege"}
+		}
+		err := checkAccount(std)
+		if c.want == nil && err != nil || c.want != nil && !errors.Is(err, c.want) {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if err != nil && strings.Contains(err.Error(), "example.com") {
+			t.Errorf("%s: names the account: %v", c.name, err)
+		}
+	}
+	f := install(t)
+	f.principalErr = errors.New("no")
+	if err := checkAccount(std); !errors.Is(err, ErrNotChecked) {
+		t.Errorf("principal unread: %v", err)
+	}
+	f = install(t)
+	f.principal = "member@example.com"
+	f.holdersErr = errors.New("no")
+	if err := checkAccount(std); !errors.Is(err, ErrNotChecked) {
+		t.Errorf("holders unread: %v", err)
+	}
+}
+
+// A Microsoft account's SID is shown as its SID, never by its name.
+func TestDisplayNameMicrosoftAccount(t *testing.T) {
+	f := install(t)
+	f.names["S-1-11-96-1-2-3-4-5-6"] = `MicrosoftAccount\member@example.com`
+	if got := displayName(mustSID(t, "S-1-11-96-1-2-3-4-5-6")); got != "S-1-11-96-1-2-3-4-5-6" {
+		t.Errorf("got %q", got)
 	}
 }

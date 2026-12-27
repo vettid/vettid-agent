@@ -196,7 +196,8 @@ jobs:
                    "TestRunnerAccount/console_sign-in_refused" "TestRunnerAccount/network_sign-in_refused" \
                    TestRemoveRightsOfRemovedSID TestRemoveRightsOnly TestRemoveMade TestGroupNameNotAdopted TestRunnerRightsPinned \
                    TestDomainControllerRefused TestNewPassword TestShuffleMoves TestReportProblems TestName TestFlagMasks TestRefusedStatesKeepCount \
-                   TestDenies TestFolders TestCheckUndenied TestAddRemove TestOwnEntries TestNullListRefused TestWalk TestAddToRoots TestStillMade TestRemoveNullListItem; do
+                   TestDenies TestFolders TestCheckUndenied TestAddRemove TestOwnEntries TestNullListRefused TestWalk TestAddToRoots TestStillMade TestRemoveNullListItem \
+                   TestRightHoldersReal; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runner.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # Shared folders (AGENT-PLAN A5.5a), with real runner accounts signed

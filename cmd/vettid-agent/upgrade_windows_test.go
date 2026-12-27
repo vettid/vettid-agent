@@ -148,9 +148,11 @@ func TestRunRepair(t *testing.T) {
 			calls := 0
 			installRepair = func(o installer.RepairOptions) (installer.Upgraded, error) {
 				calls++
-				if o.Name != "work" || o.Program != `C:\PF\VettID\work\vettid-agent.exe` || o.SendRunners == nil || o.CheckMember == nil {
+				if o.Name != "work" || o.Program != `C:\PF\VettID\work\vettid-agent.exe` || o.SendRunners == nil || o.CheckMember == nil || o.Say == nil {
 					t.Errorf("options %+v", o)
+					return c.u, c.err
 				}
+				o.Say("Looking for a domain controller of vt.lab…")
 				return c.u, c.err
 			}
 			installUpgrade = func(installer.UpgradeOptions) (installer.Upgraded, error) {
@@ -164,6 +166,9 @@ func TestRunRepair(t *testing.T) {
 			}
 			if calls != c.calls {
 				t.Errorf("repair ran %d times, want %d", calls, c.calls)
+			}
+			if calls > 0 && !strings.HasPrefix(out.String(), "Looking for a domain controller of vt.lab…\n") {
+				t.Errorf("the line said first: %q", out.String())
 			}
 			if !strings.Contains(out.String(), c.out) {
 				t.Errorf("out does not say %q:\n%s", c.out, out.String())

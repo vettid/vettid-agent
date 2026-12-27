@@ -82,6 +82,11 @@ var (
 	localGroups = readLocalGroups
 	// refuseDomainController refuses on a domain controller.
 	refuseDomainController = runner.RefuseDomainController
+	// rightHolders is the SIDs the LSA policy gives a right directly.
+	rightHolders = runner.RightHolders
+	// internetPrincipal is the Microsoft account a local user is linked
+	// to, or "".
+	internetPrincipal = runner.InternetPrincipal
 )
 
 // implicitGroups are the well-known groups a member's token can hold
@@ -94,8 +99,8 @@ var (
 // Authentication (S-1-5-64-10), Local account (S-1-5-113), Users
 // (S-1-5-32-545), DIALUP (S-1-5-1), Terminal Server User (S-1-5-13), This
 // Organization Certificate (S-1-5-65-1), the authentication packages'
-// groups SChannel (S-1-5-64-14), Digest (S-1-5-64-21) and Cloud account
-// (S-1-5-64-36), and the identity's origin a sign-in adds: Authentication
+// groups SChannel (S-1-5-64-14), Digest (S-1-5-64-21), Microsoft
+// Account (S-1-5-64-32) and Cloud account (S-1-5-64-36), and the identity's origin a sign-in adds: Authentication
 // authority asserted identity (S-1-18-1), Fresh public key identity
 // (S-1-18-3), Key trust (S-1-18-4), MFA key property (S-1-18-5),
 // Attestation key property (S-1-18-6). An S4U token, built for a network logon, lacks the
@@ -105,7 +110,7 @@ var (
 // there is no list of them to read rights for. The account domain's own
 // group of every account (RID 513) is added by checkAccount.
 var implicitGroups = []string{"S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-2", "S-1-5-3", "S-1-5-4", "S-1-5-14", "S-1-5-11", "S-1-5-15", "S-1-5-64-10", "S-1-5-113", "S-1-5-32-545",
-	"S-1-5-1", "S-1-5-13", "S-1-5-65-1", "S-1-5-64-14", "S-1-5-64-21", "S-1-5-64-36",
+	"S-1-5-1", "S-1-5-13", "S-1-5-65-1", "S-1-5-64-14", "S-1-5-64-21", "S-1-5-64-32", "S-1-5-64-36",
 	"S-1-18-1", "S-1-18-3", "S-1-18-4", "S-1-18-5", "S-1-18-6"}
 
 // ridAllAccounts is the RID of an account domain's group of all its
@@ -399,7 +404,47 @@ func checkAccount(m Member) error {
 	if err := takeOverRefusal(sid, m.Name, groups, groups, everyAccount, tgs); err != nil {
 		return err
 	}
-	return refuseRights(sid, holders)
+	if err := refuseRights(sid, holders); err != nil {
+		return err
+	}
+	return refuseMicrosoftAccountRights(m.Name)
+}
+
+// refuseMicrosoftAccountRights refuses (ErrPrivileged) a local member
+// linked to a Microsoft account when a refused privilege is given
+// directly to that account's SID (S-1-11-...), which its token holds
+// once it signs in with it; there is no way to read that SID before
+// (chosen; not in the spec). Each such SID's name is compared with the
+// member's Microsoft account; one Windows can't name may be the member's,
+// so it is not checked. Neither name is ever shown.
+func refuseMicrosoftAccountRights(member string) error {
+	user := member[strings.LastIndex(member, `\`)+1:]
+	principal, err := internetPrincipal(user)
+	if err != nil {
+		return fmt.Errorf("%w: whether the account is a Microsoft account: %v", ErrNotChecked, err)
+	}
+	if principal == "" {
+		return nil
+	}
+	for _, refused := range PrivilegesRefused {
+		holders, err := rightHolders(refused)
+		if err != nil {
+			return fmt.Errorf("%w: the holders of %s: %v", ErrNotChecked, refused, err)
+		}
+		for _, h := range holders {
+			if h.IdentifierAuthority() != microsoftAccountAuthority {
+				continue
+			}
+			n, err := accountName(h)
+			if err != nil {
+				return fmt.Errorf("%w: %s is given to a Microsoft account's SID that Windows can't name", ErrNotChecked, refused)
+			}
+			if strings.EqualFold(n[strings.LastIndex(n, `\`)+1:], principal) {
+				return fmt.Errorf("%w: %s, given to its Microsoft account", ErrPrivileged, refused)
+			}
+		}
+	}
+	return nil
 }
 
 // refuseRights refuses (ErrPrivileged) when the member sid, one of
@@ -736,6 +781,9 @@ func readTakeOverGroups() ([]takeOverGroup, error) {
 // displayName is s's name for a text: DOMAIN\name, or the name alone for
 // one with no domain (Everyone), or the SID if it has no name.
 func displayName(s *windows.SID) string {
+	if s.IdentifierAuthority() == microsoftAccountAuthority {
+		return s.String() // its name is the account's email address
+	}
 	n, err := accountName(s)
 	if err != nil || n == `\` {
 		return s.String()

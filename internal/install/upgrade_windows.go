@@ -50,6 +50,8 @@ type RepairOptions struct {
 	Program     string
 	SendRunners func(n string, pws [][]byte) (string, error)
 	CheckMember func(Member) error
+	// Say: as for Upgrade.
+	Say func(string)
 }
 
 // Upgraded is what Upgrade did.
@@ -258,7 +260,7 @@ func Upgrade(o UpgradeOptions) (Upgraded, error) {
 // only on its own check of them), and the hold removed. Its outcomes are
 // the upgrade's, as ErrRepair*.
 func Repair(o RepairOptions) (Upgraded, error) {
-	return Upgrade(UpgradeOptions{Name: o.Name, Program: o.Program, SendRunners: o.SendRunners, CheckMember: o.CheckMember, repair: true})
+	return Upgrade(UpgradeOptions{Name: o.Name, Program: o.Program, SendRunners: o.SendRunners, CheckMember: o.CheckMember, Say: o.Say, repair: true})
 }
 
 func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
@@ -817,11 +819,11 @@ func realServiceDisabledNow(name string) (bool, error) {
 	return disabled, err
 }
 
-// lookupMember names the account of sid s.
 // errMemberNotNamed: Windows gave no name for a member's SID that is not
 // one of this computer's (a domain's, maybe out of reach).
 var errMemberNotNamed = errors.New("Windows gave no name for the member's SID")
 
+// lookupMember names the account of sid s.
 func lookupMember(s string) (Member, error) {
 	sid, err := windows.StringToSid(s)
 	if err != nil {

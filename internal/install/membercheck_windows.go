@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -730,19 +731,49 @@ func waitGone(name string) (bool, error) {
 // A service of that name that is not the connector's check is left
 // alone, and named in the error.
 func RemoveMemberCheckService() (note string, err error) {
-	names, err := MemberCheckServicesLeft()
+	names, err := checkServicesLeft()
 	if err != nil {
 		return "", err
 	}
 	var errs []error
 	for _, n := range names {
-		nt, err := removeLeftover(n)
+		nt, err := removeLeftCheckService(n)
+		if nt != "" && notedBefore(n) {
+			nt = "" // said once already, by an earlier call
+		}
 		note = joinNote(note, nt)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", n, err))
 		}
 	}
 	return note, errors.Join(errs...)
+}
+
+// checkServicesLeft and removeLeftCheckService are
+// MemberCheckServicesLeft and removeLeftover; test seams.
+var (
+	checkServicesLeft      = MemberCheckServicesLeft
+	removeLeftCheckService = removeLeftover
+)
+
+// notedServices is the check services a note has named in this process:
+// an install removes leftovers, then its own check does again, and a
+// service still listed is named once.
+var (
+	notedMu       sync.Mutex
+	notedServices = map[string]bool{}
+)
+
+// notedBefore reports whether a note named the service name already, and
+// records that one does now.
+func notedBefore(name string) bool {
+	notedMu.Lock()
+	defer notedMu.Unlock()
+	if notedServices[name] {
+		return true
+	}
+	notedServices[name] = true
+	return false
 }
 
 func removeLeftover(name string) (string, error) {
