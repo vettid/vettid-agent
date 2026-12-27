@@ -518,7 +518,7 @@ func checkTokenFacts(m Member, sid *windows.SID, facts tokenFacts, members []*wi
 	for _, p := range facts.Privileges {
 		for _, refused := range PrivilegesRefused {
 			if strings.EqualFold(p, refused) {
-				return fmt.Errorf("%w: %s, in its own token", ErrPrivileged, refused)
+				return fmt.Errorf("%w: %s, %w", ErrPrivileged, refused, errInOwnToken)
 			}
 		}
 	}

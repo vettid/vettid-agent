@@ -154,6 +154,7 @@ vault, never from here.
 	in, err := installRun(installer.Options{Name: *name, Member: m, Program: prog, SendRunners: sendRunners, RunnersStored: queryRunners, Run: rc})
 	kept := errors.Is(err, installer.ErrRunnersNotStored) || errors.Is(err, installer.ErrRunnersUnknown)
 	if err != nil && !kept {
+		printNote(stdout, in.Note)
 		return fail(installer.Refusal(err, m.Name))
 	}
 	fmt.Fprintf(stdout, "Installed the service %s, the program in %s and the configuration %s.\n", in.Service, in.ProgramDir, in.Config)
@@ -207,6 +208,11 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 	// A stop can carry a hold that stays (the start not set back): the
 	// half and held outcomes are read first.
 	stopped := errors.Is(err, installer.ErrUpgradeStopped) && !errors.Is(err, installer.ErrUpgradeRunsHeld) && !errors.Is(err, installer.ErrUpgradeHalf)
+	if err != nil && (stopped || errors.Is(err, installer.ErrUpgradeHalf) || errors.Is(err, installer.ErrUpgradeNoStart) || errors.Is(err, installer.ErrUpgradeStopped)) {
+		// Printed here, since these outcomes return below before the
+		// note is.
+		printNote(stdout, u.Note)
+	}
 	switch {
 	case stopped:
 		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member, installer.ActUpgrade))
@@ -318,5 +324,12 @@ const textShortcutsMade = "Made the Start menu shortcuts in %s: \"Pair %s\" and 
 func printShortcutsPut(stdout io.Writer, put []string) {
 	for _, p := range put {
 		fmt.Fprintf(stdout, "Wrote the Start menu shortcut %s again.\n", p)
+	}
+}
+
+// printNote prints note, if there is one, on a line of its own.
+func printNote(w io.Writer, note string) {
+	if note != "" {
+		fmt.Fprintln(w, note)
 	}
 }

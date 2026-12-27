@@ -344,6 +344,30 @@ func TestMemberCheckServiceReal(t *testing.T) {
 		}
 		checkGone(t)
 	})
+	t.Run("a leftover already marked for deletion is not waited for again", func(t *testing.T) {
+		n := makeLeftover(t, bin, m.SID, "", false)
+		h, err := openServiceByName(n, windows.SERVICE_QUERY_STATUS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := memberCheckSettle
+		memberCheckSettle = time.Second
+		_, err = RemoveMemberCheckService()
+		memberCheckSettle = old
+		if err != nil {
+			t.Error(err)
+		}
+		// Marked, and still listed while h is open: the next removal
+		// says so without waiting the whole bound.
+		start := time.Now()
+		note, err := RemoveMemberCheckService()
+		took := time.Since(start)
+		windows.CloseServiceHandle(h)
+		if err != nil || !strings.Contains(note, n) || !strings.Contains(note, "is marked for deletion, but Windows still lists it") || took > 10*time.Second {
+			t.Errorf("note %q, %v, took %s", note, err, took)
+		}
+		checkGone(t)
+	})
 	t.Run("a stop gives no verdict", func(t *testing.T) {
 		var code uint32
 		var err error

@@ -5,6 +5,7 @@ package install
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -137,6 +138,9 @@ func TestMemberCheckCode(t *testing.T) {
 			tf.Privileges = []string{"SeBackupPrivilege"}
 			fakeToken(t, tf, nil)
 		}, codePrivilegeBase | 2},
+		{"a right through a group of its token", dom.SID, func() {
+			f.rights["S-1-5-21-7-8-9-513"] = []string{"SeBackupPrivilege"}
+		}, codePrivilegeBase | privilegeThroughGroup | 2},
 	} {
 		f = install(t)
 		asked = fakeToken(t, domFacts(t), nil)
@@ -162,6 +166,11 @@ func TestVerdictError(t *testing.T) {
 		{codeAdministrator, ErrAdministrator, ""},
 		{codePrivileged, ErrPrivileged, ""},
 		{codePrivilegeBase | 1, ErrPrivileged, "SeDebugPrivilege, in its own token"},
+		{codePrivilegeBase | privilegeThroughGroup | 2, ErrPrivileged, "SeBackupPrivilege, through one of its groups"},
+		{codePrivilegeBase | privilegeThroughGroup, ErrNotChecked, "no verdict"},
+		{codePrivilegeBase | privilegeOwnRight | 1, ErrPrivileged, "SeDebugPrivilege"},
+		{codePrivilegeBase | 0x300 | 1, ErrNotChecked, "no verdict"},
+		{codePrivilegeBase | 0x400 | 1, ErrNotChecked, "no verdict"},
 		{codePrivilegeBase | 11, ErrPrivileged, "SeRelabelPrivilege, in its own token"},
 		{codePrivilegeBase | 12, ErrNotChecked, "no verdict"},
 		{codePrivilegeBase, ErrNotChecked, "no verdict"},
@@ -187,14 +196,17 @@ func TestVerdictError(t *testing.T) {
 	// A domain member's refused privilege is named, as for a local one,
 	// in each form the checks give it.
 	for _, p := range PrivilegesRefused {
-		for _, err := range []error{
-			fmt.Errorf("%w: %s, in its own token", ErrPrivileged, p),
-			fmt.Errorf("%w: %s, through S-1-5-32-551", ErrPrivileged, p),
-			fmt.Errorf("%w: %s", ErrPrivileged, p),
+		for _, c := range []struct {
+			err  error
+			want string
+		}{
+			{fmt.Errorf("%w: %s, %w", ErrPrivileged, p, errInOwnToken), p + ", in its own token"},
+			{fmt.Errorf("%w: %s, through S-1-5-32-551", ErrPrivileged, p), p + ", through one of its groups"},
+			{fmt.Errorf("%w: %s", ErrPrivileged, p), p},
 		} {
-			back := verdictError(verdictCode(err))
-			if !errors.Is(back, ErrPrivileged) || detail(back) != p+", in its own token" {
-				t.Errorf("%v: back as %v", err, back)
+			back := verdictError(verdictCode(c.err))
+			if !errors.Is(back, ErrPrivileged) || detail(back) != c.want {
+				t.Errorf("%v: back as %v", c.err, back)
 			}
 		}
 	}
@@ -590,5 +602,138 @@ func TestTakeOverToken(t *testing.T) {
 		if err := verdictError(code); !errors.Is(err, ErrNotChecked) {
 			t.Errorf("%#x: %v", code, err)
 		}
+	}
+}
+
+// statusSeq makes serviceStatus answer with states, one per call, the
+// last one again once they run out.
+func statusSeq(t *testing.T, states ...windows.SERVICE_STATUS_PROCESS) *int {
+	t.Helper()
+	old := serviceStatus
+	t.Cleanup(func() { serviceStatus = old })
+	calls := 0
+	serviceStatus = func(windows.Handle) (windows.SERVICE_STATUS_PROCESS, error) {
+		i := min(calls, len(states)-1)
+		calls++
+		return states[i], nil
+	}
+	return &calls
+}
+
+// A process is taken as the check's only while the service is running or
+// paused with that process: a stopping or starting service's process ID
+// may be reused, so it is not taken.
+func TestOpenCheckProcessStates(t *testing.T) {
+	self := windows.GetCurrentProcessId()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		state uint32
+		pid   uint32
+		taken bool
+	}{
+		{windows.SERVICE_RUNNING, self, true},
+		{windows.SERVICE_PAUSED, self, true},
+		{windows.SERVICE_RUNNING, self + 4, false},
+		{windows.SERVICE_STOP_PENDING, self, false},
+		{windows.SERVICE_START_PENDING, self, false},
+		{windows.SERVICE_PAUSE_PENDING, self, false},
+		{windows.SERVICE_CONTINUE_PENDING, self, false},
+		{windows.SERVICE_STOPPED, self, false},
+	} {
+		statusSeq(t, windows.SERVICE_STATUS_PROCESS{CurrentState: c.state, ProcessId: c.pid})
+		p, err := openCheckProcess(0, self, exe)
+		if err != nil || (p != 0) != c.taken {
+			t.Errorf("state %d, pid %d: %v, %v", c.state, c.pid, p, err)
+		}
+		if p != 0 {
+			windows.CloseHandle(p)
+		}
+	}
+}
+
+// A verdict is taken only before the installer's deadline, read after
+// the status, and only from a check whose process was held.
+func TestAwaitVerdict(t *testing.T) {
+	stopped := windows.SERVICE_STATUS_PROCESS{CurrentState: windows.SERVICE_STOPPED,
+		Win32ExitCode: uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR), ServiceSpecificExitCode: codePassed}
+	oldRel := releaseCheck
+	t.Cleanup(func() { releaseCheck = oldRel })
+	released := 0
+	releaseCheck = func(windows.Handle, *windows.SERVICE_STATUS) error { released++; return nil }
+
+	// Past the deadline when the verdict is read: not taken.
+	statusSeq(t, stopped)
+	held := windows.Handle(1) // held; not touched here
+	if code, err := awaitVerdict(0, "", time.Now().Add(-time.Millisecond), &held); err == nil || code != 0 || !strings.Contains(err.Error(), "did not end within") {
+		t.Errorf("past the deadline: %#x, %v", code, err)
+	}
+	// Within it: taken.
+	if code, err := awaitVerdict(0, "", time.Now().Add(time.Minute), &held); err != nil || code != codePassed {
+		t.Errorf("within the deadline: %#x, %v", code, err)
+	}
+	// Stopped before its process was held: never a verdict.
+	var none windows.Handle
+	if code, err := awaitVerdict(0, "", time.Now().Add(time.Minute), &none); err == nil || code != 0 || !strings.Contains(err.Error(), "before its process was held") {
+		t.Errorf("not held: %#x, %v", code, err)
+	}
+	// Running as this process: held, told it may answer, then its verdict.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := windows.SERVICE_STATUS_PROCESS{CurrentState: windows.SERVICE_RUNNING, ProcessId: windows.GetCurrentProcessId()}
+	statusSeq(t, running, running, stopped)
+	var p windows.Handle
+	code, err := awaitVerdict(0, exe, time.Now().Add(time.Minute), &p)
+	if p != 0 {
+		windows.CloseHandle(p)
+	}
+	if err != nil || code != codePassed || p == 0 || released != 1 {
+		t.Errorf("held: %#x, %v, held %v, released %d", code, err, p, released)
+	}
+}
+
+// A service running or paused with no process ID is not taken as one
+// whose process has ended.
+func TestFindCheckProcessNoPID(t *testing.T) {
+	old := memberCheckSettle
+	t.Cleanup(func() { memberCheckSettle = old })
+	memberCheckSettle = 300 * time.Millisecond
+	for _, state := range []uint32{windows.SERVICE_RUNNING, windows.SERVICE_PAUSED} {
+		statusSeq(t, windows.SERVICE_STATUS_PROCESS{CurrentState: state})
+		if p, err := findCheckProcess(0, ""); p != 0 || err == nil || !strings.Contains(err.Error(), "no process ID") {
+			t.Errorf("state %d: %v, %v", state, p, err)
+		}
+	}
+	statusSeq(t, windows.SERVICE_STATUS_PROCESS{CurrentState: windows.SERVICE_STOPPED})
+	if p, err := findCheckProcess(0, ""); p != 0 || err != nil {
+		t.Errorf("stopped: %v, %v", p, err)
+	}
+}
+
+// A check service an earlier run already marked for deletion is not
+// waited for again, and the note says only what was seen.
+func TestEndAndDeleteMarked(t *testing.T) {
+	oldDel, oldExists, oldSettle := deleteCheckService, serviceExists, memberCheckSettle
+	t.Cleanup(func() { deleteCheckService, serviceExists, memberCheckSettle = oldDel, oldExists, oldSettle })
+	memberCheckSettle = 30 * time.Second
+	statusSeq(t, windows.SERVICE_STATUS_PROCESS{CurrentState: windows.SERVICE_STOPPED})
+	deleteCheckService = func(windows.Handle) error { return windows.ERROR_SERVICE_MARKED_FOR_DELETE }
+	serviceExists = func(string) (bool, error) { return true, nil }
+	start := time.Now()
+	note, err := endAndDelete(0, "VettIDMemberCheck-0123456789abcdef", "", 0)
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("waited %s", took)
+	}
+	want := "The member-check service VettIDMemberCheck-0123456789abcdef is marked for deletion, but Windows still lists it; it goes once nothing holds it open, or at the next restart."
+	if err != nil || note != want {
+		t.Errorf("note %q, %v", note, err)
+	}
+	serviceExists = func(string) (bool, error) { return false, nil }
+	if note, err := endAndDelete(0, "VettIDMemberCheck-0123456789abcdef", "", 0); err != nil || note != "" {
+		t.Errorf("gone: %q, %v", note, err)
 	}
 }

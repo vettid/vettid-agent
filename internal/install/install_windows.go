@@ -256,7 +256,9 @@ func Install(o Options) (Installed, error) {
 		return in, err
 	}
 	if err != nil {
-		return Installed{}, withCleanup(err, uerr)
+		// Nothing installed is reported, but a note (a check service
+		// Windows still lists) is kept.
+		return Installed{Note: in.Note}, withCleanup(err, uerr)
 	}
 	return in, nil
 }
