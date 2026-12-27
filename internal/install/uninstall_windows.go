@@ -221,12 +221,18 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 
 	// The run accounts, by the SIDs install recorded: a name that now
 	// has another SID is not this install's, and nothing is touched.
+	// The SIDs are looked up once, here, and this snapshot is what every
+	// later step uses.
 	pf, err := knownFolder(windows.FOLDERID_ProgramFiles)
 	if err != nil {
 		return stop("the Program Files folder: %v", err)
 	}
 	progDir := filepath.Join(pf, "VettID", n)
-	if err := checkRecorded(progDir, n); err != nil {
+	sids, err := runnerSIDs(n)
+	if err != nil {
+		return stop("%v", err)
+	}
+	if err := checkRecorded(progDir, sids); err != nil {
 		return stop("%v", err)
 	}
 
@@ -272,16 +278,16 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		}
 	}
 
-	// 3. The runner accounts, by the SIDs they have, and their processes.
-	sids := map[int]*windows.SID{}
-	for slot := 1; slot <= runner.Slots; slot++ {
-		sid, ok, err := runnerLocalSID(n, slot)
-		if err != nil {
-			return stop("the run account of slot %d could not be looked up: %v", slot, err)
-		}
-		if ok {
-			sids[slot] = sid
-		}
+	// 3. The runner accounts, by the snapshot's SIDs, and their
+	// processes. Looked up again now that the service is stopped, they
+	// must be as in the snapshot: an account made, removed or replaced
+	// meanwhile stops the uninstall before anything more is removed.
+	now, err := runnerSIDs(n)
+	if err != nil {
+		return stop("%v", err)
+	}
+	if err := sameSIDs(n, sids, now); err != nil {
+		return stop("%v", err)
 	}
 	if len(sids) > 0 {
 		ended, err := sweepRunners(u.Service, sids)

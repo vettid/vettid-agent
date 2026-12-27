@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/share"
 )
 
@@ -199,7 +200,7 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	}
 	runnerRemove = func(_ string, slot int, sid *windows.SID) error {
 		logf("remove %d", slot)
-		if !sid.Equals(f.sids[slot]) {
+		if f.sids[slot] == nil || !sid.Equals(f.sids[slot]) {
 			t.Errorf("slot %d removed by %v, not its SID", slot, sid)
 		}
 		return nil
@@ -1430,5 +1431,85 @@ func TestRefreshShortcutsCheckFails(t *testing.T) {
 	}
 	if _, err := os.Lstat(ps[1]); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the second was written: %v", err)
+	}
+}
+
+// The run accounts' SIDs are looked up once at the start, and once more
+// after the service is stopped; any difference then (an account
+// replaced, made or removed meanwhile) stops the uninstall, removing
+// nothing more. The snapshot is what every later step uses.
+func TestUninstallSIDSnapshot(t *testing.T) {
+	other := mustSID(t, "S-1-5-21-1-2-3-1999")
+	for _, c := range []struct {
+		name   string
+		change func(f *fakeUninstall)
+		want   string
+	}{
+		{"replaced", func(f *fakeUninstall) { f.sids[2] = other }, "now has the SID S-1-5-21-1-2-3-1999, not"},
+		{"made", func(f *fakeUninstall) { delete(f.sids, 2) }, ""},
+		{"removed", func(f *fakeUninstall) { delete(f.sids, 1) }, "was removed while this uninstall ran"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeUninstall(t)
+			if c.name == "made" {
+				// Not there at the start; made before the second lookup.
+				c.change(f)
+				c.change = func(f *fakeUninstall) { f.sids[2] = other }
+				c.want = "not there when this uninstall began, now is (S-1-5-21-1-2-3-1999)"
+			}
+			stopped := serviceStopConfirm
+			serviceStopConfirm = func(name string) error {
+				err := stopped(name)
+				c.change(f)
+				return err
+			}
+			_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+			if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "nothing more was removed") {
+				t.Fatalf("Uninstall: %v", err)
+			}
+			if got := strings.Join(f.log, " "); got != "lock check forget disable stop unlock" {
+				t.Errorf("steps: %s", got)
+			}
+			if !f.programThere() {
+				t.Error("the program folder went")
+			}
+			if _, err := os.Lstat(f.cfg); err != nil {
+				t.Errorf("the configuration file: %v", err)
+			}
+		})
+	}
+
+	// Two lookups in all: later steps use the snapshot.
+	f := newFakeUninstall(t)
+	lookup := runnerLocalSID
+	calls := 0
+	runnerLocalSID = func(n string, slot int) (*windows.SID, bool, error) {
+		calls++
+		return lookup(n, slot)
+	}
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2*runner.Slots {
+		t.Errorf("%d lookups, want %d", calls, 2*runner.Slots)
+	}
+
+	// The second lookup failing stops it too.
+	f = newFakeUninstall(t)
+	calls = 0
+	runnerLocalSID = func(n string, slot int) (*windows.SID, bool, error) {
+		calls++
+		if calls > runner.Slots {
+			return nil, false, errors.New("access denied")
+		}
+		s := f.sids[slot]
+		return s, s != nil, nil
+	}
+	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "access denied") {
+		t.Fatalf("a second lookup that fails: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock check forget disable stop unlock" {
+		t.Errorf("steps: %s", got)
 	}
 }
