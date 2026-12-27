@@ -146,6 +146,9 @@ const (
 // takes out of it (the member itself, or the group it is in it through).
 type takeOverError struct {
 	Group, Detail, What string
+	// MSA: What is a Microsoft account's SID, which may be the member's
+	// own.
+	MSA bool
 	// index is the group's place in takeOverList, from 1; how is one of
 	// the takeOver... ways: both carried by the check service's verdict.
 	index, how int
@@ -167,6 +170,9 @@ func (e takeOverError) Unwrap() error { return ErrTakeOverGroup }
 // takeOverText is the refusal for ErrTakeOverGroup at act. (chosen; not
 // in the spec)
 func takeOverText(e takeOverError, user string, act Action) string {
+	if e.MSA {
+		return msaGroupText(e.Group, e.What, "take over the computer", user, act)
+	}
 	t := user + " is in the group " + e.Group + " on this computer (" + e.Detail + "). Its members can take over the computer, even though they are not administrators, so the connector could not protect its keys from this account."
 	if act != ActInstall {
 		t += " The pairing was not " + act.done() + "."
@@ -183,6 +189,97 @@ func takeOverText(e takeOverError, user string, act Action) string {
 		t += " Or make a standard account for the agent, and run this again naming it."
 	}
 	return t
+}
+
+// adminGroupError: Administrators holds a group many accounts are in.
+// It is ErrAdministrator.
+type adminGroupError struct {
+	Group, Why string
+	// MSA: Group is a Microsoft account's SID, which may be the member's
+	// own.
+	MSA bool
+}
+
+func (e adminGroupError) Error() string {
+	if e.MSA {
+		return fmt.Sprintf("%v: Administrators holds %s, a Microsoft account", ErrAdministrator, e.Group)
+	}
+	return fmt.Sprintf("%v: Administrators holds %s, %s", ErrAdministrator, e.Group, e.Why)
+}
+func (e adminGroupError) Unwrap() error { return ErrAdministrator }
+
+// msaRightError: a refused privilege given to a Microsoft account's SID
+// (directly, or through Group, a local group holding it), which may be
+// the member's own. It is ErrPrivileged.
+type msaRightError struct {
+	Right, SID, Group string
+}
+
+func (e msaRightError) Error() string {
+	if e.SID == "" {
+		return fmt.Sprintf("%v: %s, given to a Microsoft account, which may be its own", ErrPrivileged, e.Right)
+	}
+	if e.Group != "" {
+		return fmt.Sprintf("%v: %s, through %s, which holds the Microsoft account %s, which may be its own", ErrPrivileged, e.Right, e.Group, e.SID)
+	}
+	return fmt.Sprintf("%v: %s, given to the Microsoft account %s, which may be its own", ErrPrivileged, e.Right, e.SID)
+}
+func (e msaRightError) Unwrap() error { return ErrPrivileged }
+
+// actResult is what a refusal at act left: "It was not installed." or
+// "The pairing was not upgraded|repaired."
+func actResult(act Action) string {
+	if act != ActInstall {
+		return "The pairing was not " + act.done() + "."
+	}
+	return "It was not installed."
+}
+
+// msaWayOut is the way out when a Microsoft account's SID that may be
+// user's own is the cause: change is what to do if it is ("it can be
+// taken out of GROUP", "the right can be taken away"). (chosen; not in
+// the spec)
+func msaWayOut(user, change string, act Action) string {
+	t := " An administrator can check whose it is. If it is " + user + "'s, " + change + "; then sign " + user + " out and in again, and run this again."
+	if act == ActInstall {
+		return t + " Otherwise make a local standard account that isn't linked to a Microsoft account, and run this again naming it."
+	}
+	return t + " Otherwise uninstall the connector, and install it for a local standard account that isn't linked to a Microsoft account."
+}
+
+// msaRightText is the refusal for msaRightError at act. With no SID (a
+// check service's verdict, which doesn't carry it), the group is one of
+// this computer's.
+func msaRightText(e msaRightError, user string, act Action) string {
+	right, change := e.Right, "the right can be taken away"
+	switch {
+	case e.SID == "":
+		right += ", through one of this computer's groups"
+		change = "it can be taken out of that group"
+	case e.Group != "":
+		right += ", through " + e.Group
+		change = "it can be taken out of " + e.Group
+	}
+	who := "A Microsoft account that may be " + user + "'s own, " + e.SID + ","
+	if e.SID == "" {
+		who = "A Microsoft account that may be " + user + "'s own"
+	}
+	return who + " holds a right on this computer that lets a program read or replace other accounts' files (" + right + "). If it is " + user + "'s, the connector could not protect its keys. " + actResult(act) + msaWayOut(user, change, act)
+}
+
+// msaGroupText is the refusal when the group GROUP holds a Microsoft
+// account's SID that may be user's own; can is what its members can do.
+func msaGroupText(group, sid, can, user string, act Action) string {
+	return "The group " + group + " on this computer holds " + sid + ", a Microsoft account that may be " + user + "'s own. If it is, every program " + user + " runs could " + can + ", and the connector could not protect its keys. " + actResult(act) + msaWayOut(user, "it can be taken out of "+group, act)
+}
+
+// adminGroupText is the refusal when Administrators holds a group many
+// accounts are in, at act. (chosen; not in the spec)
+func adminGroupText(e adminGroupError, user string, act Action) string {
+	if e.MSA {
+		return msaGroupText("Administrators", e.Group, "get an administrator's rights", user, act)
+	}
+	return "The group Administrators on this computer holds " + e.Group + ", " + e.Why + ". So every program " + user + " runs could get an administrator's rights, and the connector could not protect its keys. " + actResult(act) + " An administrator can remove " + e.Group + " from Administrators. Then sign " + user + " out and in again, and run this again."
 }
 
 // laterText is the text for a refusal at an upgrade or a repair where
@@ -223,6 +320,14 @@ func RefusalFor(err error, user string, act Action) string {
 	var to takeOverError
 	if errors.As(err, &to) {
 		return takeOverText(to, user, act)
+	}
+	var ag adminGroupError
+	if errors.As(err, &ag) {
+		return adminGroupText(ag, user, act)
+	}
+	var mr msaRightError
+	if errors.As(err, &mr) {
+		return msaRightText(mr, user, act)
 	}
 	if act != ActInstall {
 		if t := laterText(err, user, act); t != "" {
@@ -323,7 +428,9 @@ type windowsError struct {
 }
 
 func (e windowsError) Error() string {
-	if e.sub != 0 {
+	// With no domain controller reached, a substatus says nothing true:
+	// it is left out wherever the error is shown.
+	if e.sub != 0 && !noDomainController(e) {
 		return fmt.Sprintf("%v, error %d (%v, error %d)", e.err, e.code, e.subErr, e.sub)
 	}
 	return fmt.Sprintf("%v, error %d", e.err, e.code)
@@ -353,7 +460,10 @@ func noDomainController(err error) bool {
 // still follows the status (noDomainController).
 func tokenReason(err error) string {
 	var w windowsError
-	if errors.As(err, &w) && w.sub != 0 {
+	// A substatus is the domain controller's reason for refusing; with
+	// no controller reached (text A) it says nothing true, and
+	// windowsError leaves it out.
+	if errors.As(err, &w) && w.sub != 0 && !noDomainController(err) {
 		if r := reasonWords(w.sub); r != "" {
 			return r
 		}

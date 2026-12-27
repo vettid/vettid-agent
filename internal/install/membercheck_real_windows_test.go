@@ -351,23 +351,58 @@ func TestMemberCheckServiceReal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		const still = "is marked for deletion, but Windows still lists it"
+		end := beginNotes()
+		defer func() { end() }()
 		old := memberCheckSettle
 		memberCheckSettle = time.Second
-		_, err = RemoveMemberCheckService()
+		note, err := RemoveMemberCheckService()
 		memberCheckSettle = old
-		if err != nil {
-			t.Error(err)
+		if err != nil || !strings.Contains(note, n) || !strings.Contains(note, still) {
+			t.Errorf("first: note %q, %v", note, err)
 		}
 		// Marked, and still listed while h is open: the next removal
-		// says so without waiting the whole bound.
+		// doesn't wait the whole bound, and doesn't name it again in this
+		// run.
 		start := time.Now()
-		note, err := RemoveMemberCheckService()
+		note, err = RemoveMemberCheckService()
 		took := time.Since(start)
+		if err != nil || strings.Contains(note, n) || took > 10*time.Second {
+			t.Errorf("again: note %q, %v, took %s", note, err, took)
+		}
+		// A new operation names it again.
+		end()
+		end = beginNotes()
+		start = time.Now()
+		note, err = RemoveMemberCheckService()
+		took = time.Since(start)
 		windows.CloseServiceHandle(h)
-		if err != nil || !strings.Contains(note, n) || !strings.Contains(note, "is marked for deletion, but Windows still lists it") || took > 10*time.Second {
-			t.Errorf("note %q, %v, took %s", note, err, took)
+		if err != nil || !strings.Contains(note, n) || !strings.Contains(note, still) || took > 10*time.Second {
+			t.Errorf("another run: note %q, %v, took %s", note, err, took)
 		}
 		checkGone(t)
+	})
+	t.Run("every refused right's holders are read, and a member not linked passes", func(t *testing.T) {
+		empty := 0
+		for _, r := range PrivilegesRefused {
+			hs, err := rightHolders(r)
+			if err != nil {
+				t.Errorf("%s: %v", r, err)
+			}
+			if len(hs) == 0 {
+				empty++
+			}
+		}
+		if empty == 0 {
+			t.Error("every refused right has a holder: the answer for none was not read")
+		}
+		linked, err := microsoftLinked(name)
+		if err != nil || linked || !knownUnlinked(m, sid) {
+			t.Errorf("the throwaway member: linked %v, %v", linked, err)
+		}
+		if err := checkAccount(m); err != nil {
+			t.Errorf("the throwaway member: %v", err)
+		}
 	})
 	t.Run("a member in a group that can take over the computer is refused", func(t *testing.T) {
 		// docker-users, made here as Docker makes it unless it is there,

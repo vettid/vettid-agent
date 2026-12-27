@@ -315,6 +315,31 @@ func TestInstallPreflight(t *testing.T) {
 			t.Errorf("%+v, %v", in, err)
 		}
 	})
+	t.Run("each install names a check service still listed once", func(t *testing.T) {
+		setup(t)
+		oldLeft, oldRemove := checkServicesLeft, removeLeftCheckService
+		t.Cleanup(func() { checkServicesLeft, removeLeftCheckService = oldLeft, oldRemove })
+		checkServicesLeft = func() ([]string, error) { return []string{"vettid-agent-member-check-x"}, nil }
+		removeLeftCheckService = func(n string) (string, error) { return "still listed: " + n, nil }
+		removeLeftCheck = RemoveMemberCheckService
+		// Its own check removes leftovers again, as the token check does.
+		installSteps = func(_ Options, in *Installed) ([]step, error) {
+			return []step{{what: "the check", do: func() error {
+				n, err := RemoveMemberCheckService()
+				in.Note = joinNote(in.Note, n)
+				if err != nil {
+					return err
+				}
+				return errors.New("stopped here")
+			}}}, nil
+		}
+		for i := 0; i < 2; i++ {
+			in, err := Install(Options{Name: "work", Member: m})
+			if err == nil || in.Note != "still listed: vettid-agent-member-check-x" {
+				t.Errorf("install %d: %q, %v", i, in.Note, err)
+			}
+		}
+	})
 	t.Run("service unreadable", func(t *testing.T) {
 		setup(t)
 		serviceExists = func(string) (bool, error) { return false, errors.New("access denied") }

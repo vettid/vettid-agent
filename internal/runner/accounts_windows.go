@@ -49,6 +49,8 @@ const (
 	nerrPasswordPolicy = 2245 // NERR_PasswordTooShort: the password does not meet the policy
 
 	policyLookupNames   = 0x00000800
+	policyViewLocal     = 0x00000001
+	statusNoMoreEntries = 0x8000001A
 	policyCreateAccount = 0x00000010
 
 	statusObjectNameNotFound = 0xC0000034
@@ -96,20 +98,21 @@ func enabledFlags(f uint32) uint32 { return f &^ (ufAccountDisable | ufLockout) 
 func disabledFlags(f uint32) uint32 { return (f | ufAccountDisable) &^ ufLockout }
 
 var (
-	modnetapi32                = windows.NewLazySystemDLL("netapi32.dll")
-	procNetUserAdd             = modnetapi32.NewProc("NetUserAdd")
-	procNetUserDel             = modnetapi32.NewProc("NetUserDel")
-	procNetUserGetInfo         = modnetapi32.NewProc("NetUserGetInfo")
-	procNetUserSetInfo         = modnetapi32.NewProc("NetUserSetInfo")
-	procNetUserGetLocalGroups  = modnetapi32.NewProc("NetUserGetLocalGroups")
-	procNetAPIBufferFree       = modnetapi32.NewProc("NetApiBufferFree")
-	modadvapi32                = windows.NewLazySystemDLL("advapi32.dll")
-	procLsaOpenPolicy          = modadvapi32.NewProc("LsaOpenPolicy")
-	procLsaClose               = modadvapi32.NewProc("LsaClose")
-	procLsaFreeMemory          = modadvapi32.NewProc("LsaFreeMemory")
-	procLsaAddAccountRights    = modadvapi32.NewProc("LsaAddAccountRights")
-	procLsaRemoveAccountRights = modadvapi32.NewProc("LsaRemoveAccountRights")
-	procLsaEnumAccountRights   = modadvapi32.NewProc("LsaEnumerateAccountRights")
+	modnetapi32                  = windows.NewLazySystemDLL("netapi32.dll")
+	procNetUserAdd               = modnetapi32.NewProc("NetUserAdd")
+	procNetUserDel               = modnetapi32.NewProc("NetUserDel")
+	procNetUserGetInfo           = modnetapi32.NewProc("NetUserGetInfo")
+	procNetUserSetInfo           = modnetapi32.NewProc("NetUserSetInfo")
+	procNetUserGetLocalGroups    = modnetapi32.NewProc("NetUserGetLocalGroups")
+	procNetAPIBufferFree         = modnetapi32.NewProc("NetApiBufferFree")
+	modadvapi32                  = windows.NewLazySystemDLL("advapi32.dll")
+	procLsaOpenPolicy            = modadvapi32.NewProc("LsaOpenPolicy")
+	procLsaClose                 = modadvapi32.NewProc("LsaClose")
+	procLsaFreeMemory            = modadvapi32.NewProc("LsaFreeMemory")
+	procLsaAddAccountRights      = modadvapi32.NewProc("LsaAddAccountRights")
+	procLsaRemoveAccountRights   = modadvapi32.NewProc("LsaRemoveAccountRights")
+	procLsaEnumAccountRights     = modadvapi32.NewProc("LsaEnumerateAccountRights")
+	procLsaEnumAccountsWithRight = modadvapi32.NewProc("LsaEnumerateAccountsWithUserRight")
 )
 
 // userInfo1 is USER_INFO_1.
@@ -900,4 +903,66 @@ func netUserSetPassword(name string, pw []byte) error {
 		return fmt.Errorf("setting runner %s's password: the computer's password policy refused a random %d-character password (NERR %d)", name, passwordLength, r)
 	}
 	return fmt.Errorf("setting runner %s's password: NetUserSetInfo: %w", name, windows.Errno(r))
+}
+
+// RightHolders is the SIDs the LSA policy gives the named right or
+// privilege directly; none is not an error.
+func RightHolders(right string) ([]*windows.SID, error) {
+	u, err := windows.UTF16FromString(right)
+	if err != nil {
+		return nil, err
+	}
+	name := lsaUnicode{Length: uint16(2 * (len(u) - 1)), MaximumLength: uint16(2 * len(u)), Buffer: &u[0]}
+	policy, err := lsaPolicy(policyLookupNames | policyViewLocal)
+	if err != nil {
+		return nil, err
+	}
+	defer procLsaClose.Call(policy)
+	var list *windows.SID // LSA_ENUMERATION_INFORMATION: one PSID each
+	var n uint32
+	st, _, _ := procLsaEnumAccountsWithRight.Call(policy, uintptr(unsafe.Pointer(&name)), uintptr(unsafe.Pointer(&list)), uintptr(unsafe.Pointer(&n)))
+	if uint32(st) == statusNoMoreEntries {
+		return nil, nil
+	}
+	if uint32(st) != 0 {
+		return nil, fmt.Errorf("reading the holders of %s: NTSTATUS %#x", right, uint32(st))
+	}
+	defer procLsaFreeMemory.Call(uintptr(unsafe.Pointer(list)))
+	var out []*windows.SID
+	for _, p := range unsafe.Slice((**windows.SID)(unsafe.Pointer(list)), n) {
+		c, err := p.Copy()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+// userInfo24 is USER_INFO_24.
+type userInfo24 struct {
+	internetIdentity int32
+	flags            uint32
+	providerName     *uint16
+	principalName    *uint16
+	sid              *windows.SID
+}
+
+// MicrosoftAccountLinked reports whether the local user of that name is
+// linked to a Microsoft account (NetUserGetInfo level 24). Only that flag
+// is read: for a user that isn't linked, Windows says the other fields
+// are to be ignored, its SID too; the caller ties the name to the SID.
+// The account's address is never read.
+func MicrosoftAccountLinked(user string) (bool, error) {
+	n, err := windows.UTF16PtrFromString(user)
+	if err != nil {
+		return false, err
+	}
+	var buf *userInfo24
+	r, _, _ := procNetUserGetInfo.Call(0, uintptr(unsafe.Pointer(n)), 24, uintptr(unsafe.Pointer(&buf)))
+	if r != 0 {
+		return false, fmt.Errorf("reading a local user: NetUserGetInfo: %w", windows.Errno(r))
+	}
+	defer procNetAPIBufferFree.Call(uintptr(unsafe.Pointer(buf)))
+	return buf.internetIdentity != 0, nil
 }

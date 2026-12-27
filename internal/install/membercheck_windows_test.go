@@ -180,7 +180,7 @@ func TestVerdictError(t *testing.T) {
 		{codePrivilegeBase | privilegeThroughGroup | 2, ErrPrivileged, "SeBackupPrivilege, through one of its groups"},
 		{codePrivilegeBase | privilegeThroughGroup, ErrNotChecked, "no verdict"},
 		{codePrivilegeBase | privilegeOwnRight | 1, ErrPrivileged, "SeDebugPrivilege"},
-		{codePrivilegeBase | 0x300 | 1, ErrNotChecked, "no verdict"},
+		{codePrivilegeBase | 0x400 | 1, ErrNotChecked, "no verdict"},
 		{codePrivilegeBase | 0x400 | 1, ErrNotChecked, "no verdict"},
 		{codePrivilegeBase | 11, ErrPrivileged, "SeRelabelPrivilege, in its own token"},
 		{codePrivilegeBase | 12, ErrNotChecked, "no verdict"},
@@ -499,7 +499,7 @@ func TestLogonSubstatus(t *testing.T) {
 		{"restriction, disabled", logonError{pkg: "Kerberos", status: restriction, sub: disabled},
 			codeTokenSubBase | restriction<<12 | disabled, "and Windows refused", "(the account is disabled)"},
 		{"no logon servers, disabled", logonError{pkg: "Kerberos", status: noLogonServers, sub: disabled},
-			codeTokenSubBase | noLogonServers<<12 | disabled, "no domain controller could be reached", "(the account is disabled)"},
+			codeTokenSubBase | noLogonServers<<12 | disabled, "no domain controller could be reached", ", error 1311)"},
 		{"restriction, a substatus saying no logon servers", logonError{pkg: "Kerberos", status: restriction, sub: noLogonServers},
 			codeTokenSubBase | restriction<<12 | noLogonServers, "and Windows refused", "error 1311"},
 		{"a substatus with no Windows error", logonError{pkg: "Kerberos", status: restriction, rawSub: 0xC0FFFFFF},
@@ -528,6 +528,9 @@ func TestLogonSubstatus(t *testing.T) {
 		text := Refusal(back, dom.Name)
 		if !strings.Contains(text, c.text) || !strings.Contains(text, c.in) {
 			t.Errorf("%s: %q, want %q and %q", c.name, text, c.text, c.in)
+		}
+		if c.text == "no domain controller could be reached" && strings.Contains(text, "1331") {
+			t.Errorf("%s: the substatus with no controller reached: %q", c.name, text)
 		}
 	}
 	// Codes of the substatus form with a part missing are no verdict.
@@ -618,7 +621,7 @@ func TestTakeOverToken(t *testing.T) {
 	f.takeover = []fakeTakeOver{hv}
 	f.names["S-1-5-4"] = `NT AUTHORITY\INTERACTIVE`
 	err = nameTakeOver(verdictError(codeTakeOverBase|1<<8|takeOverThroughSign), dom, local)
-	if !errors.As(err, &to) || to.Detail != `through NT AUTHORITY\INTERACTIVE, which every signed-in account is in` || to.What != `NT AUTHORITY\INTERACTIVE` {
+	if !errors.As(err, &to) || to.Detail != `through NT AUTHORITY\INTERACTIVE, which an account signed in at this computer is in` || to.What != `NT AUTHORITY\INTERACTIVE` {
 		t.Errorf("one sign-in group: %+v", to)
 	}
 	hv.members = append(hv.members, "S-1-5-2")
@@ -769,5 +772,38 @@ func TestEndAndDeleteMarked(t *testing.T) {
 	serviceExists = func(string) (bool, error) { return false, nil }
 	if note, err := endAndDelete(0, "VettIDMemberCheck-0123456789abcdef", "", 0); err != nil || note != "" {
 		t.Errorf("gone: %q, %v", note, err)
+	}
+}
+
+// A check service still listed is named once per operation, however
+// often the leftovers are removed in it; another one is still named, and
+// a new operation names it again. Outside one, every call names it.
+func TestLeftoverNotedOnce(t *testing.T) {
+	oldLeft, oldRemove := checkServicesLeft, removeLeftCheckService
+	t.Cleanup(func() { checkServicesLeft, removeLeftCheckService = oldLeft, oldRemove })
+	end := beginNotes()
+	left := []string{"VettIDMemberCheck-test-a"}
+	checkServicesLeft = func() ([]string, error) { return left, nil }
+	removeLeftCheckService = func(n string) (string, error) { return "still listed: " + n + ".", nil }
+	if note, err := RemoveMemberCheckService(); err != nil || note != "still listed: VettIDMemberCheck-test-a." {
+		t.Fatalf("first: %q, %v", note, err)
+	}
+	if note, err := RemoveMemberCheckService(); err != nil || note != "" {
+		t.Errorf("second: %q, %v", note, err)
+	}
+	left = append(left, "VettIDMemberCheck-test-b")
+	if note, err := RemoveMemberCheckService(); err != nil || note != "still listed: VettIDMemberCheck-test-b." {
+		t.Errorf("another: %q, %v", note, err)
+	}
+	end()
+	end = beginNotes()
+	if note, err := RemoveMemberCheckService(); err != nil || note != "still listed: VettIDMemberCheck-test-a. still listed: VettIDMemberCheck-test-b." {
+		t.Errorf("a new operation: %q, %v", note, err)
+	}
+	end()
+	for i := 0; i < 2; i++ {
+		if note, err := RemoveMemberCheckService(); err != nil || note != "still listed: VettIDMemberCheck-test-a. still listed: VettIDMemberCheck-test-b." {
+			t.Errorf("outside an operation, call %d: %q, %v", i, note, err)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -83,6 +84,9 @@ const (
 	// itself; neither, one found in its own token.
 	privilegeThroughGroup = 0x100
 	privilegeOwnRight     = 0x200
+	// privilegeMicrosoftAccount marks one given to a Microsoft account's
+	// SID, or a local group holding one, which may be the member's.
+	privilegeMicrosoftAccount = 0x300
 	// A refused logon with a substatus: | the status's Windows error << 12
 	// | the substatus's, both from 1 to 0xFFF. Otherwise codeTokenBase.
 	// In a take-over group: | the group's place in takeOverList << 8 |
@@ -163,7 +167,10 @@ func verdictCode(err error) uint32 {
 		return codeAdministrator
 	case errors.Is(err, ErrPrivileged):
 		if i := refusedPrivilege(err); i >= 0 {
+			var mr msaRightError
 			switch {
+			case errors.As(err, &mr):
+				return codePrivilegeBase | privilegeMicrosoftAccount | uint32(i+1)
 			case errors.Is(err, errInOwnToken):
 				return codePrivilegeBase | uint32(i+1)
 			case strings.Contains(err.Error(), ", through "):
@@ -230,9 +237,12 @@ func verdictError(code uint32) error {
 	case code == codePrivileged:
 		return fmt.Errorf("%w: a right of its own token", ErrPrivileged)
 	case code&0xFFFF0000 == codePrivilegeBase && code&0xFF >= 1 && int(code&0xFF) <= len(PrivilegesRefused) &&
-		(code&0xFF00 == 0 || code&0xFF00 == privilegeThroughGroup || code&0xFF00 == privilegeOwnRight):
+		(code&0xFF00 == 0 || code&0xFF00 == privilegeThroughGroup || code&0xFF00 == privilegeOwnRight || code&0xFF00 == privilegeMicrosoftAccount):
 		p := PrivilegesRefused[code&0xFF-1]
 		switch code & 0xFF00 {
+		case privilegeMicrosoftAccount:
+			// Which SID and group are not carried.
+			return msaRightError{Right: p}
 		case privilegeThroughGroup:
 			return fmt.Errorf("%w: %s, through one of its groups", ErrPrivileged, p)
 		case privilegeOwnRight:
@@ -339,15 +349,16 @@ func nameTakeOver(err error, m Member, local *windows.SID) error {
 		if to.how != takeOverThroughSign && to.how != takeOverThroughAll {
 			break
 		}
-		var found []string
+		var found []*windows.SID
 		var why string
 		for _, s := range g.Members {
 			if how, w := takeOverClass(s, nil); how == to.how {
-				found, why = append(found, displayName(s)), w
+				found, why = append(found, s), w
 			}
 		}
 		if len(found) == 1 {
-			to.Detail, to.What = "through "+found[0]+", "+why, found[0]
+			named := takeOverThrough(g, to.how, found[0], why)
+			to.Detail, to.What, to.MSA = named.Detail, named.What, named.MSA
 		}
 	}
 	return to
@@ -730,19 +741,68 @@ func waitGone(name string) (bool, error) {
 // A service of that name that is not the connector's check is left
 // alone, and named in the error.
 func RemoveMemberCheckService() (note string, err error) {
-	names, err := MemberCheckServicesLeft()
+	names, err := checkServicesLeft()
 	if err != nil {
 		return "", err
 	}
 	var errs []error
 	for _, n := range names {
-		nt, err := removeLeftover(n)
+		nt, err := removeLeftCheckService(n)
+		if nt != "" && notedBefore(n) {
+			nt = "" // said once already, by an earlier call
+		}
 		note = joinNote(note, nt)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", n, err))
 		}
 	}
 	return note, errors.Join(errs...)
+}
+
+// checkServicesLeft and removeLeftCheckService are
+// MemberCheckServicesLeft and removeLeftover; test seams.
+var (
+	checkServicesLeft      = MemberCheckServicesLeft
+	removeLeftCheckService = removeLeftover
+)
+
+// notedServices is the check services a note has named in the install,
+// upgrade or repair under way (nil outside one): an install removes
+// leftovers, then its own check does again, and a service still listed
+// is named once in it. A new operation names it again.
+var (
+	notedMu       sync.Mutex
+	notedServices map[string]bool
+)
+
+// beginNotes starts an operation's record of the services named; the
+// function it returns ends it, putting back the one before.
+func beginNotes() (end func()) {
+	notedMu.Lock()
+	defer notedMu.Unlock()
+	prev := notedServices
+	notedServices = map[string]bool{}
+	return func() {
+		notedMu.Lock()
+		defer notedMu.Unlock()
+		notedServices = prev
+	}
+}
+
+// notedBefore reports whether a note in this operation named the service
+// name already, and records that one does now. Outside an operation it
+// is always false.
+func notedBefore(name string) bool {
+	notedMu.Lock()
+	defer notedMu.Unlock()
+	if notedServices == nil {
+		return false
+	}
+	if notedServices[name] {
+		return true
+	}
+	notedServices[name] = true
+	return false
 }
 
 func removeLeftover(name string) (string, error) {

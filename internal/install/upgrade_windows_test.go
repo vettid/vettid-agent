@@ -1892,3 +1892,70 @@ func TestAskDomainControllerDeadline(t *testing.T) {
 		t.Errorf("in time: %v", err)
 	}
 }
+
+// A repair passes Say on: the question for a domain controller is shown
+// at a repair too.
+func TestRepairSays(t *testing.T) {
+	f := newFakeUpgrade(t)
+	memberLookup = func(s string) (Member, error) { return Member{}, fmt.Errorf("%w: %s", errMemberNotNamed, s) }
+	readConfig = func(string) (channel.ServiceConfig, error) {
+		return channel.ServiceConfig{Member: "S-1-5-21-7-8-9-1105"}, nil
+	}
+	var said []string
+	askDomainController = func(_ *windows.SID, say func(string)) error {
+		say("Looking for a domain controller of vt.lab…")
+		return nil
+	}
+	_, err := Repair(RepairOptions{Name: "work", Program: filepath.Join(f.src, programName), CheckMember: f.checkMember, Say: func(l string) { said = append(said, l) }})
+	if !errors.Is(err, ErrNotChecked) || len(said) != 1 {
+		t.Errorf("said %q, %v", said, err)
+	}
+}
+
+// Each upgrade has its own record of the check services named: within
+// one, a service still listed is named once; the next names it again.
+func TestUpgradeNotesPerOperation(t *testing.T) {
+	oldLeft, oldRemove := checkServicesLeft, removeLeftCheckService
+	t.Cleanup(func() { checkServicesLeft, removeLeftCheckService = oldLeft, oldRemove })
+	checkServicesLeft = func() ([]string, error) { return []string{"vettid-agent-member-check-x"}, nil }
+	removeLeftCheckService = func(n string) (string, error) { return "still listed: " + n, nil }
+	for i := 0; i < 2; i++ {
+		f := newFakeUpgrade(t)
+		var notes []string
+		checkMemberToken = func(Member, string) (string, error) {
+			for j := 0; j < 2; j++ {
+				n, err := RemoveMemberCheckService()
+				if err != nil {
+					return "", err
+				}
+				notes = append(notes, n)
+			}
+			return "", nil
+		}
+		if _, err := f.upgrade(); err != nil {
+			t.Fatalf("upgrade %d: %v", i, err)
+		}
+		if len(notes) != 2 || notes[0] != "still listed: vettid-agent-member-check-x" || notes[1] != "" {
+			t.Errorf("upgrade %d: %q", i, notes)
+		}
+	}
+}
+
+// With no domain controller reached, the substatus is left out of the
+// full error that follows the refusal too.
+func TestUpgradeErrorTextNoSubstatus(t *testing.T) {
+	tok := windowsError{code: errNoLogonServers, err: windows.Errno(errNoLogonServers), sub: errAccountDisabled, subErr: windows.Errno(errAccountDisabled)}
+	refused := &memberRefused{fmt.Errorf("%w: %w", ErrTokenNotBuilt, tok)}
+	for _, held := range []error{ErrUpgradeHalf, ErrUpgradeRunsHeld} {
+		err := fmt.Errorf("%w: the member account DOM\\bob: %w", held, refused)
+		got := UpgradeErrorText(err, `DOM\bob`, ActUpgrade)
+		if !strings.Contains(got, "no domain controller could be reached") || strings.Contains(got, "1331") || !strings.Contains(got, "\n") {
+			t.Errorf("%v: %s", held, got)
+		}
+	}
+	// A refusal from the domain controller keeps it.
+	tok.code, tok.err = 1327, windows.Errno(1327) // ERROR_ACCOUNT_RESTRICTION
+	if got := tok.Error(); !strings.Contains(got, "error 1331") {
+		t.Errorf("with a controller: %s", got)
+	}
+}
