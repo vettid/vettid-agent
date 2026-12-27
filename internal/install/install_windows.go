@@ -66,7 +66,7 @@ type Installed struct {
 	Config, RunConfig string
 	// Runners are the pairing's two runner accounts, slot 1 then 2.
 	Runners []string
-	// Note is what the hand-over leaves to say, if anything.
+	// Note is what the install leaves to say, if anything.
 	Note string
 	// Shortcuts are the Start menu's shortcuts made for pair and forget.
 	Shortcuts []string
@@ -157,6 +157,10 @@ var (
 	// accountLeftovers names what the service's account has left
 	// from an earlier install: a profile, or rights through LSA.
 	accountLeftovers = realAccountLeftovers
+	// removeLeftCheck is RemoveMemberCheckService.
+	removeLeftCheck = RemoveMemberCheckService
+	// checkMemberToken is CheckMemberToken.
+	checkMemberToken = CheckMemberToken
 	// adminOnlyFolders is the program folder's check (run.AdminOnlyFolders).
 	adminOnlyFolders = run.AdminOnlyFolders
 	// adminOnlyAncestors is the check of the folders above
@@ -258,7 +262,7 @@ func Install(o Options) (Installed, error) {
 }
 
 func installLocked(o Options, in *Installed) error {
-	if err := preflight(o.Name, *in); err != nil {
+	if err := preflight(o.Name, in); err != nil {
 		return err
 	}
 	steps, err := installSteps(o, in)
@@ -280,7 +284,13 @@ func installLocked(o Options, in *Installed) error {
 
 // preflight refuses, before anything is changed, a name that is in use
 // and a shared folder another account could change.
-func preflight(n string, in Installed) error {
+func preflight(n string, in *Installed) error {
+	// A member-check service an interrupted install left is removed.
+	note, err := removeLeftCheck()
+	in.Note = joinNote(in.Note, note)
+	if err != nil {
+		return fmt.Errorf("%w: removing a member-check service an earlier install left: %v", ErrInstallFailed, err)
+	}
 	exists, err := serviceExists(in.Service)
 	if err != nil {
 		return fmt.Errorf("%w: looking for the service %s: %v", ErrInstallFailed, in.Service, err)
@@ -501,6 +511,13 @@ func runSteps(steps []step) error {
 				left = append(left, fmt.Sprintf("%s (%v)", steps[j].name(), uerr))
 			}
 		}
+		// The member's refusal, from the check of its own token, is the
+		// refusal itself once every step before it was undone: as if
+		// CheckMember had refused.
+		var refused *memberRefused
+		if errors.As(err, &refused) && len(left) == 0 {
+			return refused.err
+		}
 		msg := fmt.Sprintf("%s: %v", s.what, err)
 		var own *cleanupError
 		switch {
@@ -515,6 +532,38 @@ func runSteps(steps []step) error {
 		return fmt.Errorf("%w: %s", ErrInstallFailed, msg)
 	}
 	return nil
+}
+
+// memberRefused marks a step's error as the member's refusal
+// (CheckMemberToken).
+type memberRefused struct{ err error }
+
+func (e *memberRefused) Error() string { return e.err.Error() }
+func (e *memberRefused) Unwrap() error { return e.err }
+
+// MemberRefusal is the member's refusal err carries, from an upgrade's or
+// a repair's checks of the member, for Refusal; nil if it carries none.
+func MemberRefusal(err error) error {
+	var r *memberRefused
+	if errors.As(err, &r) {
+		return r.err
+	}
+	return nil
+}
+
+// UpgradeErrorText is an upgrade's or a repair's error as shown: a
+// refusal of the member in install's words (Refusal), any other error as
+// it is. When files are left to put back or runs stay held, the full
+// error follows the refusal, so that what is left is named.
+func UpgradeErrorText(err error, member string) string {
+	r := MemberRefusal(err)
+	switch {
+	case r == nil:
+		return err.Error()
+	case errors.Is(err, ErrUpgradeHalf), errors.Is(err, ErrUpgradeRunsHeld), errors.Is(err, ErrRepairHalf), errors.Is(err, ErrRepairRunsHeld):
+		return Refusal(r, member) + "\n" + err.Error()
+	}
+	return Refusal(r, member)
 }
 
 // realSteps are Install's changes on this computer.
@@ -634,6 +683,19 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			return nil
 		},
 		undo: removeProgram,
+	}, {
+		// A domain member's own token, checked as SYSTEM by the program
+		// just put in its administrator-only folder; nothing for a local
+		// member, whose groups CheckMember read.
+		what: "the check of the member's own token",
+		do: func() error {
+			note, err := checkMemberToken(o.Member, in.Program)
+			in.Note = joinNote(in.Note, note)
+			if err != nil {
+				return &memberRefused{err}
+			}
+			return nil
+		},
 	}, {
 		what: "the shared folder " + agentDir,
 		do: func() error {

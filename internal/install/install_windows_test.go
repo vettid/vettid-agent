@@ -262,6 +262,9 @@ func withInstallSeams(t *testing.T) (pf, pd string) {
 	configPath = func(n string) (string, error) { return filepath.Join(pd, "VettID", "agent", n+".json"), nil }
 	serviceExists = func(string) (bool, error) { return false, nil }
 	eventSourceExists = func(string) (bool, error) { return false, nil }
+	oldLeftCheck := removeLeftCheck
+	t.Cleanup(func() { removeLeftCheck = oldLeftCheck })
+	removeLeftCheck = func() (string, error) { return "", nil }
 	return pf, pd
 }
 
@@ -295,6 +298,13 @@ func TestInstallPreflight(t *testing.T) {
 		setup(t)
 		serviceExists = func(name string) (bool, error) { return name == "vettid-agent-work", nil }
 		try(t, "work", ErrInstalled, "the service vettid-agent-work exists")
+	})
+	t.Run("a member-check service left that can't be removed", func(t *testing.T) {
+		setup(t)
+		removeLeftCheck = func() (string, error) {
+			return "", errors.New("vettid-agent-member-check-0123456789abcdef: not the connector's member check, so it is left alone")
+		}
+		try(t, "work", ErrInstallFailed, "removing a member-check service an earlier install left: vettid-agent-member-check-0123456789abcdef")
 	})
 	t.Run("service unreadable", func(t *testing.T) {
 		setup(t)
@@ -551,7 +561,7 @@ func TestRealStepsOrder(t *testing.T) {
 	}
 	r1, _ := runner.Name("work", 1)
 	r2, _ := runner.Name("work", 2)
-	want := []string{"the program folder ", "the shared folder ", "the configuration file ", "the run configuration ", "the event source ",
+	want := []string{"the program folder ", "the check of the member's own token", "the shared folder ", "the configuration file ", "the run configuration ", "the event source ",
 		"the service ", "the service account's privilege ", "the runner account " + r1, "the scheduled-task deny entry for the run account " + r1,
 		"the runner account " + r2, "the scheduled-task deny entry for the run account " + r2,
 		"the record of the run accounts' SIDs ", "the Start menu shortcuts", "closing the service"}
@@ -559,9 +569,23 @@ func TestRealStepsOrder(t *testing.T) {
 		t.Fatalf("%d steps, want %d", len(steps), len(want))
 	}
 	for i, s := range steps {
-		if !strings.HasPrefix(s.what, want[i]) || (s.undo == nil) != (i == len(want)-1) {
+		if !strings.HasPrefix(s.what, want[i]) || (s.undo == nil) != (i == 1 || i == len(want)-1) {
 			t.Errorf("step %d: %q (undo %v), want %q", i, s.what, s.undo != nil, want[i])
 		}
+	}
+	// The token check is of the member, by the program just installed,
+	// and its refusal is marked as the member's.
+	old := checkMemberToken
+	t.Cleanup(func() { checkMemberToken = old })
+	var asked []string
+	checkMemberToken = func(m Member, program string) (string, error) {
+		asked = append(asked, m.SID+" "+program)
+		return "", ErrAdministrator
+	}
+	err = steps[1].do()
+	var refused *memberRefused
+	if !errors.As(err, &refused) || !errors.Is(err, ErrAdministrator) || strings.Join(asked, ";") != `S-1-5-21-1-2-3-1001 C:\PF\VettID\work\vettid-agent.exe` {
+		t.Errorf("the token check: %v, asked %q", err, asked)
 	}
 	// With a hand-over, the service's first start is the last step before
 	// its handle is closed, and has no undo of its own.

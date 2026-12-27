@@ -45,28 +45,47 @@ type fake struct {
 	rightsErr error
 	asked     []string // SIDs whose rights were read
 	dcErr     error
-	onGroups  func() // called when the groups are read
+	onGroups  func()              // called when the groups are read
+	local     map[string][]string // local group SID -> its members
+	localErr  error
 }
 
 var std = Member{Name: `PC\agent`, SID: "S-1-5-21-1-2-3-1001"}
+
+// dom is a domain account.
+var dom = Member{Name: `DOM\bob`, SID: "S-1-5-21-7-8-9-1105"}
 
 func install(t *testing.T) *fake {
 	t.Helper()
 	f := &fake{
 		lua: 1, luaType: registry.DWORD, elevation: tokenElevationTypeFull,
 		domain: "S-1-5-21-1-2-3",
-		names:  map[string]string{std.SID: std.Name},
-		sids:   map[string]string{std.Name: std.SID},
+		names:  map[string]string{std.SID: std.Name, dom.SID: dom.Name},
+		sids:   map[string]string{std.Name: std.SID, dom.Name: dom.SID},
 		admins: []string{"S-1-5-21-1-2-3-500", "S-1-5-21-1-2-3-1000"},
 		groups: []string{"S-1-5-32-545"},
 		rights: map[string][]string{"S-1-1-0": {"SeChangeNotifyPrivilege", "SeNetworkLogonRight"}, "S-1-5-32-545": {"SeInteractiveLogonRight"}},
+		// As Windows makes it: Users holds INTERACTIVE and Authenticated
+		// Users.
+		local: map[string][]string{"S-1-5-32-545": {"S-1-5-4", "S-1-5-11"}, "S-1-5-32-551": nil},
 	}
 	oldLUA, oldElev, oldDomain, oldName, oldSID := readEnableLUA, elevationType, localAccountDomain, accountName, accountSID
-	oldAdmins, oldGroups, oldRights, oldDC := administratorsMembers, memberGroups, accountRights, refuseDomainController
+	oldAdmins, oldGroups, oldRights, oldDC, oldLocal := administratorsMembers, memberGroups, accountRights, refuseDomainController, localGroups
 	t.Cleanup(func() {
 		readEnableLUA, elevationType, localAccountDomain, accountName, accountSID = oldLUA, oldElev, oldDomain, oldName, oldSID
-		administratorsMembers, memberGroups, accountRights, refuseDomainController = oldAdmins, oldGroups, oldRights, oldDC
+		administratorsMembers, memberGroups, accountRights, refuseDomainController, localGroups = oldAdmins, oldGroups, oldRights, oldDC, oldLocal
 	})
+	localGroups = func() ([]localGroup, error) {
+		var out []localGroup
+		for g, ms := range f.local {
+			lg := localGroup{SID: mustSID(t, g)}
+			for _, m := range ms {
+				lg.Members = append(lg.Members, mustSID(t, m))
+			}
+			out = append(out, lg)
+		}
+		return out, f.localErr
+	}
 	refuseDomainController = func() error { return f.dcErr }
 	readEnableLUA = func() (uint64, uint32, error) { return f.lua, f.luaType, f.luaErr }
 	elevationType = func() (uint32, error) { return f.elevation, f.elevErr }
@@ -167,8 +186,16 @@ func TestCheckAccount(t *testing.T) {
 		{"a bad SID", Member{Name: std.Name, SID: "x"}, func(*fake) {}, ErrNotChecked, "SID"},
 		{"RID 500", Member{Name: `PC\Admin`, SID: "S-1-5-21-1-2-3-500"}, func(f *fake) { f.domainErr = errors.New("domain read") }, ErrAdministrator, "built-in"},
 		{"a domain's RID 500", Member{Name: `DOM\Administrator`, SID: "S-1-5-21-7-8-9-500"}, func(*fake) {}, ErrAdministrator, "built-in"},
-		{"a domain account", Member{Name: `DOM\bob`, SID: "S-1-5-21-7-8-9-1001"}, func(f *fake) { f.groupsErr = errors.New("groups read") }, ErrNotLocal, ""},
-		{"an Entra ID account", Member{Name: `AzureAD\bob`, SID: "S-1-12-1-1-2-3-4"}, func(*fake) {}, ErrNotLocal, ""},
+		// A domain account passes the checks made here without its groups
+		// read by name: its own token is checked by CheckMemberToken.
+		{"a domain account", dom, func(f *fake) { f.groupsErr = errors.New("groups read") }, nil, ""},
+		{"a domain account directly in Administrators", dom, func(f *fake) { f.admins = append(f.admins, dom.SID) }, ErrAdministrator, "in Administrators"},
+		{"a domain account renamed", dom, func(f *fake) { f.names[dom.SID] = `DOM\other`; f.sids[`DOM\other`] = dom.SID }, ErrNotChecked, "now named"},
+		{"a domain account, Administrators unreadable", dom, func(f *fake) { f.adminsErr = errors.New("NetLocalGroupGetMembers: 5") }, ErrNotChecked, "members of Administrators"},
+		{"an Entra ID account", Member{Name: `AzureAD\bob`, SID: "S-1-12-1-1-2-3-4"}, func(*fake) {}, ErrEntraID, ""},
+		{"neither local nor a domain's", Member{Name: `X\bob`, SID: "S-1-5-21-7-8-1001"}, func(*fake) {}, ErrNotChecked, "neither"},
+		{"INTERACTIVE in Administrators", std, func(f *fake) { f.admins = append(f.admins, "S-1-5-4") }, ErrAdministrator, "which a signed-in member's token holds"},
+		{"CONSOLE LOGON in Administrators, for a domain account", dom, func(f *fake) { f.admins = append(f.admins, "S-1-2-1") }, ErrAdministrator, "which a signed-in member's token holds"},
 		{"domain unreadable", std, func(f *fake) { f.domainErr = windows.ERROR_ACCESS_DENIED }, ErrNotChecked, "this computer's accounts"},
 		{"SID unnamed", std, func(f *fake) { delete(f.names, std.SID) }, ErrNotChecked, "name"},
 		{"renamed", std, func(f *fake) { f.names[std.SID] = `PC\other`; f.sids[`PC\other`] = std.SID }, ErrNotChecked, "now named"},
@@ -195,6 +222,26 @@ func TestCheckAccount(t *testing.T) {
 		}, ErrNotChecked, "another account"},
 		{"every account's group given SeDebugPrivilege", std, func(f *fake) { f.rights["S-1-5-21-1-2-3-513"] = []string{"SeDebugPrivilege"} }, ErrPrivileged, "through S-1-5-21-1-2-3-513"},
 		{"NTLM Authentication given SeTcbPrivilege", std, func(f *fake) { f.rights["S-1-5-64-10"] = []string{"SeTcbPrivilege"} }, ErrPrivileged, "through S-1-5-64-10"},
+		{"INTERACTIVE in Backup Operators", std, func(f *fake) {
+			f.local["S-1-5-32-551"] = []string{"S-1-5-4"}
+			f.rights["S-1-5-32-551"] = []string{"SeBackupPrivilege"}
+		}, ErrPrivileged, "through S-1-5-32-551, which holds S-1-5-4"},
+		{"key trust in a local group given SeDebugPrivilege", std, func(f *fake) {
+			f.local["S-1-5-21-1-2-3-1010"] = []string{"S-1-5-32-546", "S-1-18-4"}
+			f.rights["S-1-5-21-1-2-3-1010"] = []string{"SeDebugPrivilege"}
+		}, ErrPrivileged, "which holds S-1-18-4"},
+		{"a sign-in group in a local group with no refused right", std, func(f *fake) {
+			f.local["S-1-5-32-555"] = []string{"S-1-5-4"}
+			f.rights["S-1-5-32-555"] = []string{"SeRemoteInteractiveLogonRight"}
+		}, nil, ""},
+		{"a local group with a refused right but no sign-in group", std, func(f *fake) {
+			f.local["S-1-5-32-551"] = []string{"S-1-5-21-1-2-3-1002"}
+			f.rights["S-1-5-32-551"] = []string{"SeBackupPrivilege"}
+		}, nil, ""},
+		{"Administrators holding a sign-in group, read as a local group", std, func(f *fake) {
+			f.local["S-1-5-32-544"] = []string{"S-1-18-1"}
+		}, ErrAdministrator, "which a signed-in member's token holds"},
+		{"local groups unreadable", std, func(f *fake) { f.localErr = errors.New("NetLocalGroupEnum: 5") }, ErrNotChecked, "this computer's groups"},
 		{"SYSTEM in Administrators", std, func(f *fake) { f.admins = append(f.admins, "S-1-5-18"); f.names["S-1-5-18"] = `NT AUTHORITY\SYSTEM` }, ErrServiceInAdministrators, `NT AUTHORITY\SYSTEM, S-1-5-18`}} {
 		f := install(t)
 		c.edit(f)
@@ -347,8 +394,9 @@ func TestCheckAccountReal(t *testing.T) {
 	err = checkAccount(m)
 	switch {
 	case !inDomain(u.User.Sid, d):
-		if !errors.Is(err, ErrNotLocal) {
-			t.Errorf("%s is not a local account, but: %v", m.Name, err)
+		// Checked further by its own token (CheckMemberToken), or refused.
+		if err != nil && !errors.Is(err, ErrEntraID) && !errors.Is(err, ErrAdministrator) && !errors.Is(err, ErrPrivileged) {
+			t.Errorf("%s is not a local account: %v", m.Name, err)
 		}
 	case admin:
 		if !errors.Is(err, ErrAdministrator) {

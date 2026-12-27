@@ -76,6 +76,10 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		if c := statusUpgradeHold(*name, stdout, stderr); c > code {
 			code = c
 		}
+		// A member-check service an install left (Windows).
+		if c := statusMemberCheckLeft(stdout, stderr); c > code {
+			code = c
+		}
 		return code
 	}
 	if *dir == "" || fs.NArg() != 0 {

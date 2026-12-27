@@ -31,6 +31,7 @@ var commands = []command{
 	{name: "install", summary: "install a pairing's connector as a service for a member account (Windows, as an administrator)", run: runInstall},
 	{name: "uninstall", summary: "remove a pairing's connector service and what its install made (Windows, as an administrator)", run: runUninstall},
 	{name: "service", summary: "run as a pairing's connector service (started by the system's service manager only)", run: runService},
+	{name: "member-check", summary: "(internal) check a domain member's own token, run as SYSTEM by install for a moment (Windows)", run: runMemberCheck},
 	{name: "runhelper", summary: "(internal) run as a pairing's run helper, the one root component (started by its socket only; Linux)", run: runRunHelper},
 	{name: "checker", summary: "(internal) the administrator check's oneshot for a pairing's run helper, run as root by its unit (Linux)", run: runChecker},
 	{name: "policycheck", summary: "(internal) the shared policy check's oneshot, run as root by its unit (Linux)", run: runPolicyCheck},

@@ -73,6 +73,8 @@ type Upgraded struct {
 	Regranted bool
 	// Note says what else the person should know.
 	Note string
+	// Member is the member account's name, once read, for Refusal.
+	Member string
 }
 
 // The upgrade's outcomes other than success. Each wraps the inner error,
@@ -164,7 +166,8 @@ var (
 //
 //  1. checks, with nothing changed if one fails: the service is the one
 //     install makes, its configuration reads and its member passes the
-//     member checks again, the program folder and the folders above it
+//     member checks again (for a repair, a domain member's own token
+//     too, by the installed program), the program folder and the folders above it
 //     are ones only an administrator can change, the run accounts are as
 //     specified with the SIDs install recorded, and the new program and
 //     launcher are read, without following a link, from a folder only an
@@ -176,6 +179,8 @@ var (
 //     accounts' processes ended;
 //  4. each file written beside the old one and renamed over it, the old
 //     one kept; the files in place and the folder's lists checked again;
+//     then a domain member's own token checked by the new program, a
+//     refusal putting the old files back (CheckMemberToken);
 //  5. the start set back to on demand and the new program started as the
 //     service: if it doesn't run, it is stopped, the old files are put
 //     back (ErrUpgradeNoStart), and nothing else has changed; once it
@@ -285,12 +290,13 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	if err != nil {
 		return stop("the member account %s could not be looked up: %w", c.Member, err)
 	}
+	u.Member = m.Name
 	check := o.CheckMember
 	if check == nil {
 		check = CheckMember
 	}
 	if err := check(m); err != nil {
-		return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, err)
+		return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, &memberRefused{err})
 	}
 	vettidPF := filepath.Dir(u.ProgramDir)
 	for _, d := range []string{vettidPF, u.ProgramDir} {
@@ -303,6 +309,17 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	}
 	if err := adminOnlyFolders(u.ProgramDir); err != nil {
 		return stop("the program folder: %w", err)
+	}
+	// A domain member's own token, checked by the installed program, in
+	// the folder just checked: here for a repair, which runs from that
+	// program; for an upgrade, by the new program once it is in place
+	// (step 4), with the old files put back if it refuses.
+	if o.repair {
+		note, err := checkMemberToken(m, filepath.Join(u.ProgramDir, programName))
+		u.Note = joinNote(u.Note, note)
+		if err != nil {
+			return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, &memberRefused{err})
+		}
 	}
 	sids := map[int]*windows.SID{}
 	for slot := 1; slot <= runner.Slots; slot++ {
@@ -511,6 +528,15 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	}
 	if err == nil {
 		err = checkPlaced(u.ProgramDir, files)
+	}
+	if err == nil && !o.repair {
+		// The new program, in place and checked, checks a domain
+		// member's own token; a refusal puts the old files back.
+		note, cerr := checkMemberToken(m, filepath.Join(u.ProgramDir, programName))
+		u.Note = joinNote(u.Note, note)
+		if cerr != nil {
+			err = fmt.Errorf("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, &memberRefused{cerr})
+		}
 	}
 	putBack := func(why error, outcome error) error {
 		if o.repair {

@@ -11,3 +11,5 @@ func statusSweep(n string, stdout, stderr io.Writer) int { return 0 }
 // statusUpgradeHold is the status's look for an upgrade's hold, built on
 // Windows only so far.
 func statusUpgradeHold(n string, stdout, stderr io.Writer) int { return 0 }
+
+func statusMemberCheckLeft(stdout, stderr io.Writer) int { return 0 }

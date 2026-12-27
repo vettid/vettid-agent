@@ -1,0 +1,451 @@
+//go:build windows
+
+package install
+
+import (
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+// domFacts is a standard domain member's token: Domain Users, Users,
+// Everyone, Authenticated Users, NETWORK.
+func domFacts(t *testing.T) tokenFacts {
+	t.Helper()
+	f := tokenFacts{User: mustSID(t, dom.SID), Privileges: []string{"SeChangeNotifyPrivilege"}}
+	for _, s := range []string{"S-1-5-21-7-8-9-513", "S-1-5-32-545", "S-1-1-0", "S-1-5-11", "S-1-5-2"} {
+		f.Groups = append(f.Groups, tokenGroup{SID: mustSID(t, s), Attributes: windows.SE_GROUP_ENABLED})
+	}
+	return f
+}
+
+// A domain member's token: each refusal is its own error, and a standard
+// one passes.
+func TestCheckTokenFacts(t *testing.T) {
+	const denyOnly = windows.SE_GROUP_USE_FOR_DENY_ONLY
+	for _, c := range []struct {
+		name      string
+		edit      func(*fake, *tokenFacts)
+		want      error
+		inMessage string
+	}{
+		{"standard", func(*fake, *tokenFacts) {}, nil, ""},
+		{"another account's token", func(_ *fake, tf *tokenFacts) { tf.User = mustSID(t, "S-1-5-21-7-8-9-1106") }, ErrNotChecked, "another account's"},
+		{"no user", func(_ *fake, tf *tokenFacts) { tf.User = nil }, ErrNotChecked, "another account's"},
+		{"no groups", func(_ *fake, tf *tokenFacts) { tf.Groups = nil }, ErrNotChecked, "holds no group"},
+		{"a group unreadable", func(_ *fake, tf *tokenFacts) { tf.Groups = append(tf.Groups, tokenGroup{}) }, ErrNotChecked, "can't be read"},
+		{"Administrators, enabled", func(_ *fake, tf *tokenFacts) {
+			tf.Groups = append(tf.Groups, tokenGroup{SID: mustSID(t, "S-1-5-32-544"), Attributes: windows.SE_GROUP_ENABLED})
+		}, ErrAdministrator, "by its own token"},
+		{"Administrators, deny-only", func(_ *fake, tf *tokenFacts) {
+			tf.Groups = append(tf.Groups, tokenGroup{SID: mustSID(t, "S-1-5-32-544"), Attributes: denyOnly})
+		}, ErrAdministrator, "by its own token"},
+		{"the member itself in Administrators", func(f *fake, _ *tokenFacts) { f.admins = append(f.admins, dom.SID) }, ErrAdministrator, "in Administrators"},
+		{"a domain group in Administrators", func(f *fake, tf *tokenFacts) {
+			f.admins = append(f.admins, "S-1-5-21-7-8-9-1200")
+			tf.Groups = append(tf.Groups, tokenGroup{SID: mustSID(t, "S-1-5-21-7-8-9-1200"), Attributes: windows.SE_GROUP_ENABLED})
+		}, ErrAdministrator, "through S-1-5-21-7-8-9-1200"},
+		{"a deny-only group in Administrators", func(f *fake, tf *tokenFacts) {
+			f.admins = append(f.admins, "S-1-5-21-7-8-9-1200")
+			tf.Groups = append(tf.Groups, tokenGroup{SID: mustSID(t, "S-1-5-21-7-8-9-1200"), Attributes: denyOnly})
+		}, ErrAdministrator, "through S-1-5-21-7-8-9-1200"},
+		{"SeDebugPrivilege in the token", func(_ *fake, tf *tokenFacts) { tf.Privileges = append(tf.Privileges, "SeDebugPrivilege") }, ErrPrivileged, "in its own token"},
+		{"a token group given SeBackupPrivilege", func(f *fake, tf *tokenFacts) {
+			tf.Groups = append(tf.Groups, tokenGroup{SID: mustSID(t, "S-1-5-21-7-8-9-1300")})
+			f.rights["S-1-5-21-7-8-9-1300"] = []string{"SeBackupPrivilege"}
+		}, ErrPrivileged, "through S-1-5-21-7-8-9-1300"},
+		{"INTERACTIVE given SeTcbPrivilege (not in an S4U token)", func(f *fake, _ *tokenFacts) { f.rights["S-1-5-4"] = []string{"SeTcbPrivilege"} }, ErrPrivileged, "through S-1-5-4"},
+		{"INTERACTIVE in a local group given SeBackupPrivilege (not in an S4U token)", func(f *fake, _ *tokenFacts) {
+			f.local["S-1-5-32-551"] = []string{"S-1-5-4"}
+			f.rights["S-1-5-32-551"] = []string{"SeBackupPrivilege"}
+		}, ErrPrivileged, "through S-1-5-32-551, which holds S-1-5-4"},
+		{"the member given SeImpersonatePrivilege", func(f *fake, _ *tokenFacts) { f.rights[dom.SID] = []string{"SeImpersonatePrivilege"} }, ErrPrivileged, "SeImpersonatePrivilege"},
+		{"rights unreadable", func(f *fake, _ *tokenFacts) { f.rightsErr = errors.New("NTSTATUS 0xc0000022") }, ErrNotChecked, "rights"},
+		{"renamed meanwhile", func(f *fake, _ *tokenFacts) { f.names[dom.SID] = `DOM\other`; f.sids[`DOM\other`] = dom.SID }, ErrNotChecked, "now named"},
+	} {
+		f := install(t)
+		tf := domFacts(t)
+		c.edit(f, &tf)
+		var members []*windows.SID
+		for _, s := range f.admins {
+			members = append(members, mustSID(t, s))
+		}
+		err := checkTokenFacts(dom, mustSID(t, dom.SID), tf, members)
+		if c.want == nil && err != nil || c.want != nil && (!errors.Is(err, c.want) || !strings.Contains(err.Error(), c.inMessage)) {
+			t.Errorf("%s: %v, want %v (%q)", c.name, err, c.want, c.inMessage)
+		}
+	}
+}
+
+// fakeToken puts tf (or err) behind memberToken, recording what was asked.
+func fakeToken(t *testing.T, tf tokenFacts, err error) *[]string {
+	t.Helper()
+	old := memberToken
+	t.Cleanup(func() { memberToken = old })
+	var asked []string
+	memberToken = func(name string, kind accountKind) (tokenFacts, error) {
+		asked = append(asked, name+" "+kind.String())
+		return tf, err
+	}
+	return &asked
+}
+
+// The check as the service runs it: the member by its SID only, each
+// verdict its exit code.
+func TestMemberCheckCode(t *testing.T) {
+	f := install(t)
+	asked := fakeToken(t, domFacts(t), nil)
+	if got := MemberCheckCode(dom.SID); got != codePassed {
+		t.Errorf("standard: %#x", got)
+	}
+	if strings.Join(*asked, ";") != `DOM\bob a domain account` {
+		t.Errorf("token asked for %q", *asked)
+	}
+	// A local account's token is built by MSV1_0 (the CI tests use it).
+	*asked = nil
+	tf := domFacts(t)
+	tf.User = mustSID(t, std.SID)
+	fakeToken(t, tf, nil)
+	asked = fakeToken(t, tf, nil)
+	MemberCheckCode(std.SID)
+	if strings.Join(*asked, ";") != `PC\agent a local account` {
+		t.Errorf("local: token asked for %q", *asked)
+	}
+
+	asked = fakeToken(t, domFacts(t), nil)
+	for _, c := range []struct {
+		name string
+		sid  string
+		edit func()
+		want uint32
+	}{
+		{"not a SID", "x", func() {}, codeNotChecked},
+		{"Entra ID, before any logon", "S-1-12-1-1-2-3-4", func() {}, codeEntraID},
+		{"neither local nor a domain's", "S-1-5-21-7-8-1001", func() {}, codeNotChecked},
+		{"name unreadable", dom.SID, func() { delete(f.names, dom.SID) }, codeNotChecked},
+		{"Administrators unreadable", dom.SID, func() { f.adminsErr = errors.New("5") }, codeNotChecked},
+		{"in Administrators", dom.SID, func() { f.admins = append(f.admins, dom.SID) }, codeAdministrator},
+		{"no logon server", dom.SID, func() { fakeToken(t, tokenFacts{}, errors.Join(errors.New("the S4U logon"), windows.Errno(1311))) }, codeTokenBase | 1311},
+		{"no Windows code", dom.SID, func() { fakeToken(t, tokenFacts{}, errors.New("odd")) }, codeTokenUnknown},
+		{"privileged", dom.SID, func() {
+			tf := domFacts(t)
+			tf.Privileges = []string{"SeBackupPrivilege"}
+			fakeToken(t, tf, nil)
+		}, codePrivilegeBase | 2},
+	} {
+		f = install(t)
+		asked = fakeToken(t, domFacts(t), nil)
+		c.edit()
+		if got := MemberCheckCode(c.sid); got != c.want {
+			t.Errorf("%s: %#x, want %#x", c.name, got, c.want)
+		}
+		if c.want == codeEntraID && len(*asked) != 0 {
+			t.Errorf("%s: a token was asked for: %q", c.name, *asked)
+		}
+	}
+}
+
+// Each verdict code maps back to its refusal; anything else is
+// ErrNotChecked, and 0 is never a pass.
+func TestVerdictError(t *testing.T) {
+	for _, c := range []struct {
+		code uint32
+		want error
+		in   string
+	}{
+		{codePassed, nil, ""},
+		{codeAdministrator, ErrAdministrator, ""},
+		{codePrivileged, ErrPrivileged, ""},
+		{codePrivilegeBase | 1, ErrPrivileged, "SeDebugPrivilege, in its own token"},
+		{codePrivilegeBase | 11, ErrPrivileged, "SeRelabelPrivilege, in its own token"},
+		{codePrivilegeBase | 12, ErrNotChecked, "no verdict"},
+		{codePrivilegeBase, ErrNotChecked, "no verdict"},
+		{codeTimeLimit, ErrNotChecked, "its own time limit (1m40s)"},
+		{codeEntraID, ErrEntraID, ""},
+		{codeTokenUnknown, ErrTokenNotBuilt, ""},
+		{codeTokenBase | 1311, ErrTokenNotBuilt, windows.Errno(1311).Error()},
+		{codeNotChecked, ErrNotChecked, ""},
+		{0, ErrNotChecked, "no verdict"},
+		{1, ErrNotChecked, "no verdict"},
+		{uint32(windows.ERROR_OPERATION_ABORTED), ErrNotChecked, "no verdict"},
+	} {
+		err := verdictError(c.code)
+		if c.want == nil && err != nil || c.want != nil && (!errors.Is(err, c.want) || !strings.Contains(err.Error(), c.in)) {
+			t.Errorf("%#x: %v, want %v", c.code, err, c.want)
+		}
+	}
+	for _, err := range []error{nil, ErrAdministrator, ErrPrivileged, ErrEntraID, ErrNotChecked, ErrTokenNotBuilt} {
+		if back := verdictError(verdictCode(err)); (err == nil) != (back == nil) || err != nil && !errors.Is(back, err) {
+			t.Errorf("%v: back as %v", err, back)
+		}
+	}
+	// A domain member's refused privilege is named, as for a local one,
+	// in each form the checks give it.
+	for _, p := range PrivilegesRefused {
+		for _, err := range []error{
+			fmt.Errorf("%w: %s, in its own token", ErrPrivileged, p),
+			fmt.Errorf("%w: %s, through S-1-5-32-551", ErrPrivileged, p),
+			fmt.Errorf("%w: %s", ErrPrivileged, p),
+		} {
+			back := verdictError(verdictCode(err))
+			if !errors.Is(back, ErrPrivileged) || detail(back) != p+", in its own token" {
+				t.Errorf("%v: back as %v", err, back)
+			}
+		}
+	}
+}
+
+// The installer's side: a local member needs no check service, an Entra
+// ID member is refused without one, a domain member gets its verdict,
+// and a check that can't run refuses.
+func TestCheckMemberToken(t *testing.T) {
+	f := install(t)
+	old := memberCheckRun
+	t.Cleanup(func() { memberCheckRun = old })
+	var ran []string
+	code, runNote, runErr := uint32(codePassed), "", error(nil)
+	memberCheckRun = func(program, sid string) (uint32, string, error) {
+		ran = append(ran, program+" "+sid)
+		return code, runNote, runErr
+	}
+	ck := func(m Member, program string) error {
+		_, err := CheckMemberToken(m, program)
+		return err
+	}
+	if err := ck(std, `C:\P\vettid-agent.exe`); err != nil || len(ran) != 0 {
+		t.Errorf("local: %v, ran %q", err, ran)
+	}
+	if err := ck(Member{Name: `AzureAD\bob`, SID: "S-1-12-1-1-2-3-4"}, `C:\P\vettid-agent.exe`); !errors.Is(err, ErrEntraID) || len(ran) != 0 {
+		t.Errorf("Entra ID: %v, ran %q", err, ran)
+	}
+	if err := ck(dom, `C:\P\vettid-agent.exe`); err != nil || strings.Join(ran, ";") != `C:\P\vettid-agent.exe `+dom.SID {
+		t.Errorf("domain: %v, ran %q", err, ran)
+	}
+	code = codeAdministrator
+	if err := ck(dom, "p"); !errors.Is(err, ErrAdministrator) {
+		t.Errorf("administrator: %v", err)
+	}
+	code = 0
+	if err := ck(dom, "p"); !errors.Is(err, ErrNotChecked) {
+		t.Errorf("code 0: %v", err)
+	}
+	code, runErr = codePassed, errors.New("the check did not end within 2m0s")
+	if err := ck(dom, "p"); !errors.Is(err, ErrNotChecked) || !strings.Contains(err.Error(), "did not end") {
+		t.Errorf("timed out: %v", err)
+	}
+	runErr = nil
+	// A check service still listed after it was deleted: a note, the
+	// verdict standing.
+	runNote = "still listed"
+	if note, err := CheckMemberToken(dom, "p"); err != nil || note != "still listed" {
+		t.Errorf("still listed: %q, %v", note, err)
+	}
+	code = codePrivilegeBase | 2
+	if note, err := CheckMemberToken(dom, "p"); !errors.Is(err, ErrPrivileged) || note != "still listed" {
+		t.Errorf("a refusal with a note: %q, %v", note, err)
+	}
+	code, runNote = codePassed, ""
+	f.names[dom.SID] = `DOM\other`
+	f.sids[`DOM\other`] = dom.SID
+	if err := ck(dom, "p"); !errors.Is(err, ErrNotChecked) || !strings.Contains(err.Error(), "now named") {
+		t.Errorf("renamed during the check: %v", err)
+	}
+	f.domainErr = errors.New("domain read")
+	if err := ck(dom, "p"); !errors.Is(err, ErrNotChecked) {
+		t.Errorf("domain unreadable: %v", err)
+	}
+}
+
+// A member refused by its token check: once every step before it is
+// undone, the refusal itself, not a failed install.
+func TestRunStepsMemberRefused(t *testing.T) {
+	undone := 0
+	refusal := func() error { return &memberRefused{ErrAdministrator} }
+	steps := []step{{what: "a", do: func() error { return nil }, undo: func() error { undone++; return nil }}, {what: "check", do: refusal}}
+	err := runSteps(steps)
+	if !errors.Is(err, ErrAdministrator) || errors.Is(err, ErrInstallFailed) || undone != 1 {
+		t.Errorf("undone: %v (undone %d)", err, undone)
+	}
+	if got := Refusal(err, `DOM\bob`); !strings.HasPrefix(got, `DOM\bob is an administrator on this computer.`) {
+		t.Errorf("text: %q", got)
+	}
+	steps[0].undo = func() error { return errors.New("stuck") }
+	err = runSteps(steps)
+	if !errors.Is(err, ErrInstallFailed) || !strings.Contains(err.Error(), "could not be undone") {
+		t.Errorf("not undone: %v", err)
+	}
+}
+
+// A real S4U logon by MSV1_0 for the account running the test: the token
+// read is the account's, with its groups and privileges named.
+func TestS4UTokenLocal(t *testing.T) {
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := lsaAccountDomain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !inDomain(u.User.Sid, d) {
+		t.Skip("not a local account")
+	}
+	name, err := accountName(u.User.Sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := s4uTokenFacts(name, kindLocal)
+	if err != nil {
+		t.Fatalf("S4U logon for %s: %v", name, err)
+	}
+	if !f.User.Equals(u.User.Sid) {
+		t.Errorf("the token is %s's, not %s's", f.User, u.User.Sid)
+	}
+	everyone := false
+	for _, g := range f.Groups {
+		everyone = everyone || g.SID.String() == "S-1-1-0"
+	}
+	if !everyone || len(f.Privileges) == 0 {
+		t.Errorf("groups %d (Everyone %v), privileges %q", len(f.Groups), everyone, f.Privileges)
+	}
+	for _, p := range f.Privileges {
+		if !strings.HasPrefix(p, "Se") {
+			t.Errorf("privilege named %q", p)
+		}
+	}
+	// An account that doesn't exist: refused by the logon.
+	if _, err := s4uTokenFacts(strings.Split(name, `\`)[0]+`\no-such-account-vettid`, kindLocal); err == nil {
+		t.Error("a token for no account")
+	}
+	if _, err := s4uTokenFacts("no-backslash", kindLocal); err == nil {
+		t.Error("a name without a domain")
+	}
+}
+
+// On this computer as it is (Windows 11 Pro here, Windows Server in CI),
+// no local group that holds a sign-in group holds a refused privilege:
+// the check refuses no ordinary computer.
+func TestLocalGroupsWithSignInGroupsReal(t *testing.T) {
+	groups, err := readLocalGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) == 0 {
+		t.Fatal("no local group read")
+	}
+	type pair struct{ g, m *windows.SID }
+	var with []pair
+	users := false
+	for _, g := range groups {
+		for _, m := range g.Members {
+			if implicitGroup(m) {
+				with = append(with, pair{g.SID, m})
+				users = users || g.SID.String() == "S-1-5-32-545"
+			}
+		}
+	}
+	if !users {
+		t.Error("Users holds no sign-in group: its members were not read")
+	}
+	for _, p := range with {
+		rights, err := accountRights(p.g)
+		if err != nil && strings.Contains(err.Error(), "0xc0000022") {
+			t.Skipf("reading rights needs an administrator (CI's elevated step): %v", err)
+		}
+		if err != nil {
+			t.Fatalf("the rights of %s: %v", p.g, err)
+		}
+		t.Logf("%s holds %s; its rights: %v", p.g, p.m, rights)
+		for _, r := range rights {
+			for _, refused := range PrivilegesRefused {
+				if strings.EqualFold(r, refused) {
+					t.Errorf("%s, which holds %s, holds %s", p.g, p.m, r)
+				}
+			}
+		}
+	}
+}
+
+// The check's command line: the program quoted, member-check, the SID
+// and nothing else; a leftover's is read back only in that exact form.
+func TestCheckCommandLine(t *testing.T) {
+	const p = `C:\Program Files\VettID\work\vettid-agent.exe`
+	const sid = "S-1-5-21-7-8-9-1105"
+	line := checkCommandLine(p, sid)
+	if want := `"` + p + `" member-check --sid ` + sid; line != want {
+		t.Errorf("%s, want %s", line, want)
+	}
+	if gp, gs, ok := parseCheckCommandLine(line); !ok || gp != p || gs != sid {
+		t.Errorf("read back: %q %q %v", gp, gs, ok)
+	}
+	for _, bad := range []string{
+		p + ` member-check --sid ` + sid,
+		`"` + p + ` member-check --sid ` + sid,
+		`"" member-check --sid ` + sid,
+		`"` + p + `" service --name work`,
+		`"` + p + `" member-check --sid x`,
+		`"` + p + `" member-check --sid ` + sid + ` --test-hold 1m`,
+		`"` + p + `" member-check --sid ` + sid + ` "x"`,
+		`"` + p + `" member-check  --sid ` + sid,
+	} {
+		if gp, gs, ok := parseCheckCommandLine(bad); ok && checkCommandLine(gp, gs) == bad {
+			t.Errorf("%s taken for a check's", bad)
+		}
+	}
+	// A leftover's program: an installed connector's only.
+	pf, err := knownFolder(windows.FOLDERID_ProgramFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]bool{
+		pf + `\VettID\work\vettid-agent.exe`:        true,
+		pf + `\VETTID\work\VETTID-AGENT.EXE`:        true,
+		pf + `\VettID\work\other.exe`:               false,
+		pf + `\VettID\COM1\vettid-agent.exe`:        false,
+		pf + `\VettID\vettid-agent.exe`:             false,
+		pf + `\Other\work\vettid-agent.exe`:         false,
+		`C:\Users\bob\Downloads\vettid-agent.exe`:   false,
+		`vettid-agent.exe`:                          false,
+		pf + `\VettID\work\sub\..\vettid-agent.exe`: false,
+	} {
+		if got := leftoverProgramOK(p); got != want {
+			t.Errorf("%s: %v, want %v", p, got, want)
+		}
+	}
+}
+
+// A process that doesn't end within the bound is an error, never taken
+// as ended; one that ends is not.
+func TestEndProcessNotEnded(t *testing.T) {
+	cmd := exec.Command(`C:\Windows\System32\PING.EXE`, "-n", "30", "127.0.0.1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	old := memberCheckSettle
+	t.Cleanup(func() { memberCheckSettle = old })
+	memberCheckSettle = time.Second
+	// Without the right to end it, the process goes on.
+	p, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(cmd.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = endProcess(p)
+	windows.CloseHandle(p)
+	if err == nil || !strings.Contains(err.Error(), "did not end within 1s") {
+		t.Errorf("not ended: %v", err)
+	}
+	p, err = windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(p)
+	if err := endProcess(p); err != nil {
+		t.Errorf("ended: %v", err)
+	}
+}

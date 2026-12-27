@@ -224,12 +224,32 @@ pairing's name (1 to 32 lowercase letters, digits or hyphens) and
 
 **Before you start.**
 
-- The member must be a local standard account: not an administrator, not
+- The member must be a standard account: not an administrator, not
   in Administrators (directly or through a group), and holding none of
   the privileges that let a program act as another account (for example
-  through Backup Operators). Domain and work (Entra ID) accounts are
-  refused in this version. Make a standard account for daily use and the
+  through Backup Operators). Make a standard account for daily use and the
   agent if you don't have one.
+- A domain account is checked by a token the domain builds for it
+  without its password (an S4U network logon), with the groups and
+  rights that token holds, and by explicit checks of what a sign-in
+  adds: the groups a token gets by how the account signs in
+  (INTERACTIVE, CONSOLE LOGON and the like) must not be in Administrators
+  or in a local group holding one of the refused privileges. For that,
+  install runs a check as SYSTEM, in a service of its own
+  (`vettid-agent-member-check-` and a random suffix) that is removed as
+  soon as it ends, and that stops by itself, without a pass, after 100
+  seconds; the domain must be reachable; an upgrade and a
+  repair check again, and need the domain too. If the token can't be
+  built (no domain controller reached, an account disabled, locked out
+  or not allowed to access this computer from the network), the install
+  is refused and says why. Groups that depend on how the account signed
+  in (smart card policies, authentication mechanism assurance) are not
+  in such a token, and are not checked. Each check leaves one error
+  event 7024 in the System log ("terminated with the service-specific
+  error"), a pass included: that is how the check hands its verdict to
+  the installer, and it is expected. Work accounts (Entra ID) are
+  refused in this version: whether such an account is an administrator
+  can't be checked yet.
 - User Account Control must be on. Install from an administrator account
   through its consent prompt: SYSTEM is refused as an installer, and so
   is the built-in Administrator unless Admin Approval Mode is on for it.

@@ -238,6 +238,14 @@ type fakeUpgrade struct {
 	addPreWrite       bool // addErr comes before any write: nothing given
 	addExtra          string
 	undone            int
+	// tokenChecked is what CheckMemberToken was asked: member SID and
+	// program; tokenNote and tokenErr its answer.
+	tokenChecked []string
+	tokenNote    string
+	tokenErr     error
+	// tokenSaw is the program file's content when the token was checked,
+	// tokenAt the steps done by then.
+	tokenSaw, tokenAt []string
 }
 
 func newFakeUpgrade(t *testing.T) *fakeUpgrade {
@@ -261,6 +269,18 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 			serviceDisabledNow, refreshShortcuts, holdUpdate, holdRead = r, u, v, w
 			serviceGrant, serviceGrantUndo, lsaRights, lsaAddRights, lsaRemoveRights = x, y, z1, z2, z3
 		})
+	}
+	oldToken := checkMemberToken
+	t.Cleanup(func() { checkMemberToken = oldToken })
+	checkMemberToken = func(m Member, program string) (string, error) {
+		f.tokenChecked = append(f.tokenChecked, m.SID+" "+program)
+		b, err := os.ReadFile(program)
+		if err != nil {
+			t.Errorf("the program checking the token: %v", err)
+		}
+		f.tokenSaw = append(f.tokenSaw, string(b))
+		f.tokenAt = append(f.tokenAt, strings.Join(f.log, " "))
+		return f.tokenNote, f.tokenErr
 	}
 	// The right is there unless a test says otherwise; reads aren't
 	// logged.
@@ -475,6 +495,82 @@ func TestUpgradeChecks(t *testing.T) {
 			f.programIs(t, "x")
 			f.holdIs(t, false)
 		})
+	}
+}
+
+// The member's own token is checked by the installed program, before the
+// hold: a refusal is the member's.
+func TestUpgradeChecksMemberToken(t *testing.T) {
+	// An upgrade: by the new program, once it is in place.
+	f := newFakeUpgrade(t)
+	if _, err := f.upgrade(); err != nil {
+		t.Fatal(err)
+	}
+	want := " " + filepath.Join(f.pf, "VettID", "work", programName)
+	if len(f.tokenChecked) != 1 || !strings.HasPrefix(f.tokenChecked[0], "S-1-") || !strings.HasSuffix(f.tokenChecked[0], want) {
+		t.Errorf("checked %q, want the member's SID and%s", f.tokenChecked, want)
+	}
+	if len(f.tokenSaw) != 1 || f.tokenSaw[0] != "new program" {
+		t.Errorf("checked by %q, want the new program", f.tokenSaw)
+	}
+	// After the files are swapped, before the start is enabled.
+	if want := "lock check member folders hold disable stop sweep 2 folders"; len(f.tokenAt) != 1 || f.tokenAt[0] != want {
+		t.Errorf("checked after %q, want after %q", f.tokenAt, want)
+	}
+	// Refused: the old files put back, the hold removed, the start set
+	// back, nothing started.
+	f = newFakeUpgrade(t)
+	f.tokenErr = fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{1311, errors.New("no logon servers")})
+	u, err := f.upgrade()
+	if !errors.Is(err, ErrUpgradeStopped) || !errors.Is(err, ErrTokenNotBuilt) ||
+		!strings.Contains(err.Error(), "the old files were put back") {
+		t.Errorf("refused: %v", err)
+	}
+	// Shown in install's words: text A, with the member's name.
+	if r := MemberRefusal(err); r == nil || u.Member == "" ||
+		!strings.HasPrefix(Refusal(r, u.Member), u.Member+" is a domain account.") ||
+		!strings.Contains(Refusal(r, u.Member), "no domain controller could be reached (no logon servers, error 1311). It installs only for an account it has checked. Connect this computer") {
+		t.Errorf("as a refusal (%q): %v", u.Member, r)
+	}
+	f.programIs(t, "x")
+	f.holdIs(t, false)
+	if f.disabled {
+		t.Error("the start was left disabled")
+	}
+	if strings.Contains(strings.Join(f.log, " "), "start") {
+		t.Errorf("started: %s", strings.Join(f.log, " "))
+	}
+
+	// A repair: by the installed program it runs from, before anything
+	// is changed; refused, nothing is.
+	f = newFakeUpgrade(t)
+	if _, err := f.repair(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.tokenSaw) != 1 || f.tokenSaw[0] != "x" || f.tokenAt[0] != "lock check member folders" {
+		t.Errorf("repair checked by %q after %q, want the installed program, before the hold", f.tokenSaw, f.tokenAt)
+	}
+	f = newFakeUpgrade(t)
+	f.tokenErr = fmt.Errorf("%w: by its own token", ErrAdministrator)
+	u, err = f.repair()
+	if !errors.Is(err, ErrRepairStopped) || !errors.Is(err, ErrAdministrator) {
+		t.Errorf("repair refused: %v", err)
+	}
+	if r := MemberRefusal(err); r == nil || !strings.HasPrefix(Refusal(r, u.Member), u.Member+" is an administrator on this computer.") {
+		t.Errorf("repair as a refusal (%q): %v", u.Member, r)
+	}
+	if got := strings.Join(f.log, " "); strings.Contains(got, "hold") || strings.Contains(got, "stop") {
+		t.Errorf("the repair changed something: %s", got)
+	}
+	// Any other stop is not the member's refusal.
+	if MemberRefusal(fmt.Errorf("%w: the service could not be confirmed stopped", ErrUpgradeStopped)) != nil {
+		t.Error("another stop taken for the member's refusal")
+	}
+	// A check service still listed: a note, the upgrade going on.
+	f = newFakeUpgrade(t)
+	f.tokenNote = "still listed"
+	if u, err := f.upgrade(); err != nil || !strings.Contains(u.Note, "still listed") {
+		t.Errorf("a note: %q, %v", u.Note, err)
 	}
 }
 
@@ -1476,5 +1572,37 @@ func TestRepairRegrants(t *testing.T) {
 	reset()
 	if _, err := f.upgrade(); err != nil || strings.Contains(steps(), "grant") {
 		t.Errorf("upgrade: %v, steps %v", err, f.log)
+	}
+}
+
+// An upgrade's or a repair's error as shown: the member's refusal in
+// install's words; where files are left to put back or runs stay held,
+// the full error too, naming them.
+func TestUpgradeErrorText(t *testing.T) {
+	refused := &memberRefused{fmt.Errorf("%w: by its own token", ErrAdministrator)}
+	const text = `DOM\bob is an administrator on this computer.`
+	for _, c := range []struct {
+		name string
+		err  error
+		want []string
+		not  string
+	}{
+		{"not the member's", fmt.Errorf("%w: the service could not be confirmed stopped", ErrUpgradeStopped), []string{"the service could not be confirmed stopped"}, text},
+		{"stopped", fmt.Errorf("%w: the member account DOM\\bob no longer passes install's checks: %w; the old files were put back", ErrUpgradeStopped, refused), []string{text}, "old files"},
+		{"half", fmt.Errorf("%w: the member account DOM\\bob no longer passes install's checks: %w; and putting the old files back failed, so the files named may be the new or the old version: C:\\PF\\VettID\\work\\vettid-agent.exe: access denied (the old file is C:\\PF\\VettID\\work\\vettid-agent.exe.old)", ErrUpgradeHalf, refused),
+			[]string{text, "\n", `the old file is C:\PF\VettID\work\vettid-agent.exe.old`}, ""},
+		{"runs held", errors.Join(fmt.Errorf("%w: %w", ErrUpgradeStopped, refused), fmt.Errorf("%w: the hold could not be removed", ErrUpgradeRunsHeld)), []string{text, "\n", "the hold could not be removed"}, ""},
+		{"repair half", fmt.Errorf("%w: %w; the start could not be set back", ErrRepairHalf, refused), []string{text, "\n", "the start could not be set back"}, ""},
+		{"repair runs held", errors.Join(fmt.Errorf("%w: %w", ErrRepairStopped, refused), fmt.Errorf("%w: kept", ErrRepairRunsHeld)), []string{text, "\n", "kept"}, ""},
+	} {
+		got := UpgradeErrorText(c.err, `DOM\bob`)
+		for _, w := range c.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: %q lacks %q", c.name, got, w)
+			}
+		}
+		if c.not != "" && strings.Contains(got, c.not) {
+			t.Errorf("%s: %q has %q", c.name, got, c.not)
+		}
 	}
 }

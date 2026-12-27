@@ -32,9 +32,17 @@ var (
 	// ErrNotUser: the name is not a user account (a group, a computer, a
 	// built-in or service account).
 	ErrNotUser = errors.New("not a user account")
-	// ErrNotLocal: the member is a domain or Entra ID account, not one of
-	// this computer's own. (chosen; not in the spec)
-	ErrNotLocal = errors.New("not an account of this computer")
+	// ErrEntraID: the member is an Entra ID account. A token built for it
+	// may lack the cloud groups and roles that can be in Administrators,
+	// so it is refused (the lead's call, GC #35414). (chosen; not in the
+	// spec)
+	ErrEntraID = errors.New("an Entra ID account")
+	// ErrTokenNotBuilt: the member is a domain account and its own token,
+	// which the check needs, could not be built or read: no domain
+	// controller reached, the account unknown or disabled, the logon
+	// refused by policy... There is no fallback to a lookup by name
+	// (owner b, GC #27772). (chosen; not in the spec)
+	ErrTokenNotBuilt = errors.New("the member's token could not be built")
 	// ErrNotElevated: the installer's own token is not a full elevated
 	// one, so User Account Control is not in force for it (off but not yet
 	// restarted, or not run as administrator). (chosen; not in the spec)
@@ -133,9 +141,15 @@ func Refusal(err error, user string) string {
 	case errors.Is(err, ErrPrivileged):
 		// (chosen; not in the spec)
 		return user + " holds a right on this computer that lets a program read or replace other accounts' files (" + detail(err) + "). The connector cannot protect its keys from such an account. Name a standard account with no such right, and run this again."
-	case errors.Is(err, ErrNotLocal):
-		// (chosen; not in the spec)
-		return user + " is a domain or work account. The connector can check administrator rights only for an account of this computer, so it cannot be installed for this one. Make a local standard account for the agent, and run this again naming it."
+	case errors.Is(err, ErrEntraID):
+		// AGENT-PLAN §11 (0.1.51)
+		return user + " is a work account (Entra ID). The connector can't yet check whether such an account is an administrator on this computer, so it cannot be installed for this one. Make a local standard account for the agent, and run this again naming it."
+	case errors.Is(err, ErrTokenNotBuilt) && noDomainController(err):
+		// AGENT-PLAN §11 (0.1.51)
+		return user + " is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, and no domain controller could be reached (" + tokenReason(err) + "). It installs only for an account it has checked. Connect this computer to the domain's network, and run this again; or make a local standard account for the agent and name it."
+	case errors.Is(err, ErrTokenNotBuilt):
+		// AGENT-PLAN §11 (0.1.51)
+		return user + " is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, and Windows refused (" + tokenReason(err) + "). It installs only for an account it has checked. A domain administrator can check that the account is enabled, not locked out or expired, and allowed to access this computer from the network; then run this again. Or make a local standard account for the agent and name it."
 	case errors.Is(err, ErrInstalled):
 		// (chosen; not in the spec)
 		return "A connector of this name is already installed on this computer (" + detail(err) + "). Choose another name, or remove that one first."
@@ -173,13 +187,74 @@ func Refusal(err error, user string) string {
 	}
 }
 
+// Windows' errors for a token that could not be built, which Refusal
+// puts in words.
+const (
+	errLogonTypeNotGranted = 1385 // ERROR_LOGON_TYPE_NOT_GRANTED
+	errAccountDisabled     = 1331 // ERROR_ACCOUNT_DISABLED
+	errAccountLockedOut    = 1909 // ERROR_ACCOUNT_LOCKED_OUT
+	errAccountExpired      = 1793 // ERROR_ACCOUNT_EXPIRED
+	errInvalidLogonHours   = 1328 // ERROR_INVALID_LOGON_HOURS
+	errNoSuchUser          = 1317 // ERROR_NO_SUCH_USER
+	errNoLogonServers      = 1311 // ERROR_NO_LOGON_SERVERS
+	errNoSuchDomain        = 1355 // ERROR_NO_SUCH_DOMAIN
+	errNoDCFound           = 1908 // ERROR_DOMAIN_CONTROLLER_NOT_FOUND
+)
+
+// windowsError is a Windows error with its code: Windows' message, then
+// the code.
+type windowsError struct {
+	code uint32
+	err  error
+}
+
+func (e windowsError) Error() string { return fmt.Sprintf("%v, error %d", e.err, e.code) }
+func (e windowsError) Unwrap() error { return e.err }
+
+// tokenCode is the Windows error code err carries, or 0.
+func tokenCode(err error) uint32 {
+	var w windowsError
+	if errors.As(err, &w) {
+		return w.code
+	}
+	return 0
+}
+
+// noDomainController reports whether err says no domain controller was
+// reached.
+func noDomainController(err error) bool {
+	c := tokenCode(err)
+	return c == errNoLogonServers || c == errNoSuchDomain || c == errNoDCFound
+}
+
+// tokenReason is what Windows said, in words, for a token that could not
+// be built; otherwise Windows' message and its code (AGENT-PLAN §11,
+// 0.1.51).
+func tokenReason(err error) string {
+	switch tokenCode(err) {
+	case errLogonTypeNotGranted:
+		return "the account may not access this computer from the network"
+	case errAccountDisabled:
+		return "the account is disabled"
+	case errAccountLockedOut:
+		return "the account is locked out"
+	case errAccountExpired:
+		return "the account has expired"
+	case errInvalidLogonHours:
+		return "the account is outside its logon hours"
+	case errNoSuchUser:
+		return "the account is unknown to the domain"
+	}
+	return detail(err)
+}
+
 // detail is err's text without the sentinel's own words, for Refusal.
 func detail(err error) string {
 	if err == nil {
 		return "no reason given"
 	}
 	s := err.Error()
-	for _, e := range []error{ErrNotChecked, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrProgramsFolder, ErrProgramsLink, ErrInstallKept, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
+	for _, e := range []error{ErrNotChecked, ErrTokenNotBuilt, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrProgramsFolder, ErrProgramsLink, ErrInstallKept, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
 		s = strings.TrimPrefix(s, e.Error()+": ")
 	}
 	return s
