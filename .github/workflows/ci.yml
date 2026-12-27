@@ -732,8 +732,14 @@ jobs:
           VETTID_AGENT_TEST_SERVICE_BINARY="$RUNNER_TEMP/vettid-agent-e2e.exe" \
             go test -count=1 -v -timeout 10m -run 'TestMemberCheckServiceReal$' ./internal/install | tee "$RUNNER_TEMP/member-check.txt"
           for t in a_standard_member_passes a_member_of_Administrators_is_refused a_SID_of_no_account_is_not_checked \
-                   the_time_limit_refuses_and_ends_it a_stopped_leftover_is_removed a_running_leftover_is_ended_and_removed \
-                   the_next_check_removes_a_leftover_first only_SYSTEM_and_administrators_may_use_it; do
+                   the_time_limit_refuses_and_ends_it "the_check's_own_time_limit_ends_it_without_a_pass" \
+                   a_verdict_is_taken_only_once_its_process_is_held "a_process_is_taken_as_the_check's_only_while_the_service_runs_it" \
+                   a_deleted_service_still_listed_is_a_note a_leftover_already_marked_for_deletion_is_not_waited_for_again \
+                   a_member_in_a_group_that_can_take_over_the_computer_is_refused \
+                   a_stop_gives_no_verdict a_stopped_leftover_is_removed a_running_leftover_is_ended_and_removed \
+                   a_pending_leftover_is_waited_for,_within_the_bound the_next_check_removes_a_leftover_first \
+                   a_foreign_service_of_that_name_is_left_alone a_leftover_of_another_type_or_account_is_left_alone \
+                   a_process_that_is_not_the_program_is_left_alone only_SYSTEM_and_administrators_may_use_it; do
             grep -qF -- "--- PASS: TestMemberCheckServiceReal/$t " "$RUNNER_TEMP/member-check.txt" || { echo "::error::member check: $t did not pass"; exit 1; }
           done
       # A3.10b's second measurement, for the owner's decision B: the

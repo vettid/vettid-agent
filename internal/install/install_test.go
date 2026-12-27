@@ -41,7 +41,7 @@ func TestRefusal(t *testing.T) {
 	const textA = "It installs only for an account it has checked. Connect this computer to the domain's network, and run this again; or make a local standard account for the agent and name it."
 	const textB = "It installs only for an account it has checked. A domain administrator can check that the account is enabled, not locked out or expired, and allowed to access this computer from the network; then run this again. Or make a local standard account for the agent and name it."
 	tokenErr := func(code uint32, msg string) error {
-		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code, errors.New(msg)})
+		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code: code, err: errors.New(msg)})
 	}
 	for _, c := range []struct {
 		err         error

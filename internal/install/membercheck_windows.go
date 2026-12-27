@@ -77,7 +77,20 @@ const (
 	codeTokenUnknown  = 0x56450006 // not built, Windows' error not a code
 	codeTimeLimit     = 0x56450007 // the check's own time limit
 	codeTokenBase     = 0x56460000 // | Windows' error
-	codePrivilegeBase = 0x56470000 // | 1 + the privilege's place in PrivilegesRefused
+	codePrivilegeBase = 0x56470000 // | 1 + the privilege's place in PrivilegesRefused, | privilegeThroughGroup
+	// privilegeThroughGroup marks a refused right held through one of the
+	// member's groups, privilegeOwnRight one granted to the account
+	// itself; neither, one found in its own token.
+	privilegeThroughGroup = 0x100
+	privilegeOwnRight     = 0x200
+	// A refused logon with a substatus: | the status's Windows error << 12
+	// | the substatus's, both from 1 to 0xFFF. Otherwise codeTokenBase.
+	// In a take-over group: | the group's place in takeOverList << 8 |
+	// how (takeOverDirectly...).
+	codeTakeOverBase = 0x56480000
+	codeTokenSubBase = 0x58000000
+	codeTokenSubMask = 0xFF000000
+	codeTokenSubMax  = 0xFFF
 )
 
 // MemberCheckLimitCode is the check's exit code at its own time limit.
@@ -121,11 +134,15 @@ func memberCheckBySID(sidString string) error {
 	if err != nil {
 		return fmt.Errorf("%w: the members of Administrators: %v", ErrNotChecked, err)
 	}
+	tgs, err := takeOverGroups()
+	if err != nil {
+		return fmt.Errorf("%w: the groups that can take over this computer: %v", ErrNotChecked, err)
+	}
 	facts, err := memberToken(name, kind)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, err)
 	}
-	return checkTokenFacts(Member{Name: name, SID: sid.String()}, sid, facts, members)
+	return checkTokenFacts(Member{Name: name, SID: sid.String()}, sid, facts, members, tgs)
 }
 
 // verdictCode is err as the check's exit code.
@@ -136,13 +153,27 @@ func verdictCode(err error) uint32 {
 		return codePassed
 	case errors.Is(err, ErrEntraID):
 		return codeEntraID
+	case errors.Is(err, ErrTakeOverGroup):
+		var to takeOverError
+		if errors.As(err, &to) && to.index >= 1 && to.index <= len(takeOverList) && to.how >= takeOverDirectly && to.how <= takeOverThroughAll {
+			return codeTakeOverBase | uint32(to.index)<<8 | uint32(to.how)
+		}
+		return codeNotChecked
 	case errors.Is(err, ErrAdministrator):
 		return codeAdministrator
 	case errors.Is(err, ErrPrivileged):
 		if i := refusedPrivilege(err); i >= 0 {
-			return codePrivilegeBase | uint32(i+1)
+			switch {
+			case errors.Is(err, errInOwnToken):
+				return codePrivilegeBase | uint32(i+1)
+			case strings.Contains(err.Error(), ", through "):
+				return codePrivilegeBase | privilegeThroughGroup | uint32(i+1)
+			}
+			return codePrivilegeBase | privilegeOwnRight | uint32(i+1)
 		}
 		return codePrivileged
+	case errors.Is(err, ErrTokenNotBuilt) && logonSubCode(err) != 0:
+		return logonSubCode(err)
 	case errors.Is(err, ErrTokenNotBuilt) && errors.As(err, &errno) && errno != 0 && uint32(errno) <= 0xFFFF:
 		return codeTokenBase | uint32(errno)
 	case errors.Is(err, ErrTokenNotBuilt):
@@ -150,6 +181,21 @@ func verdictCode(err error) uint32 {
 	default:
 		return codeNotChecked
 	}
+}
+
+// logonSubCode is the verdict for a refused logon with a substatus that
+// maps to a Windows error, both errors small enough for the code; 0
+// otherwise.
+func logonSubCode(err error) uint32 {
+	var le logonError
+	if !errors.As(err, &le) || le.sub == 0 {
+		return 0
+	}
+	st, sub := uint32(le.status), uint32(le.sub)
+	if st == 0 || st > codeTokenSubMax || sub > codeTokenSubMax {
+		return 0
+	}
+	return codeTokenSubBase | st<<12 | sub
 }
 
 // refusedPrivilege is the place in PrivilegesRefused of the privilege an
@@ -183,16 +229,46 @@ func verdictError(code uint32) error {
 		return fmt.Errorf("%w: by its own token", ErrAdministrator)
 	case code == codePrivileged:
 		return fmt.Errorf("%w: a right of its own token", ErrPrivileged)
-	case code&0xFFFF0000 == codePrivilegeBase && code&0xFFFF >= 1 && int(code&0xFFFF) <= len(PrivilegesRefused):
-		return fmt.Errorf("%w: %s, in its own token", ErrPrivileged, PrivilegesRefused[code&0xFFFF-1])
+	case code&0xFFFF0000 == codePrivilegeBase && code&0xFF >= 1 && int(code&0xFF) <= len(PrivilegesRefused) &&
+		(code&0xFF00 == 0 || code&0xFF00 == privilegeThroughGroup || code&0xFF00 == privilegeOwnRight):
+		p := PrivilegesRefused[code&0xFF-1]
+		switch code & 0xFF00 {
+		case privilegeThroughGroup:
+			return fmt.Errorf("%w: %s, through one of its groups", ErrPrivileged, p)
+		case privilegeOwnRight:
+			return fmt.Errorf("%w: %s", ErrPrivileged, p)
+		}
+		return fmt.Errorf("%w: %s, %w", ErrPrivileged, p, errInOwnToken)
+	case code&0xFFFF0000 == codeTakeOverBase:
+		idx, how := int(code>>8&0xFF), int(code&0xFF)
+		if idx < 1 || idx > len(takeOverList) || how < takeOverDirectly || how > takeOverThroughAll {
+			return fmt.Errorf("%w: the check of the member's own token gave no verdict (code %#x)", ErrNotChecked, code)
+		}
+		// What to remove is left unnamed (""), except the account
+		// itself: nameTakeOver names it where it is known.
+		to := takeOverError{Group: takeOverList[idx-1].label, index: idx, how: how}
+		switch how {
+		case takeOverDirectly:
+			to.Detail, to.What = "directly", "the account"
+		case takeOverThroughOwn:
+			to.Detail = "through one of its groups"
+		case takeOverThroughSign:
+			to.Detail = "through a group that accounts are in by how they sign in or run"
+		case takeOverThroughAll:
+			to.Detail = "through a group every account is in"
+		}
+		return to
 	case code == codeTimeLimit:
 		return fmt.Errorf("%w: the check of the member's own token reached its own time limit (%s)", ErrNotChecked, MemberCheckLimit)
 	case code == codeEntraID:
 		return ErrEntraID
 	case code == codeTokenUnknown:
 		return fmt.Errorf("%w: Windows gave no error code", ErrTokenNotBuilt)
+	case code&codeTokenSubMask == codeTokenSubBase && code>>12&codeTokenSubMax != 0 && code&codeTokenSubMax != 0:
+		st, sub := code>>12&codeTokenSubMax, code&codeTokenSubMax
+		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code: st, err: windows.Errno(st), sub: sub, subErr: windows.Errno(sub)})
 	case code&0xFFFF0000 == codeTokenBase:
-		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code & 0xFFFF, windows.Errno(code & 0xFFFF)})
+		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code: code & 0xFFFF, err: windows.Errno(code & 0xFFFF)})
 	case code == codeNotChecked:
 		return fmt.Errorf("%w: the check of the member's own token could not be made", ErrNotChecked)
 	default:
@@ -227,12 +303,59 @@ func CheckMemberToken(m Member, program string) (note string, err error) {
 		return note, fmt.Errorf("%w: the check of the member's own token: %v", ErrNotChecked, err)
 	}
 	if err := verdictError(code); err != nil {
-		return note, err
+		return note, nameTakeOver(err, m, local)
 	}
 	// The check read the account by its SID: the name must still be the
 	// member's.
 	return note, bound(sid, m.Name)
 }
+
+// nameTakeOver fills in a take-over refusal from the check service with
+// what this computer says: the group's name as Windows gives it, the
+// member's name, and the domain group of the take-over group's members
+// it is in it through, when the group holds just one (otherwise each of
+// them is named). Any other error is returned as it is.
+func nameTakeOver(err error, m Member, local *windows.SID) error {
+	var to takeOverError
+	if !errors.As(err, &to) {
+		return err
+	}
+	if to.how == takeOverDirectly {
+		to.What = m.Name
+	}
+	tgs, terr := takeOverGroups()
+	if terr != nil {
+		return to
+	}
+	for _, g := range tgs {
+		if g.Index != to.index {
+			continue
+		}
+		to.Group = g.Name
+		// A group every account, or every one that signs in a certain
+		// way, is in: named when the group holds just one of the kind the
+		// verdict names, so that it is the one. Through one of its own
+		// groups: never named, as which one is not known here.
+		if to.how != takeOverThroughSign && to.how != takeOverThroughAll {
+			break
+		}
+		var found []string
+		var why string
+		for _, s := range g.Members {
+			if how, w := takeOverClass(s, nil); how == to.how {
+				found, why = append(found, displayName(s)), w
+			}
+		}
+		if len(found) == 1 {
+			to.Detail, to.What = "through "+found[0]+", "+why, found[0]
+		}
+	}
+	return to
+}
+
+// errInOwnToken marks a refused right found in the member's own token,
+// not through one of its groups' rights.
+var errInOwnToken = errors.New("in its own token")
 
 // memberCheckRun runs the check service; a test seam.
 var memberCheckRun = runMemberCheckService
@@ -276,46 +399,9 @@ func runMemberCheckService(program, sid string) (code uint32, note string, err e
 		if err := windows.StartService(h, 0, nil); err != nil {
 			return fmt.Errorf("starting the check: %w", err)
 		}
-		deadline := time.Now().Add(memberCheckTimeout)
-		for {
-			st, err := queryStatus(h)
-			if err != nil {
-				return fmt.Errorf("the check's status: %w", err)
-			}
-			// The time limit once the status is read: a verdict read
-			// after it is not taken.
-			if time.Now().After(deadline) {
-				return fmt.Errorf("the check did not end within %s", memberCheckTimeout)
-			}
-			if proc == 0 && st.CurrentState == windows.SERVICE_RUNNING && st.ProcessId != 0 {
-				if proc, err = openCheckProcess(h, st.ProcessId, program); err != nil {
-					return err
-				}
-				if proc != 0 {
-					var ss windows.SERVICE_STATUS
-					if err := windows.ControlService(h, MemberCheckRelease, &ss); err != nil {
-						return fmt.Errorf("telling the check it may answer: %w", err)
-					}
-				}
-			}
-			if st.CurrentState == windows.SERVICE_STOPPED {
-				if proc == 0 {
-					// It stopped before it was told it may answer: a crash
-					// or a stop, never a verdict.
-					return fmt.Errorf("the check ended without a verdict, before its process was held (Windows code %d)", st.Win32ExitCode)
-				}
-				if st.Win32ExitCode != uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR) {
-					return fmt.Errorf("the check ended without a verdict (Windows code %d)", st.Win32ExitCode)
-				}
-				code = st.ServiceSpecificExitCode
-				return nil
-			}
-			if proc == 0 {
-				time.Sleep(20 * time.Millisecond)
-			} else {
-				time.Sleep(200 * time.Millisecond)
-			}
-		}
+		var err error
+		code, err = awaitVerdict(h, program, time.Now().Add(memberCheckTimeout), &proc)
+		return err
 	}()
 	rnote, rerr := endAndDelete(h, name, program, proc)
 	note = joinNote(note, rnote)
@@ -326,6 +412,60 @@ func runMemberCheckService(program, sid string) (code uint32, note string, err e
 		return 0, note, err
 	}
 	return code, note, nil
+}
+
+// awaitVerdict waits for check service h, started, to stop with its
+// verdict, until deadline: its process, once it runs, is opened and
+// checked to be program (openCheckProcess) into *proc, and only then is
+// the check told it may answer. A verdict read after deadline, or from a
+// service that stopped before its process was held, is not taken.
+func awaitVerdict(h windows.Handle, program string, deadline time.Time, proc *windows.Handle) (uint32, error) {
+	for {
+		st, err := serviceStatus(h)
+		if err != nil {
+			return 0, fmt.Errorf("the check's status: %w", err)
+		}
+		// The time limit once the status is read: a verdict read
+		// after it is not taken.
+		if time.Now().After(deadline) {
+			return 0, fmt.Errorf("the check did not end within %s", memberCheckTimeout)
+		}
+		if *proc == 0 && st.CurrentState == windows.SERVICE_RUNNING && st.ProcessId != 0 {
+			if *proc, err = openCheckProcess(h, st.ProcessId, program); err != nil {
+				return 0, err
+			}
+			if *proc != 0 {
+				var ss windows.SERVICE_STATUS
+				if err := releaseCheck(h, &ss); err != nil {
+					return 0, fmt.Errorf("telling the check it may answer: %w", err)
+				}
+			}
+		}
+		if st.CurrentState == windows.SERVICE_STOPPED {
+			if *proc == 0 {
+				// It stopped before it was told it may answer: a crash
+				// or a stop, never a verdict.
+				return 0, fmt.Errorf("the check ended without a verdict, before its process was held (Windows code %d)", st.Win32ExitCode)
+			}
+			if st.Win32ExitCode != uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR) {
+				return 0, fmt.Errorf("the check ended without a verdict (Windows code %d)", st.Win32ExitCode)
+			}
+			return st.ServiceSpecificExitCode, nil
+		}
+		if *proc == 0 {
+			time.Sleep(20 * time.Millisecond)
+		} else {
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+}
+
+// serviceStatus is queryStatus; a test seam.
+var serviceStatus = queryStatus
+
+// releaseCheck tells check service h that it may answer; a test seam.
+var releaseCheck = func(h windows.Handle, ss *windows.SERVICE_STATUS) error {
+	return windows.ControlService(h, MemberCheckRelease, ss)
 }
 
 // newCheckName is a check service's name: MemberCheckPrefix and 16
@@ -384,7 +524,7 @@ func queryStatus(h windows.Handle) (windows.SERVICE_STATUS_PROCESS, error) {
 func settled(h windows.Handle) (windows.SERVICE_STATUS_PROCESS, error) {
 	deadline := time.Now().Add(memberCheckSettle)
 	for {
-		st, err := queryStatus(h)
+		st, err := serviceStatus(h)
 		if err != nil {
 			return st, err
 		}
@@ -407,7 +547,7 @@ func settled(h windows.Handle) (windows.SERVICE_STATUS_PROCESS, error) {
 // not program is left alone, and named in the error.
 func openCheckProcess(h windows.Handle, pid uint32, program string) (windows.Handle, error) {
 	p, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	st, serr := queryStatus(h)
+	st, serr := serviceStatus(h)
 	if serr != nil {
 		if err == nil {
 			windows.CloseHandle(p)
@@ -480,17 +620,26 @@ func endAndDelete(h windows.Handle, name, program string, proc windows.Handle) (
 		windows.CloseServiceHandle(h)
 		return "", errors.Join(errs...)
 	}
-	err = windows.DeleteService(h)
+	err = deleteCheckService(h)
 	windows.CloseServiceHandle(h)
-	if err != nil && !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+	marked := errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE)
+	if err != nil && !marked {
 		return "", err
 	}
-	gone, err := waitGone(name)
-	if err != nil {
+	// One an earlier run already marked for deletion is not waited for
+	// again: each later install would wait the whole bound.
+	var gone bool
+	if marked {
+		there, err := serviceExists(name)
+		if err != nil {
+			return "", err
+		}
+		gone = !there
+	} else if gone, err = waitGone(name); err != nil {
 		return "", err
 	}
 	if !gone {
-		note = fmt.Sprintf("The member-check service %s was deleted and its process has ended, but Windows still lists it after %s, as a program holds it open; it goes once that program closes it, or at the next restart.", name, memberCheckSettle)
+		note = fmt.Sprintf("The member-check service %s is marked for deletion, but Windows still lists it; it goes once nothing holds it open, or at the next restart.", name)
 	}
 	return note, nil
 }
@@ -505,14 +654,21 @@ func findCheckProcess(h windows.Handle, program string) (windows.Handle, error) 
 		if err != nil {
 			return 0, err
 		}
-		if st.CurrentState == windows.SERVICE_STOPPED || st.ProcessId == 0 {
+		if st.CurrentState == windows.SERVICE_STOPPED {
 			return 0, nil
 		}
-		p, err := openCheckProcess(h, st.ProcessId, program)
-		if err != nil || p != 0 {
-			return p, err
+		// Running or paused with no process ID: not confirmed, so not
+		// taken as ended; asked again.
+		if st.ProcessId != 0 {
+			p, err := openCheckProcess(h, st.ProcessId, program)
+			if err != nil || p != 0 {
+				return p, err
+			}
 		}
 		if time.Now().After(deadline) {
+			if st.ProcessId == 0 {
+				return 0, fmt.Errorf("it is in state %d with no process ID, so its process could not be confirmed within %s", st.CurrentState, memberCheckSettle)
+			}
 			return 0, fmt.Errorf("its process could not be confirmed within %s", memberCheckSettle)
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -543,6 +699,9 @@ func endProcess(p windows.Handle) error {
 	}
 	return nil
 }
+
+// deleteCheckService is windows.DeleteService; a test seam.
+var deleteCheckService = windows.DeleteService
 
 // waitGone waits, within memberCheckSettle, until service name is no
 // longer there: a deleted service goes once it is stopped and every

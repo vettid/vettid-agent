@@ -36,6 +36,14 @@ func TestRunUpgrade(t *testing.T) {
 		{name: "stopped", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: fmt.Errorf("%w: the service could not be confirmed stopped (x)", installer.ErrUpgradeStopped),
 			out: "Pairing work was not upgraded: its program is as it was. Once the reason is dealt with, run the upgrade again.\n", eout: "confirmed stopped"},
+		{name: "stopped, with a note", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Upgraded{Note: "The member-check service x is marked for deletion, but Windows still lists it."},
+			err: fmt.Errorf("%w: the member refused", installer.ErrUpgradeStopped),
+			out: "The member-check service x is marked for deletion, but Windows still lists it.\nPairing work was not upgraded: its program is as it was."},
+		{name: "no start, with a note", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Upgraded{Note: "still listed"},
+			err: fmt.Errorf("%w: the service did not start", installer.ErrUpgradeNoStart),
+			out: "still listed\nPairing work was not upgraded: the new program"},
 		{name: "stopped, held", args: []string{"--upgrade", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: errors.Join(fmt.Errorf("%w: x", installer.ErrUpgradeStopped), fmt.Errorf("%w: the start", installer.ErrUpgradeRunsHeld)),
 			out: "Pairing work was not upgraded: its program is as it was, but its runs stay held. Once the reason is dealt with, run the upgrade again.\n", eout: "the start"},
@@ -60,8 +68,10 @@ func TestRunUpgrade(t *testing.T) {
 			calls := 0
 			installUpgrade = func(o installer.UpgradeOptions) (installer.Upgraded, error) {
 				calls++
-				if o.Name != "work" || o.Program != `C:\new\vettid-agent.exe` || o.SendRunners == nil || o.CheckMember == nil {
+				if o.Name != "work" || o.Program != `C:\new\vettid-agent.exe` || o.SendRunners == nil || o.CheckMember == nil || o.Say == nil {
 					t.Errorf("options %+v", o)
+				} else {
+					o.Say("Looking for a domain controller of vt.lab…")
 				}
 				return c.u, c.err
 			}
@@ -73,6 +83,9 @@ func TestRunUpgrade(t *testing.T) {
 			}
 			if calls != c.calls {
 				t.Errorf("upgrade ran %d times, want %d", calls, c.calls)
+			}
+			if calls > 0 && !strings.HasPrefix(out.String(), "Looking for a domain controller of vt.lab…\n") {
+				t.Errorf("the upgrade's line is not shown first:\n%s", out.String())
 			}
 			if !strings.Contains(out.String(), c.out) {
 				t.Errorf("out does not say %q:\n%s", c.out, out.String())

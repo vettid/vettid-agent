@@ -47,7 +47,8 @@ func withFakeInstall(t *testing.T, answer string) *fakeInstall {
 			return in, f.runErr
 		}
 		if f.runErr != nil {
-			return installer.Installed{}, f.runErr
+			// As Install: nothing installed, its note kept.
+			return installer.Installed{Note: f.note}, f.runErr
 		}
 		return in, nil
 	}
@@ -146,5 +147,17 @@ func TestInstallHandOverOutput(t *testing.T) {
 	out.Reset()
 	if rc := run([]string{"install", "--name", "work", "--member", "bob", "--yes"}, &out, &errOut); rc != 0 || !strings.Contains(out.String(), f.note+"\n") {
 		t.Errorf("exit %d, stdout %q", rc, out.String())
+	}
+}
+
+// A refused install prints its note (a check service Windows still
+// lists) before the refusal.
+func TestInstallRefusedKeepsNote(t *testing.T) {
+	f := withFakeInstall(t, "")
+	f.note = "The member-check service x is marked for deletion, but Windows still lists it."
+	f.runErr = fmt.Errorf("%w: %w", installer.ErrInstallFailed, errors.New("the member's token"))
+	var out, errOut bytes.Buffer
+	if rc := run([]string{"install", "--name", "work", "--member", "bob", "--yes"}, &out, &errOut); rc != 1 || !strings.Contains(out.String(), f.note+"\n") {
+		t.Errorf("exit %d\nstdout %q\nstderr %q", rc, out.String(), errOut.String())
 	}
 }

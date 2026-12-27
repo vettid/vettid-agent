@@ -32,6 +32,9 @@ type UpgradeOptions struct {
 	// CheckMember is the member's checks, as for Install the caller's
 	// (nil: CheckMember).
 	CheckMember func(Member) error
+	// Say, if not nil, is given a line to show before a step that may
+	// take a while (the question for a domain controller).
+	Say func(string)
 
 	// repair: Repair's run, with no program files (Program is unused).
 	repair bool
@@ -167,7 +170,8 @@ var (
 //  1. checks, with nothing changed if one fails: the service is the one
 //     install makes, its configuration reads and its member passes the
 //     member checks again (for a repair, a domain member's own token
-//     too, by the installed program), the program folder and the folders above it
+//     too, by the installed program; for an upgrade, a domain controller
+//     answering for a domain member's domain), the program folder and the folders above it
 //     are ones only an administrator can change, the run accounts are as
 //     specified with the SIDs install recorded, and the new program and
 //     launcher are read, without following a link, from a folder only an
@@ -287,6 +291,22 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 		return stop("the configuration file could not be read: %w", err)
 	}
 	m, err := memberLookup(c.Member)
+	if errors.Is(err, errMemberNotNamed) {
+		// A domain's SID Windows gave no name for: off the domain's
+		// network that is what it answers, so the account may well be
+		// there. Asked as before an upgrade; otherwise not checked.
+		u.Member = c.Member
+		um := Member{Name: c.Member, SID: c.Member}
+		if aerr := askBeforeUpgrade(um, o.Say); aerr != nil {
+			return stop("the member account %s: %w", c.Member, &memberRefused{aerr})
+		}
+		return stop("the member account %s: %w", c.Member, &memberRefused{fmt.Errorf("%w: Windows gave no name for its SID", ErrNotChecked)})
+	}
+	if errors.Is(err, ErrNotUser) {
+		// Shown in install's words, named by its SID.
+		u.Member = c.Member
+		return stop("the member account %s: %w", c.Member, &memberRefused{err})
+	}
 	if err != nil {
 		return stop("the member account %s could not be looked up: %w", c.Member, err)
 	}
@@ -297,6 +317,15 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	}
 	if err := check(m); err != nil {
 		return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, &memberRefused{err})
+	}
+	// An upgrade for a domain member asks first whether a domain
+	// controller answers for its domain: off the domain's network the
+	// token check at step 4 could only refuse, after the service was
+	// stopped and its runs ended.
+	if !o.repair {
+		if err := askBeforeUpgrade(m, o.Say); err != nil {
+			return stop("the member account %s (%s) could not be checked: %w", m.Name, m.SID, &memberRefused{err})
+		}
 	}
 	vettidPF := filepath.Dir(u.ProgramDir)
 	for _, d := range []string{vettidPF, u.ProgramDir} {
@@ -789,14 +818,28 @@ func realServiceDisabledNow(name string) (bool, error) {
 }
 
 // lookupMember names the account of sid s.
+// errMemberNotNamed: Windows gave no name for a member's SID that is not
+// one of this computer's (a domain's, maybe out of reach).
+var errMemberNotNamed = errors.New("Windows gave no name for the member's SID")
+
 func lookupMember(s string) (Member, error) {
 	sid, err := windows.StringToSid(s)
 	if err != nil {
 		return Member{}, err
 	}
-	acct, domain, _, err := sid.LookupAccount("")
+	acct, domain, typ, err := sid.LookupAccount("")
+	if errors.Is(err, windows.ERROR_NONE_MAPPED) {
+		// Only for one of this computer's SIDs is "no name" an answer.
+		if local, lerr := localAccountDomain(); lerr == nil && inDomain(sid, local) {
+			return Member{}, fmt.Errorf("%w: no account has the SID %s", ErrNotUser, s)
+		}
+		return Member{}, fmt.Errorf("%w: %s", errMemberNotNamed, s)
+	}
 	if err != nil {
 		return Member{}, err
+	}
+	if typ != windows.SidTypeUser {
+		return Member{}, fmt.Errorf("%w: %s\\%s is of type %d", ErrNotUser, domain, acct, typ)
 	}
 	return Member{Name: domain + `\` + acct, SID: s}, nil
 }

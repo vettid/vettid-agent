@@ -92,14 +92,20 @@ var (
 // INTERACTIVE (S-1-5-4), REMOTE INTERACTIVE LOGON (S-1-5-14),
 // Authenticated Users (S-1-5-11), This Organization (S-1-5-15), NTLM
 // Authentication (S-1-5-64-10), Local account (S-1-5-113), Users
-// (S-1-5-32-545), and the identity's origin a sign-in adds: Authentication
+// (S-1-5-32-545), DIALUP (S-1-5-1), Terminal Server User (S-1-5-13), This
+// Organization Certificate (S-1-5-65-1), the authentication packages'
+// groups SChannel (S-1-5-64-14), Digest (S-1-5-64-21) and Cloud account
+// (S-1-5-64-36), and the identity's origin a sign-in adds: Authentication
 // authority asserted identity (S-1-18-1), Fresh public key identity
 // (S-1-18-3), Key trust (S-1-18-4), MFA key property (S-1-18-5),
 // Attestation key property (S-1-18-6). An S4U token, built for a network logon, lacks the
 // ones of an interactive sign-in (LOCAL, CONSOLE LOGON, INTERACTIVE...):
-// they are checked here by this list. The account domain's own group of
-// every account (RID 513) is added by checkAccount.
+// they are checked here by this list. Any SID of authority 11 (a
+// Microsoft account's, S-1-11-96-...) counts as one too (implicitGroup);
+// there is no list of them to read rights for. The account domain's own
+// group of every account (RID 513) is added by checkAccount.
 var implicitGroups = []string{"S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-2", "S-1-5-3", "S-1-5-4", "S-1-5-14", "S-1-5-11", "S-1-5-15", "S-1-5-64-10", "S-1-5-113", "S-1-5-32-545",
+	"S-1-5-1", "S-1-5-13", "S-1-5-65-1", "S-1-5-64-14", "S-1-5-64-21", "S-1-5-64-36",
 	"S-1-18-1", "S-1-18-3", "S-1-18-4", "S-1-18-5", "S-1-18-6"}
 
 // ridAllAccounts is the RID of an account domain's group of all its
@@ -358,6 +364,13 @@ func checkAccount(m Member) error {
 			return fmt.Errorf("%w: Administrators holds %s, which every account may be in", ErrAdministrator, s)
 		}
 	}
+	tgs, err := takeOverGroups()
+	if err != nil {
+		return fmt.Errorf("%w: the groups that can take over this computer: %v", ErrNotChecked, err)
+	}
+	if err := takeOverRefusal(sid, m.Name, nil, nil, everyAccount, tgs); err != nil {
+		return err
+	}
 	if kind != kindLocal {
 		// Its own token is checked by CheckMemberToken, in a service
 		// running as SYSTEM, once the program is in its folder: Install,
@@ -382,6 +395,9 @@ func checkAccount(m Member) error {
 			return fmt.Errorf("%w: in Administrators", ErrAdministrator)
 		}
 		holders = append(holders, g)
+	}
+	if err := takeOverRefusal(sid, m.Name, groups, groups, everyAccount, tgs); err != nil {
+		return err
 	}
 	return refuseRights(sid, holders)
 }
@@ -418,7 +434,7 @@ func refuseRights(sid *windows.SID, holders []*windows.SID) error {
 				return fmt.Errorf("%w: Administrators holds %s, which a signed-in member's token holds", ErrAdministrator, m)
 			}
 			if _, ok := via[g.SID.String()]; !ok && !implicitGroup(g.SID) {
-				via[g.SID.String()] = m.String()
+				via[g.SID.String()] = displayName(m)
 				holders = append(holders, g.SID)
 			}
 		}
@@ -435,9 +451,9 @@ func refuseRights(sid *windows.SID, holders []*windows.SID) error {
 						return fmt.Errorf("%w: %s", ErrPrivileged, refused)
 					}
 					if m, ok := via[h.String()]; ok {
-						return fmt.Errorf("%w: %s, through %s, which holds %s, a group a signed-in member's token holds", ErrPrivileged, refused, h, m)
+						return fmt.Errorf("%w: %s, through %s, which holds %s, a group a signed-in member's token holds", ErrPrivileged, refused, displayName(h), m)
 					}
-					return fmt.Errorf("%w: %s, through %s", ErrPrivileged, refused, h)
+					return fmt.Errorf("%w: %s, through %s", ErrPrivileged, refused, displayName(h))
 				}
 			}
 		}
@@ -462,8 +478,10 @@ func refuseRights(sid *windows.SID, holders []*windows.SID) error {
 //   - when the name no longer gives the member, or the other way round
 //     (ErrNotChecked), checked again after the token was built.
 //
-// members is Administrators' direct members, read before.
-func checkTokenFacts(m Member, sid *windows.SID, facts tokenFacts, members []*windows.SID) error {
+// members is Administrators' direct members, and tgs the take-over
+// groups (takeOverRefusal), read before: a member in one of those, itself
+// or through a group of its token, is refused (ErrTakeOverGroup).
+func checkTokenFacts(m Member, sid *windows.SID, facts tokenFacts, members []*windows.SID, tgs []takeOverGroup) error {
 	if facts.User == nil || !facts.User.Equals(sid) {
 		return fmt.Errorf("%w: the token built for %s is another account's (%v)", ErrNotChecked, m.Name, facts.User)
 	}
@@ -494,10 +512,13 @@ func checkTokenFacts(m Member, sid *windows.SID, facts tokenFacts, members []*wi
 		}
 		holders = append(holders, g.SID)
 	}
+	if err := takeOverRefusal(sid, m.Name, holders[1:], holders[1:], nil, tgs); err != nil {
+		return err
+	}
 	for _, p := range facts.Privileges {
 		for _, refused := range PrivilegesRefused {
 			if strings.EqualFold(p, refused) {
-				return fmt.Errorf("%w: %s, in its own token", ErrPrivileged, refused)
+				return fmt.Errorf("%w: %s, %w", ErrPrivileged, refused, errInOwnToken)
 			}
 		}
 	}
@@ -522,8 +543,16 @@ func domainUser(sid *windows.SID) bool {
 		sid.SubAuthority(0) == 21
 }
 
-// implicitGroup reports whether s is one of implicitGroups.
+// microsoftAccountAuthority is the identifier authority of a Microsoft
+// account's SIDs (S-1-11-...).
+var microsoftAccountAuthority = windows.SidIdentifierAuthority{Value: [6]byte{0, 0, 0, 0, 0, 11}}
+
+// implicitGroup reports whether s is one of implicitGroups, or any SID of
+// a Microsoft account (S-1-11-...), which a sign-in with one adds.
 func implicitGroup(s *windows.SID) bool {
+	if s.IdentifierAuthority() == microsoftAccountAuthority {
+		return true
+	}
 	for _, g := range implicitGroups {
 		if s.String() == g {
 			return true
@@ -599,17 +628,261 @@ func builtinAdministrator(sid *windows.SID) bool {
 		sid.SubAuthority(0) == 21 && sid.SubAuthority(uint32(n-1)) == 500
 }
 
+// takeOverList is the local groups whose members can take over this
+// computer without being administrators or holding a privilege of
+// PrivilegesRefused: Hyper-V Administrators (by its SID) and docker-users
+// (by name, and only as a group of this computer's own accounts, so that
+// a domain's group of that name doesn't count). A member in one is
+// refused as one in Administrators is (ErrTakeOverGroup). (chosen; not in
+// the spec)
+// label is its name when Windows' can't be read.
+var takeOverList = []struct{ sid, name, label string }{
+	{sid: "S-1-5-32-578", label: "Hyper-V Administrators"},
+	{name: "docker-users", label: "docker-users"},
+}
+
+// takeOverGroup is a take-over group present on this computer: its place
+// in takeOverList (from 1), its SID and name as Windows gives them, and
+// its direct members.
+type takeOverGroup struct {
+	Index   int
+	SID     *windows.SID
+	Name    string
+	Members []*windows.SID
+	// Absent: found by its SID, but not on this Windows.
+	Absent bool
+}
+
+// takeOverGroups reads the take-over groups present here; a test seam.
+var takeOverGroups = readTakeOverGroups
+
+// sidName is a SID's name, without its domain; a test seam.
+var sidName = func(s *windows.SID) (string, error) {
+	n, _, _, err := s.LookupAccount("")
+	return n, err
+}
+
+// localGroupMembers is groupMembers; a test seam.
+var localGroupMembers = groupMembers
+
+// noSuchLocalGroup reports whether err says a local group is not there:
+// ERROR_NO_SUCH_ALIAS or NERR_GroupNotFound.
+func noSuchLocalGroup(err error) bool {
+	return errors.Is(err, windows.Errno(1376)) || errors.Is(err, windows.Errno(2220))
+}
+
+// readTakeOverGroups reads each group of takeOverList that is on this
+// computer, and its direct members. Hyper-V Administrators is found by
+// its SID, and always kept: where Windows has no such group (Windows
+// Home) it has no members, but a token or a group list holding its SID
+// still refuses. docker-users is looked up only among this
+// computer's own groups, by its qualified name, so no domain is asked;
+// once found there, it counts: a failure to read it after that is an
+// error, not an absent group. A group that isn't there is left out.
+func readTakeOverGroups() ([]takeOverGroup, error) {
+	local, err := localAccountDomain()
+	if err != nil {
+		return nil, fmt.Errorf("this computer's accounts: %w", err)
+	}
+	var out []takeOverGroup
+	for i, g := range takeOverList {
+		var sid *windows.SID
+		if g.sid != "" {
+			sid, err = windows.StringToSid(g.sid)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			_, account, err := localDomainNames()
+			if err != nil {
+				return nil, fmt.Errorf("this computer's name for its accounts: %w", err)
+			}
+			s, typ, err := lookupName(account + `\` + g.name)
+			switch {
+			case errors.Is(err, windows.ERROR_NONE_MAPPED):
+				continue
+			case err != nil:
+				return nil, fmt.Errorf("the group %s: %w", g.name, err)
+			case typ != windows.SidTypeAlias || !inDomain(s, local):
+				// Not a group of this computer's own: left out.
+				continue
+			}
+			sid = s
+		}
+		// One found by its SID is kept even where Windows has no such
+		// group: a token or a group list holding the SID still refuses;
+		// only its members are not read.
+		name, err := sidName(sid)
+		switch {
+		case g.sid != "" && errors.Is(err, windows.ERROR_NONE_MAPPED):
+			out = append(out, takeOverGroup{Index: i + 1, SID: sid, Name: g.label, Absent: true})
+			continue
+		case err != nil:
+			return nil, fmt.Errorf("naming the group %s (%s): %w", g.label, sid, err)
+		}
+		members, err := localGroupMembers(name)
+		switch {
+		case g.sid != "" && noSuchLocalGroup(err):
+			out = append(out, takeOverGroup{Index: i + 1, SID: sid, Name: name, Absent: true})
+			continue
+		case err != nil:
+			return nil, err
+		}
+		out = append(out, takeOverGroup{Index: i + 1, SID: sid, Name: name, Members: members})
+	}
+	return out, nil
+}
+
+// displayName is s's name for a text: DOMAIN\name, or the name alone for
+// one with no domain (Everyone), or the SID if it has no name.
+func displayName(s *windows.SID) string {
+	n, err := accountName(s)
+	if err != nil || n == `\` {
+		return s.String()
+	}
+	return strings.TrimPrefix(n, `\`)
+}
+
+// takeOverRefusal refuses (takeOverError) when a take-over group of tgs
+// holds the member sid itself, one of holders (its own groups), a group
+// a signed-in account's token holds by how it signed in, a well-known
+// group, or the computer's group of every account; or when in (the
+// groups the member is known to be in) holds the take-over group itself.
+// name is the member's name, for the text.
+func takeOverRefusal(sid *windows.SID, name string, holders, in []*windows.SID, everyAccount *windows.SID, tgs []takeOverGroup) error {
+	for _, g := range tgs {
+		refuse := func(how int, detail, what string) error {
+			return takeOverError{Group: g.Name, Detail: detail, What: what, index: g.Index, how: how}
+		}
+		for _, s := range g.Members {
+			if s.Equals(sid) {
+				return refuse(takeOverDirectly, "directly", name)
+			}
+		}
+		for _, s := range g.Members {
+			if how, why := takeOverClass(s, everyAccount); how != 0 {
+				n := displayName(s)
+				return refuse(how, "through "+n+", "+why, n)
+			}
+		}
+		for _, s := range g.Members {
+			for _, h := range holders {
+				if s.Equals(h) {
+					n := displayName(s)
+					return refuse(takeOverThroughOwn, "through "+n, n)
+				}
+			}
+		}
+		for _, s := range in {
+			if s.Equals(g.SID) {
+				return refuse(takeOverThroughOwn, "through one of its groups", "")
+			}
+		}
+	}
+	return nil
+}
+
+// takeOverClass is how a member s of a take-over group takes in every
+// account, or every one that signs in a certain way, and the words for
+// it; 0 for a member that does neither (an account, a domain's group, a
+// service's own account).
+func takeOverClass(s *windows.SID, everyAccount *windows.SID) (int, string) {
+	switch str := s.String(); {
+	case str == "S-1-5-80-0":
+		// ALL SERVICES: a group, not a service's account.
+		return takeOverThroughSign, "which every service runs in"
+	case serviceAccount(s):
+		// A service's account is not one the member signs in with;
+		// Administrators' own check refuses one there.
+		return 0, ""
+	case str == "S-1-1-0", str == "S-1-5-11", everyAccount != nil && s.Equals(everyAccount):
+		return takeOverThroughAll, "which every account is in"
+	case str == "S-1-5-3":
+		return takeOverThroughSign, "which an account's scheduled tasks run in"
+	case str == "S-1-5-6":
+		return takeOverThroughSign, "which an account's services run in"
+	case implicitGroup(s):
+		return takeOverThroughSign, "which every signed-in account is in"
+	case wellKnownGroup(s):
+		return takeOverThroughAll, "which any account may be in"
+	}
+	return 0, ""
+}
+
 // localGroup is a local group and its direct members.
 type localGroup struct {
 	SID     *windows.SID
 	Members []*windows.SID
 }
 
+// lookupName gives a name's SID and its type; a test seam.
+var lookupName = func(name string) (*windows.SID, uint32, error) {
+	sid, _, typ, err := windows.LookupSID("", name)
+	return sid, typ, err
+}
+
+// localGroupSID looks up the name of one of this computer's local groups
+// and checks that the SID it gives is one: a local group (an alias) of
+// the built-in groups or of this computer's accounts, local. Anything
+// else, a domain's group or account of the same name, is an error.
+func localGroupSID(name string, local *windows.SID) (*windows.SID, error) {
+	builtin, account, err := localDomainNames()
+	if err != nil {
+		return nil, fmt.Errorf("the group %s: this computer's names for its groups: %w", name, err)
+	}
+	// Qualified, so that Windows looks only here and asks no domain.
+	var sid *windows.SID
+	var typ uint32
+	for _, d := range []string{builtin, account} {
+		if sid, typ, err = lookupName(d + `\` + name); !errors.Is(err, windows.ERROR_NONE_MAPPED) {
+			break
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the group %s: %w", name, err)
+	}
+	if typ != windows.SidTypeAlias {
+		return nil, fmt.Errorf("the group %s is looked up as %s, of type %d, not a local group", name, sid, typ)
+	}
+	if !inDomain(sid, builtinDomain32()) && !inDomain(sid, local) {
+		return nil, fmt.Errorf("the group %s is looked up as %s, neither a built-in group nor one of this computer's", name, sid)
+	}
+	return sid, nil
+}
+
+// localDomainNames is the names, as this Windows gives them (they are
+// translated), of the built-in groups' domain (BUILTIN) and of this
+// computer's accounts; a test seam.
+var localDomainNames = func() (builtin, account string, err error) {
+	if builtin, err = sidName(builtinDomain32()); err != nil {
+		return "", "", fmt.Errorf("naming %s: %w", builtinDomain32(), err)
+	}
+	local, err := localAccountDomain()
+	if err != nil {
+		return "", "", err
+	}
+	if account, err = sidName(local); err != nil {
+		return "", "", fmt.Errorf("naming %s: %w", local, err)
+	}
+	return builtin, account, nil
+}
+
+// builtinDomain32 is S-1-5-32, the built-in groups' domain.
+func builtinDomain32() *windows.SID {
+	s, _ := windows.StringToSid("S-1-5-32")
+	return s
+}
+
 // readLocalGroups reads this computer's local groups (NetLocalGroupEnum,
 // level 0) and each one's direct members; any group that can't be read
-// is an error. A group's name is looked up unqualified: Windows looks in
-// the built-in and the computer's own groups before any domain's.
+// is an error. A group's name is looked up as one of the built-in groups,
+// then of this computer's own, never a domain's, and the SID it gives is
+// checked to be a local group (localGroupSID).
 func readLocalGroups() ([]localGroup, error) {
+	local, err := localAccountDomain()
+	if err != nil {
+		return nil, fmt.Errorf("this computer's accounts: %w", err)
+	}
 	var buf *byte // LOCALGROUP_INFO_0: one name each
 	var read, total uint32
 	var resume uintptr
@@ -630,9 +903,9 @@ func readLocalGroups() ([]localGroup, error) {
 	var out []localGroup
 	for _, n := range unsafe.Slice((**uint16)(unsafe.Pointer(buf)), read) {
 		name := windows.UTF16PtrToString(n)
-		sid, _, _, err := windows.LookupSID("", name)
+		sid, err := localGroupSID(name, local)
 		if err != nil {
-			return nil, fmt.Errorf("the group %s: %w", name, err)
+			return nil, err
 		}
 		members, err := groupMembers(name)
 		if err != nil {

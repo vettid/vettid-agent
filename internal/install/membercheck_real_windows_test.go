@@ -5,6 +5,7 @@ package install
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -343,6 +344,86 @@ func TestMemberCheckServiceReal(t *testing.T) {
 			t.Errorf("note %q, %v", note, err)
 		}
 		checkGone(t)
+	})
+	t.Run("a leftover already marked for deletion is not waited for again", func(t *testing.T) {
+		n := makeLeftover(t, bin, m.SID, "", false)
+		h, err := openServiceByName(n, windows.SERVICE_QUERY_STATUS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := memberCheckSettle
+		memberCheckSettle = time.Second
+		_, err = RemoveMemberCheckService()
+		memberCheckSettle = old
+		if err != nil {
+			t.Error(err)
+		}
+		// Marked, and still listed while h is open: the next removal
+		// says so without waiting the whole bound.
+		start := time.Now()
+		note, err := RemoveMemberCheckService()
+		took := time.Since(start)
+		windows.CloseServiceHandle(h)
+		if err != nil || !strings.Contains(note, n) || !strings.Contains(note, "is marked for deletion, but Windows still lists it") || took > 10*time.Second {
+			t.Errorf("note %q, %v, took %s", note, err, took)
+		}
+		checkGone(t)
+	})
+	t.Run("a member in a group that can take over the computer is refused", func(t *testing.T) {
+		// docker-users, made here as Docker makes it unless it is there,
+		// and Hyper-V Administrators where this Windows has it: the
+		// member in one is refused by the installer's check and by the
+		// check service's, the group named as Windows names it.
+		tgs, err := readTakeOverGroups()
+		if err != nil {
+			t.Fatal(err)
+		}
+		have := map[int]bool{}
+		for _, g := range tgs {
+			have[g.Index] = !g.Absent
+		}
+		if !have[2] {
+			if out, err := exec.Command("net", "localgroup", "docker-users", "/add").CombinedOutput(); err != nil {
+				t.Fatalf("making docker-users: %v: %s", err, out)
+			}
+			t.Cleanup(func() {
+				if out, err := exec.Command("net", "localgroup", "docker-users", "/delete").CombinedOutput(); err != nil {
+					t.Errorf("removing docker-users: %v: %s", err, out)
+				}
+			})
+		}
+		tgs, err = readTakeOverGroups()
+		if err != nil {
+			t.Fatal(err)
+		}
+		checked := 0
+		dockerChecked := false
+		for _, g := range tgs {
+			if g.Absent {
+				continue // not on this Windows
+			}
+			dockerChecked = dockerChecked || g.Index == 2
+			remove := addToGroup(t, g.SID.String(), sid)
+			var to takeOverError
+			if err := checkAccount(m); !errors.As(err, &to) || to.Group != g.Name || to.Detail != "directly" {
+				t.Errorf("%s, the installer's check: %v", g.Name, err)
+			}
+			code, _, err := runMemberCheckService(bin, m.SID)
+			if want := codeTakeOverBase | uint32(g.Index)<<8 | takeOverDirectly; err != nil || code != want {
+				t.Errorf("%s, the check service: code %#x, want %#x, %v", g.Name, code, want, err)
+			}
+			remove()
+			checkGone(t)
+			checked++
+		}
+		if !dockerChecked {
+			t.Error("docker-users was not checked")
+		}
+		t.Logf("checked %d group(s); Hyper-V Administrators present: %v", checked, have[1])
+		// Out of them again, it passes.
+		if err := checkAccount(m); err != nil {
+			t.Errorf("after: %v", err)
+		}
 	})
 	t.Run("a stop gives no verdict", func(t *testing.T) {
 		var code uint32

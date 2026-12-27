@@ -154,6 +154,7 @@ vault, never from here.
 	in, err := installRun(installer.Options{Name: *name, Member: m, Program: prog, SendRunners: sendRunners, RunnersStored: queryRunners, Run: rc})
 	kept := errors.Is(err, installer.ErrRunnersNotStored) || errors.Is(err, installer.ErrRunnersUnknown)
 	if err != nil && !kept {
+		printNote(stdout, in.Note)
 		return fail(installer.Refusal(err, m.Name))
 	}
 	fmt.Fprintf(stdout, "Installed the service %s, the program in %s and the configuration %s.\n", in.Service, in.ProgramDir, in.Config)
@@ -200,28 +201,34 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "vettid-agent install: finding this program: %v\n", err)
 		return 1
 	}
-	u, err := installUpgrade(installer.UpgradeOptions{Name: name, Program: prog, SendRunners: sendRunnersRestored, CheckMember: installCheck})
+	u, err := installUpgrade(installer.UpgradeOptions{Name: name, Program: prog, SendRunners: sendRunnersRestored, CheckMember: installCheck,
+		Say: func(line string) { fmt.Fprintln(stdout, line) }})
 	if u.Recorded {
 		fmt.Fprintln(stdout, "Recorded the run accounts' SIDs, which this install had not.")
 	}
 	// A stop can carry a hold that stays (the start not set back): the
 	// half and held outcomes are read first.
 	stopped := errors.Is(err, installer.ErrUpgradeStopped) && !errors.Is(err, installer.ErrUpgradeRunsHeld) && !errors.Is(err, installer.ErrUpgradeHalf)
+	if err != nil && (stopped || errors.Is(err, installer.ErrUpgradeHalf) || errors.Is(err, installer.ErrUpgradeNoStart) || errors.Is(err, installer.ErrUpgradeStopped)) {
+		// Printed here, since these outcomes return below before the
+		// note is.
+		printNote(stdout, u.Note)
+	}
 	switch {
 	case stopped:
-		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member))
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member, installer.ActUpgrade))
 		fmt.Fprintf(stdout, "Pairing %s was not upgraded: its program is as it was. Once the reason is dealt with, run the upgrade again.\n", name)
 		return 1
 	case (errors.Is(err, installer.ErrUpgradeStopped) || errors.Is(err, installer.ErrUpgradeNoStart)) && errors.Is(err, installer.ErrUpgradeRunsHeld):
-		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member))
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member, installer.ActUpgrade))
 		fmt.Fprintf(stdout, "Pairing %s was not upgraded: its program is as it was, but its runs stay held. Once the reason is dealt with, run the upgrade again.\n", name)
 		return 1
 	case errors.Is(err, installer.ErrUpgradeHalf):
-		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member))
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member, installer.ActUpgrade))
 		fmt.Fprintf(stdout, "Pairing %s's upgrade failed part way: the connector's start is disabled and its runs are held. An administrator puts the files named back, or runs the upgrade again.\n", name)
 		return 1
 	case errors.Is(err, installer.ErrUpgradeNoStart) && !errors.Is(err, installer.ErrUpgradeRunsHeld):
-		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member))
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member, installer.ActUpgrade))
 		fmt.Fprintf(stdout, "Pairing %s was not upgraded: the new program does not start as its connector, so the old one was put back and the connector is as it was.\n", name)
 		return 1
 	}
@@ -240,11 +247,11 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 	}
 	switch {
 	case errors.Is(err, installer.ErrUpgradeUnknown):
-		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member))
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member, installer.ActUpgrade))
 		fmt.Fprintf(stdout, "Pairing %s is upgraded, but the service's answer to the hand-over was lost, so whether it holds the run accounts' new passwords is not known. Its runs stay held: run the upgrade again.\n", name)
 		return 1
 	case err != nil:
-		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member))
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member, installer.ActUpgrade))
 		fmt.Fprintf(stdout, "Pairing %s is upgraded, but its runs stay held. Once the reason is dealt with, run the upgrade again.\n", name)
 		return 1
 	}
@@ -285,7 +292,7 @@ func runRepair(name string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, u.Note)
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member))
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member, installer.ActRepair))
 	}
 	switch {
 	case err == nil:
@@ -318,5 +325,12 @@ const textShortcutsMade = "Made the Start menu shortcuts in %s: \"Pair %s\" and 
 func printShortcutsPut(stdout io.Writer, put []string) {
 	for _, p := range put {
 		fmt.Fprintf(stdout, "Wrote the Start menu shortcut %s again.\n", p)
+	}
+}
+
+// printNote prints note, if there is one, on a line of its own.
+func printNote(w io.Writer, note string) {
+	if note != "" {
+		fmt.Fprintln(w, note)
 	}
 }

@@ -306,6 +306,15 @@ func TestInstallPreflight(t *testing.T) {
 		}
 		try(t, "work", ErrInstallFailed, "removing a member-check service an earlier install left: vettid-agent-member-check-0123456789abcdef")
 	})
+	t.Run("a refusal keeps the note of a check service still listed", func(t *testing.T) {
+		setup(t)
+		removeLeftCheck = func() (string, error) { return "still listed", nil }
+		serviceExists = func(name string) (bool, error) { return name == "vettid-agent-work", nil }
+		in, err := Install(Options{Name: "work", Member: m})
+		if !errors.Is(err, ErrInstalled) || in.Note != "still listed" || in.Service != "" {
+			t.Errorf("%+v, %v", in, err)
+		}
+	})
 	t.Run("service unreadable", func(t *testing.T) {
 		setup(t)
 		serviceExists = func(string) (bool, error) { return false, errors.New("access denied") }

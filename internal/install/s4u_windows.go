@@ -122,6 +122,44 @@ func ntError(st uint32) error {
 	return windows.Errno(uint32(e))
 }
 
+// errMessageNotFound is LsaNtStatusToWinError's answer for an NTSTATUS
+// it has no Windows error for (ERROR_MR_MID_NOT_FOUND).
+const errMessageNotFound = 317
+
+// logonError is a refused S4U logon: its status, and its substatus (the
+// account restriction it was refused for: disabled, locked out...) when
+// it has one that maps to a Windows error. It unwraps to the status.
+type logonError struct {
+	pkg    string
+	status windows.Errno
+	sub    windows.Errno // 0: none, or none that maps
+	rawSub uint32        // the substatus as given, when it doesn't map
+}
+
+func newLogonError(pkg string, status, subStatus uint32) logonError {
+	e := logonError{pkg: pkg, status: ntError(status).(windows.Errno)}
+	if subStatus != 0 {
+		if sub := ntError(subStatus).(windows.Errno); sub != 0 && sub != errMessageNotFound {
+			e.sub = sub
+		} else {
+			e.rawSub = subStatus
+		}
+	}
+	return e
+}
+
+func (e logonError) Error() string {
+	switch {
+	case e.sub != 0:
+		return fmt.Sprintf("the S4U logon (%s): %v (%v)", e.pkg, e.status, e.sub)
+	case e.rawSub != 0:
+		return fmt.Sprintf("the S4U logon (%s): %v (substatus NTSTATUS %#x)", e.pkg, e.status, e.rawSub)
+	}
+	return fmt.Sprintf("the S4U logon (%s): %v", e.pkg, e.status)
+}
+
+func (e logonError) Unwrap() error { return e.status }
+
 // ntStatus is a call's NTSTATUS: its low 32 bits; the rest of the
 // register is not part of it.
 func ntStatus(r uintptr) uint32 { return uint32(r) }
@@ -212,11 +250,7 @@ func s4uTokenFacts(name string, kind accountKind) (tokenFacts, error) {
 		procLsaFreeReturnBuffer.Call(profile)
 	}
 	if st != 0 {
-		err := ntError(st)
-		if subStatus != 0 {
-			return tokenFacts{}, fmt.Errorf("the S4U logon (%s): %w (%v)", pkgName, err, ntError(subStatus))
-		}
-		return tokenFacts{}, fmt.Errorf("the S4U logon (%s): %w", pkgName, err)
+		return tokenFacts{}, newLogonError(pkgName, st, subStatus)
 	}
 	defer token.Close()
 	return readToken(token)
