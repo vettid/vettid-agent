@@ -384,6 +384,47 @@ try {
     # The retry, the controller back: nothing of the refused run is in the
     # way.
     Invoke-Case 'dc-back' { Test-Install 'dc-back' 'VTLAB\vt-std' 'vtlocaladm' 'pass' 'the retry once the controller is reachable again' }
+    # An upgrade with the controller out of reach: refused before
+    # anything is stopped, since the upgrade first asks whether a domain
+    # controller answers. The service still running as the same process,
+    # its program as it was, and no file in its folder renamed.
+    Invoke-Case 'dc-unreachable-upgrade' {
+        $n = Name-Of 'dc-upgrade'
+        $dir = "C:\Program Files\VettID\$n"
+        $svc = "vettid-agent-$n"
+        $r = Invoke-Agent 'vtlocaladm' "install --name $n --member VTLAB\vt-std --yes"
+        if ("$($r.Code)" -ne '0') { throw "the install failed: exit $($r.Code): $($r.Text)" }
+        try {
+            Start-Service $svc
+            $before = Get-CimInstance Win32_Service -Filter "Name='$svc'"
+            $w = New-Object System.IO.FileSystemWatcher $dir
+            $w.IncludeSubdirectories = $false
+            Register-ObjectEvent $w Renamed -SourceIdentifier vtlab-renamed-dc | Out-Null
+            $w.EnableRaisingEvents = $true
+            New-NetFirewallRule -DisplayName vtlab-no-dc -Direction Outbound -RemoteAddress 10.77.1.10 -Action Block | Out-Null
+            try {
+                & klist.exe -li 0x3e7 purge | Out-Null
+                $u = Invoke-Agent 'vtlocaladm' "install --upgrade --name $n" $true $Exe2
+            } finally {
+                Remove-NetFirewallRule -DisplayName vtlab-no-dc
+                Start-Sleep 1
+                $w.EnableRaisingEvents = $false
+                $renames = @(Get-Event -SourceIdentifier vtlab-renamed-dc -ErrorAction SilentlyContinue | ForEach-Object { "$($_.SourceEventArgs.OldName)>$($_.SourceEventArgs.Name)" })
+                Get-Event -SourceIdentifier vtlab-renamed-dc -ErrorAction SilentlyContinue | Remove-Event
+                Unregister-Event -SourceIdentifier vtlab-renamed-dc; $w.Dispose()
+            }
+            $after = Get-CimInstance Win32_Service -Filter "Name='$svc'"
+            $prog = Get-Hash "$dir\vettid-agent.exe"
+            $same = $after.State -eq 'Running' -and $after.ProcessId -eq $before.ProcessId -and $after.StartMode -eq $before.StartMode
+            $ok = $prog -eq $AgentSha256 -and $same -and $renames.Count -eq 0
+            Add-Result 'dc-unreachable-upgrade' 'VTLAB\vt-std' 'vtlocaladm' $noDc $u (Get-Left $n) '' 'controller blocked; upgrade to the second build' $null `
+                @{ ok = $ok; why = "program $prog; service $($before.State) pid $($before.ProcessId) start $($before.StartMode), after $($after.State) pid $($after.ProcessId) start $($after.StartMode); renames: $($renames -join ', ')" }
+        } finally {
+            try { Stop-Service $svc -Force } catch { }
+            $x = Invoke-Agent 'vtlocaladm' "uninstall --name $n --yes"
+            Log "dc-unreachable-upgrade: uninstall exit $($x.Code)"
+        }
+    }
 
     # ---- 4. Upgrade and repair check the member again. Installed with
     # the tested build for vt-upg; then VT-Later, a group vt-upg is in, is
