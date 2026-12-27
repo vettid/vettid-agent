@@ -144,9 +144,12 @@ func Refusal(err error, user string) string {
 	case errors.Is(err, ErrEntraID):
 		// (chosen; not in the spec)
 		return user + " is a work account (Entra ID). The connector can't yet check whether such an account is an administrator on this computer, so it cannot be installed for this one. Make a local standard account for the agent, and run this again naming it."
+	case errors.Is(err, ErrTokenNotBuilt) && noDomainController(err):
+		// (chosen; not in the spec)
+		return user + " is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, and no domain controller could be reached (" + tokenReason(err) + "). It installs only for an account it has checked. Connect this computer to the domain's network, and run this again; or make a local standard account for the agent and name it."
 	case errors.Is(err, ErrTokenNotBuilt):
 		// (chosen; not in the spec)
-		return user + " is a domain account. To check that it is not an administrator here, the connector asks Windows for its sign-in token from the domain, and that could not be done (" + detail(err) + "). It installs only for an account it has checked. Connect this computer to the domain's network, and run this again; or make a local standard account for the agent and name it."
+		return user + " is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, and Windows refused (" + tokenReason(err) + "). It installs only for an account it has checked. A domain administrator can check that the account is enabled, not locked out or expired, and allowed to access this computer from the network; then run this again. Or make a local standard account for the agent and name it."
 	case errors.Is(err, ErrInstalled):
 		// (chosen; not in the spec)
 		return "A connector of this name is already installed on this computer (" + detail(err) + "). Choose another name, or remove that one first."
@@ -182,6 +185,66 @@ func Refusal(err error, user string) string {
 		// detail names what could not be checked, never a value.
 		return "The connector could not check " + user + "'s account (" + detail(err) + "). It installs only for an account it has checked. Run this again; if it keeps failing, check that the account exists on this computer."
 	}
+}
+
+// Windows' errors for a token that could not be built, which Refusal
+// puts in words.
+const (
+	errLogonTypeNotGranted = 1385 // ERROR_LOGON_TYPE_NOT_GRANTED
+	errAccountDisabled     = 1331 // ERROR_ACCOUNT_DISABLED
+	errAccountLockedOut    = 1909 // ERROR_ACCOUNT_LOCKED_OUT
+	errAccountExpired      = 1793 // ERROR_ACCOUNT_EXPIRED
+	errInvalidLogonHours   = 1328 // ERROR_INVALID_LOGON_HOURS
+	errNoSuchUser          = 1317 // ERROR_NO_SUCH_USER
+	errNoLogonServers      = 1311 // ERROR_NO_LOGON_SERVERS
+	errNoSuchDomain        = 1355 // ERROR_NO_SUCH_DOMAIN
+)
+
+// windowsError is a Windows error with its code: Windows' message, then
+// the code.
+type windowsError struct {
+	code uint32
+	err  error
+}
+
+func (e windowsError) Error() string { return fmt.Sprintf("%v, error %d", e.err, e.code) }
+func (e windowsError) Unwrap() error { return e.err }
+
+// tokenCode is the Windows error code err carries, or 0.
+func tokenCode(err error) uint32 {
+	var w windowsError
+	if errors.As(err, &w) {
+		return w.code
+	}
+	return 0
+}
+
+// noDomainController reports whether err says no domain controller was
+// reached.
+func noDomainController(err error) bool {
+	c := tokenCode(err)
+	return c == errNoLogonServers || c == errNoSuchDomain
+}
+
+// tokenReason is what Windows said, in words, for a token that could not
+// be built; otherwise Windows' message and its code. (chosen; not in the
+// spec)
+func tokenReason(err error) string {
+	switch tokenCode(err) {
+	case errLogonTypeNotGranted:
+		return "the account may not access this computer from the network"
+	case errAccountDisabled:
+		return "the account is disabled"
+	case errAccountLockedOut:
+		return "the account is locked out"
+	case errAccountExpired:
+		return "the account has expired"
+	case errInvalidLogonHours:
+		return "the account is outside its logon hours"
+	case errNoSuchUser:
+		return "the account is unknown to the domain"
+	}
+	return detail(err)
 }
 
 // detail is err's text without the sentinel's own words, for Refusal.

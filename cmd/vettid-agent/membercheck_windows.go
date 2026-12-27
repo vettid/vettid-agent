@@ -23,9 +23,9 @@ func runMemberCheck(args []string, _, stderr io.Writer) int {
 	fs := flag.NewFlagSet("member-check", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	sid := fs.String("sid", "", "the member's `SID`")
-	var hold *time.Duration
-	if memberCheckHoldFlag != nil {
-		hold = memberCheckHoldFlag(fs)
+	var hold, startHold *time.Duration
+	if memberCheckHoldFlags != nil {
+		hold, startHold = memberCheckHoldFlags(fs)
 	}
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: vettid-agent member-check --sid SID (started by install, as a service, only)")
@@ -51,28 +51,31 @@ func runMemberCheck(args []string, _, stderr io.Writer) int {
 	}
 	s := memberCheckService{sid: *sid}
 	if hold != nil {
-		s.hold = *hold
+		s.hold, s.startHold = *hold, *startHold
 	}
-	if err := svc.Run(installer.MemberCheckService, s); err != nil {
+	// A service of its own process: svc.Run doesn't use the name.
+	if err := svc.Run(installer.MemberCheckPrefix, s); err != nil {
 		return 1
 	}
 	return 0
 }
 
-// memberCheckHoldFlag is set only in the runtest build (CI's tests): it
+// memberCheckHoldFlags is set only in the runtest build (CI's tests): it
 // adds --test-hold, a wait before the check, so that its time limit and
-// its end part way can be tested.
-var memberCheckHoldFlag func(fs *flag.FlagSet) *time.Duration
+// its end part way can be tested, and --test-start-hold, a wait before
+// it reports running, for the cleanup's wait on a pending state.
+var memberCheckHoldFlags func(fs *flag.FlagSet) (hold, startHold *time.Duration)
 
 type memberCheckService struct {
-	sid  string
-	hold time.Duration
+	sid             string
+	hold, startHold time.Duration
 }
 
 // Execute runs the check and stops with its verdict. A stop asked for
 // before it ends stops it with no verdict.
 func (s memberCheckService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<- svc.Status) (bool, uint32) {
 	st <- svc.Status{State: svc.StartPending}
+	time.Sleep(s.startHold)
 	done := make(chan uint32, 1)
 	go func() {
 		time.Sleep(s.hold)

@@ -35,9 +35,31 @@ func TestRefusal(t *testing.T) {
 	if got := Refusal(fmt.Errorf("%w: AzureAD\\bob", ErrEntraID), "AzureAD\\bob"); !strings.HasPrefix(got, "AzureAD\\bob is a work account (Entra ID).") || !strings.Contains(got, "local standard account") {
 		t.Errorf("Entra ID: %q", got)
 	}
-	if got := Refusal(fmt.Errorf("%w: the S4U logon (Kerberos): %v", ErrTokenNotBuilt, errors.New("no logon servers")), "DOM\\bob"); !strings.HasPrefix(got, "DOM\\bob is a domain account.") ||
-		!strings.Contains(got, "(the S4U logon (Kerberos): no logon servers)") || !strings.Contains(got, "installs only for an account it has checked") {
-		t.Errorf("token not built: %q", got)
+	// A token not built: no domain controller reached (1311, 1355), or
+	// Windows refused, with its reason in words where it has one.
+	tokenErr := func(code uint32, msg string) error {
+		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code, errors.New(msg)})
+	}
+	for _, c := range []struct {
+		err        error
+		first, why string
+	}{
+		{tokenErr(1311, "no logon servers"), "and no domain controller could be reached (no logon servers, error 1311).", "Connect this computer to the domain's network"},
+		{tokenErr(1355, "no such domain"), "and no domain controller could be reached (no such domain, error 1355).", "Connect this computer to the domain's network"},
+		{tokenErr(1385, "x"), "and Windows refused (the account may not access this computer from the network).", "A domain administrator can check"},
+		{tokenErr(1331, "x"), "and Windows refused (the account is disabled).", "A domain administrator can check"},
+		{tokenErr(1909, "x"), "and Windows refused (the account is locked out).", "A domain administrator can check"},
+		{tokenErr(1793, "x"), "and Windows refused (the account has expired).", "A domain administrator can check"},
+		{tokenErr(1328, "x"), "and Windows refused (the account is outside its logon hours).", "A domain administrator can check"},
+		{tokenErr(1317, "x"), "and Windows refused (the account is unknown to the domain).", "A domain administrator can check"},
+		{tokenErr(5, "Access is denied."), "and Windows refused (Access is denied., error 5).", "A domain administrator can check"},
+		{fmt.Errorf("%w: Windows gave no error code", ErrTokenNotBuilt), "and Windows refused (Windows gave no error code).", "A domain administrator can check"},
+	} {
+		got := Refusal(c.err, "DOM\\bob")
+		if !strings.HasPrefix(got, "DOM\\bob is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, "+c.first) ||
+			!strings.Contains(got, c.why) || !strings.Contains(got, "installs only for an account it has checked") || !strings.HasSuffix(got, "Or make a local standard account for the agent and name it.") && !strings.HasSuffix(got, "or make a local standard account for the agent and name it.") {
+			t.Errorf("token not built (%v): %q", c.err, got)
+		}
 	}
 	if got := Refusal(fmt.Errorf("%w: this installer's elevation type is 3", ErrNotElevated), "bob"); got != "This must run with an administrator's full rights, given at a User Account Control prompt: in an administrator account, open a prompt with \"Run as administrator\" and run this there. SYSTEM never gets its rights through that prompt, nor, unless Admin Approval Mode is turned on for it, does the built-in Administrator: use another administrator account. If User Account Control was turned on recently, restart the computer first." {
 		t.Errorf("not elevated: %q", got)

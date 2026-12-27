@@ -287,7 +287,7 @@ func installLocked(o Options, in *Installed) error {
 func preflight(n string, in Installed) error {
 	// A member-check service an interrupted install left is removed.
 	if err := removeLeftCheck(); err != nil {
-		return fmt.Errorf("%w: removing the member-check service %s an earlier install left: %v", ErrInstallFailed, MemberCheckService, err)
+		return fmt.Errorf("%w: removing a member-check service an earlier install left: %v", ErrInstallFailed, err)
 	}
 	exists, err := serviceExists(in.Service)
 	if err != nil {

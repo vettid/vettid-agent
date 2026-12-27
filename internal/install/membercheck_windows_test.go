@@ -4,8 +4,10 @@ package install
 
 import (
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -57,6 +59,10 @@ func TestCheckTokenFacts(t *testing.T) {
 			f.rights["S-1-5-21-7-8-9-1300"] = []string{"SeBackupPrivilege"}
 		}, ErrPrivileged, "through S-1-5-21-7-8-9-1300"},
 		{"INTERACTIVE given SeTcbPrivilege (not in an S4U token)", func(f *fake, _ *tokenFacts) { f.rights["S-1-5-4"] = []string{"SeTcbPrivilege"} }, ErrPrivileged, "through S-1-5-4"},
+		{"INTERACTIVE in a local group given SeBackupPrivilege (not in an S4U token)", func(f *fake, _ *tokenFacts) {
+			f.local["S-1-5-32-551"] = []string{"S-1-5-4"}
+			f.rights["S-1-5-32-551"] = []string{"SeBackupPrivilege"}
+		}, ErrPrivileged, "through S-1-5-32-551, which holds S-1-5-4"},
 		{"the member given SeImpersonatePrivilege", func(f *fake, _ *tokenFacts) { f.rights[dom.SID] = []string{"SeImpersonatePrivilege"} }, ErrPrivileged, "SeImpersonatePrivilege"},
 		{"rights unreadable", func(f *fake, _ *tokenFacts) { f.rightsErr = errors.New("NTSTATUS 0xc0000022") }, ErrNotChecked, "rights"},
 		{"renamed meanwhile", func(f *fake, _ *tokenFacts) { f.names[dom.SID] = `DOM\other`; f.sids[`DOM\other`] = dom.SID }, ErrNotChecked, "now named"},
@@ -283,5 +289,128 @@ func TestS4UTokenLocal(t *testing.T) {
 	}
 	if _, err := s4uTokenFacts("no-backslash", kindLocal); err == nil {
 		t.Error("a name without a domain")
+	}
+}
+
+// On this computer as it is (Windows 11 Pro here, Windows Server in CI),
+// no local group that holds a sign-in group holds a refused privilege:
+// the check refuses no ordinary computer.
+func TestLocalGroupsWithSignInGroupsReal(t *testing.T) {
+	groups, err := readLocalGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) == 0 {
+		t.Fatal("no local group read")
+	}
+	type pair struct{ g, m *windows.SID }
+	var with []pair
+	users := false
+	for _, g := range groups {
+		for _, m := range g.Members {
+			if implicitGroup(m) {
+				with = append(with, pair{g.SID, m})
+				users = users || g.SID.String() == "S-1-5-32-545"
+			}
+		}
+	}
+	if !users {
+		t.Error("Users holds no sign-in group: its members were not read")
+	}
+	for _, p := range with {
+		rights, err := accountRights(p.g)
+		if err != nil && strings.Contains(err.Error(), "0xc0000022") {
+			t.Skipf("reading rights needs an administrator (CI's elevated step): %v", err)
+		}
+		if err != nil {
+			t.Fatalf("the rights of %s: %v", p.g, err)
+		}
+		t.Logf("%s holds %s; its rights: %v", p.g, p.m, rights)
+		for _, r := range rights {
+			for _, refused := range PrivilegesRefused {
+				if strings.EqualFold(r, refused) {
+					t.Errorf("%s, which holds %s, holds %s", p.g, p.m, r)
+				}
+			}
+		}
+	}
+}
+
+// The check's command line: the program quoted, member-check, the SID
+// and nothing else; a leftover's is read back only in that exact form.
+func TestCheckCommandLine(t *testing.T) {
+	const p = `C:\Program Files\VettID\work\vettid-agent.exe`
+	const sid = "S-1-5-21-7-8-9-1105"
+	line := checkCommandLine(p, sid)
+	if want := `"` + p + `" member-check --sid ` + sid; line != want {
+		t.Errorf("%s, want %s", line, want)
+	}
+	if gp, gs, ok := parseCheckCommandLine(line); !ok || gp != p || gs != sid {
+		t.Errorf("read back: %q %q %v", gp, gs, ok)
+	}
+	for _, bad := range []string{
+		p + ` member-check --sid ` + sid,
+		`"` + p + ` member-check --sid ` + sid,
+		`"" member-check --sid ` + sid,
+		`"` + p + `" service --name work`,
+		`"` + p + `" member-check --sid x`,
+		`"` + p + `" member-check --sid ` + sid + ` --test-hold 1m`,
+		`"` + p + `" member-check --sid ` + sid + ` "x"`,
+		`"` + p + `" member-check  --sid ` + sid,
+	} {
+		if gp, gs, ok := parseCheckCommandLine(bad); ok && checkCommandLine(gp, gs) == bad {
+			t.Errorf("%s taken for a check's", bad)
+		}
+	}
+	// A leftover's program: an installed connector's only.
+	pf, err := knownFolder(windows.FOLDERID_ProgramFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]bool{
+		pf + `\VettID\work\vettid-agent.exe`:        true,
+		pf + `\VETTID\work\VETTID-AGENT.EXE`:        true,
+		pf + `\VettID\work\other.exe`:               false,
+		pf + `\VettID\COM1\vettid-agent.exe`:        false,
+		pf + `\VettID\vettid-agent.exe`:             false,
+		pf + `\Other\work\vettid-agent.exe`:         false,
+		`C:\Users\bob\Downloads\vettid-agent.exe`:   false,
+		`vettid-agent.exe`:                          false,
+		pf + `\VettID\work\sub\..\vettid-agent.exe`: false,
+	} {
+		if got := leftoverProgramOK(p); got != want {
+			t.Errorf("%s: %v, want %v", p, got, want)
+		}
+	}
+}
+
+// A process that doesn't end within the bound is an error, never taken
+// as ended; one that ends is not.
+func TestEndProcessNotEnded(t *testing.T) {
+	cmd := exec.Command(`C:\Windows\System32\PING.EXE`, "-n", "30", "127.0.0.1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	old := memberCheckSettle
+	t.Cleanup(func() { memberCheckSettle = old })
+	memberCheckSettle = time.Second
+	// Without the right to end it, the process goes on.
+	p, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(cmd.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = endProcess(p)
+	windows.CloseHandle(p)
+	if err == nil || !strings.Contains(err.Error(), "did not end within 1s") {
+		t.Errorf("not ended: %v", err)
+	}
+	p, err = windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(p)
+	if err := endProcess(p); err != nil {
+		t.Errorf("ended: %v", err)
 	}
 }

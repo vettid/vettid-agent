@@ -72,20 +72,37 @@ func TestCatalogCheckNotInTime(t *testing.T) {
 // next request's wait; a start later than now is ignored.
 func TestCallStartShared(t *testing.T) {
 	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return nil, nil }, func(o *Options) { o.Wait = 400 * time.Millisecond })
+	// The budget's start is read from the request itself, not from the
+	// time taken, so a slow computer can't fail it.
+	since := func(id string) time.Time {
+		t.Helper()
+		e.c.mu.Lock()
+		defer e.c.mu.Unlock()
+		en, ok := e.c.entries[id]
+		if !ok {
+			t.Fatalf("request %s not kept", id)
+		}
+		return en.since
+	}
 	begin := time.Now()
-	ctx := WithCallStart(context.Background(), begin.Add(-300*time.Millisecond))
-	out, err := e.c.Catalog(ctx)
+	start := begin.Add(-300 * time.Millisecond)
+	out, err := e.c.Catalog(WithCallStart(context.Background(), start))
 	if err != nil || !out.Pending {
 		t.Fatalf("Catalog: %+v %v", out, err)
 	}
-	if d := time.Since(begin); d > 250*time.Millisecond {
-		t.Errorf("waited %v with 100 ms of the budget left", d)
+	if got := since(out.RequestID); !got.Equal(start) {
+		t.Errorf("the budget ran from %v, %v after the call's start", got, got.Sub(start))
 	}
 	begin = time.Now()
-	if _, err := e.c.Catalog(WithCallStart(context.Background(), begin.Add(time.Hour))); err != nil {
-		t.Fatalf("Catalog: %v", err)
+	out, err = e.c.Catalog(WithCallStart(context.Background(), begin.Add(time.Hour)))
+	if err != nil || !out.Pending {
+		t.Fatalf("Catalog: %+v %v", out, err)
 	}
-	if d := time.Since(begin); d < 350*time.Millisecond {
+	if got := since(out.RequestID); got.Before(begin) || got.After(time.Now()) {
+		t.Errorf("the budget ran from %v, not from the request (%v)", got, begin)
+	}
+	// A wait never ends early, however slow the computer.
+	if d := time.Since(begin); d < 400*time.Millisecond {
 		t.Errorf("waited %v: a later start shortened the budget", d)
 	}
 }

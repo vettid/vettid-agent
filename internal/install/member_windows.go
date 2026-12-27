@@ -21,6 +21,7 @@ const uacKey = `SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`
 var (
 	modnetapi32                   = windows.NewLazySystemDLL("netapi32.dll")
 	procNetLocalGroupGetMembers   = modnetapi32.NewProc("NetLocalGroupGetMembers")
+	procNetLocalGroupEnum         = modnetapi32.NewProc("NetLocalGroupEnum")
 	procNetAPIBufferFree          = modnetapi32.NewProc("NetApiBufferFree")
 	modadvapi32                   = windows.NewLazySystemDLL("advapi32.dll")
 	procLsaOpenPolicy             = modadvapi32.NewProc("LsaOpenPolicy")
@@ -76,6 +77,9 @@ var (
 	administratorsMembers = localAdministrators
 	// accountRights is the rights the LSA policy gives a SID itself.
 	accountRights = runner.Rights
+	// localGroups is this computer's local groups and their direct
+	// members.
+	localGroups = readLocalGroups
 	// refuseDomainController refuses on a domain controller.
 	refuseDomainController = runner.RefuseDomainController
 )
@@ -88,11 +92,15 @@ var (
 // INTERACTIVE (S-1-5-4), REMOTE INTERACTIVE LOGON (S-1-5-14),
 // Authenticated Users (S-1-5-11), This Organization (S-1-5-15), NTLM
 // Authentication (S-1-5-64-10), Local account (S-1-5-113), Users
-// (S-1-5-32-545). An S4U token, built for a network logon, lacks the
+// (S-1-5-32-545), and the identity's origin a sign-in adds: Authentication
+// authority asserted identity (S-1-18-1), Fresh public key identity
+// (S-1-18-3), Key trust (S-1-18-4), MFA key property (S-1-18-5),
+// Attestation key property (S-1-18-6). An S4U token, built for a network logon, lacks the
 // ones of an interactive sign-in (LOCAL, CONSOLE LOGON, INTERACTIVE...):
 // they are checked here by this list. The account domain's own group of
 // every account (RID 513) is added by checkAccount.
-var implicitGroups = []string{"S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-2", "S-1-5-3", "S-1-5-4", "S-1-5-14", "S-1-5-11", "S-1-5-15", "S-1-5-64-10", "S-1-5-113", "S-1-5-32-545"}
+var implicitGroups = []string{"S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-2", "S-1-5-3", "S-1-5-4", "S-1-5-14", "S-1-5-11", "S-1-5-15", "S-1-5-64-10", "S-1-5-113", "S-1-5-32-545",
+	"S-1-18-1", "S-1-18-3", "S-1-18-4", "S-1-18-5", "S-1-18-6"}
 
 // ridAllAccounts is the RID of an account domain's group of all its
 // accounts (None on a workstation, Domain Users on a domain): every local
@@ -141,6 +149,12 @@ func localAdministrators() ([]*windows.SID, error) {
 	if err != nil {
 		return nil, fmt.Errorf("naming Administrators: %w", err)
 	}
+	return groupMembers(group)
+}
+
+// groupMembers reads a local group's direct members by SID
+// (NetLocalGroupGetMembers, level 0).
+func groupMembers(group string) ([]*windows.SID, error) {
 	g, err := windows.UTF16PtrFromString(group)
 	if err != nil {
 		return nil, err
@@ -154,10 +168,10 @@ func localAdministrators() ([]*windows.SID, error) {
 		defer procNetAPIBufferFree.Call(uintptr(unsafe.Pointer(buf)))
 	}
 	if uint32(r) != nerrSuccess {
-		return nil, fmt.Errorf("NetLocalGroupGetMembers: %w", windows.Errno(r))
+		return nil, fmt.Errorf("NetLocalGroupGetMembers %s: %w", group, windows.Errno(r))
 	}
 	if read != total {
-		return nil, fmt.Errorf("NetLocalGroupGetMembers: %d of %d read", read, total)
+		return nil, fmt.Errorf("NetLocalGroupGetMembers %s: %d of %d read", group, read, total)
 	}
 	if read == 0 {
 		return nil, nil
@@ -284,10 +298,10 @@ func checkUAC() error {
 //     show it (ErrAdministrator);
 //   - when m is in Administrators, directly or through another group
 //     (ErrAdministrator);
-//   - when m, one of its groups, the computer's group of every account, or
-//     a group its token can hold by how it signed in (implicitGroups)
-//     holds a privilege of PrivilegesRefused (ErrPrivileged; chosen, not
-//     in the spec).
+//   - when m, one of its groups, the computer's group of every account, a
+//     group its token can hold by how it signed in (implicitGroups), or a
+//     local group that holds one of those, holds a privilege of
+//     PrivilegesRefused (ErrPrivileged; chosen, not in the spec).
 //
 // On a domain controller it refuses first (ErrDomainController): there are
 // no accounts of the computer's own.
@@ -373,8 +387,11 @@ func checkAccount(m Member) error {
 }
 
 // refuseRights refuses (ErrPrivileged) when the member sid, one of
-// holders, or one of implicitGroups holds a privilege of
-// PrivilegesRefused in the LSA policy.
+// holders, one of implicitGroups, or a local group that holds one of
+// implicitGroups holds a privilege of PrivilegesRefused in the LSA
+// policy: a signed-in member is in such a group by how it signed in,
+// which neither its own group list nor an S4U token shows. A local
+// group like that which is Administrators is ErrAdministrator.
 func refuseRights(sid *windows.SID, holders []*windows.SID) error {
 	for _, s := range implicitGroups {
 		g, err := windows.StringToSid(s)
@@ -382,6 +399,29 @@ func refuseRights(sid *windows.SID, holders []*windows.SID) error {
 			return fmt.Errorf("%w: %v", ErrNotChecked, err)
 		}
 		holders = append(holders, g)
+	}
+	groups, err := localGroups()
+	if err != nil {
+		return fmt.Errorf("%w: this computer's groups: %v", ErrNotChecked, err)
+	}
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrNotChecked, err)
+	}
+	via := map[string]string{} // a local group: the sign-in group in it
+	for _, g := range groups {
+		for _, m := range g.Members {
+			if !implicitGroup(m) {
+				continue
+			}
+			if g.SID.Equals(admins) {
+				return fmt.Errorf("%w: Administrators holds %s, which a signed-in member's token holds", ErrAdministrator, m)
+			}
+			if _, ok := via[g.SID.String()]; !ok && !implicitGroup(g.SID) {
+				via[g.SID.String()] = m.String()
+				holders = append(holders, g.SID)
+			}
+		}
 	}
 	for _, h := range holders {
 		rights, err := accountRights(h)
@@ -394,6 +434,9 @@ func refuseRights(sid *windows.SID, holders []*windows.SID) error {
 					if h.Equals(sid) {
 						return fmt.Errorf("%w: %s", ErrPrivileged, refused)
 					}
+					if m, ok := via[h.String()]; ok {
+						return fmt.Errorf("%w: %s, through %s, which holds %s, a group a signed-in member's token holds", ErrPrivileged, refused, h, m)
+					}
 					return fmt.Errorf("%w: %s, through %s", ErrPrivileged, refused, h)
 				}
 			}
@@ -403,9 +446,11 @@ func refuseRights(sid *windows.SID, holders []*windows.SID) error {
 }
 
 // checkTokenFacts checks a domain member by its own token (owner b, GC
-// #27772): built by an S4U logon (memberToken), it holds every group the
-// domain and this computer give the account. It runs in the check
-// service (MemberCheckCode). It refuses:
+// #27772): built by an S4U network logon (memberToken), it holds the
+// groups the domain and this computer give the account for such a
+// logon; what an interactive sign-in adds is checked by implicitGroups
+// (refuseRights), and groups that depend on how it signed in are not in
+// it. It runs in the check service (MemberCheckCode). It refuses:
 //   - when the token is another account's, or holds no group
 //     (ErrNotChecked);
 //   - when the member, or one of its groups, is a direct member of
@@ -552,4 +597,48 @@ func builtinAdministrator(sid *windows.SID) bool {
 	n := sid.SubAuthorityCount()
 	return sid.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY && n == 5 &&
 		sid.SubAuthority(0) == 21 && sid.SubAuthority(uint32(n-1)) == 500
+}
+
+// localGroup is a local group and its direct members.
+type localGroup struct {
+	SID     *windows.SID
+	Members []*windows.SID
+}
+
+// readLocalGroups reads this computer's local groups (NetLocalGroupEnum,
+// level 0) and each one's direct members; any group that can't be read
+// is an error. A group's name is looked up unqualified: Windows looks in
+// the built-in and the computer's own groups before any domain's.
+func readLocalGroups() ([]localGroup, error) {
+	var buf *byte // LOCALGROUP_INFO_0: one name each
+	var read, total uint32
+	var resume uintptr
+	r, _, _ := procNetLocalGroupEnum.Call(0, 0, uintptr(unsafe.Pointer(&buf)), 0xFFFFFFFF,
+		uintptr(unsafe.Pointer(&read)), uintptr(unsafe.Pointer(&total)), uintptr(unsafe.Pointer(&resume)))
+	if buf != nil {
+		defer procNetAPIBufferFree.Call(uintptr(unsafe.Pointer(buf)))
+	}
+	if uint32(r) != nerrSuccess {
+		return nil, fmt.Errorf("NetLocalGroupEnum: %w", windows.Errno(r))
+	}
+	if read != total {
+		return nil, fmt.Errorf("NetLocalGroupEnum: %d of %d read", read, total)
+	}
+	if read == 0 {
+		return nil, nil
+	}
+	var out []localGroup
+	for _, n := range unsafe.Slice((**uint16)(unsafe.Pointer(buf)), read) {
+		name := windows.UTF16PtrToString(n)
+		sid, _, _, err := windows.LookupSID("", name)
+		if err != nil {
+			return nil, fmt.Errorf("the group %s: %w", name, err)
+		}
+		members, err := groupMembers(name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, localGroup{SID: sid, Members: members})
+	}
+	return out, nil
 }

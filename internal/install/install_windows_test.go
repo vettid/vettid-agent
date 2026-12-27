@@ -262,6 +262,9 @@ func withInstallSeams(t *testing.T) (pf, pd string) {
 	configPath = func(n string) (string, error) { return filepath.Join(pd, "VettID", "agent", n+".json"), nil }
 	serviceExists = func(string) (bool, error) { return false, nil }
 	eventSourceExists = func(string) (bool, error) { return false, nil }
+	oldLeftCheck := removeLeftCheck
+	t.Cleanup(func() { removeLeftCheck = oldLeftCheck })
+	removeLeftCheck = func() error { return nil }
 	return pf, pd
 }
 
@@ -295,6 +298,13 @@ func TestInstallPreflight(t *testing.T) {
 		setup(t)
 		serviceExists = func(name string) (bool, error) { return name == "vettid-agent-work", nil }
 		try(t, "work", ErrInstalled, "the service vettid-agent-work exists")
+	})
+	t.Run("a member-check service left that can't be removed", func(t *testing.T) {
+		setup(t)
+		removeLeftCheck = func() error {
+			return errors.New("vettid-agent-member-check-0123456789abcdef: not the connector's member check, so it is left alone")
+		}
+		try(t, "work", ErrInstallFailed, "removing a member-check service an earlier install left: vettid-agent-member-check-0123456789abcdef")
 	})
 	t.Run("service unreadable", func(t *testing.T) {
 		setup(t)

@@ -242,6 +242,9 @@ type fakeUpgrade struct {
 	// program; tokenErr its answer.
 	tokenChecked []string
 	tokenErr     error
+	// tokenSaw is the program file's content when the token was checked,
+	// tokenAt the steps done by then.
+	tokenSaw, tokenAt []string
 }
 
 func newFakeUpgrade(t *testing.T) *fakeUpgrade {
@@ -270,6 +273,12 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 	t.Cleanup(func() { checkMemberToken = oldToken })
 	checkMemberToken = func(m Member, program string) error {
 		f.tokenChecked = append(f.tokenChecked, m.SID+" "+program)
+		b, err := os.ReadFile(program)
+		if err != nil {
+			t.Errorf("the program checking the token: %v", err)
+		}
+		f.tokenSaw = append(f.tokenSaw, string(b))
+		f.tokenAt = append(f.tokenAt, strings.Join(f.log, " "))
 		return f.tokenErr
 	}
 	// The right is there unless a test says otherwise; reads aren't
@@ -460,15 +469,14 @@ func TestUpgradeChecks(t *testing.T) {
 		set  func(f *fakeUpgrade)
 		want string
 	}{
-		"no service":             {func(f *fakeUpgrade) { f.exists = false }, "the pairing is not installed"},
-		"the member":             {func(f *fakeUpgrade) { f.checkMember = func(Member) error { return ErrAdministrator } }, "no longer passes install's checks"},
-		"the member's own token": {func(f *fakeUpgrade) { f.tokenErr = fmt.Errorf("%w: by its own token", ErrAdministrator) }, "no longer passes install's checks"},
-		"not install's":          {func(f *fakeUpgrade) { f.checkErr = errors.New("another program") }, "not as install makes it"},
-		"a run account":          {func(f *fakeUpgrade) { f.problems = []string{"its password expires"} }, "its password expires"},
-		"no run account":         {func(f *fakeUpgrade) { delete(f.sids, 2) }, "is not there"},
-		"another SID":            {func(f *fakeUpgrade) { f.record = map[int]*windows.SID{1: f.sids[1], 2: other} }, "not this install's account"},
-		"a bad record":           {func(f *fakeUpgrade) { f.recordErr = errors.New("it lets S-1-1-0 change it") }, "lets S-1-1-0"},
-		"the same folder":        {func(f *fakeUpgrade) { f.src = filepath.Join(f.pf, "VettID", "work") }, "is the installed program"},
+		"no service":      {func(f *fakeUpgrade) { f.exists = false }, "the pairing is not installed"},
+		"the member":      {func(f *fakeUpgrade) { f.checkMember = func(Member) error { return ErrAdministrator } }, "no longer passes install's checks"},
+		"not install's":   {func(f *fakeUpgrade) { f.checkErr = errors.New("another program") }, "not as install makes it"},
+		"a run account":   {func(f *fakeUpgrade) { f.problems = []string{"its password expires"} }, "its password expires"},
+		"no run account":  {func(f *fakeUpgrade) { delete(f.sids, 2) }, "is not there"},
+		"another SID":     {func(f *fakeUpgrade) { f.record = map[int]*windows.SID{1: f.sids[1], 2: other} }, "not this install's account"},
+		"a bad record":    {func(f *fakeUpgrade) { f.recordErr = errors.New("it lets S-1-1-0 change it") }, "lets S-1-1-0"},
+		"the same folder": {func(f *fakeUpgrade) { f.src = filepath.Join(f.pf, "VettID", "work") }, "is the installed program"},
 		"the source folder": {func(f *fakeUpgrade) {
 			sourceCheck = func(string) error { return errors.New("Users may add files to it") }
 		}, "only an administrator can change"},
@@ -492,6 +500,7 @@ func TestUpgradeChecks(t *testing.T) {
 // The member's own token is checked by the installed program, before the
 // hold: a refusal is the member's.
 func TestUpgradeChecksMemberToken(t *testing.T) {
+	// An upgrade: by the new program, once it is in place.
 	f := newFakeUpgrade(t)
 	if _, err := f.upgrade(); err != nil {
 		t.Fatal(err)
@@ -500,10 +509,46 @@ func TestUpgradeChecksMemberToken(t *testing.T) {
 	if len(f.tokenChecked) != 1 || !strings.HasPrefix(f.tokenChecked[0], "S-1-") || !strings.HasSuffix(f.tokenChecked[0], want) {
 		t.Errorf("checked %q, want the member's SID and%s", f.tokenChecked, want)
 	}
+	if len(f.tokenSaw) != 1 || f.tokenSaw[0] != "new program" {
+		t.Errorf("checked by %q, want the new program", f.tokenSaw)
+	}
+	// After the files are swapped, before the start is enabled.
+	if want := "lock check member folders hold disable stop sweep 2 folders"; len(f.tokenAt) != 1 || f.tokenAt[0] != want {
+		t.Errorf("checked after %q, want after %q", f.tokenAt, want)
+	}
+	// Refused: the old files put back, the hold removed, the start set
+	// back, nothing started.
 	f = newFakeUpgrade(t)
 	f.tokenErr = fmt.Errorf("%w: no logon servers", ErrTokenNotBuilt)
-	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || !errors.Is(err, ErrTokenNotBuilt) {
+	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || !errors.Is(err, ErrTokenNotBuilt) ||
+		!strings.Contains(err.Error(), "the old files were put back") {
 		t.Errorf("refused: %v", err)
+	}
+	f.programIs(t, "x")
+	f.holdIs(t, false)
+	if f.disabled {
+		t.Error("the start was left disabled")
+	}
+	if strings.Contains(strings.Join(f.log, " "), "start") {
+		t.Errorf("started: %s", strings.Join(f.log, " "))
+	}
+
+	// A repair: by the installed program it runs from, before anything
+	// is changed; refused, nothing is.
+	f = newFakeUpgrade(t)
+	if _, err := f.repair(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.tokenSaw) != 1 || f.tokenSaw[0] != "x" || f.tokenAt[0] != "lock check member folders" {
+		t.Errorf("repair checked by %q after %q, want the installed program, before the hold", f.tokenSaw, f.tokenAt)
+	}
+	f = newFakeUpgrade(t)
+	f.tokenErr = fmt.Errorf("%w: by its own token", ErrAdministrator)
+	if _, err := f.repair(); !errors.Is(err, ErrRepairStopped) || !errors.Is(err, ErrAdministrator) {
+		t.Errorf("repair refused: %v", err)
+	}
+	if got := strings.Join(f.log, " "); strings.Contains(got, "hold") || strings.Contains(got, "stop") {
+		t.Errorf("the repair changed something: %s", got)
 	}
 }
 

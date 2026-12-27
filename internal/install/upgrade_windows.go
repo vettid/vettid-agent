@@ -305,9 +305,13 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 		return stop("the program folder: %w", err)
 	}
 	// A domain member's own token, checked by the installed program, in
-	// the folder just checked.
-	if err := checkMemberToken(m, filepath.Join(u.ProgramDir, programName)); err != nil {
-		return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, err)
+	// the folder just checked: here for a repair, which runs from that
+	// program; for an upgrade, by the new program once it is in place
+	// (step 4), with the old files put back if it refuses.
+	if o.repair {
+		if err := checkMemberToken(m, filepath.Join(u.ProgramDir, programName)); err != nil {
+			return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, err)
+		}
 	}
 	sids := map[int]*windows.SID{}
 	for slot := 1; slot <= runner.Slots; slot++ {
@@ -516,6 +520,13 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	}
 	if err == nil {
 		err = checkPlaced(u.ProgramDir, files)
+	}
+	if err == nil && !o.repair {
+		// The new program, in place and checked, checks a domain
+		// member's own token; a refusal puts the old files back.
+		if cerr := checkMemberToken(m, filepath.Join(u.ProgramDir, programName)); cerr != nil {
+			err = fmt.Errorf("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, cerr)
+		}
 	}
 	putBack := func(why error, outcome error) error {
 		if o.repair {

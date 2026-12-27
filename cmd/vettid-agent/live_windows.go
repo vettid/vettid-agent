@@ -485,18 +485,22 @@ func statusUpgradeHold(n string, stdout, stderr io.Writer) int {
 	return 1
 }
 
+// memberCheckServicesLeft is installer.MemberCheckServicesLeft; a test
+// seam.
+var memberCheckServicesLeft = installer.MemberCheckServicesLeft
+
 // statusMemberCheckLeft says whether the member-check service of an
 // install is there: one running now, or one an interrupted install left.
 // The next install or an uninstall removes it.
 var statusMemberCheckLeft = func(stdout, stderr io.Writer) int {
-	left, err := installer.MemberCheckServiceLeft()
+	left, err := memberCheckServicesLeft()
 	switch {
 	case err != nil:
-		fmt.Fprintf(stderr, "vettid-agent status: whether install's member-check service %s is there could not be read: %v\n", installer.MemberCheckService, err)
+		fmt.Fprintf(stderr, "vettid-agent status: whether a member-check service of install's (%s...) is there could not be read: %v\n", installer.MemberCheckPrefix, err)
 		return 1
-	case !left:
+	case len(left) == 0:
 		return 0
 	}
-	fmt.Fprintf(stdout, "Install's member-check service %s is there: an install is running, or one stopped part way. If none is running, the next install or an uninstall removes it.\n", installer.MemberCheckService)
+	fmt.Fprintf(stdout, "Install's member-check service %s is there: an install is running, or one stopped part way. If none is running, the next install or an uninstall removes it.\n", strings.Join(left, ", "))
 	return 1
 }

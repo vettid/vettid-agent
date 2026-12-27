@@ -12,14 +12,20 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// The member's own token, for an account that is not one of this
-// computer's (a domain or Entra ID account): its groups and privileges
-// come from where the account lives, which a lookup on this computer
-// does not see (owner b, GC #27772). The installer asks Windows for it by
-// an S4U logon, which needs no password: LsaConnectUntrusted, then
-// LsaLogonUser of type Network. Without the Act as part of the operating
-// system privilege the token is an identification token: it can be read,
-// not used.
+// The member's own token, for a domain account: its groups and
+// privileges come from the domain, which a lookup on this computer does
+// not see. The check service (MemberCheckCode), running as SYSTEM, asks
+// Windows for it by an S4U logon, which needs no password:
+// LsaConnectUntrusted, then LsaLogonUser of type Network. Without the Act
+// as part of the operating system privilege the token is an
+// identification token: it can be read, not used. An Entra ID account is
+// refused before any logon (ErrEntraID).
+//
+// What such a token does not show (chosen; not in the spec): it is a
+// network logon's, so the groups only an interactive or batch sign-in
+// adds are missing, and are checked by implicitGroups instead; groups
+// that depend on how the account signed in (smart card policies,
+// authentication mechanism assurance) are not in it, and are not checked.
 
 var (
 	modsecur32                         = windows.NewLazySystemDLL("secur32.dll")
@@ -39,7 +45,7 @@ type accountKind int
 const (
 	kindLocal  accountKind = iota // this computer's (S-1-5-21-<computer>-<rid>)
 	kindDomain                    // a domain's (S-1-5-21-<domain>-<rid>)
-	kindEntra                     // Entra ID's (S-1-12-1-...)
+	kindEntra                     // Entra ID's (S-1-12-1-...): refused, never logged on
 )
 
 func (k accountKind) String() string {
@@ -60,7 +66,6 @@ func (k accountKind) String() string {
 const (
 	msv1_0PackageName = "MICROSOFT_AUTHENTICATION_PACKAGE_V1_0"
 	kerberosName      = "Kerberos"
-	negotiateName     = "Negotiate"
 	msV1_0S4ULogon    = 12 // MSV1_0_LOGON_SUBMIT_TYPE
 	kerbS4ULogon      = 12 // KERB_LOGON_SUBMIT_TYPE
 	logonTypeNetwork  = 3  // SECURITY_LOGON_TYPE
@@ -112,10 +117,14 @@ func newLSAString(s string) (lsaString, []byte) {
 }
 
 // ntError is an NTSTATUS as a Windows error.
-func ntError(st uintptr) error {
-	e, _, _ := procLsaNtStatusToWinError.Call(st)
-	return windows.Errno(e)
+func ntError(st uint32) error {
+	e, _, _ := procLsaNtStatusToWinError.Call(uintptr(st))
+	return windows.Errno(uint32(e))
 }
+
+// ntStatus is a call's NTSTATUS: its low 32 bits; the rest of the
+// register is not part of it.
+func ntStatus(r uintptr) uint32 { return uint32(r) }
 
 // s4uTokenFacts logs name on by S4U and reads the token; any failure is an
 // error naming the step and Windows' reason. The token is closed before
@@ -129,19 +138,21 @@ func s4uTokenFacts(name string, kind accountKind) (tokenFacts, error) {
 	switch kind {
 	case kindLocal:
 		pkgName, msg = msv1_0PackageName, msV1_0S4ULogon
-	case kindEntra:
-		pkgName = negotiateName
+	case kindDomain:
+	default:
+		return tokenFacts{}, fmt.Errorf("no S4U logon for %s", kind)
 	}
 
 	var lsa uintptr
-	if st, _, _ := procLsaConnectUntrusted.Call(uintptr(unsafe.Pointer(&lsa))); st != 0 {
-		return tokenFacts{}, fmt.Errorf("connecting to the LSA: %w", ntError(st))
+	if r, _, _ := procLsaConnectUntrusted.Call(uintptr(unsafe.Pointer(&lsa))); ntStatus(r) != 0 {
+		return tokenFacts{}, fmt.Errorf("connecting to the LSA: %w", ntError(ntStatus(r)))
 	}
 	defer procLsaDeregisterLogonProcess.Call(lsa)
 
 	pkgStr, pkgBuf := newLSAString(pkgName)
 	var pkg uint32
-	st, _, _ := procLsaLookupAuthenticationPackage.Call(lsa, uintptr(unsafe.Pointer(&pkgStr)), uintptr(unsafe.Pointer(&pkg)))
+	r, _, _ := procLsaLookupAuthenticationPackage.Call(lsa, uintptr(unsafe.Pointer(&pkgStr)), uintptr(unsafe.Pointer(&pkg)))
+	st := ntStatus(r)
 	runtime.KeepAlive(pkgBuf)
 	if st != 0 {
 		return tokenFacts{}, fmt.Errorf("finding the %s package: %w", pkgName, ntError(st))
@@ -188,12 +199,13 @@ func s4uTokenFacts(name string, kind accountKind) (tokenFacts, error) {
 		logonID    windows.LUID
 		token      windows.Token
 		quotas     quotaLimits
-		subStatus  uintptr // NTSTATUS
+		subStatus  uint32 // NTSTATUS
 	)
-	st, _, _ = procLsaLogonUser.Call(lsa, uintptr(unsafe.Pointer(&origin)), logonTypeNetwork, uintptr(pkg),
+	r, _, _ = procLsaLogonUser.Call(lsa, uintptr(unsafe.Pointer(&origin)), logonTypeNetwork, uintptr(pkg),
 		uintptr(base), uintptr(len(buf)*8), 0, uintptr(unsafe.Pointer(&src)),
 		uintptr(unsafe.Pointer(&profile)), uintptr(unsafe.Pointer(&profileLen)), uintptr(unsafe.Pointer(&logonID)),
 		uintptr(unsafe.Pointer(&token)), uintptr(unsafe.Pointer(&quotas)), uintptr(unsafe.Pointer(&subStatus)))
+	st = ntStatus(r)
 	runtime.KeepAlive(buf)
 	runtime.KeepAlive(originBuf)
 	if profile != 0 {
@@ -201,7 +213,7 @@ func s4uTokenFacts(name string, kind accountKind) (tokenFacts, error) {
 	}
 	if st != 0 {
 		err := ntError(st)
-		if uint32(subStatus) != 0 {
+		if subStatus != 0 {
 			return tokenFacts{}, fmt.Errorf("the S4U logon (%s): %w (%v)", pkgName, err, ntError(subStatus))
 		}
 		return tokenFacts{}, fmt.Errorf("the S4U logon (%s): %w", pkgName, err)

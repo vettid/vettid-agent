@@ -159,6 +159,13 @@ func Uninstall(o UninstallOptions) (Uninstalled, error) {
 		return u, fmt.Errorf("%w: %w", ErrUninstallStopped, err)
 	}
 	err = uninstallLocked(o, cfg, &u)
+	if err == nil {
+		// A member-check service an interrupted install left, while the
+		// install lock still keeps any install from making one.
+		if rerr := removeLeftCheck(); rerr != nil {
+			u.Left = append(u.Left, "a member-check service ("+rerr.Error()+")")
+		}
+	}
 	_ = sunlock()
 	uerr := unlock(true)
 	if err != nil {
@@ -166,10 +173,6 @@ func Uninstall(o UninstallOptions) (Uninstalled, error) {
 	}
 	if uerr != nil {
 		u.Left = append(u.Left, uerr.Error())
-	}
-	// A member-check service an interrupted install left.
-	if err := removeLeftCheck(); err != nil {
-		u.Left = append(u.Left, "the member-check service "+MemberCheckService+" ("+err.Error()+")")
 	}
 	// %ProgramData%\VettID, if nothing else is in it: another install may
 	// hold or have made it since, which leaves it.
