@@ -74,7 +74,7 @@ From Linux, with bash, the AWS CLI v2, GNU date and `sha256sum`:
 - `results.csv`: one row per case. It gives the expected outcome, the
   result, whether it matched, the exit code, the text shown, what was
   there while installed, and what was left after uninstall.
-- `tokens.json`: the token comparison (case 23).
+- `tokens.json`: the token comparison and its agreement with the check (case 30).
 - `runner.log`: step names only.
 
 Results hold no password. They do hold the texts install shows and the
@@ -83,45 +83,56 @@ test accounts' SIDs.
 ## The cases
 
 The installer is the local administrator `vtlocaladm`, run with its full
-token as a consent prompt gives it. Cases 1 to 15 install a pairing for
-one account, record the outcome, and uninstall when it installed.
+token as a consent prompt gives it. Each install case installs a pairing
+for one account, records the outcome and what is there, and uninstalls
+when it installed. Cases run in this order.
 
 | # | Member | Set-up | Expected |
 |---|---|---|---|
-| 1 | `VTLAB\vt-std` | Domain Users only | installs; the check service is gone afterwards |
-| 2 | `VTLAB\vt-ladm` | itself in the member's Administrators | refused: administrator |
-| 3 | `VTLAB\vt-g1` | global group VT-LocalAdmins in Administrators | refused: administrator |
-| 4 | `VTLAB\vt-nest` | VT-Inner (global) in VT-Outer (universal) in Administrators | refused: administrator. The case the token is for: a lookup by name sees only direct members |
-| 5 | `VTLAB\vt-dl` | domain-local VT-DomLocal in Administrators | refused: administrator |
-| 6 | `VTLAB\vt-dadm` | Domain Admins (in Administrators by the join) | refused: administrator |
-| 7 | `VTLAB\vt-backup` | VT-Backup in the member's Backup Operators | refused: a right |
-| 8 | `VTLAB\vt-debug` | VT-Debug given SeDebugPrivilege on the member | refused: a right |
-| 9 | `VTLAB\vt-rdu` | VT-RDP in Remote Desktop Users | installs |
-| 10 | `VTLAB\vt-prot` | Protected Users | recorded; installs, I expect |
-| 11 | `VTLAB\vt-off` | disabled | recorded; refused (token), I expect |
-| 12 | `VTLAB\vt-hours` | no logon hours | recorded |
-| 13 | `VTLAB\vt-expired` | expired yesterday | recorded; refused (token), I expect |
-| 14 | `vt-std@vt.lab` | named by UPN | recorded |
-| 15 | `vtlocalstd` | a local standard account | installs, by the local path (no check service) |
-| 16 | `VTLAB\vt-std` | installed by `VTLAB\vt-inst`, a domain account in Administrators | installs |
-| 17 | `VTLAB\vt-std` | the controller blocked by the member's firewall, SYSTEM's tickets purged | refused: the token text, with Windows' reason |
-| 18 | `VTLAB\vt-std` | the member's clock 10 minutes fast | refused: the token text |
-| 19 | `VTLAB\vt-std` | installed, then put in Administrators, then `install --upgrade` | refused: "no longer passes install's checks" |
-| 20 | `VTLAB\vt-std` | a leftover `vettid-agent-member-check` service made first | installs; the leftover is removed; `status` text recorded |
-| 21 | `VTLAB\vt-std` | `status --name` as the member, ordinary token | "Not paired" |
-| 22 | `VTLAB\vt-rdu` | `status --name` as another domain user | refused |
-| 23 | 11 accounts | the S4U token (what the check reads) against real interactive and batch sign-ins | lists the groups only a real sign-in has, and flags any of them in Administrators. Expected: only INTERACTIVE, CONSOLE LOGON, LOCAL, the logon SID and the like, none in Administrators |
+| 1 | `VTLAB\vt-upn` | UPN `upn.differs@vt.lab`: its name part is not the account's name | installs. The first case: the logon is made with `DOMAIN\name`'s two halves, where Windows documents a UPN |
+| 2 | `VTLAB\vt-upnsfx` | UPN `vt-upnsfx@corp.example`, a second suffix | installs |
+| 3 | `VTLAB\vt-std` | Domain Users only | installs; no check service afterwards |
+| 4 | `VTLAB\vt-ladm` | itself in the member's Administrators | refused: administrator |
+| 5 | `VTLAB\vt-g1` | global group VT-LocalAdmins in Administrators | refused: administrator |
+| 6 | `VTLAB\vt-nest` | VT-Inner (global) in VT-Outer (universal) in Administrators | refused: administrator. A lookup by name sees only direct members |
+| 7 | `VTLAB\vt-dl` | domain-local VT-DomLocal in Administrators | refused: administrator |
+| 8 | `VTLAB\vt-dadm` | Domain Admins (in Administrators by the join) | refused: administrator |
+| 9 | `VTLAB\vt-backup` | VT-Backup in the member's Backup Operators | refused: a right |
+| 10 | `VTLAB\vt-debug` | VT-Debug given SeDebugPrivilege on the member | refused: a right |
+| 11 | `VTLAB\vt-rdu` | VT-RDP in Remote Desktop Users | installs |
+| 12 | `VTLAB\vt-prot` | Protected Users | recorded; installs, I expect |
+| 13 | `VTLAB\vt-off` | disabled | refused: "the account is disabled" |
+| 14 | `VTLAB\vt-hours` | no logon hours | recorded; refused, outside its logon hours, I expect |
+| 15 | `VTLAB\vt-expired` | expired yesterday | refused: "the account has expired" |
+| 16 | `VTLAB\vt-denynet` | denied access to the member from the network (the S4U logon is a network logon) | refused: "may not access this computer from the network" |
+| 17 | `VTLAB\vt-denyloc` | denied local sign-in on the member | recorded; installs, I expect |
+| 18 | `VTLAB\vt-std` | INTERACTIVE put in Backup Operators for this case | refused: a right, through Backup Operators |
+| 19 | `vt-std@vt.lab` | named by UPN | recorded |
+| 20 | `vtlocalstd` | a local standard account | installs, by the local path (no check service) |
+| 21 | `VTLAB\vt-std` | installed by `VTLAB\vt-inst`, a domain account in Administrators | installs |
+| 22 | `VTLAB\vt-std` | the controller blocked by the member's firewall, SYSTEM's tickets purged | refused: "no domain controller could be reached"; nothing left |
+| 23 | `VTLAB\vt-std` | the same, retried with the controller reachable again | installs |
+| 24 | `VTLAB\vt-std` | the member's clock 10 minutes fast | recorded; refused, I expect |
+| 25 | `VTLAB\vt-std` | installed, then put in Administrators, then `install --upgrade` | refused: "no longer passes install's checks"; the old files back |
+| 26 | `VTLAB\vt-std` | a leftover check service (`vettid-agent-member-check-` and 16 hex digits) as an interrupted install leaves it | `status` names it; the install removes it and installs |
+| 27 | `VTLAB\vt-std` | a foreign service under such a name | refused, naming it ("left alone"); it is not touched |
+| 28 | `VTLAB\vt-std` | `status --name` as the member, ordinary token | "Not paired" |
+| 29 | `VTLAB\vt-rdu` | `status --name` as another domain user | refused |
+| 30 | 15 accounts | the S4U token (what the check reads) against real interactive and batch sign-ins, the full half of a split token | per account: the groups (deny-only marked) and privileges only a real sign-in has, any of them in Administrators, and whether the full sign-in token is an administrator's or holds a refused privilege. `*_agrees` compares that with the check's decision: it must be "refused" for such a token (nested and domain-local groups, deny-only groups, restricted rights), and not a refusal as administrator or for a right otherwise |
 
 For every case that installed, after uninstall: no services, no folders,
-no `vtdr-*` accounts.
+no `vtdr-*` accounts. Each check leaves one event 7024 in the member's
+System log; that is expected.
 
 **Not covered:**
 - Entra ID: refused before any logon; there is no tenant here.
-- SID history and trusts between forests.
+- SID history and trusts between forests: SID history can only be
+  given from another forest's account, which needs a second forest (one
+  more controller, about $3.20 a day, and a trust).
 - A roaming profile.
 - Windows 11 as the member: EC2 has no license-included Windows 11.
 - Killing an install partway through: the check takes a fraction of a
-  second, so that race is left to CI's held-check test. Case 20 covers
+  second, so that race is left to CI's held-check test. Case 26 covers
   the leftover it would leave.
 
 ## Cost of one day (us-east-1, on demand)

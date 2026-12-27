@@ -41,6 +41,8 @@ if ((Stage) -lt 2) {
     while ($true) { try { Get-ADDomain | Out-Null; break } catch { Start-Sleep 15 } }
     Add-DnsServerForwarder -IPAddress 10.77.0.2 -ErrorAction SilentlyContinue
     $ou = New-ADOrganizationalUnit -Name VTTest -PassThru -ProtectedFromAccidentalDeletion $false
+    # A second UPN suffix, for a member whose UPN is not <name>@vt.lab.
+    Set-ADForest -Identity vt.lab -UPNSuffixes @{ Add = 'corp.example' }
 
     # Groups. VT-Outer is universal so that a global group can nest in it;
     # VT-DomLocal is domain local (its SID is in a token on a computer of
@@ -54,10 +56,15 @@ if ((Stage) -lt 2) {
     }
     Add-ADGroupMember VT-Outer -Members VT-Inner
 
-    # Accounts: name, groups, extra settings. Which member-side group each
-    # group is put in is member.ps1's.
+    # Accounts: name, groups, extra settings; upn when it is not
+    # <name>@vt.lab. Which member-side group or right each one gets is
+    # member.ps1's.
     $users = @(
         @{ n = 'vt-std' }
+        @{ n = 'vt-upn'; upn = 'upn.differs@vt.lab' }      # UPN's name part differs
+        @{ n = 'vt-upnsfx'; upn = 'vt-upnsfx@corp.example' } # UPN's suffix differs
+        @{ n = 'vt-denynet' }                                # denied access from the network on the member
+        @{ n = 'vt-denyloc' }                                # denied local sign-in on the member
         @{ n = 'vt-ladm' }                                   # put directly in the member's Administrators
         @{ n = 'vt-g1'; g = @('VT-LocalAdmins') }
         @{ n = 'vt-nest'; g = @('VT-Inner') }                # Inner -> Outer -> Administrators
@@ -74,7 +81,8 @@ if ((Stage) -lt 2) {
     )
     foreach ($u in $users) {
         $pw = New-Password
-        New-ADUser -Name $u.n -SamAccountName $u.n -UserPrincipalName "$($u.n)@vt.lab" -Path $ou.DistinguishedName `
+        $upn = if ($u.upn) { $u.upn } else { "$($u.n)@vt.lab" }
+        New-ADUser -Name $u.n -SamAccountName $u.n -UserPrincipalName $upn -Path $ou.DistinguishedName `
             -AccountPassword $pw -Enabled (-not $u.disabled) -PasswordNeverExpires $true
         foreach ($grp in @($u.g)) { if ($grp) { Add-ADGroupMember $grp -Members $u.n } }
         if ($u.hours) { Set-ADUser $u.n -Replace @{ logonHours = [byte[]](New-Object byte[] 21) } }

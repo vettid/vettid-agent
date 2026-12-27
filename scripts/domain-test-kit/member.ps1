@@ -35,13 +35,18 @@ if ((Stage) -lt 2) {
     Add-LocalGroupMember -SID S-1-5-32-544 -Member 'VTLAB\vt-ladm', 'VTLAB\VT-LocalAdmins', 'VTLAB\VT-Outer', 'VTLAB\VT-DomLocal', 'VTLAB\VT-Installers'
     Add-LocalGroupMember -SID S-1-5-32-551 -Member 'VTLAB\VT-Backup'       # Backup Operators
     Add-LocalGroupMember -SID S-1-5-32-555 -Member 'VTLAB\VT-RDP'          # Remote Desktop Users
-    # SeDebugPrivilege for VT-Debug, through the LSA as a policy would.
-    $sid = (New-Object System.Security.Principal.NTAccount('VTLAB\VT-Debug')).Translate([System.Security.Principal.SecurityIdentifier]).Value
-    $inf = 'C:\vtlab\debug.inf'; $db = 'C:\vtlab\debug.sdb'
+    # Rights through the LSA, as a policy would: SeDebugPrivilege for
+    # VT-Debug; access from the network denied to vt-denynet (the S4U
+    # logon is a network logon); local sign-in denied to vt-denyloc.
+    $inf = 'C:\vtlab\rights.inf'; $db = 'C:\vtlab\rights.sdb'
     secedit /export /cfg $inf /areas USER_RIGHTS | Out-Null
-    $lines = Get-Content $inf
-    $i = [array]::FindIndex([string[]]$lines, [Predicate[string]] { param($l) $l -like 'SeDebugPrivilege*' })
-    if ($i -ge 0) { $lines[$i] += ",*$sid" } else { $lines += "SeDebugPrivilege = *$sid" }
+    $lines = [System.Collections.Generic.List[string]](Get-Content $inf)
+    foreach ($x in @(@('SeDebugPrivilege', 'VTLAB\VT-Debug'), @('SeDenyNetworkLogonRight', 'VTLAB\vt-denynet'),
+            @('SeDenyInteractiveLogonRight', 'VTLAB\vt-denyloc'))) {
+        $sid = (New-Object System.Security.Principal.NTAccount($x[1])).Translate([System.Security.Principal.SecurityIdentifier]).Value
+        $i = $lines.FindIndex([Predicate[string]] { param($l) $l -like "$($x[0]) *" })
+        if ($i -ge 0) { $lines[$i] += ",*$sid" } else { $lines.Insert($lines.IndexOf('[Privilege Rights]') + 1, "$($x[0]) = *$sid") }
+    }
     Set-Content $inf $lines -Encoding Unicode
     secedit /configure /db $db /cfg $inf /areas USER_RIGHTS | Out-Null
     Remove-Item $inf, $db -Force
