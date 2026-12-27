@@ -82,8 +82,9 @@ or if its login does not work.
   more running on-demand vCPUs, plus a margin of 8 (`--margin-vcpus`)
   for a staging host replaced that day, before it makes anything. Better
   still, no staging release while the lab is up.
-- **The builds.** The commit under test is main at `cdefa764`, which
-  holds the domain-member check and its take-over groups. `DIR` is a release-shape Windows build
+- **The builds.** The commit under test is main at `80c07d2c`, which
+  holds the domain-member check, its take-over groups and the checks of
+  a Microsoft account's SID. `DIR` is a release-shape Windows build
   of it, not the `runtest` build, with these file names:
 
   ```sh
@@ -248,6 +249,9 @@ expected.
 - SID history and trusts between forests: SID history can only be
   given from another forest's account, which needs a second forest.
 - A roaming profile.
+- A domain account linked to a Microsoft account, or a Microsoft
+  account's SID in a group or holding a right: neither can be made
+  without the internet sign-in; unit tests cover the texts.
 - Windows 11 as the member: EC2 has no license-included Windows 11.
 - Killing an install partway through: the check takes a fraction of a
   second, so that race is left to CI's held-check tests. The leftover
