@@ -82,8 +82,8 @@ or if its login does not work.
   more running on-demand vCPUs, plus a margin of 8 (`--margin-vcpus`)
   for a staging host replaced that day, before it makes anything. Better
   still, no staging release while the lab is up.
-- **The builds.** The commit under test is main at `5a3e3076`, which
-  holds the domain-member check. `DIR` is a release-shape Windows build
+- **The builds.** The commit under test is main at `cdefa764`, which
+  holds the domain-member check and its take-over groups. `DIR` is a release-shape Windows build
   of it, not the `runtest` build, with these file names:
 
   ```sh
@@ -191,6 +191,7 @@ the text has the refusal's words, and nothing is left.
 | domain-admins | `VTLAB\vt-dadm` | Domain Admins (in Administrators by the join) | refused: administrator |
 | backup-operators | `VTLAB\vt-backup` | VT-Backup in the member's Backup Operators | refused: a right |
 | debug-right | `VTLAB\vt-debug` | VT-Debug given SeDebugPrivilege on the member | refused: a right |
+| docker-users-group | `VTLAB\vt-dock` | global group VT-Docker in the member's own docker-users (made by `member.ps1` where Docker isn't installed) | refused: "is in the group docker-users on this computer", through one of its groups |
 | rdp-users | `VTLAB\vt-rdu` | VT-RDP in Remote Desktop Users | installs |
 | protected-users | `VTLAB\vt-prot` | Protected Users | recorded; installs, I expect |
 | disabled | `VTLAB\vt-off` | disabled | refused: "the account is disabled" |
@@ -205,18 +206,18 @@ the text has the refusal's words, and nothing is left.
 | installer-domain | `VTLAB\vt-std` | installed by `VTLAB\vt-inst`, a domain account in Administrators | installs |
 | dc-unreachable | `VTLAB\vt-std` | the controller blocked by the member's firewall, SYSTEM's tickets purged | refused: "no domain controller could be reached"; nothing left |
 | dc-back | `VTLAB\vt-std` | the same, retried with the controller reachable again | installs |
-| dc-unreachable-upgrade | `VTLAB\vt-std` | installed and its service started; then the controller blocked, SYSTEM's tickets purged, and `install --upgrade` with the second build | refused: "no domain controller could be reached", before anything is stopped: the service still running as the same process with the same start, the program the first build's, no file in its folder renamed. Needs a build in which an upgrade asks for a domain controller first; with main at `5a3e3076` it reads NO |
+| dc-unreachable-upgrade | `VTLAB\vt-std` | installed and its service started; then the controller blocked, SYSTEM's tickets purged, and `install --upgrade` with the second build | refused: "no domain controller could be reached", before anything is stopped: the service still running as the same process with the same start, the program the first build's, no file in its folder renamed. Needs a build in which an upgrade asks for a domain controller first (`cdefa764` and later; at `5a3e3076` it reads NO) |
 | upgrade-refused | `VTLAB\vt-upg` | installed with the first build; then VT-Later, a group it is in, put in Administrators (which only the token check sees, after the files are swapped); `install --upgrade` with the second build | refused: administrator, "its program is as it was"; the renames in its folder show the program swapped in and put back after; both installed files have the first build's hashes again; the service's start is not disabled, and it starts |
 | repair-refused | `VTLAB\vt-upg` | VT-Later in Administrators again; `install --repair` with the installed program | refused: administrator, "no password or file was changed"; the program's hash unchanged |
 | repair-passes | `VTLAB\vt-upg` | VT-Later out again; `install --repair` | "Repaired pairing" |
 | upgrade-uninstall | `VTLAB\vt-upg` | the upgrade cases' pairing uninstalled | nothing left |
 | leftover-check-service | `VTLAB\vt-std` | installed; a leftover check service made with `New-Service` exactly as the connector makes it (its stored command line checked); `status --name`; uninstall; then another leftover and another install | `status` names the leftover; uninstall removes it; the next install removes the other and installs |
 | foreign-check-name | `VTLAB\vt-std` | a foreign service under a check's name | refused, naming it ("left alone"); it is still there |
-| sign-in-rights | 16 accounts | the 16 accounts of the token comparison given "log on as a batch job" and "as a service" on the member (put back at the end) | done; not a check of the connector |
+| sign-in-rights | 17 accounts | the 17 accounts of the token comparison given "log on as a batch job" and "as a service" on the member (put back at the end) | done; not a check of the connector |
 | member-status | `VTLAB\vt-std` | `status --name` as the member, ordinary token | exit 0, "Not paired." |
 | other-user-status | `VTLAB\vt-rdu` | `status --name` as another domain user | refused by the connector itself (its "vettid-agent status:" text), telling nothing of the pairing |
 | clock-10min-fast | `VTLAB\vt-std` | the member's clock 10 minutes fast; set back by a stopwatch afterwards, and checked to be within a minute | recorded; refused, I expect |
-| token-comparison | 16 accounts | the S4U token against real interactive, batch and service sign-ins, the full half of a split token; the accounts are given "log on as a batch job" and "as a service" for this and the two status cases only | every decision agrees, and every sign-in that should work is shown (see below) |
+| token-comparison | 17 accounts | the S4U token against real interactive, batch and service sign-ins, the full half of a split token; the accounts are given "log on as a batch job" and "as a service" for this and the two status cases only | every decision agrees, and every sign-in that should work is shown (see below) |
 
 **The token comparison** (`tokens.json`), per account: the groups
 (deny-only marked) and privileges only a real sign-in has, any of them in

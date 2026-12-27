@@ -70,6 +70,12 @@ try {
         Add-ToLocal S-1-5-32-544 'VTLAB\vt-ladm', 'VTLAB\VT-LocalAdmins', 'VTLAB\VT-Outer', 'VTLAB\VT-DomLocal', 'VTLAB\VT-Installers'
         Add-ToLocal S-1-5-32-551 'VTLAB\VT-Backup'       # Backup Operators
         Add-ToLocal S-1-5-32-555 'VTLAB\VT-RDP'          # Remote Desktop Users
+        # docker-users as Docker Desktop makes it: this computer's own
+        # group, here without Docker; a domain group in it.
+        if (-not (Get-LocalGroup -Name 'docker-users' -ErrorAction SilentlyContinue)) {
+            New-LocalGroup -Name 'docker-users' -Description 'vtlab: as Docker Desktop makes it' | Out-Null
+        }
+        try { Add-LocalGroupMember -Name 'docker-users' -Member 'VTLAB\VT-Docker' } catch [Microsoft.PowerShell.Commands.MemberExistsException] { }
         # Rights through the LSA, as a policy would: SeDebugPrivilege for
         # VT-Debug; access from the network denied to vt-denynet (the S4U
         # logon is a network logon); local sign-in denied to vt-denyloc.

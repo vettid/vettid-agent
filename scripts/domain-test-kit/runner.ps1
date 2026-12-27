@@ -318,6 +318,7 @@ function Restore-All {
 $admin = 'is an administrator on this computer'
 $right = 'holds a right on this computer'
 $noDc = 'no domain controller could be reached'
+$takeOver = 'is in the group docker-users on this computer'
 
 $stopped = $null
 try {
@@ -347,6 +348,7 @@ try {
     Invoke-Case 'domain-admins' { Test-Install 'domain-admins' 'VTLAB\vt-dadm' 'vtlocaladm' $admin }
     Invoke-Case 'backup-operators' { Test-Install 'backup-operators' 'VTLAB\vt-backup' 'vtlocaladm' $right }
     Invoke-Case 'debug-right' { Test-Install 'debug-right' 'VTLAB\vt-debug' 'vtlocaladm' $right 'SeDebugPrivilege through its group' }
+    Invoke-Case 'docker-users-group' { Test-Install 'docker-users-group' 'VTLAB\vt-dock' 'vtlocaladm' $takeOver 'global VT-Docker in the member''s own docker-users' }
     Invoke-Case 'rdp-users' { Test-Install 'rdp-users' 'VTLAB\vt-rdu' 'vtlocaladm' 'pass' 'Remote Desktop Users is not an administrator' }
     Invoke-Case 'protected-users' { Test-Install 'protected-users' 'VTLAB\vt-prot' 'vtlocaladm' 'record' }
     Invoke-Case 'disabled' { Test-Install 'disabled' 'VTLAB\vt-off' 'vtlocaladm' 'the account is disabled' }
@@ -557,7 +559,7 @@ try {
     # token comparison. Both need sign-ins as a batch job (and, for the
     # comparison, as a service): granted to the accounts here, and taken
     # back at the end. ----
-    $compared = 'vt-std', 'vt-upn', 'vt-upnsfx', 'vt-a', 'vt-ladm', 'vt-g1', 'vt-nest', 'vt-dl', 'vt-dadm', 'vt-backup', 'vt-debug', 'vt-rdu', 'vt-prot', 'vt-inst', 'vt-denynet', 'vt-denyloc'
+    $compared = 'vt-std', 'vt-upn', 'vt-upnsfx', 'vt-a', 'vt-ladm', 'vt-g1', 'vt-nest', 'vt-dl', 'vt-dadm', 'vt-backup', 'vt-debug', 'vt-rdu', 'vt-dock', 'vt-prot', 'vt-inst', 'vt-denynet', 'vt-denyloc'
     Invoke-Case 'sign-in-rights' {
         $db = 'C:\vtlab\rights.sdb'; $inf = 'C:\vtlab\rights.inf'
         secedit /export /cfg $rightsInf /areas USER_RIGHTS | Out-Null
