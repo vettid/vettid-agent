@@ -82,14 +82,27 @@ or if its login does not work.
   more running on-demand vCPUs, plus a margin of 8 (`--margin-vcpus`)
   for a staging host replaced that day, before it makes anything. Better
   still, no staging release while the lab is up.
-- **The builds.** `DIR` is a release-shape Windows build of the commit
-  under test (`GOOS=windows go build -o vettid-agent.exe
-  ./cmd/vettid-agent`, and the launcher built with `-ldflags
-  -H=windowsgui`), not the `runtest` build. `DIR2` is the same commit
-  built again with another release stamp, so that its program has
-  another hash: add `-ldflags "-X
-  main.releaseStamp=vettid-agent-release/labtest2/<commit>"` to the
-  program's build (the launcher may be the same file). The upgrade case
+- **The builds.** The commit under test is main at `5a3e3076`, which
+  holds the domain-member check. `DIR` is a release-shape Windows build
+  of it, not the `runtest` build, with these file names:
+
+  ```sh
+  GOOS=windows GOARCH=amd64 go build -o DIR/vettid-agent.exe ./cmd/vettid-agent
+  GOOS=windows GOARCH=amd64 go build -ldflags -H=windowsgui -o DIR/vettid-agent-launcher.exe ./cmd/vettid-agent-launcher
+  ```
+
+  `DIR2` is the same commit built again, with the same Go version, and
+  another release stamp, so that its program has another hash (the
+  launcher may be the same file); `<commit>` is the full 40-character
+  commit:
+
+  ```sh
+  GOOS=windows GOARCH=amd64 go build -ldflags "-X main.releaseStamp=vettid-agent-release/labtest2/<commit>" -o DIR2/vettid-agent.exe ./cmd/vettid-agent
+  cp DIR/vettid-agent-launcher.exe DIR2/
+  ```
+
+  `GOARCH=amd64` matters on an ARM computer: the lab's machines are
+  x86-64. The upgrade case
   upgrades from the first to the second, and only with two hashes can
   the put-back of the old files be seen. Each file is named by its
   sha256. `run.sh` checks them before uploading, and the member checks
@@ -114,6 +127,20 @@ or if its login does not work.
   - `tokens.json`: the token comparison, per account. Its verdict is the
     `token-comparison` row of `results.csv`.
   - `runner.log`: step names only.
+
+**During and after a run:**
+- Log in just before `run.sh`. If `run.sh` is interrupted, or the login
+  ends while it waits, the runner goes on by itself on the member. Don't
+  start `run.sh` again: that would send a second Run Command and run two
+  runners at once. Log in again and fetch the results yourself:
+  `aws s3 cp s3://<bucket>/results/<run id>/ results/<run id>/ --recursive`.
+  `run.sh` prints the run id when it starts; the bucket is the stack's
+  output `Bucket`.
+- Fetch the results before `down.sh`: it empties the bucket.
+- If the runner stops outside a case (`run.sh` says it did not finish,
+  and there is no `done`), the reason is only in
+  `results/<run id>/runner.log`, its last line.
+- If `down.sh` lists something as left or not checked, run it again.
 
 Results hold no password. They do hold the texts install shows and the
 test accounts' SIDs.

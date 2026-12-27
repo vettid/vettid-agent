@@ -226,6 +226,14 @@ jobs:
       # Users, and while it is in Administrators; each undone at once. The
       # log records this runner's EnableLUA and elevation type. Only in this
       # step, which fails unless each test passed (not skipped).
+      # The domain test kit's verdict rules, in Windows PowerShell 5.1 as
+      # on the lab's machines: no domain and no AWS needed.
+      - name: domain test kit's runner rules
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/domain-test-kit/test/runner-rules.ps1
+          exit $LASTEXITCODE
       - name: installer member checks, verbose, with test users
         if: runner.os == 'Windows'
         shell: bash
