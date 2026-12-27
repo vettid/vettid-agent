@@ -621,7 +621,7 @@ func TestTakeOverToken(t *testing.T) {
 	f.takeover = []fakeTakeOver{hv}
 	f.names["S-1-5-4"] = `NT AUTHORITY\INTERACTIVE`
 	err = nameTakeOver(verdictError(codeTakeOverBase|1<<8|takeOverThroughSign), dom, local)
-	if !errors.As(err, &to) || to.Detail != `through NT AUTHORITY\INTERACTIVE, which every signed-in account is in` || to.What != `NT AUTHORITY\INTERACTIVE` {
+	if !errors.As(err, &to) || to.Detail != `through NT AUTHORITY\INTERACTIVE, which an account signed in at this computer is in` || to.What != `NT AUTHORITY\INTERACTIVE` {
 		t.Errorf("one sign-in group: %+v", to)
 	}
 	hv.members = append(hv.members, "S-1-5-2")

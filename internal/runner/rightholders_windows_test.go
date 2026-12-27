@@ -22,12 +22,13 @@ func TestMicrosoftAccountLinkedReal(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := u.Username[strings.LastIndex(u.Username, `\`)+1:]
-	linked, sid, err := MicrosoftAccountLinked(name)
+	linked, err := MicrosoftAccountLinked(name)
 	if err != nil {
 		t.Skipf("not a local user here: %v", err)
 	}
-	if sid == nil || !sid.Equals(me) {
-		t.Fatalf("answered for %v, not %v", sid, me)
+	// The name still gives this user's SID.
+	if now, _, _, err := windows.LookupSID("", u.Username); err != nil || !now.Equals(me) {
+		t.Fatalf("the name gives %v (%v), not %v", now, err, me)
 	}
 	if !linked {
 		t.Logf("not linked")

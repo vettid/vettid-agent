@@ -948,26 +948,21 @@ type userInfo24 struct {
 	sid              *windows.SID
 }
 
-// MicrosoftAccountLinked reports whether the local user is linked to a
-// Microsoft account (NetUserGetInfo level 24), and the SID that answer is
-// for. The account's address is never read.
-func MicrosoftAccountLinked(user string) (bool, *windows.SID, error) {
+// MicrosoftAccountLinked reports whether the local user of that name is
+// linked to a Microsoft account (NetUserGetInfo level 24). Only that flag
+// is read: for a user that isn't linked, Windows says the other fields
+// are to be ignored, its SID too; the caller ties the name to the SID.
+// The account's address is never read.
+func MicrosoftAccountLinked(user string) (bool, error) {
 	n, err := windows.UTF16PtrFromString(user)
 	if err != nil {
-		return false, nil, err
+		return false, err
 	}
 	var buf *userInfo24
 	r, _, _ := procNetUserGetInfo.Call(0, uintptr(unsafe.Pointer(n)), 24, uintptr(unsafe.Pointer(&buf)))
 	if r != 0 {
-		return false, nil, fmt.Errorf("reading a local user: NetUserGetInfo: %w", windows.Errno(r))
+		return false, fmt.Errorf("reading a local user: NetUserGetInfo: %w", windows.Errno(r))
 	}
 	defer procNetAPIBufferFree.Call(uintptr(unsafe.Pointer(buf)))
-	if buf.sid == nil || !buf.sid.IsValid() {
-		return false, nil, fmt.Errorf("reading a local user: no SID")
-	}
-	sid, err := buf.sid.Copy()
-	if err != nil {
-		return false, nil, err
-	}
-	return buf.internetIdentity != 0, sid, nil
+	return buf.internetIdentity != 0, nil
 }

@@ -170,19 +170,16 @@ func (e takeOverError) Unwrap() error { return ErrTakeOverGroup }
 // takeOverText is the refusal for ErrTakeOverGroup at act. (chosen; not
 // in the spec)
 func takeOverText(e takeOverError, user string, act Action) string {
-	detail := e.Detail
 	if e.MSA {
-		detail += ", a Microsoft account that may be " + user + "'s own"
+		return msaGroupText(e.Group, e.What, "take over the computer", user, act)
 	}
-	t := user + " is in the group " + e.Group + " on this computer (" + detail + "). Its members can take over the computer, even though they are not administrators, so the connector could not protect its keys from this account."
+	t := user + " is in the group " + e.Group + " on this computer (" + e.Detail + "). Its members can take over the computer, even though they are not administrators, so the connector could not protect its keys from this account."
 	if act != ActInstall {
 		t += " The pairing was not " + act.done() + "."
 	} else {
 		t += " It was not installed."
 	}
-	if e.MSA {
-		t += " An administrator can check whose " + e.What + " is, and remove it from " + e.Group + " if it is " + user + "'s or isn't needed."
-	} else if e.What != "" {
+	if e.What != "" {
 		t += " An administrator can remove " + e.What + " from " + e.Group + "."
 	} else {
 		t += " An administrator can find the group through which " + user + " is in " + e.Group + ", and remove it from " + e.Group + "."
@@ -211,25 +208,65 @@ func (e adminGroupError) Error() string {
 }
 func (e adminGroupError) Unwrap() error { return ErrAdministrator }
 
+// msaRightError: a refused privilege given to a Microsoft account's SID
+// (directly, or through Group, a local group holding it), which may be
+// the member's own. It is ErrPrivileged.
+type msaRightError struct {
+	Right, SID, Group string
+}
+
+func (e msaRightError) Error() string {
+	if e.Group != "" {
+		return fmt.Sprintf("%v: %s, through %s, which holds the Microsoft account %s, which may be its own", ErrPrivileged, e.Right, e.Group, e.SID)
+	}
+	return fmt.Sprintf("%v: %s, given to the Microsoft account %s, which may be its own", ErrPrivileged, e.Right, e.SID)
+}
+func (e msaRightError) Unwrap() error { return ErrPrivileged }
+
+// actResult is what a refusal at act left: "It was not installed." or
+// "The pairing was not upgraded|repaired."
+func actResult(act Action) string {
+	if act != ActInstall {
+		return "The pairing was not " + act.done() + "."
+	}
+	return "It was not installed."
+}
+
+// msaWayOut is the way out when a Microsoft account's SID that may be
+// user's own is the cause: change is what to do if it is ("it can be
+// taken out of GROUP", "the right can be taken away"). (chosen; not in
+// the spec)
+func msaWayOut(user, change string, act Action) string {
+	t := " An administrator can check whose it is. If it is " + user + "'s, " + change + "; then sign " + user + " out and in again, and run this again."
+	if act == ActInstall {
+		return t + " Otherwise make a local standard account that isn't linked to a Microsoft account, and run this again naming it."
+	}
+	return t + " Otherwise uninstall the connector, and install it for a local standard account that isn't linked to a Microsoft account."
+}
+
+// msaRightText is the refusal for msaRightError at act.
+func msaRightText(e msaRightError, user string, act Action) string {
+	right, change := e.Right, "the right can be taken away"
+	if e.Group != "" {
+		right += ", through " + e.Group
+		change = "it can be taken out of " + e.Group
+	}
+	return "A Microsoft account that may be " + user + "'s own, " + e.SID + ", holds a right on this computer that lets a program read or replace other accounts' files (" + right + "). If it is " + user + "'s, the connector could not protect its keys. " + actResult(act) + msaWayOut(user, change, act)
+}
+
+// msaGroupText is the refusal when the group GROUP holds a Microsoft
+// account's SID that may be user's own; can is what its members can do.
+func msaGroupText(group, sid, can, user string, act Action) string {
+	return "The group " + group + " on this computer holds " + sid + ", a Microsoft account that may be " + user + "'s own. If it is, every program " + user + " runs could " + can + ", and the connector could not protect its keys. " + actResult(act) + msaWayOut(user, "it can be taken out of "+group, act)
+}
+
 // adminGroupText is the refusal when Administrators holds a group many
 // accounts are in, at act. (chosen; not in the spec)
 func adminGroupText(e adminGroupError, user string, act Action) string {
-	why := e.Why
 	if e.MSA {
-		why = "a Microsoft account that may be " + user + "'s own"
+		return msaGroupText("Administrators", e.Group, "get an administrator's rights", user, act)
 	}
-	t := "The group Administrators on this computer holds " + e.Group + ", " + why + ". So every program " + user + " runs could get an administrator's rights, and the connector could not protect its keys."
-	if act != ActInstall {
-		t += " The pairing was not " + act.done() + "."
-	} else {
-		t += " It was not installed."
-	}
-	if e.MSA {
-		t += " An administrator can check whose it is, and remove it from Administrators if it is " + user + "'s or isn't needed."
-	} else {
-		t += " An administrator can remove " + e.Group + " from Administrators."
-	}
-	return t + " Then sign " + user + " out and in again, and run this again."
+	return "The group Administrators on this computer holds " + e.Group + ", " + e.Why + ". So every program " + user + " runs could get an administrator's rights, and the connector could not protect its keys. " + actResult(act) + " An administrator can remove " + e.Group + " from Administrators. Then sign " + user + " out and in again, and run this again."
 }
 
 // laterText is the text for a refusal at an upgrade or a repair where
@@ -274,6 +311,10 @@ func RefusalFor(err error, user string, act Action) string {
 	var ag adminGroupError
 	if errors.As(err, &ag) {
 		return adminGroupText(ag, user, act)
+	}
+	var mr msaRightError
+	if errors.As(err, &mr) {
+		return msaRightText(mr, user, act)
 	}
 	if act != ActInstall {
 		if t := laterText(err, user, act); t != "" {

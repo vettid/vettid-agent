@@ -51,11 +51,11 @@ type fake struct {
 	localErr  error
 	takeover  []fakeTakeOver // the take-over groups present
 	toErr     error
-	// linked: the member is linked to a Microsoft account; linkedSID the
-	// SID the answer is for ("": std's).
-	linked     bool
-	linkedSID  string
-	linkedErr  error
+	// linked: the member is linked to a Microsoft account; onLinked, if
+	// not nil, runs when that is asked.
+	linked    bool
+	linkedErr error
+	onLinked  func()
 	holdersErr error
 }
 
@@ -117,13 +117,12 @@ func install(t *testing.T) *fake {
 		takeOverGroups = oldTO
 	})
 	localDomainNames = func() (string, string, error) { return "BUILTIN", "PC", nil }
-	microsoftLinked = func(string) (bool, *windows.SID, error) {
-		s := f.linkedSID
-		if s == "" {
-			s = std.SID
+	microsoftLinked = func(string) (bool, error) {
+		if f.onLinked != nil {
+			f.onLinked()
 		}
-		// With an error, the rest is no answer, whatever it holds.
-		return f.linked, mustSID(t, s), f.linkedErr
+		// With an error, the flag is no answer, whatever it holds.
+		return f.linked, f.linkedErr
 	}
 	rightHolders = func(right string) ([]*windows.SID, error) {
 		var out []*windows.SID
@@ -261,7 +260,7 @@ func TestCheckAccount(t *testing.T) {
 		{"a domain account, Administrators unreadable", dom, func(f *fake) { f.adminsErr = errors.New("NetLocalGroupGetMembers: 5") }, ErrNotChecked, "members of Administrators"},
 		{"an Entra ID account", Member{Name: `AzureAD\bob`, SID: "S-1-12-1-1-2-3-4"}, func(*fake) {}, ErrEntraID, ""},
 		{"neither local nor a domain's", Member{Name: `X\bob`, SID: "S-1-5-21-7-8-1001"}, func(*fake) {}, ErrNotChecked, "neither"},
-		{"INTERACTIVE in Administrators", std, func(f *fake) { f.admins = append(f.admins, "S-1-5-4") }, ErrAdministrator, "which every signed-in account is in"},
+		{"INTERACTIVE in Administrators", std, func(f *fake) { f.admins = append(f.admins, "S-1-5-4") }, ErrAdministrator, "which an account signed in at this computer is in"},
 		{"CONSOLE LOGON in Administrators, for a domain account", dom, func(f *fake) { f.admins = append(f.admins, "S-1-2-1") }, ErrAdministrator, "which an account is in after some kinds of sign-in"},
 		{"domain unreadable", std, func(f *fake) { f.domainErr = windows.ERROR_ACCESS_DENIED }, ErrNotChecked, "this computer's accounts"},
 		{"SID unnamed", std, func(f *fake) { delete(f.names, std.SID) }, ErrNotChecked, "name"},
@@ -641,19 +640,23 @@ func TestImplicitGroups(t *testing.T) {
 // (S-1-11-...) counts as one.
 func TestImplicitGroupsLater(t *testing.T) {
 	for _, s := range []string{"S-1-5-1", "S-1-5-13", "S-1-5-65-1", "S-1-5-64-14", "S-1-5-64-21", "S-1-5-64-36", "S-1-11-96-3623454863-58364-18864-2661722203-1597581903-1234567890"} {
+		// A linked member: a Microsoft account's SID counts.
 		f := install(t)
+		f.linked = true
 		f.admins = append(f.admins, s)
 		var ag adminGroupError
 		if err := checkAccount(std); !errors.As(err, &ag) || ag.MSA != strings.HasPrefix(s, "S-1-11-") {
 			t.Errorf("%s in Administrators: %v", s, err)
 		}
 		f = install(t)
+		f.linked = true
 		f.local["S-1-5-21-1-2-3-1010"] = []string{s}
 		f.rights["S-1-5-21-1-2-3-1010"] = []string{"SeDebugPrivilege"}
-		if err := checkAccount(std); !errors.Is(err, ErrPrivileged) || !strings.Contains(err.Error(), "which holds "+s) {
+		if err := checkAccount(std); !errors.Is(err, ErrPrivileged) || !strings.Contains(err.Error(), s) {
 			t.Errorf("%s in a local group with SeDebugPrivilege: %v", s, err)
 		}
 		f = install(t)
+		f.linked = true
 		f.local["S-1-5-32-544"] = []string{s}
 		if err := checkAccount(std); !errors.Is(err, ErrAdministrator) {
 			t.Errorf("%s in Administrators, read as a local group: %v", s, err)
@@ -789,8 +792,9 @@ func TestTakeOverGroups(t *testing.T) {
 			d.members = []string{"S-1-5-4"}
 			f.takeover = []fakeTakeOver{d}
 			f.names["S-1-5-4"] = `NT AUTHORITY\INTERACTIVE`
-		}, `through NT AUTHORITY\INTERACTIVE, which every signed-in account is in`, `NT AUTHORITY\INTERACTIVE`},
+		}, `through NT AUTHORITY\INTERACTIVE, which an account signed in at this computer is in`, `NT AUTHORITY\INTERACTIVE`},
 		{"a Microsoft account SID in docker-users", std, func(f *fake) {
+			f.linked = true
 			d := docker
 			d.members = []string{"S-1-11-96-1-2-3-4"}
 			f.takeover = []fakeTakeOver{d}
@@ -845,7 +849,7 @@ func TestTakeOverGroups(t *testing.T) {
 			hv := hyperV
 			hv.members = []string{"S-1-5-4"}
 			f.takeover = []fakeTakeOver{hv}
-		}, "through S-1-5-4, which every signed-in account is in", "S-1-5-4"},
+		}, "through S-1-5-4, which an account signed in at this computer is in", "S-1-5-4"},
 	} {
 		f := install(t)
 		c.edit(f)
@@ -1064,7 +1068,8 @@ func TestLookupMember(t *testing.T) {
 
 // A refused privilege given to a Microsoft account's SID refuses, whose
 // ever it is, unless the member is known to be a local account that isn't
-// linked to one; a domain member is never known so. No name is read.
+// linked to one, its name still giving its SID afterwards; a domain
+// member is never known so. No name is read.
 func TestMicrosoftAccountRights(t *testing.T) {
 	const msa = "S-1-11-96-1-2-3-4-5-6"
 	for _, c := range []struct {
@@ -1075,8 +1080,10 @@ func TestMicrosoftAccountRights(t *testing.T) {
 	}{
 		{"a local member, not linked", std, func(f *fake) {}, nil},
 		{"a local member, linked", std, func(f *fake) { f.linked = true }, ErrPrivileged},
-		{"not linked, the answer for another SID", std, func(f *fake) { f.linkedSID = "S-1-5-21-1-2-3-1002" }, ErrPrivileged},
 		{"the link unread", std, func(f *fake) { f.linkedErr = errors.New("no") }, ErrPrivileged},
+		{"renamed while asked", std, func(f *fake) {
+			f.onLinked = func() { f.sids[std.Name] = "S-1-5-21-1-2-3-1002" }
+		}, ErrNotChecked},
 		{"a domain member", dom, func(f *fake) {}, ErrPrivileged},
 		{"the holders unread", std, func(f *fake) { f.linked = true; f.holdersErr = errors.New("no") }, ErrNotChecked},
 	} {
@@ -1088,7 +1095,8 @@ func TestMicrosoftAccountRights(t *testing.T) {
 			t.Errorf("%s: %v", c.name, err)
 			continue
 		}
-		if c.want == ErrPrivileged && !strings.Contains(err.Error(), "SeBackupPrivilege, given to the Microsoft account "+msa+", which may be its own") {
+		var mr msaRightError
+		if c.want == ErrPrivileged && (!errors.As(err, &mr) || mr.SID != msa || mr.Right != "SeBackupPrivilege") {
 			t.Errorf("%s: %v", c.name, err)
 		}
 	}
@@ -1097,6 +1105,18 @@ func TestMicrosoftAccountRights(t *testing.T) {
 	f.linked = true
 	if err := checkAccount(std); err != nil {
 		t.Errorf("linked, no Microsoft account holds a right: %v", err)
+	}
+	// Through a local group that holds the SID.
+	for _, linked := range []bool{false, true} {
+		f := install(t)
+		f.linked = linked
+		f.local["S-1-5-21-1-2-3-1010"] = []string{msa}
+		f.rights["S-1-5-21-1-2-3-1010"] = []string{"SeDebugPrivilege"}
+		var mr msaRightError
+		err := checkAccount(std)
+		if linked && (!errors.As(err, &mr) || mr.Group == "" || mr.SID != msa) || !linked && err != nil {
+			t.Errorf("through a local group, linked %v: %v", linked, err)
+		}
 	}
 }
 
@@ -1196,7 +1216,7 @@ func TestAdminGroupRefusal(t *testing.T) {
 	for _, c := range []struct {
 		sid, why string
 	}{
-		{"S-1-5-4", "which every signed-in account is in"},
+		{"S-1-5-4", "which an account signed in at this computer is in"},
 		{"S-1-1-0", "which every account is in"},
 		{"S-1-5-21-1-2-3-513", "which every account is in"},
 		{"S-1-5-3", "which an account's scheduled tasks run in"},
@@ -1238,33 +1258,114 @@ func TestAdminGroupRefusal(t *testing.T) {
 	}
 }
 
-// A Microsoft account's SID in Administrators or a take-over group: its
-// own words and remedy, never "every signed-in account"; it refuses.
+// A Microsoft account's SID in Administrators or a take-over group: never
+// "USER is in"; a local member known not to be linked passes, any other
+// is refused with a way out.
 func TestMicrosoftAccountInGroups(t *testing.T) {
 	const msa = "S-1-11-96-1-2-3-4"
+	inDocker := func(f *fake) {
+		d := docker
+		d.members = []string{msa}
+		f.takeover = []fakeTakeOver{d}
+	}
+	inAdmins := func(f *fake) { f.admins = append(f.admins, msa) }
+	for _, place := range []func(*fake){inAdmins, inDocker} {
+		f := install(t)
+		place(f)
+		if err := checkAccount(std); err != nil {
+			t.Errorf("a local member not linked: %v", err)
+		}
+		f.linked = true
+		if err := checkAccount(std); err == nil {
+			t.Error("a linked local member passed")
+		}
+		f.linked = false
+		f.linkedErr = errors.New("no")
+		if err := checkAccount(std); err == nil {
+			t.Error("the link unread: passed")
+		}
+		f.linkedErr = nil
+		if err := checkAccount(dom); err == nil {
+			t.Error("a domain member passed")
+		}
+	}
 	f := install(t)
-	f.admins = append(f.admins, msa)
+	inAdmins(f)
+	f.linked = true
 	err := checkAccount(std)
-	want := `The group Administrators on this computer holds ` + msa + `, a Microsoft account that may be PC\agent's own. So every program PC\agent runs could get an administrator's rights, and the connector could not protect its keys. It was not installed. An administrator can check whose it is, and remove it from Administrators if it is PC\agent's or isn't needed. Then sign PC\agent out and in again, and run this again.`
+	want := `The group Administrators on this computer holds ` + msa + `, a Microsoft account that may be PC\agent's own. If it is, every program PC\agent runs could get an administrator's rights, and the connector could not protect its keys. It was not installed. An administrator can check whose it is. If it is PC\agent's, it can be taken out of Administrators; then sign PC\agent out and in again, and run this again. Otherwise make a local standard account that isn't linked to a Microsoft account, and run this again naming it.`
 	if got := RefusalFor(err, std.Name, ActInstall); got != want {
 		t.Errorf("Administrators:\n got %s\nwant %s", got, want)
 	}
 	f = install(t)
-	d := docker
-	d.members = []string{msa}
-	f.takeover = []fakeTakeOver{d}
+	inDocker(f)
+	f.linked = true
 	err = checkAccount(std)
-	want = `PC\agent is in the group docker-users on this computer (through ` + msa + `, a Microsoft account that may be PC\agent's own). Its members can take over the computer, even though they are not administrators, so the connector could not protect its keys from this account. The pairing was not upgraded. An administrator can check whose ` + msa + ` is, and remove it from docker-users if it is PC\agent's or isn't needed. Then sign PC\agent out and in again, and run this again.`
+	want = `The group docker-users on this computer holds ` + msa + `, a Microsoft account that may be PC\agent's own. If it is, every program PC\agent runs could take over the computer, and the connector could not protect its keys. The pairing was not upgraded. An administrator can check whose it is. If it is PC\agent's, it can be taken out of docker-users; then sign PC\agent out and in again, and run this again. Otherwise uninstall the connector, and install it for a local standard account that isn't linked to a Microsoft account.`
 	if got := RefusalFor(err, std.Name, ActUpgrade); got != want {
 		t.Errorf("docker-users:\n got %s\nwant %s", got, want)
 	}
 	// From the check service's verdict, as the installer names it.
 	f = install(t)
-	f.takeover = []fakeTakeOver{d}
+	inDocker(f)
 	var to takeOverError
 	named := nameTakeOver(takeOverError{index: 2, how: takeOverThroughSign}, dom, mustSID(t, f.domain))
-	if !errors.As(named, &to) || !to.MSA || to.What != msa || to.Detail != "through "+msa {
+	if !errors.As(named, &to) || !to.MSA || to.What != msa {
 		t.Errorf("named from the verdict: %+v", named)
+	}
+	if got := RefusalFor(named, dom.Name, ActInstall); !strings.HasPrefix(got, "The group docker-users on this computer holds "+msa+", a Microsoft account that may be DOM\\bob's own.") {
+		t.Errorf("from the verdict: %s", got)
+	}
+}
+
+// A right given to a Microsoft account's SID: never "USER holds a right".
+func TestMicrosoftAccountRightText(t *testing.T) {
+	e := fmt.Errorf("x: %w", msaRightError{Right: "SeBackupPrivilege", SID: "S-1-11-96-1"})
+	want := `A Microsoft account that may be PC\agent's own, S-1-11-96-1, holds a right on this computer that lets a program read or replace other accounts' files (SeBackupPrivilege). If it is PC\agent's, the connector could not protect its keys. The pairing was not repaired. An administrator can check whose it is. If it is PC\agent's, the right can be taken away; then sign PC\agent out and in again, and run this again. Otherwise uninstall the connector, and install it for a local standard account that isn't linked to a Microsoft account.`
+	if got := RefusalFor(e, `PC\agent`, ActRepair); got != want {
+		t.Errorf("repair:\n got %s\nwant %s", got, want)
+	}
+	e = fmt.Errorf("x: %w", msaRightError{Right: "SeDebugPrivilege", SID: "S-1-11-96-1", Group: `PC\devs`})
+	want = `A Microsoft account that may be PC\agent's own, S-1-11-96-1, holds a right on this computer that lets a program read or replace other accounts' files (SeDebugPrivilege, through PC\devs). If it is PC\agent's, the connector could not protect its keys. It was not installed. An administrator can check whose it is. If it is PC\agent's, it can be taken out of PC\devs; then sign PC\agent out and in again, and run this again. Otherwise make a local standard account that isn't linked to a Microsoft account, and run this again naming it.`
+	if got := RefusalFor(e, `PC\agent`, ActInstall); got != want {
+		t.Errorf("install, through a group:\n got %s\nwant %s", got, want)
+	}
+}
+
+// A group every account of a kind is in is named before a Microsoft
+// account's SID, whatever the order; and Administrators holding one
+// refuses before the take-over groups are read.
+func TestMicrosoftAccountNamedLast(t *testing.T) {
+	const msa = "S-1-11-96-1-2-3-4"
+	f := install(t)
+	f.linked = true
+	f.admins = append(f.admins, msa, "S-1-5-4")
+	var ag adminGroupError
+	if err := checkAccount(std); !errors.As(err, &ag) || ag.MSA || ag.Group != "S-1-5-4" {
+		t.Errorf("Administrators: %v", err)
+	}
+	f = install(t)
+	f.linked = true
+	d := docker
+	d.members = []string{msa, "S-1-5-4"}
+	f.takeover = []fakeTakeOver{d}
+	var to takeOverError
+	if err := checkAccount(std); !errors.As(err, &to) || to.MSA || to.What != "S-1-5-4" {
+		t.Errorf("docker-users: %v", err)
+	}
+	f = install(t)
+	f.linked = true
+	f.local["S-1-5-21-1-2-3-1010"] = []string{msa, "S-1-5-4"}
+	f.rights["S-1-5-21-1-2-3-1010"] = []string{"SeDebugPrivilege"}
+	var mr msaRightError
+	if err := checkAccount(std); !errors.Is(err, ErrPrivileged) || errors.As(err, &mr) || !strings.Contains(err.Error(), "which holds S-1-5-4") {
+		t.Errorf("a local group with a right: %v", err)
+	}
+	f = install(t)
+	f.admins = append(f.admins, "S-1-5-4")
+	f.toErr = errors.New("unreadable")
+	if err := checkAccount(std); !errors.As(err, &ag) {
+		t.Errorf("Administrators' group, take-over groups unreadable: %v", err)
 	}
 }
 
@@ -1272,9 +1373,9 @@ func TestMicrosoftAccountInGroups(t *testing.T) {
 // not "every signed-in account".
 func TestGroupWords(t *testing.T) {
 	for _, c := range []struct{ sid, why string }{
-		{"S-1-5-4", "which every signed-in account is in"},
-		{"S-1-2-0", "which every signed-in account is in"},
-		{"S-1-5-32-545", "which every signed-in account is in"},
+		{"S-1-5-4", "which an account signed in at this computer is in"},
+		{"S-1-2-0", "which an account signed in at this computer is in"},
+		{"S-1-5-32-545", "which any account may be in"},
 		{"S-1-5-14", "which an account is in after some kinds of sign-in"},
 		{"S-1-5-1", "which an account is in after some kinds of sign-in"},
 		{"S-1-2-1", "which an account is in after some kinds of sign-in"},
@@ -1321,5 +1422,28 @@ func TestRefusalOrder(t *testing.T) {
 	f.admins = append(f.admins, std.SID, "S-1-5-4")
 	if err := checkAccount(std); errors.As(err, &ag) || errors.As(err, &to) || !errors.Is(err, ErrAdministrator) {
 		t.Errorf("itself in Administrators: %v", err)
+	}
+}
+
+// knownUnlinked: Windows says "not linked" for the name, and the name
+// still gives the member's SID afterwards; otherwise not known.
+func TestKnownUnlinked(t *testing.T) {
+	sid := mustSID(t, std.SID)
+	f := install(t)
+	if !knownUnlinked(std, sid) {
+		t.Error("not linked: not known")
+	}
+	f.linked = true
+	if knownUnlinked(std, sid) {
+		t.Error("linked: known unlinked")
+	}
+	f.linked, f.linkedErr = false, errors.New("no")
+	if knownUnlinked(std, sid) {
+		t.Error("unread: known unlinked")
+	}
+	f.linkedErr = nil
+	f.onLinked = func() { f.sids[std.Name] = "S-1-5-21-1-2-3-1002" }
+	if knownUnlinked(std, sid) {
+		t.Error("the name gives another SID afterwards: known unlinked")
 	}
 }

@@ -396,9 +396,9 @@ func TestMemberCheckServiceReal(t *testing.T) {
 		if empty == 0 {
 			t.Error("every refused right has a holder: the answer for none was not read")
 		}
-		linked, usid, err := microsoftLinked(name)
-		if err != nil || linked || usid == nil || !usid.Equals(sid) {
-			t.Errorf("the throwaway member: linked %v, %v, %v", linked, usid, err)
+		linked, err := microsoftLinked(name)
+		if err != nil || linked || !knownUnlinked(m, sid) {
+			t.Errorf("the throwaway member: linked %v, %v", linked, err)
 		}
 		if err := checkAccount(m); err != nil {
 			t.Errorf("the throwaway member: %v", err)
