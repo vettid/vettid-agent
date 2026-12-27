@@ -50,6 +50,8 @@ name_='up-break-deploy'; STUB_FAIL='cloudformation deploy' run "$name_" 1 "${up[
 name_='down'; run "$name_" 0 "${down[@]}" && { says 'everything it made are gone'; called 'cloudformation delete-stack'; called 'ssm delete-parameter'; }
 name_='down-expired'; STUB_EXPIRED=1 run "$name_" 1 "${down[@]}" && { says 'does not work'; lacks 'are gone'; notcalled 'delete-stack'; }
 name_='down-wrong-account'; STUB_ACCOUNT=999999999999 run "$name_" 1 "${down[@]}" && { lacks 'are gone'; notcalled 'delete-stack'; }
+# A mistyped name: no such stack, which is not "gone".
+name_='down-no-such-stack'; STUB_NO_STACK=1 run "$name_" 1 "${down[@]}" && { says 'no stack named vtlab-0a1b2c was found'; lacks 'are gone'; notcalled 'delete-stack'; }
 # A break half way: the stack's deletion is not confirmed.
 name_='down-break-wait'; STUB_FAIL='cloudformation wait' run "$name_" 1 "${down[@]}" && { says 'NOT CHECKED'; says 'LEFT:'; lacks 'are gone'; }
 # A check that fails at the end is not "nothing there".

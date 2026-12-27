@@ -5,9 +5,10 @@
 #
 #   down.sh --profile P --account ACCOUNT_ID --stack vtlab-xxxxxx [--region us-east-1]
 #
-# Exits 0 only when every check ran and found nothing left; 1 when
-# something is left or a check could not be made (a login that expired, a
-# wrong profile or region): then it says which, and nothing counts as gone.
+# Exits 0 only when the stack was there, and every check ran and found
+# nothing left; 1 when something is left, a check could not be made (a
+# login that expired, a wrong profile or region), or there was no such
+# stack (a mistyped name?): then it says which, and nothing counts as gone.
 set -uo pipefail
 
 region=us-east-1 profile='' stack='' account=''
@@ -63,6 +64,7 @@ stack_state() {
 }
 
 stack_state
+was_there=$state
 vpc='' bucket=''
 if [ "$state" != GONE ] && [ "$state" != UNKNOWN ]; then
   # Names to check afterwards, read while the stack still says them.
@@ -122,6 +124,12 @@ if [ ${#failed[@]} -gt 0 ]; then
 fi
 if [ ${#left[@]} -gt 0 ]; then
   echo "LEFT:"; printf '  %s\n' "${left[@]}"; status=1
+fi
+if [ $status = 0 ] && [ "$was_there" = GONE ]; then
+  # Nothing to remove under this name: a lab removed before, or a
+  # mistyped name while the real lab is still there.
+  echo "no stack named $stack was found, and nothing of it is left; if a lab should be up, check the name"
+  status=1
 fi
 [ $status = 0 ] && echo "stack $stack and everything it made are gone"
 exit $status

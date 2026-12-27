@@ -14,12 +14,15 @@ $stageFile = 'C:\vtlab\stage'
 function Log($m) { Add-Content C:\vtlab\member.log "$(Get-Date -Format o) $m" }
 function Stage { if (Test-Path $stageFile) { [int](Get-Content $stageFile) } else { 0 } }
 function Done($n) { Set-Content $stageFile $n }
-function Send-Status([string]$err = '') {
+# -StageDone: a stage finished, so an error an earlier try left is
+# deleted (run.sh stops at one).
+function Send-Status([string]$err = '', [switch]$StageDone) {
     try {
         foreach ($f in @(@('member.log', 'C:\vtlab\member.log'), @('member-bootstrap.log', 'C:\vtlab\bootstrap.log'))) {
             if (Test-Path $f[1]) { Write-S3Object -BucketName $Bucket -Key "status/$($f[0])" -File $f[1] -Region $Region | Out-Null }
         }
         if ($err) { Write-S3Object -BucketName $Bucket -Key 'status/member-error' -Content $err -Region $Region | Out-Null }
+        if ($StageDone) { Remove-S3Object -BucketName $Bucket -Key 'status/member-error' -Region $Region -Force | Out-Null }
     } catch { Log "status upload failed: $($_.Exception.Message)" }
 }
 # Adds members to a local group by SID; one already there is no error.
@@ -51,7 +54,7 @@ try {
         if ($rc -ne 0) { throw "djoin requestODJ failed: $rc" }
         Done 1
         Log 'stage 1 done, rebooting'
-        Send-Status
+        Send-Status -StageDone
         Restart-Computer -Force
         exit
     }
@@ -88,7 +91,7 @@ try {
         Write-S3Object -BucketName $Bucket -Key status/member-ready -Content (Get-Date -Format o) -Region $Region | Out-Null
         Done 2
         Log 'stage 2 done: member-ready'
-        Send-Status
+        Send-Status -StageDone
     }
 } catch {
     $msg = "stage $(Stage): $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"

@@ -53,7 +53,8 @@ tried.
   parameters, the bucket, schedules, roles and policies. It says
   "gone" only when every check ran: a check that fails (an expired
   login, a wrong profile or region) is listed as not checked, and it
-  exits 1.
+  exits 1. If no stack of that name was there at the start, it says so
+  and exits 1 too: a mistyped name must not read as a lab removed.
 
 **Passwords** are generated on the DC: 24 random bytes per account. Each
 is set in AD and stored only as its SecureString parameter. They are
@@ -101,14 +102,17 @@ or if its login does not work.
   git). The runner saves them after every case, so a run that stops
   part way keeps what it did; `run.sh` says so, and shows the runner's
   own error output when it ends badly. A case that fails with an error
-  is recorded as `ERROR` and the next one runs. Whatever the run changes
+  is recorded as `ERROR` (with every column kept for the other rows)
+  and the next one runs; a run that stops outside a case exits 1 and
+  writes no `done` marker. Whatever the run changes
   on the member (a firewall rule, the clock, group members, user rights)
-  is put back at its end, and a second run starts by putting back what
+  is put back at its end, each step by itself, and a second run starts by putting back what
   an earlier one left.
   - `results.csv`: one row per case. It gives the expected outcome, the
     result, whether it matched, the exit code, the text shown, what was
     there while installed, and what was left after uninstall.
-  - `tokens.json`: the token comparison and its agreement with the check.
+  - `tokens.json`: the token comparison, per account. Its verdict is the
+    `token-comparison` row of `results.csv`.
   - `runner.log`: step names only.
 
 Results hold no password. They do hold the texts install shows and the
@@ -126,7 +130,10 @@ PutRolePolicy, PutBucketPolicy and the like) and 4 or more at `down.sh`
 login, an expired one, a wrong account, a bad `--hours`, a copy or a
 deployment that fails half way, a deletion not confirmed, a check that
 fails, a machine whose set-up failed, a runner that failed, and builds
-with the wrong or the same hash. CI runs it.
+with the wrong or the same hash, and a stack name that isn't there. CI
+runs it. `test/runner-rules.ps1` (Windows PowerShell 5.1, any Windows
+computer) gives the runner's verdict rules and its token-comparison
+summary, taken from `runner.ps1` itself, made-up outcomes.
 
 ## The cases
 
@@ -138,9 +145,10 @@ when it installed. Cases run in this order.
 A row **matches** only when all of it holds: for "installs", the install
 passed and, after the uninstall, nothing of the pairing is left (no
 service, folder, configuration or `vtdr-*` account). The uninstall may
-exit 1 for one thing only: the service account's profile, which Windows
-may hold for a while (uninstall waits about 2 minutes for it); that is
-expected and named in the row's note. For a refusal: the exit is not 0,
+exit 1 for one thing only: when the service account's profile is the
+only thing it lists as left, which Windows may hold for a while
+(uninstall waits about 2 minutes for it); that is expected and named in
+the row's note. For a refusal: the exit is not 0,
 the text has the refusal's words, and nothing is left.
 
 | Case | Member | Set-up | Expected |
@@ -170,7 +178,7 @@ the text has the refusal's words, and nothing is left.
 | installer-domain | `VTLAB\vt-std` | installed by `VTLAB\vt-inst`, a domain account in Administrators | installs |
 | dc-unreachable | `VTLAB\vt-std` | the controller blocked by the member's firewall, SYSTEM's tickets purged | refused: "no domain controller could be reached"; nothing left |
 | dc-back | `VTLAB\vt-std` | the same, retried with the controller reachable again | installs |
-| upgrade-refused | `VTLAB\vt-upg` | installed with the first build; then VT-Later, a group it is in, put in Administrators (which only the token check sees, after the files are swapped); `install --upgrade` with the second build | refused: administrator, "its program is as it was"; both installed files have the first build's hashes again; the service's start is not disabled, and it starts |
+| upgrade-refused | `VTLAB\vt-upg` | installed with the first build; then VT-Later, a group it is in, put in Administrators (which only the token check sees, after the files are swapped); `install --upgrade` with the second build | refused: administrator, "its program is as it was"; the renames in its folder show the program swapped in and put back after; both installed files have the first build's hashes again; the service's start is not disabled, and it starts |
 | repair-refused | `VTLAB\vt-upg` | VT-Later in Administrators again; `install --repair` with the installed program | refused: administrator, "no password or file was changed"; the program's hash unchanged |
 | repair-passes | `VTLAB\vt-upg` | VT-Later out again; `install --repair` | "Repaired pairing" |
 | upgrade-uninstall | `VTLAB\vt-upg` | the upgrade cases' pairing uninstalled | nothing left |
@@ -178,9 +186,9 @@ the text has the refusal's words, and nothing is left.
 | foreign-check-name | `VTLAB\vt-std` | a foreign service under a check's name | refused, naming it ("left alone"); it is still there |
 | sign-in-rights | 16 accounts | the 16 accounts of the token comparison given "log on as a batch job" and "as a service" on the member (put back at the end) | done; not a check of the connector |
 | member-status | `VTLAB\vt-std` | `status --name` as the member, ordinary token | exit 0, "Not paired." |
-| other-user-status | `VTLAB\vt-rdu` | `status --name` as another domain user | refused, telling nothing of the pairing |
+| other-user-status | `VTLAB\vt-rdu` | `status --name` as another domain user | refused by the connector itself (its "vettid-agent status:" text), telling nothing of the pairing |
 | clock-10min-fast | `VTLAB\vt-std` | the member's clock 10 minutes fast; set back by a stopwatch afterwards, and checked to be within a minute | recorded; refused, I expect |
-| token-comparison | 16 accounts | the S4U token against real interactive, batch and service sign-ins, the full half of a split token; the accounts are given "log on as a batch job" and "as a service" for this and the two status cases only | see below |
+| token-comparison | 16 accounts | the S4U token against real interactive, batch and service sign-ins, the full half of a split token; the accounts are given "log on as a batch job" and "as a service" for this and the two status cases only | every decision agrees, and every sign-in that should work is shown (see below) |
 
 **The token comparison** (`tokens.json`), per account: the groups
 (deny-only marked) and privileges only a real sign-in has, any of them in
@@ -191,6 +199,11 @@ administrator or for a right; for any other token it must have
 installed. `vt-denynet` and `vt-prot` are named exceptions (`n/a`): the
 network sign-in is denied to the one, and Protected Users may refuse the
 S4U logon. A sign-in that fails is `<kind>_shown: no`, never agreement.
+The `token-comparison` row says NO when any decision disagrees, when a
+sign-in is not shown other than those expected to fail (vt-denyloc's
+interactive one; vt-prot's batch and service ones), when an account's
+S4U token could not be made (the two exceptions aside), or when an
+account's install case did not run (vt-inst is never a member).
 The S4U token here is made by the account's UPN (`WindowsIdentity`'s
 way); the connector's own logon gives the name's two halves, which the
 install cases test.
@@ -242,8 +255,10 @@ costing $0.72 a day until `down.sh`.
   administrator when it generates a random password, otherwise as
   SYSTEM. Each machine's log says which.
 - **The domain's second boot:** the controller fetches its script again
-  before stage 2 adds the DNS forwarder, so it relies on the promotion
-  having set one. If not, the controller's log in `status/` shows it.
+  before stage 2 adds the DNS forwarder. If the promotion set none, the
+  fetch fails without DNS: after 5 minutes the bootstrap uses the copy
+  already on disk, whose stage 2 adds the forwarder, and the logs reach
+  `status/` again.
 - **AWS's own buckets:** the S3 endpoint lets the machines reach the
   lab's bucket only, so the SSM agent cannot update itself from AWS's
   buckets during the day. Run Command needs no S3; an agent too old for

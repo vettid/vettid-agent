@@ -19,12 +19,15 @@ function Log($m) { Add-Content C:\vtlab\dc.log "$(Get-Date -Format o) $m" }
 function Stage { if (Test-Path $stageFile) { [int](Get-Content $stageFile) } else { 0 } }
 function Done($n) { Set-Content $stageFile $n }
 # The logs to the bucket; a failure to upload is only logged.
-function Send-Status([string]$err = '') {
+# -StageDone: a stage finished, so an error an earlier try left is
+# deleted (run.sh stops at one).
+function Send-Status([string]$err = '', [switch]$StageDone) {
     try {
         foreach ($f in @(@('dc.log', 'C:\vtlab\dc.log'), @('dc-bootstrap.log', 'C:\vtlab\bootstrap.log'))) {
             if (Test-Path $f[1]) { Write-S3Object -BucketName $Bucket -Key "status/$($f[0])" -File $f[1] -Region $Region | Out-Null }
         }
         if ($err) { Write-S3Object -BucketName $Bucket -Key 'status/dc-error' -Content $err -Region $Region | Out-Null }
+        if ($StageDone) { Remove-S3Object -BucketName $Bucket -Key 'status/dc-error' -Region $Region -Force | Out-Null }
     } catch { Log "status upload failed: $($_.Exception.Message)" }
 }
 
@@ -49,7 +52,7 @@ try {
             -InstallDns -Force -NoRebootOnCompletion | Out-Null
         Done 1
         Log 'stage 1 done, rebooting'
-        Send-Status
+        Send-Status -StageDone
         Restart-Computer -Force
         exit
     }
@@ -147,7 +150,7 @@ try {
         Write-S3Object -BucketName $Bucket -Key status/dc-ready -Content (Get-Date -Format o) -Region $Region | Out-Null
         Done 2
         Log 'stage 2 done: dc-ready'
-        Send-Status
+        Send-Status -StageDone
     }
 } catch {
     $msg = "stage $(Stage): $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"

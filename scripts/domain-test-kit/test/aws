@@ -25,7 +25,7 @@ acct=${STUB_ACCOUNT:-123456789012}
 q() { # the value of --query, if any
   local i; for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[$i]}" = --query ] && { echo "${args[$((i + 1))]}"; return; }; done
 }
-gone() { [ -e "$dir/deleted" ]; }
+gone() { [ -e "$dir/deleted" ] || [ "${STUB_NO_STACK:-}" = 1 ]; }
 case "${args[0]} ${args[1]}" in
   "sts get-caller-identity")
     case $(q) in Account) echo "$acct" ;; Arn) echo "arn:aws:sts::$acct:assumed-role/AWSReservedSSO_Admin_0123abcd/someone" ;; esac ;;

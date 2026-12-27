@@ -25,9 +25,12 @@ if ($RunId -notmatch '^[0-9]{8}T[0-9]{6}-[0-9a-f]{6}$') { throw "not a run id: $
 New-Item -ItemType Directory -Force $Prog, $Prog2, $Work, $Out | Out-Null
 
 # The results so far, to the bucket: after every case, and at the end.
+$columns = 'case', 'member', 'installer', 'expected', 'result', 'matches', 'exit', 'text', 'while_installed', 'left_after_uninstall', 'note'
 function Save-Results {
     try {
-        $results | Export-Csv "$Out\results.csv" -NoTypeInformation -Encoding UTF8
+        # A fixed list of columns: Export-Csv would take them from the
+        # first row, which may be an ERROR row with three.
+        $results | Select-Object $columns | Export-Csv "$Out\results.csv" -NoTypeInformation -Encoding UTF8
         $tokens | ConvertTo-Json -Depth 3 | Set-Content "$Out\tokens.json" -Encoding UTF8
         foreach ($f in 'results.csv', 'tokens.json', 'runner.log') {
             if (Test-Path "$Out\$f") { Write-S3Object -BucketName $Bucket -Key "results/$RunId/$f" -File "$Out\$f" -Region $Region | Out-Null }
@@ -105,7 +108,13 @@ public static class VtTok {
     uint type; int n; IntPtr b = Marshal.AllocHGlobal(4);
     try { if (!GetTokenInformation(t, 18, b, 4, out n)) return t; type = (uint)Marshal.ReadInt32(b); } finally { Marshal.FreeHGlobal(b); }
     if (type != 3) return t; // TokenElevationTypeLimited
-    IntPtr l = Info(t, 19); try { return Marshal.ReadIntPtr(l); } finally { Marshal.FreeHGlobal(l); }
+    // TOKEN_LINKED_TOKEN is one handle: a buffer of that size, not one
+    // sized by a first call.
+    IntPtr l = Marshal.AllocHGlobal(IntPtr.Size);
+    try {
+      if (!GetTokenInformation(t, 19, l, IntPtr.Size, out n)) throw new System.ComponentModel.Win32Exception();
+      return Marshal.ReadIntPtr(l);
+    } finally { Marshal.FreeHGlobal(l); }
   }
   // An S4U token by the account's UPN (WindowsIdentity's way; the
   // connector's own logon gives the name's two halves instead).
@@ -192,10 +201,13 @@ function Invoke-Agent([string]$user, [string]$agentArgs, [bool]$elevated = $true
 }
 
 # What a pairing named $n leaves on this computer.
+$notOurs = @()
 function Get-Left([string]$n) {
     $left = @()
     if (Get-Service "vettid-agent-$n" -ErrorAction SilentlyContinue) { $left += "service vettid-agent-$n" }
-    $left += @(Get-Service 'vettid-agent-member-check-*' -ErrorAction SilentlyContinue | ForEach-Object { "service $($_.Name)" })
+    # A foreign service a case made itself ($script:notOurs) is not left
+    # by the connector.
+    $left += @(Get-Service 'vettid-agent-member-check-*' -ErrorAction SilentlyContinue | Where-Object { $script:notOurs -notcontains $_.Name } | ForEach-Object { "service $($_.Name)" })
     foreach ($p in "C:\Program Files\VettID\$n", "C:\ProgramData\VettID\agent\$n", "C:\ProgramData\VettID\agent\$n.json") {
         if (Test-Path $p) { $left += $p }
     }
@@ -205,11 +217,15 @@ function Get-Left([string]$n) {
     ($left -join '; ')
 }
 
-# An uninstall that went through: exit 0, or exit 1 for the service
-# account's profile only, which Windows may hold for a while (uninstall
-# waits about 2 minutes for it), and nothing of the pairing left.
+# An uninstall that went through: exit 0, or exit 1 with the service
+# account's profile as the only thing it lists as left (Windows may hold
+# the profile for a while; uninstall waits about 2 minutes for it), and
+# nothing of the pairing left. Uninstall lists what is left one per line,
+# indented by two spaces.
 function Test-Uninstalled($u, [string]$leftAfter) {
-    ("$($u.Code)" -eq '0' -or ("$($u.Code)" -eq '1' -and $u.Text -like "*the service account's profile*")) -and -not $leftAfter
+    $listed = @(("$($u.Text)" -split "`r?`n") | Where-Object { $_ -match '^  \S' })
+    $profileOnly = $listed.Count -eq 1 -and $listed[0] -like "  the service account's profile*"
+    ("$($u.Code)" -eq '0' -or ("$($u.Code)" -eq '1' -and $profileOnly)) -and -not $leftAfter
 }
 
 # One row. $expect: 'pass' (installed, and nothing left once
@@ -274,17 +290,28 @@ function Test-Install([string]$case, [string]$member, [string]$installer, [strin
 # happened: the firewall rule, the clock, group members, user rights.
 $clock = $null
 $rightsInf = 'C:\vtlab\rights-orig.inf'
+# Each step is tried by itself: one that fails (the controller gone,
+# say) is logged and the others still run.
+function Restore-Step([string]$what, [scriptblock]$step) {
+    try { & $step } catch { Log "putting back $what failed: $($_.Exception.Message)" }
+}
 function Restore-All {
-    try { Remove-NetFirewallRule -DisplayName vtlab-no-dc -ErrorAction SilentlyContinue } catch { }
-    if ($null -ne $script:clock) {
-        Set-Date ($script:clock.at + $script:clock.watch.Elapsed) | Out-Null
-        $script:clock = $null
-        Start-Service w32time; & w32tm.exe /resync /force | Out-Null
+    Restore-Step 'the firewall rule' { Remove-NetFirewallRule -DisplayName vtlab-no-dc -ErrorAction SilentlyContinue }
+    Restore-Step 'the clock' {
+        if ($null -ne $script:clock) {
+            Set-Date ($script:clock.at + $script:clock.watch.Elapsed) | Out-Null
+            $script:clock = $null
+            Start-Service w32time; & w32tm.exe /resync /force | Out-Null
+        }
     }
-    foreach ($x in @(@('S-1-5-32-551', 'NT AUTHORITY\INTERACTIVE'), @('S-1-5-32-544', 'VTLAB\VT-Later'))) { Remove-FromLocal $x[0] $x[1] }
-    if (Test-Path $rightsInf) {
-        secedit /configure /db C:\vtlab\rights-restore.sdb /cfg $rightsInf /areas USER_RIGHTS | Out-Null
-        Remove-Item $rightsInf, C:\vtlab\rights-restore.sdb -Force -ErrorAction SilentlyContinue
+    Restore-Step 'INTERACTIVE in Backup Operators' { Remove-FromLocal 'S-1-5-32-551' 'NT AUTHORITY\INTERACTIVE' }
+    Restore-Step 'VT-Later in Administrators' { Remove-FromLocal 'S-1-5-32-544' 'VTLAB\VT-Later' }
+    Restore-Step 'the user rights' {
+        if (Test-Path $rightsInf) {
+            secedit /configure /db C:\vtlab\rights-restore.sdb /cfg $rightsInf /areas USER_RIGHTS | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "secedit exit $LASTEXITCODE" }
+            Remove-Item $rightsInf, C:\vtlab\rights-restore.sdb -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -292,6 +319,7 @@ $admin = 'is an administrator on this computer'
 $right = 'holds a right on this computer'
 $noDc = 'no domain controller could be reached'
 
+$stopped = $null
 try {
     # An earlier run stopped part way: what it changed is put back, and
     # its pairings (all named c-...) are uninstalled first.
@@ -373,9 +401,28 @@ try {
         if ("$($r.Code)" -ne '0') { throw "the install for the upgrade failed: exit $($r.Code): $($r.Text)" }
         $script:installed = $true
         $before = Get-Hash "$upPath\vettid-agent.exe"
+        # The renames in the program's folder during the upgrade: the swap
+        # (the program to .old, the new one in) and the put-back (.old
+        # over it again), seen rather than inferred.
+        $w = New-Object System.IO.FileSystemWatcher $upPath
+        $w.IncludeSubdirectories = $false
+        Register-ObjectEvent $w Renamed -SourceIdentifier vtlab-renamed | Out-Null
+        $w.EnableRaisingEvents = $true
         Add-ToLocal S-1-5-32-544 'VTLAB\VT-Later'
         try { $u = Invoke-Agent 'vtlocaladm' "install --upgrade --name $n" $true $Exe2 }
-        finally { Remove-FromLocal S-1-5-32-544 'VTLAB\VT-Later' }
+        finally {
+            Remove-FromLocal S-1-5-32-544 'VTLAB\VT-Later'
+            Start-Sleep 1
+            $w.EnableRaisingEvents = $false
+            $renames = @(Get-Event -SourceIdentifier vtlab-renamed -ErrorAction SilentlyContinue | ForEach-Object { "$($_.SourceEventArgs.OldName)>$($_.SourceEventArgs.Name)" })
+            Get-Event -SourceIdentifier vtlab-renamed -ErrorAction SilentlyContinue | Remove-Event
+            Unregister-Event -SourceIdentifier vtlab-renamed; $w.Dispose()
+        }
+        $swappedOut = $renames -contains 'vettid-agent.exe>vettid-agent.exe.old'
+        $swappedIn = $renames -contains 'vettid-agent.exe.new>vettid-agent.exe'
+        $putBack = $renames -contains 'vettid-agent.exe.old>vettid-agent.exe'
+        # Swapped in, and put back after.
+        $order = $swappedIn -and $putBack -and ([array]::LastIndexOf($renames, 'vettid-agent.exe.old>vettid-agent.exe') -gt [array]::IndexOf($renames, 'vettid-agent.exe.new>vettid-agent.exe'))
         $prog = Get-Hash "$upPath\vettid-agent.exe"; $launch = Get-Hash "$upPath\vettid-agent-launcher.exe"
         $mode = (Get-CimInstance Win32_Service -Filter "Name='$svc'").StartMode
         $started = $false
@@ -385,9 +432,9 @@ try {
         } catch { $started = "error: $($_.Exception.Message)" }
         try { Stop-Service $svc -Force } catch { }
         $ok = $before -eq $AgentSha256 -and $prog -eq $AgentSha256 -and $launch -eq $LauncherSha256 -and
-        $u.Text -like '*its program is as it was*' -and $mode -ne 'Disabled' -and $started -eq $true
+        $u.Text -like '*its program is as it was*' -and $mode -ne 'Disabled' -and $started -eq $true -and $swappedOut -and $order
         Add-Result 'upgrade-refused' 'VTLAB\vt-upg' 'vtlocaladm' $admin $u (Get-Left $n) '' 'VT-Later in Administrators; upgrade to the second build' $null `
-            @{ ok = $ok; why = "program before $before, after $prog; launcher after $launch; start $mode; started: $started" }
+            @{ ok = $ok; why = "program before $before, after $prog; launcher after $launch; start $mode; started: $started; renames: $($renames -join ', ')" }
     }
     Invoke-Case 'repair-refused' {
         if (-not $installed) { throw 'no pairing to repair: the upgrade case did not install' }
@@ -449,11 +496,12 @@ try {
     Invoke-Case 'foreign-check-name' {
         $fo = New-CheckName
         New-Service -Name $fo -BinaryPathName 'C:\Windows\System32\cmd.exe /c exit' -StartupType Manual | Out-Null
+        $script:notOurs = @($fo)
         try {
             Test-Install 'foreign-check-name' 'VTLAB\vt-std' 'vtlocaladm' 'left alone' "a service $fo that is not the check" {
                 param($r) @{ ok = ($r.Text -like "*$fo*" -and [bool](Get-Service $fo -ErrorAction SilentlyContinue)); why = "named and still there" }
             }
-        } finally { & sc.exe delete $fo | Out-Null }
+        } finally { $script:notOurs = @(); & sc.exe delete $fo | Out-Null }
     }
 
     # ---- 6. The member uses its pairing; another user can't. Then the
@@ -487,7 +535,7 @@ try {
         $after = Get-Left $n
         Add-Result 'member-status' 'VTLAB\vt-std' 'VTLAB\vt-std' 'text:Not paired.' $m '' $after 'its own pairing, not elevated'
         Add-Result 'other-user-status' 'VTLAB\vt-rdu' 'VTLAB\vt-rdu' 'refused' $o '' $after 'another user, not elevated' $u `
-            @{ ok = ($o.Text -notlike '*Not paired*'); why = 'told nothing of the pairing' }
+            @{ ok = ($o.Text -like '*vettid-agent status:*' -and $o.Text -notlike '*Not paired*'); why = 'refused by the connector itself, telling nothing of the pairing' }
     }
 
     # ---- 7. The clock 10 minutes fast: set back by a stopwatch, and
@@ -571,12 +619,40 @@ try {
             $tokens.Add([pscustomobject]$row)
             Save-Results
         }
+        # One row in results.csv for the whole comparison: NO when any
+        # decision disagrees with the sign-in token, or a sign-in that
+        # should work is not shown. Expected not shown: vt-denyloc's
+        # interactive sign-in (denied), and vt-prot's batch and service
+        # sign-ins (Protected Users). vt-inst is never a member.
+        $mayFail = @{ 'vt-denyloc' = @('interactive'); 'vt-prot' = @('batch', 'service') }
+        $problems = @(foreach ($t in $tokens) {
+                if ($t.s4u_error -and $exceptions -notcontains $t.account) { "$($t.account): no S4U token" }
+                foreach ($k in 'interactive', 'batch', 'service') {
+                    $shown = $t."${k}_shown"; $agrees = $t."${k}_agrees"
+                    if ($shown -eq 'no') { if ($mayFail[$t.account] -notcontains $k) { "$($t.account) $k`: not shown" } }
+                    elseif ($agrees -is [bool] -and -not $agrees) { "$($t.account) $k`: disagrees" }
+                    elseif ($agrees -is [string] -and $agrees -eq 'not installed for' -and $t.account -ne 'vt-inst') { "$($t.account): its install case did not run" }
+                }
+            }) | Select-Object -Unique
+        $results.Add([pscustomobject]@{
+                case = 'token-comparison'; member = "$($tokens.Count) accounts"; expected = 'agrees'; result = 'compared'
+                matches = if ($tokens.Count -eq $compared.Count -and -not $problems) { 'yes' } else { 'NO' }
+                note = if ($problems) { $problems -join '; ' } else { "$($tokens.Count) of $($compared.Count) accounts compared; see tokens.json" }
+            })
     }
+} catch {
+    # A stop outside a case: recorded, and the run's status is a failure.
+    $stopped = "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+    Log "the run stopped: $stopped"
 } finally {
     Restore-All
     foreach ($u in @($local.Keys)) { Remove-LocalUser -Name $u -ErrorAction SilentlyContinue }
     $local.Clear()
     Log "run $RunId ended"
     Save-Results
-    Write-S3Object -BucketName $Bucket -Key "results/$RunId/done" -Content (Get-Date -Format o) -Region $Region | Out-Null
+    # "done" only for a run that went through to its end.
+    if (-not $stopped) { Write-S3Object -BucketName $Bucket -Key "results/$RunId/done" -Content (Get-Date -Format o) -Region $Region | Out-Null }
 }
+# The run's own status, not the last native command's.
+if ($stopped) { exit 1 }
+exit 0

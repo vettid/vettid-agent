@@ -198,6 +198,7 @@ Resources:
             Statement:
               - { Effect: Allow, Action: s3:GetObject, Resource: !Sub "${Bucket.Arn}/kit/*" }
               - { Effect: Allow, Action: s3:PutObject, Resource: [!Sub "${Bucket.Arn}/odj/*", !Sub "${Bucket.Arn}/status/*"] }
+              - { Effect: Allow, Action: s3:DeleteObject, Resource: !Sub "${Bucket.Arn}/status/dc-error" }
               - Effect: Allow
                 Action: [ssm:PutParameter]
                 Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/vtlab/${AWS::StackName}/*"
@@ -213,8 +214,8 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - { Effect: Allow, Action: s3:GetObject, Resource: [!Sub "${Bucket.Arn}/kit/*", !Sub "${Bucket.Arn}/build/*", !Sub "${Bucket.Arn}/odj/*", !Sub "${Bucket.Arn}/status/*"] }
-              - { Effect: Allow, Action: s3:DeleteObject, Resource: !Sub "${Bucket.Arn}/odj/*" }
+              - { Effect: Allow, Action: s3:GetObject, Resource: [!Sub "${Bucket.Arn}/kit/*", !Sub "${Bucket.Arn}/build/*", !Sub "${Bucket.Arn}/build2/*", !Sub "${Bucket.Arn}/odj/*", !Sub "${Bucket.Arn}/status/*"] }
+              - { Effect: Allow, Action: s3:DeleteObject, Resource: [!Sub "${Bucket.Arn}/odj/*", !Sub "${Bucket.Arn}/status/member-error"] }
               - { Effect: Allow, Action: s3:PutObject, Resource: [!Sub "${Bucket.Arn}/results/*", !Sub "${Bucket.Arn}/status/*"] }
               - { Effect: Allow, Action: s3:ListBucket, Resource: !GetAtt Bucket.Arn }
               - Effect: Allow
@@ -264,7 +265,13 @@ Resources:
             Register-ScheduledTask -TaskName vtlab-end -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable) -Action (New-ScheduledTaskAction -Execute shutdown.exe -Argument '/s /f /t 0') | Out-Null
             Log "ends at $at (shutdown terminates the instance)"
           }
-          while ($true) { try { Read-S3Object -BucketName $Bucket -Key "kit/$Role.ps1" -File "C:\vtlab\$Role.ps1" -Region $Region | Out-Null; break } catch { Log "waiting for kit/$Role.ps1"; Start-Sleep 20 } }
+          # After 5 minutes of failed fetches (a reboot without DNS), the
+          # copy already on disk is used: its next stage repairs DNS.
+          $tries = 0
+          while ($true) {
+            try { Read-S3Object -BucketName $Bucket -Key "kit/$Role.ps1" -File "C:\vtlab\$Role.ps1.new" -Region $Region | Out-Null; Move-Item -Force "C:\vtlab\$Role.ps1.new" "C:\vtlab\$Role.ps1"; break }
+            catch { $tries++; Log "waiting for kit/$Role.ps1: $($_.Exception.Message)"; if ($tries -ge 15 -and (Test-Path "C:\vtlab\$Role.ps1")) { Log "using the copy on disk"; break }; Start-Sleep 20 }
+          }
           & "C:\vtlab\$Role.ps1" -Bucket $Bucket -Region $Region -Stack $Stack
           </powershell>
           <persist>true</persist>
@@ -302,7 +309,13 @@ Resources:
             Register-ScheduledTask -TaskName vtlab-end -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable) -Action (New-ScheduledTaskAction -Execute shutdown.exe -Argument '/s /f /t 0') | Out-Null
             Log "ends at $at (shutdown terminates the instance)"
           }
-          while ($true) { try { Read-S3Object -BucketName $Bucket -Key "kit/$Role.ps1" -File "C:\vtlab\$Role.ps1" -Region $Region | Out-Null; break } catch { Log "waiting for kit/$Role.ps1"; Start-Sleep 20 } }
+          # After 5 minutes of failed fetches (a reboot without DNS), the
+          # copy already on disk is used: its next stage repairs DNS.
+          $tries = 0
+          while ($true) {
+            try { Read-S3Object -BucketName $Bucket -Key "kit/$Role.ps1" -File "C:\vtlab\$Role.ps1.new" -Region $Region | Out-Null; Move-Item -Force "C:\vtlab\$Role.ps1.new" "C:\vtlab\$Role.ps1"; break }
+            catch { $tries++; Log "waiting for kit/$Role.ps1: $($_.Exception.Message)"; if ($tries -ge 15 -and (Test-Path "C:\vtlab\$Role.ps1")) { Log "using the copy on disk"; break }; Start-Sleep 20 }
+          }
           & "C:\vtlab\$Role.ps1" -Bucket $Bucket -Region $Region -Stack $Stack
           </powershell>
           <persist>true</persist>
