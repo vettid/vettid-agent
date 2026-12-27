@@ -15,7 +15,7 @@ Parameters:
     AllowedPattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}$"
   OperatorArn:
     Type: String
-    Description: ARN of the principal running up.sh/run.sh, the only one allowed to the bucket from outside the VPC
+    Description: IAM ARN of the role (or user) running up.sh and run.sh, path included; the only one allowed to the bucket's objects from outside the VPC
   WindowsAmi:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-windows-latest/Windows_Server-2025-English-Full-Base
@@ -49,6 +49,7 @@ Resources:
   RouteTableAssoc:
     Type: AWS::EC2::SubnetRouteTableAssociation
     Properties: { SubnetId: !Ref Subnet, RouteTableId: !Ref RouteTable }
+  # Through the S3 endpoint the lab reaches its own bucket only.
   S3Endpoint:
     Type: AWS::EC2::VPCEndpoint
     Properties:
@@ -56,6 +57,13 @@ Resources:
       ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
       VpcEndpointType: Gateway
       RouteTableIds: [!Ref RouteTable]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
   EndpointSg:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -129,10 +137,12 @@ Resources:
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
+          # Objects only: the bucket and this policy can always be
+          # deleted by the account, even if OperatorArn were wrong.
           - Sid: LabEndpointOrOperatorOnly
             Effect: Deny
             Principal: "*"
-            Action: "s3:*"
+            Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:ListBucket]
             Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
             Condition:
               StringNotEquals: { "aws:SourceVpce": !Ref S3Endpoint }
@@ -145,7 +155,9 @@ Resources:
             Condition: { Bool: { "aws:SecureTransport": "false" } }
 
   # ---- Roles: what the SSM agent needs for Run Command (no parameter
-  # reads, unlike AmazonSSMManagedInstanceCore), plus each machine's own
+  # reads, unlike AmazonSSMManagedInstanceCore; no compliance or package
+  # reports). The document reads are the agent's usual ones: it can read
+  # the account's SSM documents, nothing of another machine. Plus each machine's own
   # part of the bucket and of the password parameters. ----
   AgentPolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -163,8 +175,6 @@ Resources:
               - ssm:DescribeAssociation
               - ssm:DescribeDocument
               - ssm:GetDocument
-              - ssm:PutComplianceItems
-              - ssm:PutConfigurePackageResult
               - ec2messages:AcknowledgeMessage
               - ec2messages:DeleteMessage
               - ec2messages:FailMessage
@@ -248,9 +258,10 @@ Resources:
           $Bucket='${Bucket}'; $Region='${AWS::Region}'; $Stack='${AWS::StackName}'; $EndAt='${EndAt}'; $Role='dc'
           New-Item -ItemType Directory -Force C:\vtlab | Out-Null
           function Log($m) { Add-Content C:\vtlab\bootstrap.log "$(Get-Date -Format o) $m" }
+          Log "boot, running as $(whoami)"
           if (-not (Get-ScheduledTask -TaskName vtlab-end -ErrorAction SilentlyContinue)) {
             $at = [datetime]::ParseExact($EndAt, 'yyyy-MM-ddTHH:mm:ss', $null, 'AssumeUniversal,AdjustToLocal')
-            Register-ScheduledTask -TaskName vtlab-end -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Action (New-ScheduledTaskAction -Execute shutdown.exe -Argument '/s /f /t 0') | Out-Null
+            Register-ScheduledTask -TaskName vtlab-end -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable) -Action (New-ScheduledTaskAction -Execute shutdown.exe -Argument '/s /f /t 0') | Out-Null
             Log "ends at $at (shutdown terminates the instance)"
           }
           while ($true) { try { Read-S3Object -BucketName $Bucket -Key "kit/$Role.ps1" -File "C:\vtlab\$Role.ps1" -Region $Region | Out-Null; break } catch { Log "waiting for kit/$Role.ps1"; Start-Sleep 20 } }
@@ -285,9 +296,10 @@ Resources:
           $Bucket='${Bucket}'; $Region='${AWS::Region}'; $Stack='${AWS::StackName}'; $EndAt='${EndAt}'; $Role='member'
           New-Item -ItemType Directory -Force C:\vtlab | Out-Null
           function Log($m) { Add-Content C:\vtlab\bootstrap.log "$(Get-Date -Format o) $m" }
+          Log "boot, running as $(whoami)"
           if (-not (Get-ScheduledTask -TaskName vtlab-end -ErrorAction SilentlyContinue)) {
             $at = [datetime]::ParseExact($EndAt, 'yyyy-MM-ddTHH:mm:ss', $null, 'AssumeUniversal,AdjustToLocal')
-            Register-ScheduledTask -TaskName vtlab-end -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Action (New-ScheduledTaskAction -Execute shutdown.exe -Argument '/s /f /t 0') | Out-Null
+            Register-ScheduledTask -TaskName vtlab-end -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable) -Action (New-ScheduledTaskAction -Execute shutdown.exe -Argument '/s /f /t 0') | Out-Null
             Log "ends at $at (shutdown terminates the instance)"
           }
           while ($true) { try { Read-S3Object -BucketName $Bucket -Key "kit/$Role.ps1" -File "C:\vtlab\$Role.ps1" -Region $Region | Out-Null; break } catch { Log "waiting for kit/$Role.ps1"; Start-Sleep 20 } }

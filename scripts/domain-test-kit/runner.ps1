@@ -2,233 +2,61 @@
 # Run Command). For each: install a pairing for an account as an
 # elevated administrator, record exit code and text, see what is there,
 # uninstall, record what was left. Then the token comparison per account.
-# Results go to the bucket (results/), never a password: passwords are
-# read from the parameters into memory, handed to Task Scheduler for a
-# job's logon, and dropped.
-param([string]$Bucket, [string]$Region, [string]$Stack, [string]$AgentSha256, [string]$LauncherSha256)
+# Results go to the bucket (results/<run id>/) after every case, never a
+# password: passwords are read from the parameters into memory, handed to
+# Task Scheduler for a job's logon, and dropped. A case that fails with
+# an error is recorded as ERROR and the next one runs; whatever the run
+# changed on this computer is put back at the end, also after an error.
+param([string]$Bucket, [string]$Region, [string]$Stack, [string]$RunId,
+    [string]$AgentSha256, [string]$LauncherSha256, [string]$Agent2Sha256, [string]$Launcher2Sha256)
 $ErrorActionPreference = 'Stop'
 $Prog = 'C:\Program Files\VettIDTest'
+$Prog2 = 'C:\Program Files\VettIDTest2'
 $Exe = Join-Path $Prog 'vettid-agent.exe'
+$Exe2 = Join-Path $Prog2 'vettid-agent.exe'
 $Work = 'C:\vtlab\jobs'
+$Out = "C:\vtlab\results-$RunId"
 $results = New-Object System.Collections.Generic.List[object]
-function Log($m) { Add-Content C:\vtlab\runner.log "$(Get-Date -Format o) $m" }
+$tokens = New-Object System.Collections.Generic.List[object]
+function Log($m) { Add-Content "$Out\runner.log" "$(Get-Date -Format o) $m" }
+function Get-Hash([string]$f) { if (Test-Path $f) { (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant() } else { 'missing' } }
 
-# ---- Set-up: the build in an administrator-only folder. ----
-New-Item -ItemType Directory -Force $Prog, $Work | Out-Null
-# The build is the one named by its hashes, or nothing runs.
-foreach ($b in @(@('vettid-agent.exe', $AgentSha256), @('vettid-agent-launcher.exe', $LauncherSha256))) {
-    $dst = Join-Path $Prog $b[0]
-    Read-S3Object -BucketName $Bucket -Key "build/$($b[0])" -File $dst -Region $Region | Out-Null
-    $got = (Get-FileHash $dst -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($b[1] -notmatch '^[0-9a-f]{64}$' -or $got -ne $b[1]) {
-        Log "$($b[0]): sha256 $got, not the $($b[1]) asked for; stopping"
-        Write-S3Object -BucketName $Bucket -Key 'results/hash-mismatch' -Content "$($b[0]) $got" -Region $Region | Out-Null
+if ($RunId -notmatch '^[0-9]{8}T[0-9]{6}-[0-9a-f]{6}$') { throw "not a run id: $RunId" }
+New-Item -ItemType Directory -Force $Prog, $Prog2, $Work, $Out | Out-Null
+
+# The results so far, to the bucket: after every case, and at the end.
+function Save-Results {
+    try {
+        $results | Export-Csv "$Out\results.csv" -NoTypeInformation -Encoding UTF8
+        $tokens | ConvertTo-Json -Depth 3 | Set-Content "$Out\tokens.json" -Encoding UTF8
+        foreach ($f in 'results.csv', 'tokens.json', 'runner.log') {
+            if (Test-Path "$Out\$f") { Write-S3Object -BucketName $Bucket -Key "results/$RunId/$f" -File "$Out\$f" -Region $Region | Out-Null }
+        }
+    } catch { Log "saving the results failed: $($_.Exception.Message)" }
+}
+
+# ---- Set-up: the two builds in administrator-only folders. ----
+# Each is the one named by its hashes, or nothing runs. The second is
+# the same code with another hash, for the upgrade: only with two builds
+# can the put-back of the old files be seen.
+if ($Agent2Sha256 -eq $AgentSha256) { throw 'the second build has the first one''s hash' }
+foreach ($b in @(@('build', $Prog, 'vettid-agent.exe', $AgentSha256), @('build', $Prog, 'vettid-agent-launcher.exe', $LauncherSha256),
+        @('build2', $Prog2, 'vettid-agent.exe', $Agent2Sha256), @('build2', $Prog2, 'vettid-agent-launcher.exe', $Launcher2Sha256))) {
+    $dst = Join-Path $b[1] $b[2]
+    Read-S3Object -BucketName $Bucket -Key "$($b[0])/$($b[2])" -File $dst -Region $Region | Out-Null
+    $got = Get-Hash $dst
+    if ($b[3] -notmatch '^[0-9a-f]{64}$' -or $got -ne $b[3]) {
+        Log "$($b[0])/$($b[2]): sha256 $got, not the $($b[3]) asked for; stopping"
+        Write-S3Object -BucketName $Bucket -Key "results/$RunId/hash-mismatch" -Content "$($b[0])/$($b[2]) $got" -Region $Region | Out-Null
+        Save-Results
         exit 3
     }
 }
-Log "build: vettid-agent.exe $AgentSha256, vettid-agent-launcher.exe $LauncherSha256"
+Log "run $RunId; build: $AgentSha256 / $LauncherSha256; second build: $Agent2Sha256 / $Launcher2Sha256"
 & icacls $Work /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' | Out-Null
 
-function Get-Pw([string]$name) {
-    (Get-SSMParameter -Name "/vtlab/$Stack/pw/$name" -WithDecryption $true -Region $Region).Value
-}
-function New-RandomPw {
-    $b = New-Object byte[] 24
-    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create(); $rng.GetBytes($b); $rng.Dispose()
-    [Convert]::ToBase64String($b) + 'Aa1!'
-}
-
-# Local accounts of this computer for the cases: an installer (in
-# Administrators, so its token is split by User Account Control) and a
-# local standard member. Their passwords stay in this process.
-$local = @{}
-foreach ($u in @(@{ n = 'vtlocaladm'; admin = $true }, @{ n = 'vtlocalstd'; admin = $false })) {
-    $pw = New-RandomPw
-    New-LocalUser -Name $u.n -Password (ConvertTo-SecureString $pw -AsPlainText -Force) -PasswordNeverExpires | Out-Null
-    if ($u.admin) { Add-LocalGroupMember -SID S-1-5-32-544 -Member $u.n }
-    $local[$u.n] = $pw
-}
-function Pw-Of([string]$user) {
-    if ($user -like 'VTLAB\*') { Get-Pw ($user -replace '^VTLAB\\', '') } else { $local[$user] }
-}
-
-# Run the agent as $user through a one-off scheduled task: $elevated gives
-# "run with highest privileges" (the administrator's full token, as a
-# consent prompt would); otherwise the account's ordinary token. Returns
-# exit code and output. The job's folder is the user's for this job only.
-function Invoke-Agent([string]$user, [string]$agentArgs, [bool]$elevated = $true, [int]$timeoutSec = 600) {
-    $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
-    $dir = Join-Path $Work $id
-    New-Item -ItemType Directory $dir | Out-Null
-    & icacls $dir /grant "${user}:(OI)(CI)M" | Out-Null
-    $out = Join-Path $dir 'out.txt'
-    $cmd = Join-Path $dir 'job.cmd'
-    Set-Content $cmd "@`"$Exe`" $agentArgs > `"$out`" 2>&1`r`n@exit /b %errorlevel%" -Encoding ASCII
-    $level = if ($elevated) { 'Highest' } else { 'Limited' }
-    $task = "vtlab-job-$id"
-    $pw = Pw-Of $user
-    Register-ScheduledTask -TaskName $task -User $user -Password $pw -RunLevel $level `
-        -Action (New-ScheduledTaskAction -Execute cmd.exe -Argument "/c `"$cmd`"") | Out-Null
-    Remove-Variable pw
-    Start-ScheduledTask -TaskName $task
-    $deadline = (Get-Date).AddSeconds($timeoutSec)
-    do { Start-Sleep 2; $t = Get-ScheduledTask -TaskName $task } while ($t.State -eq 'Running' -and (Get-Date) -lt $deadline)
-    $info = Get-ScheduledTaskInfo -TaskName $task
-    $timedOut = $t.State -eq 'Running'
-    if ($timedOut) { Stop-ScheduledTask -TaskName $task }
-    Unregister-ScheduledTask -TaskName $task -Confirm:$false
-    $text = if (Test-Path $out) { (Get-Content $out -Raw) } else { '' }
-    Remove-Item $dir -Recurse -Force
-    [pscustomobject]@{ Code = if ($timedOut) { 'timeout' } else { $info.LastTaskResult }; Text = "$text".Trim() }
-}
-
-# What a pairing named $n leaves on this computer.
-function Get-Left([string]$n) {
-    $left = @()
-    if (Get-Service "vettid-agent-$n" -ErrorAction SilentlyContinue) { $left += "service vettid-agent-$n" }
-    $left += @(Get-Service 'vettid-agent-member-check-*' -ErrorAction SilentlyContinue | ForEach-Object { "service $($_.Name)" })
-    foreach ($p in "C:\Program Files\VettID\$n", "C:\ProgramData\VettID\agent\$n", "C:\ProgramData\VettID\agent\$n.json") {
-        if (Test-Path $p) { $left += $p }
-    }
-    # Run accounts are vtdr-<hash of the name>-<slot>; any left after an
-    # uninstall is listed (only this case's pairing exists at a time).
-    $left += @(Get-LocalUser -Name 'vtdr-*' -ErrorAction SilentlyContinue | ForEach-Object { "account $($_.Name)" })
-    ($left -join '; ')
-}
-
-function Add-Result($case, $member, $installer, $expect, $r, $leftInstalled, $leftAfter, $note) {
-    $ok = switch -Wildcard ($expect) {
-        'pass' { "$($r.Code)" -eq '0' }
-        'record' { $null }
-        default { "$($r.Code)" -ne '0' -and $r.Text -like "*$expect*" }
-    }
-    $results.Add([pscustomobject]@{
-            case = $case; member = $member; installer = $installer; expected = $expect
-            result = if ("$($r.Code)" -eq '0') { 'installed' } else { 'refused' }
-            matches = if ($null -eq $ok) { 'n/a' } elseif ($ok) { 'yes' } else { 'NO' }
-            exit = $r.Code; text = ($r.Text -replace '\s+', ' '); while_installed = $leftInstalled; left_after_uninstall = $leftAfter; note = $note
-        })
-    Log "case $case done"
-}
-
-# One install, then uninstall if it installed.
-function Test-Install([string]$case, [string]$member, [string]$installer, [string]$expect, [string]$note = '', [string]$extra = '') {
-    # A pairing name: 1 to 32 lowercase letters, digits or hyphens.
-    $n = 'c-' + ($case -replace '[^a-z0-9-]', '')
-    if ($n.Length -gt 32) { $n = $n.Substring(0, 32) }
-    $r = Invoke-Agent $installer "install --name $n --member $member --yes $extra"
-    $during = Get-Left $n
-    $after = ''
-    if ("$($r.Code)" -eq '0') {
-        $u = Invoke-Agent $installer "uninstall --name $n --yes"
-        if ("$($u.Code)" -ne '0') { $note = "$note uninstall exit $($u.Code): $($u.Text)".Trim() }
-        $after = Get-Left $n
-    } else { $after = $during }
-    Add-Result $case $member $installer $expect $r $during $after $note
-}
-
-$admin = 'is an administrator on this computer'
-$right = 'holds a right on this computer'
-$noDc = 'no domain controller could be reached'
-$refused = 'and Windows refused'
-
-# ---- 1. One account per case, installed by a local administrator. ----
-# First: a member whose UPN is not DOMAIN\name's halves. The logon is
-# made with the name's two halves; Windows documents a UPN for it.
-Test-Install 'upn-differs' 'VTLAB\vt-upn' 'vtlocaladm' 'pass' 'UPN upn.differs@vt.lab'
-Test-Install 'upn-suffix' 'VTLAB\vt-upnsfx' 'vtlocaladm' 'pass' 'UPN vt-upnsfx@corp.example'
-Test-Install 'std' 'VTLAB\vt-std' 'vtlocaladm' 'pass'
-Test-Install 'direct-admin' 'VTLAB\vt-ladm' 'vtlocaladm' $admin
-Test-Install 'group-admin' 'VTLAB\vt-g1' 'vtlocaladm' $admin
-Test-Install 'nested-admin' 'VTLAB\vt-nest' 'vtlocaladm' $admin 'global VT-Inner in universal VT-Outer in Administrators'
-Test-Install 'domlocal-admin' 'VTLAB\vt-dl' 'vtlocaladm' $admin 'domain local group in Administrators'
-Test-Install 'domain-admins' 'VTLAB\vt-dadm' 'vtlocaladm' $admin
-Test-Install 'backup-operators' 'VTLAB\vt-backup' 'vtlocaladm' $right
-Test-Install 'debug-right' 'VTLAB\vt-debug' 'vtlocaladm' $right 'SeDebugPrivilege through its group'
-Test-Install 'rdp-users' 'VTLAB\vt-rdu' 'vtlocaladm' 'pass' 'Remote Desktop Users is not an administrator'
-Test-Install 'protected-users' 'VTLAB\vt-prot' 'vtlocaladm' 'record'
-Test-Install 'disabled' 'VTLAB\vt-off' 'vtlocaladm' 'the account is disabled'
-Test-Install 'no-logon-hours' 'VTLAB\vt-hours' 'vtlocaladm' 'record' 'expected: refused, outside its logon hours'
-Test-Install 'expired' 'VTLAB\vt-expired' 'vtlocaladm' 'the account has expired'
-Test-Install 'deny-network' 'VTLAB\vt-denynet' 'vtlocaladm' 'may not access this computer from the network'
-Test-Install 'deny-local' 'VTLAB\vt-denyloc' 'vtlocaladm' 'record' 'denied local sign-in only: expected to install'
-# A sign-in group in a local group holding a refused privilege: every
-# signed-in member holds it, which neither its groups nor the token show.
-Add-LocalGroupMember -SID S-1-5-32-551 -Member 'NT AUTHORITY\INTERACTIVE'
-Test-Install 'interactive-in-backup' 'VTLAB\vt-std' 'vtlocaladm' $right 'INTERACTIVE put in Backup Operators'
-Remove-LocalGroupMember -SID S-1-5-32-551 -Member 'NT AUTHORITY\INTERACTIVE'
-Test-Install 'upn-name' 'vt-std@vt.lab' 'vtlocaladm' 'record' 'the member named by UPN'
-Test-Install 'local-std' 'vtlocalstd' 'vtlocaladm' 'pass' 'a local member: no check service'
-
-# ---- 2. Other installers. ----
-Test-Install 'installer-domain' 'VTLAB\vt-std' 'VTLAB\vt-inst' 'pass' 'installed by a domain account that administers this computer'
-
-# ---- 3. The domain out of reach, and the clock wrong. ----
-New-NetFirewallRule -DisplayName vtlab-no-dc -Direction Outbound -RemoteAddress 10.77.1.10 -Action Block | Out-Null
-& klist.exe -li 0x3e7 purge | Out-Null
-Test-Install 'dc-unreachable' 'VTLAB\vt-std' 'vtlocaladm' $noDc 'outbound to the controller blocked, SYSTEM tickets purged'
-Remove-NetFirewallRule -DisplayName vtlab-no-dc
-# The retry, the controller back: nothing of the refused run is in the way.
-Test-Install 'dc-back' 'VTLAB\vt-std' 'vtlocaladm' 'pass' 'the retry once the controller is reachable again'
-Stop-Service w32time
-Set-Date (Get-Date).AddMinutes(10) | Out-Null
-& klist.exe -li 0x3e7 purge | Out-Null
-Test-Install 'clock-10min-fast' 'VTLAB\vt-std' 'vtlocaladm' 'record' 'Kerberos allows 5 minutes: expected refused, either text'
-Start-Service w32time
-& w32tm.exe /resync /force | Out-Null
-
-# ---- 4. Upgrade checks the member again. ----
-$n = 'cupgrade'
-$r = Invoke-Agent 'vtlocaladm' "install --name $n --member VTLAB\vt-std --yes"
-Add-LocalGroupMember -SID S-1-5-32-544 -Member 'VTLAB\vt-std'
-$u = Invoke-Agent 'vtlocaladm' "install --upgrade --name $n --yes"
-Remove-LocalGroupMember -SID S-1-5-32-544 -Member 'VTLAB\vt-std'
-Add-Result 'upgrade-after-admin' 'VTLAB\vt-std' 'vtlocaladm' "no longer passes install's checks" $u (Get-Left $n) '' "install exit $($r.Code)"
-$x = Invoke-Agent 'vtlocaladm' "uninstall --name $n --yes"
-$results[$results.Count - 1].left_after_uninstall = Get-Left $n
-
-# ---- 5. A leftover check service, as an interrupted install leaves it:
-# status names it, the next install removes it. A foreign service of
-# that name is left alone, and the install refused. ----
-function New-CheckName { 'vettid-agent-member-check-' + -join ((1..16) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) }) }
-$n = 'cleftover'
-$lo = New-CheckName
-& sc.exe create $lo binPath= "`"C:\Program Files\VettID\$n\vettid-agent.exe`" member-check --sid S-1-5-18" start= demand | Out-Null
-$st = Invoke-Agent 'vtlocaladm' "status --name $n"
-$r = Invoke-Agent 'vtlocaladm' "install --name $n --member VTLAB\vt-std --yes"
-$during = Get-Left $n
-$x = Invoke-Agent 'vtlocaladm' "uninstall --name $n --yes"
-Add-Result 'leftover-check-service' 'VTLAB\vt-std' 'vtlocaladm' 'pass' $r $during (Get-Left $n) "status before: $($st.Text -replace '\s+',' ')"
-$fo = New-CheckName
-& sc.exe create $fo binPath= "C:\Windows\System32\cmd.exe /c exit" start= demand | Out-Null
-Test-Install 'foreign-check-name' 'VTLAB\vt-std' 'vtlocaladm' 'left alone' "a service $fo that is not the check"
-& sc.exe delete $fo | Out-Null
-
-# ---- 6. The member uses its pairing; another user can't. Logons as a
-# batch job are granted to the two accounts for this case only. ----
-$n = 'cuse'
-$r = Invoke-Agent 'vtlocaladm' "install --name $n --member VTLAB\vt-std --yes"
-$inf = 'C:\vtlab\batch.inf'; $db = 'C:\vtlab\batch.sdb'
-secedit /export /cfg $inf /areas USER_RIGHTS | Out-Null
-$orig = Get-Content $inf
-$sids = foreach ($a in 'VTLAB\vt-std', 'VTLAB\vt-rdu') { '*' + (New-Object System.Security.Principal.NTAccount($a)).Translate([System.Security.Principal.SecurityIdentifier]).Value }
-$lines = $orig | ForEach-Object { if ($_ -like 'SeBatchLogonRight*') { $_ + ',' + ($sids -join ',') } else { $_ } }
-Set-Content $inf $lines -Encoding Unicode; secedit /configure /db $db /cfg $inf /areas USER_RIGHTS | Out-Null
-$m = Invoke-Agent 'VTLAB\vt-std' "status --name $n" $false
-$o = Invoke-Agent 'VTLAB\vt-rdu' "status --name $n" $false
-Set-Content $inf $orig -Encoding Unicode; secedit /configure /db $db /cfg $inf /areas USER_RIGHTS | Out-Null
-Remove-Item $inf, $db -Force
-Add-Result 'member-status' 'VTLAB\vt-std' 'VTLAB\vt-std' 'record' $m '' '' 'expected: Not paired'
-Add-Result 'other-user-status' 'VTLAB\vt-rdu' 'VTLAB\vt-rdu' 'record' $o '' '' 'expected: refused'
-$x = Invoke-Agent 'vtlocaladm' "uninstall --name $n --yes"
-$results[$results.Count - 1].left_after_uninstall = Get-Left $n
-
-# ---- 7. The token Windows builds for S4U (what the check reads) against
-# a real sign-in's, per account, and the check's decision against the
-# full sign-in token: groups (deny-only ones marked) and privileges only
-# in the sign-in token, any of them in Administrators, and whether the
-# full token is an administrator's or holds a refused privilege. A
-# split token (User Account Control) is compared by its full half. ----
+# The token helper: sign-ins, an S4U token, and their groups and
+# privileges (the comparison at the end, and the locked-out case).
 Add-Type -TypeDefinition @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Security.Principal; using System.Text;
 public static class VtTok {
@@ -279,6 +107,8 @@ public static class VtTok {
     if (type != 3) return t; // TokenElevationTypeLimited
     IntPtr l = Info(t, 19); try { return Marshal.ReadIntPtr(l); } finally { Marshal.FreeHGlobal(l); }
   }
+  // An S4U token by the account's UPN (WindowsIdentity's way; the
+  // connector's own logon gives the name's two halves instead).
   public static object[] S4U(string upn) {
     using (var id = new WindowsIdentity(upn)) return new object[] { Groups(id.Token), Privs(id.Token) };
   }
@@ -289,57 +119,464 @@ public static class VtTok {
       try { return new object[] { Groups(f), Privs(f) }; } finally { if (f != t) CloseHandle(f); }
     } finally { CloseHandle(t); }
   }
+  // A failed network sign-in with a wrong password; its Windows error.
+  public static int BadSignIn(string user, string dom, string pw) {
+    IntPtr t; if (LogonUser(user, dom, pw, 3, 0, out t)) { CloseHandle(t); return 0; }
+    return Marshal.GetLastWin32Error();
+  }
 }
 '@
-$refusedPrivs = 'SeDebugPrivilege', 'SeBackupPrivilege', 'SeRestorePrivilege', 'SeTakeOwnershipPrivilege', 'SeLoadDriverPrivilege',
-'SeTcbPrivilege', 'SeImpersonatePrivilege', 'SeCreateTokenPrivilege', 'SeAssignPrimaryTokenPrivilege', 'SeManageVolumePrivilege', 'SeRelabelPrivilege'
-$adminSids = @(Get-LocalGroupMember -SID S-1-5-32-544 | ForEach-Object { $_.SID.Value })
-$upns = @{ 'vt-upn' = 'upn.differs@vt.lab'; 'vt-upnsfx' = 'vt-upnsfx@corp.example' }
-$tokens = New-Object System.Collections.Generic.List[object]
-foreach ($a in 'vt-std', 'vt-upn', 'vt-upnsfx', 'vt-ladm', 'vt-g1', 'vt-nest', 'vt-dl', 'vt-dadm', 'vt-backup', 'vt-debug', 'vt-rdu', 'vt-prot', 'vt-inst', 'vt-denynet', 'vt-denyloc') {
-    $row = [ordered]@{ account = $a }
-    $upn = if ($upns[$a]) { $upns[$a] } else { "$a@vt.lab" }
-    try { $s4u = [VtTok]::S4U($upn) } catch { $s4u = $null; $row.s4u_error = $_.Exception.GetBaseException().Message }
-    $first = $results | Where-Object { $_.member -eq "VTLAB\$a" -and $_.installer -eq 'vtlocaladm' } | Select-Object -First 1
-    $row.check = if ($first) { "$($first.result): $($first.text)" } else { 'not installed for' }
-    $pw = Get-Pw $a
-    foreach ($kind in @(@('interactive', 2), @('batch', 4))) {
-        try {
-            $si = [VtTok]::SignIn($a, 'VTLAB', $pw, $kind[1])
-            $groups, $privs = $si[0], $si[1]
-            $plain = @($groups | ForEach-Object { $_ -replace '\(deny-only\)$', '' })
-            $row["$($kind[0])_deny_only"] = (@($groups | Where-Object { $_ -like '*(deny-only)' }) -join ' ')
-            $row["$($kind[0])_administrator"] = ($plain -contains 'S-1-5-32-544') -or [bool]@($plain | Where-Object { $adminSids -contains $_ }).Count
-            $row["$($kind[0])_refused_privileges"] = (@($privs | Where-Object { $refusedPrivs -contains $_ }) -join ' ')
-            if ($s4u) {
-                $s4uPlain = @($s4u[0] | ForEach-Object { $_ -replace '\(deny-only\)$', '' })
-                $only = @($plain | Where-Object { $s4uPlain -notcontains $_ })
-                $row["only_in_$($kind[0])"] = ($only -join ' ')
-                $row["only_in_$($kind[0])_in_admins"] = (@($only | Where-Object { $adminSids -contains $_ }) -join ' ')
-                $row["privileges_only_in_$($kind[0])"] = (@($privs | Where-Object { $s4u[1] -notcontains $_ }) -join ' ')
-            }
-            # The decision against the full sign-in token: one that is an
-            # administrator's or holds a refused privilege must have been
-            # refused; one that is neither, not refused for that.
-            $bad = $row["$($kind[0])_administrator"] -or $row["$($kind[0])_refused_privileges"]
-            if ($first) {
-                $row["$($kind[0])_agrees"] = if ($bad) { $first.result -eq 'refused' } else { $first.result -eq 'installed' -or ($first.text -notlike "*$admin*" -and $first.text -notlike "*$right*") }
-            }
-        } catch { $row["$($kind[0])_error"] = $_.Exception.GetBaseException().Message }
-    }
-    Remove-Variable pw
-    $tokens.Add([pscustomobject]$row)
+
+function Get-Pw([string]$name) {
+    (Get-SSMParameter -Name "/vtlab/$Stack/pw/$name" -WithDecryption $true -Region $Region).Value
+}
+function New-RandomPw {
+    $b = New-Object byte[] 24
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create(); $rng.GetBytes($b); $rng.Dispose()
+    [Convert]::ToBase64String($b) + 'Aa1!'
+}
+function Add-ToLocal([string]$sid, [string]$member) {
+    try { Add-LocalGroupMember -SID $sid -Member $member } catch [Microsoft.PowerShell.Commands.MemberExistsException] { }
+}
+function Remove-FromLocal([string]$sid, [string]$member) {
+    try { Remove-LocalGroupMember -SID $sid -Member $member } catch [Microsoft.PowerShell.Commands.MemberNotFoundException] { }
 }
 
-# ---- Clean-up and results. ----
-foreach ($u in $local.Keys) { Remove-LocalUser -Name $u }
-$local.Clear()
-$csv = 'C:\vtlab\results.csv'; $tok = 'C:\vtlab\tokens.json'
-$results | Export-Csv $csv -NoTypeInformation -Encoding UTF8
-$tokens | ConvertTo-Json -Depth 3 | Set-Content $tok -Encoding UTF8
-$stamp = Get-Date -Format 'yyyyMMddTHHmmss'
-Write-S3Object -BucketName $Bucket -Key "results/$stamp/results.csv" -File $csv -Region $Region | Out-Null
-Write-S3Object -BucketName $Bucket -Key "results/$stamp/tokens.json" -File $tok -Region $Region | Out-Null
-Write-S3Object -BucketName $Bucket -Key "results/$stamp/runner.log" -File C:\vtlab\runner.log -Region $Region | Out-Null
-Write-S3Object -BucketName $Bucket -Key 'results/latest' -Content $stamp -Region $Region | Out-Null
-Log "results/$stamp written"
+# Local accounts of this computer for the cases: an installer (in
+# Administrators, so its token is split by User Account Control) and a
+# local standard member. Their passwords stay in this process. Made, or
+# given a new password if an earlier run left them.
+$local = @{}
+foreach ($u in @(@{ n = 'vtlocaladm'; admin = $true }, @{ n = 'vtlocalstd'; admin = $false })) {
+    $pw = New-RandomPw
+    $sec = ConvertTo-SecureString $pw -AsPlainText -Force
+    if (Get-LocalUser -Name $u.n -ErrorAction SilentlyContinue) { Set-LocalUser -Name $u.n -Password $sec }
+    else { New-LocalUser -Name $u.n -Password $sec -PasswordNeverExpires | Out-Null }
+    if ($u.admin) { Add-ToLocal S-1-5-32-544 $u.n }
+    $local[$u.n] = $pw
+}
+function Pw-Of([string]$user) {
+    if ($user -like 'VTLAB\*') { Get-Pw ($user -replace '^VTLAB\\', '') } else { $local[$user] }
+}
+
+# Run a program (the tested build unless named) as $user through a one-off
+# scheduled task: $elevated gives "run with highest privileges" (the
+# administrator's full token, as a consent prompt would); otherwise the
+# account's ordinary token. Returns exit code and output. The job's
+# folder is the user's for this job only.
+function Invoke-Agent([string]$user, [string]$agentArgs, [bool]$elevated = $true, [string]$program = $Exe, [int]$timeoutSec = 600) {
+    $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $dir = Join-Path $Work $id
+    New-Item -ItemType Directory $dir | Out-Null
+    & icacls $dir /grant "${user}:(OI)(CI)M" | Out-Null
+    $out = Join-Path $dir 'out.txt'
+    $cmd = Join-Path $dir 'job.cmd'
+    Set-Content $cmd "@`"$program`" $agentArgs > `"$out`" 2>&1`r`n@exit /b %errorlevel%" -Encoding ASCII
+    $level = if ($elevated) { 'Highest' } else { 'Limited' }
+    $task = "vtlab-job-$id"
+    $pw = Pw-Of $user
+    Register-ScheduledTask -TaskName $task -User $user -Password $pw -RunLevel $level `
+        -Action (New-ScheduledTaskAction -Execute cmd.exe -Argument "/c `"$cmd`"") | Out-Null
+    Remove-Variable pw
+    try {
+        Start-ScheduledTask -TaskName $task
+        $deadline = (Get-Date).AddSeconds($timeoutSec)
+        do { Start-Sleep 2; $t = Get-ScheduledTask -TaskName $task } while ($t.State -eq 'Running' -and (Get-Date) -lt $deadline)
+        $info = Get-ScheduledTaskInfo -TaskName $task
+        $timedOut = $t.State -eq 'Running'
+        if ($timedOut) { Stop-ScheduledTask -TaskName $task }
+    } finally { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+    $text = if (Test-Path $out) { (Get-Content $out -Raw) } else { '' }
+    Remove-Item $dir -Recurse -Force
+    [pscustomobject]@{ Code = if ($timedOut) { 'timeout' } else { $info.LastTaskResult }; Text = "$text".Trim() }
+}
+
+# What a pairing named $n leaves on this computer.
+function Get-Left([string]$n) {
+    $left = @()
+    if (Get-Service "vettid-agent-$n" -ErrorAction SilentlyContinue) { $left += "service vettid-agent-$n" }
+    $left += @(Get-Service 'vettid-agent-member-check-*' -ErrorAction SilentlyContinue | ForEach-Object { "service $($_.Name)" })
+    foreach ($p in "C:\Program Files\VettID\$n", "C:\ProgramData\VettID\agent\$n", "C:\ProgramData\VettID\agent\$n.json") {
+        if (Test-Path $p) { $left += $p }
+    }
+    # Run accounts are vtdr-<hash of the name>-<slot>; any left after an
+    # uninstall is listed (only this case's pairing exists at a time).
+    $left += @(Get-LocalUser -Name 'vtdr-*' -ErrorAction SilentlyContinue | ForEach-Object { "account $($_.Name)" })
+    ($left -join '; ')
+}
+
+# An uninstall that went through: exit 0, or exit 1 for the service
+# account's profile only, which Windows may hold for a while (uninstall
+# waits about 2 minutes for it), and nothing of the pairing left.
+function Test-Uninstalled($u, [string]$leftAfter) {
+    ("$($u.Code)" -eq '0' -or ("$($u.Code)" -eq '1' -and $u.Text -like "*the service account's profile*")) -and -not $leftAfter
+}
+
+# One row. $expect: 'pass' (installed, and nothing left once
+# uninstalled), 'record' (no expectation), 'text:<words>' (exit 0 and the
+# words), 'refused' (a non-zero exit), or the words of a refusal (refused
+# with them, and nothing left). $extra, if given, is a further check that
+# must hold too, and its reason goes in the note.
+function Add-Result($case, $member, $installer, $expect, $r, $leftInstalled, $leftAfter, $note, $uninstall = $null, $extra = $null) {
+    $ok = switch -Wildcard ($expect) {
+        'pass' { "$($r.Code)" -eq '0' -and ($null -eq $uninstall -or (Test-Uninstalled $uninstall $leftAfter)) }
+        'record' { $null }
+        'text:*' { "$($r.Code)" -eq '0' -and $r.Text -like "*$($expect.Substring(5))*" }
+        'refused' { "$($r.Code)" -ne '0' }
+        default { "$($r.Code)" -ne '0' -and $r.Text -like "*$expect*" -and -not $leftAfter }
+    }
+    if ($null -ne $extra) {
+        if (-not $extra.ok) { $ok = $false }
+        $note = "$note $($extra.why)".Trim()
+    }
+    if ($null -ne $uninstall -and "$($uninstall.Code)" -ne '0') { $note = "$note uninstall exit $($uninstall.Code): $($uninstall.Text -replace '\s+', ' ')".Trim() }
+    $results.Add([pscustomobject]@{
+            case = $case; member = $member; installer = $installer; expected = $expect
+            result = if ("$($r.Code)" -eq '0') { 'installed' } else { 'refused' }
+            matches = if ($null -eq $ok) { 'n/a' } elseif ($ok) { 'yes' } else { 'NO' }
+            exit = $r.Code; text = ($r.Text -replace '\s+', ' '); while_installed = $leftInstalled; left_after_uninstall = $leftAfter; note = $note
+        })
+    Log "case $case done"
+}
+
+# A case run so that an error in it is recorded and the next one runs.
+function Invoke-Case([string]$case, [scriptblock]$body) {
+    Log "case $case"
+    try { & $body } catch {
+        $msg = "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+        Log "case $case ERROR: $msg"
+        $results.Add([pscustomobject]@{ case = $case; matches = 'ERROR'; note = $msg })
+    }
+    Save-Results
+}
+
+function Name-Of([string]$case) {
+    $n = 'c-' + ($case -replace '[^a-z0-9-]', '')
+    if ($n.Length -gt 32) { $n = $n.Substring(0, 32) }
+    $n
+}
+
+# One install, then uninstall if it installed.
+function Test-Install([string]$case, [string]$member, [string]$installer, [string]$expect, [string]$note = '', $extra = $null) {
+    $n = Name-Of $case
+    $r = Invoke-Agent $installer "install --name $n --member $member --yes"
+    $during = Get-Left $n
+    $u = $null
+    if ("$($r.Code)" -eq '0') {
+        $u = Invoke-Agent $installer "uninstall --name $n --yes"
+        $after = Get-Left $n
+    } else { $after = $during }
+    if ($extra -is [scriptblock]) { $extra = & $extra $r }
+    Add-Result $case $member $installer $expect $r $during $after $note $u $extra
+}
+
+# What this run changes on the computer, put back at the end whatever
+# happened: the firewall rule, the clock, group members, user rights.
+$clock = $null
+$rightsInf = 'C:\vtlab\rights-orig.inf'
+function Restore-All {
+    try { Remove-NetFirewallRule -DisplayName vtlab-no-dc -ErrorAction SilentlyContinue } catch { }
+    if ($null -ne $script:clock) {
+        Set-Date ($script:clock.at + $script:clock.watch.Elapsed) | Out-Null
+        $script:clock = $null
+        Start-Service w32time; & w32tm.exe /resync /force | Out-Null
+    }
+    foreach ($x in @(@('S-1-5-32-551', 'NT AUTHORITY\INTERACTIVE'), @('S-1-5-32-544', 'VTLAB\VT-Later'))) { Remove-FromLocal $x[0] $x[1] }
+    if (Test-Path $rightsInf) {
+        secedit /configure /db C:\vtlab\rights-restore.sdb /cfg $rightsInf /areas USER_RIGHTS | Out-Null
+        Remove-Item $rightsInf, C:\vtlab\rights-restore.sdb -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$admin = 'is an administrator on this computer'
+$right = 'holds a right on this computer'
+$noDc = 'no domain controller could be reached'
+
+try {
+    # An earlier run stopped part way: what it changed is put back, and
+    # its pairings (all named c-...) are uninstalled first.
+    Restore-All
+    foreach ($s in @(Get-Service 'vettid-agent-c-*' -ErrorAction SilentlyContinue)) {
+        $n = $s.Name -replace '^vettid-agent-', ''
+        $u = Invoke-Agent 'vtlocaladm' "uninstall --name $n --yes"
+        Log "an earlier run's pairing $n uninstalled: exit $($u.Code)"
+    }
+
+    # ---- 1. One account per case, installed by a local administrator. ----
+    # First: a member whose UPN is not DOMAIN\name's halves. The logon is
+    # made with the name's two halves; Windows documents a UPN for it.
+    Invoke-Case 'upn-differs' { Test-Install 'upn-differs' 'VTLAB\vt-upn' 'vtlocaladm' 'pass' 'UPN upn.differs@vt.lab' }
+    Invoke-Case 'upn-suffix' { Test-Install 'upn-suffix' 'VTLAB\vt-upnsfx' 'vtlocaladm' 'pass' 'UPN vt-upnsfx@corp.example' }
+    # vt-b, an administrator here, has the UPN vt-a@vt.lab: the check of
+    # vt-a must never be made with vt-b's token (a refusal as an
+    # administrator would say it was).
+    Invoke-Case 'name-is-upn-prefix' { Test-Install 'name-is-upn-prefix' 'VTLAB\vt-a' 'vtlocaladm' 'pass' 'vt-b (an administrator) has the UPN vt-a@vt.lab' }
+    Invoke-Case 'std' { Test-Install 'std' 'VTLAB\vt-std' 'vtlocaladm' 'pass' }
+    Invoke-Case 'direct-admin' { Test-Install 'direct-admin' 'VTLAB\vt-ladm' 'vtlocaladm' $admin }
+    Invoke-Case 'group-admin' { Test-Install 'group-admin' 'VTLAB\vt-g1' 'vtlocaladm' $admin }
+    Invoke-Case 'nested-admin' { Test-Install 'nested-admin' 'VTLAB\vt-nest' 'vtlocaladm' $admin 'global VT-Inner in universal VT-Outer in Administrators' }
+    Invoke-Case 'domlocal-admin' { Test-Install 'domlocal-admin' 'VTLAB\vt-dl' 'vtlocaladm' $admin 'domain local group in Administrators' }
+    Invoke-Case 'domain-admins' { Test-Install 'domain-admins' 'VTLAB\vt-dadm' 'vtlocaladm' $admin }
+    Invoke-Case 'backup-operators' { Test-Install 'backup-operators' 'VTLAB\vt-backup' 'vtlocaladm' $right }
+    Invoke-Case 'debug-right' { Test-Install 'debug-right' 'VTLAB\vt-debug' 'vtlocaladm' $right 'SeDebugPrivilege through its group' }
+    Invoke-Case 'rdp-users' { Test-Install 'rdp-users' 'VTLAB\vt-rdu' 'vtlocaladm' 'pass' 'Remote Desktop Users is not an administrator' }
+    Invoke-Case 'protected-users' { Test-Install 'protected-users' 'VTLAB\vt-prot' 'vtlocaladm' 'record' }
+    Invoke-Case 'disabled' { Test-Install 'disabled' 'VTLAB\vt-off' 'vtlocaladm' 'the account is disabled' }
+    Invoke-Case 'no-logon-hours' { Test-Install 'no-logon-hours' 'VTLAB\vt-hours' 'vtlocaladm' 'record' 'expected: refused, outside its logon hours' }
+    Invoke-Case 'expired' { Test-Install 'expired' 'VTLAB\vt-expired' 'vtlocaladm' 'the account has expired' }
+    Invoke-Case 'locked-out' {
+        # Six wrong passwords lock it (the lab's threshold is 5).
+        $codes = foreach ($i in 1..6) { [VtTok]::BadSignIn('vt-locked', 'VTLAB', (New-RandomPw)) }
+        Test-Install 'locked-out' 'VTLAB\vt-locked' 'vtlocaladm' 'the account is locked out' "wrong-password sign-ins: $($codes -join ',')"
+    }
+    Invoke-Case 'deny-network' { Test-Install 'deny-network' 'VTLAB\vt-denynet' 'vtlocaladm' 'may not access this computer from the network' }
+    Invoke-Case 'deny-local' { Test-Install 'deny-local' 'VTLAB\vt-denyloc' 'vtlocaladm' 'record' 'denied local sign-in only: expected to install' }
+    # A sign-in group in a local group holding a refused privilege: every
+    # signed-in member holds it, which neither its groups nor the token
+    # show.
+    Invoke-Case 'interactive-in-backup' {
+        Add-ToLocal S-1-5-32-551 'NT AUTHORITY\INTERACTIVE'
+        try { Test-Install 'interactive-in-backup' 'VTLAB\vt-std' 'vtlocaladm' $right 'INTERACTIVE put in Backup Operators' }
+        finally { Remove-FromLocal S-1-5-32-551 'NT AUTHORITY\INTERACTIVE' }
+    }
+    Invoke-Case 'upn-name' { Test-Install 'upn-name' 'vt-std@vt.lab' 'vtlocaladm' 'record' 'the member named by UPN' }
+    Invoke-Case 'local-std' { Test-Install 'local-std' 'vtlocalstd' 'vtlocaladm' 'pass' 'a local member: no check service' }
+
+    # ---- 2. Other installers. ----
+    Invoke-Case 'installer-domain' { Test-Install 'installer-domain' 'VTLAB\vt-std' 'VTLAB\vt-inst' 'pass' 'installed by a domain account that administers this computer' }
+
+    # ---- 3. The domain out of reach, then back. ----
+    Invoke-Case 'dc-unreachable' {
+        New-NetFirewallRule -DisplayName vtlab-no-dc -Direction Outbound -RemoteAddress 10.77.1.10 -Action Block | Out-Null
+        try {
+            & klist.exe -li 0x3e7 purge | Out-Null
+            Test-Install 'dc-unreachable' 'VTLAB\vt-std' 'vtlocaladm' $noDc 'outbound to the controller blocked, SYSTEM tickets purged'
+        } finally { Remove-NetFirewallRule -DisplayName vtlab-no-dc }
+    }
+    # The retry, the controller back: nothing of the refused run is in the
+    # way.
+    Invoke-Case 'dc-back' { Test-Install 'dc-back' 'VTLAB\vt-std' 'vtlocaladm' 'pass' 'the retry once the controller is reachable again' }
+
+    # ---- 4. Upgrade and repair check the member again. Installed with
+    # the tested build for vt-upg; then VT-Later, a group vt-upg is in, is
+    # put in Administrators, which only the token check sees: the
+    # upgrade to the second build must be refused there, after the swap,
+    # with the old files put back and the service able to start. A repair
+    # is refused before anything changes, and passes once the group is
+    # out again. ----
+    $n = Name-Of 'upgrade'
+    $upPath = "C:\Program Files\VettID\$n"
+    $svc = "vettid-agent-$n"
+    $installed = $false
+    Invoke-Case 'upgrade-refused' {
+        $r = Invoke-Agent 'vtlocaladm' "install --name $n --member VTLAB\vt-upg --yes"
+        if ("$($r.Code)" -ne '0') { throw "the install for the upgrade failed: exit $($r.Code): $($r.Text)" }
+        $script:installed = $true
+        $before = Get-Hash "$upPath\vettid-agent.exe"
+        Add-ToLocal S-1-5-32-544 'VTLAB\VT-Later'
+        try { $u = Invoke-Agent 'vtlocaladm' "install --upgrade --name $n" $true $Exe2 }
+        finally { Remove-FromLocal S-1-5-32-544 'VTLAB\VT-Later' }
+        $prog = Get-Hash "$upPath\vettid-agent.exe"; $launch = Get-Hash "$upPath\vettid-agent-launcher.exe"
+        $mode = (Get-CimInstance Win32_Service -Filter "Name='$svc'").StartMode
+        $started = $false
+        try {
+            Start-Service $svc
+            $started = (Get-Service $svc).Status -eq 'Running'
+        } catch { $started = "error: $($_.Exception.Message)" }
+        try { Stop-Service $svc -Force } catch { }
+        $ok = $before -eq $AgentSha256 -and $prog -eq $AgentSha256 -and $launch -eq $LauncherSha256 -and
+        $u.Text -like '*its program is as it was*' -and $mode -ne 'Disabled' -and $started -eq $true
+        Add-Result 'upgrade-refused' 'VTLAB\vt-upg' 'vtlocaladm' $admin $u (Get-Left $n) '' 'VT-Later in Administrators; upgrade to the second build' $null `
+            @{ ok = $ok; why = "program before $before, after $prog; launcher after $launch; start $mode; started: $started" }
+    }
+    Invoke-Case 'repair-refused' {
+        if (-not $installed) { throw 'no pairing to repair: the upgrade case did not install' }
+        $before = Get-Hash "$upPath\vettid-agent.exe"
+        Add-ToLocal S-1-5-32-544 'VTLAB\VT-Later'
+        try { $u = Invoke-Agent 'vtlocaladm' "install --repair --name $n" $true "$upPath\vettid-agent.exe" }
+        finally { Remove-FromLocal S-1-5-32-544 'VTLAB\VT-Later' }
+        $after = Get-Hash "$upPath\vettid-agent.exe"
+        Add-Result 'repair-refused' 'VTLAB\vt-upg' 'vtlocaladm' $admin $u (Get-Left $n) '' 'VT-Later in Administrators' $null `
+            @{ ok = ($after -eq $before -and $u.Text -like '*no password or file was changed*'); why = "program before $before, after $after" }
+    }
+    Invoke-Case 'repair-passes' {
+        if (-not $installed) { throw 'no pairing to repair: the upgrade case did not install' }
+        $u = Invoke-Agent 'vtlocaladm' "install --repair --name $n" $true "$upPath\vettid-agent.exe"
+        Add-Result 'repair-passes' 'VTLAB\vt-upg' 'vtlocaladm' 'text:Repaired pairing' $u (Get-Left $n) '' 'VT-Later out again'
+    }
+    Invoke-Case 'upgrade-uninstall' {
+        if (-not $installed) { return }
+        $x = Invoke-Agent 'vtlocaladm' "uninstall --name $n --yes"
+        $after = Get-Left $n
+        Add-Result 'upgrade-uninstall' 'VTLAB\vt-upg' 'vtlocaladm' 'pass' ([pscustomobject]@{ Code = 0; Text = '' }) '' $after 'the upgrade cases'' pairing removed' $x
+    }
+
+    # ---- 5. Leftover check services, as an interrupted install leaves
+    # them: status names one, uninstall removes it, and so does the next
+    # install. A foreign service of that name is left alone, and the
+    # install refused. ----
+    function New-CheckName { 'vettid-agent-member-check-' + -join ((1..16) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) }) }
+    # A leftover as the connector makes it, its stored command line
+    # checked to be exactly that.
+    function New-Leftover([string]$pairing) {
+        $name = New-CheckName
+        $bin = "`"C:\Program Files\VettID\$pairing\vettid-agent.exe`" member-check --sid S-1-5-18"
+        New-Service -Name $name -BinaryPathName $bin -StartupType Manual | Out-Null
+        $stored = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$name").ImagePath
+        if ($stored -ne $bin) { throw "the leftover $name was stored as [$stored], not [$bin]" }
+        $name
+    }
+    Invoke-Case 'leftover-check-service' {
+        $n = Name-Of 'leftover'
+        $r = Invoke-Agent 'vtlocaladm' "install --name $n --member VTLAB\vt-std --yes"
+        if ("$($r.Code)" -ne '0') { throw "the install failed: exit $($r.Code): $($r.Text)" }
+        $lo = New-Leftover $n
+        $st = Invoke-Agent 'vtlocaladm' "status --name $n"
+        $during = Get-Left $n
+        $u = Invoke-Agent 'vtlocaladm' "uninstall --name $n --yes"
+        $gone1 = -not (Get-Service $lo -ErrorAction SilentlyContinue)
+        # And the next install removes one.
+        $n2 = Name-Of 'leftover-next'
+        $lo2 = New-Leftover $n2
+        $r2 = Invoke-Agent 'vtlocaladm' "install --name $n2 --member VTLAB\vt-std --yes"
+        $gone2 = -not (Get-Service $lo2 -ErrorAction SilentlyContinue)
+        $u2 = Invoke-Agent 'vtlocaladm' "uninstall --name $n2 --yes"
+        $after = (@((Get-Left $n), (Get-Left $n2)) | Where-Object { $_ }) -join '; '
+        $ok = $st.Text -like "*$lo*" -and $gone1 -and "$($r2.Code)" -eq '0' -and $gone2 -and (Test-Uninstalled $u2 (Get-Left $n2))
+        Add-Result 'leftover-check-service' 'VTLAB\vt-std' 'vtlocaladm' 'pass' $r $during $after "status: $($st.Text -replace '\s+',' ')" $u `
+            @{ ok = $ok; why = "status names $lo`: $($st.Text -like "*$lo*"); removed by uninstall: $gone1; next install exit $($r2.Code), removed $lo2`: $gone2" }
+    }
+    Invoke-Case 'foreign-check-name' {
+        $fo = New-CheckName
+        New-Service -Name $fo -BinaryPathName 'C:\Windows\System32\cmd.exe /c exit' -StartupType Manual | Out-Null
+        try {
+            Test-Install 'foreign-check-name' 'VTLAB\vt-std' 'vtlocaladm' 'left alone' "a service $fo that is not the check" {
+                param($r) @{ ok = ($r.Text -like "*$fo*" -and [bool](Get-Service $fo -ErrorAction SilentlyContinue)); why = "named and still there" }
+            }
+        } finally { & sc.exe delete $fo | Out-Null }
+    }
+
+    # ---- 6. The member uses its pairing; another user can't. Then the
+    # token comparison. Both need sign-ins as a batch job (and, for the
+    # comparison, as a service): granted to the accounts here, and taken
+    # back at the end. ----
+    $compared = 'vt-std', 'vt-upn', 'vt-upnsfx', 'vt-a', 'vt-ladm', 'vt-g1', 'vt-nest', 'vt-dl', 'vt-dadm', 'vt-backup', 'vt-debug', 'vt-rdu', 'vt-prot', 'vt-inst', 'vt-denynet', 'vt-denyloc'
+    Invoke-Case 'sign-in-rights' {
+        $db = 'C:\vtlab\rights.sdb'; $inf = 'C:\vtlab\rights.inf'
+        secedit /export /cfg $rightsInf /areas USER_RIGHTS | Out-Null
+        $sids = foreach ($a in $compared) { '*' + (New-Object System.Security.Principal.NTAccount("VTLAB\$a")).Translate([System.Security.Principal.SecurityIdentifier]).Value }
+        $lines = [System.Collections.Generic.List[string]](Get-Content $rightsInf)
+        foreach ($r in 'SeBatchLogonRight', 'SeServiceLogonRight') {
+            $i = $lines.FindIndex([Predicate[string]] { param($l) $l -like "$r *" })
+            if ($i -ge 0) { $lines[$i] += ',' + ($sids -join ',') } else { $lines.Insert($lines.IndexOf('[Privilege Rights]') + 1, "$r = " + ($sids -join ',')) }
+        }
+        Set-Content $inf $lines -Encoding Unicode
+        secedit /configure /db $db /cfg $inf /areas USER_RIGHTS | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "granting the sign-in rights failed: $LASTEXITCODE" }
+        Remove-Item $inf, $db -Force
+    }
+
+    Invoke-Case 'member-status' {
+        $n = Name-Of 'use'
+        $r = Invoke-Agent 'vtlocaladm' "install --name $n --member VTLAB\vt-std --yes"
+        if ("$($r.Code)" -ne '0') { throw "the install failed: exit $($r.Code): $($r.Text)" }
+        try {
+            $m = Invoke-Agent 'VTLAB\vt-std' "status --name $n" $false
+            $o = Invoke-Agent 'VTLAB\vt-rdu' "status --name $n" $false
+        } finally { $u = Invoke-Agent 'vtlocaladm' "uninstall --name $n --yes" }
+        $after = Get-Left $n
+        Add-Result 'member-status' 'VTLAB\vt-std' 'VTLAB\vt-std' 'text:Not paired.' $m '' $after 'its own pairing, not elevated'
+        Add-Result 'other-user-status' 'VTLAB\vt-rdu' 'VTLAB\vt-rdu' 'refused' $o '' $after 'another user, not elevated' $u `
+            @{ ok = ($o.Text -notlike '*Not paired*'); why = 'told nothing of the pairing' }
+    }
+
+    # ---- 7. The clock 10 minutes fast: set back by a stopwatch, and
+    # checked. ----
+    Invoke-Case 'clock-10min-fast' {
+        Stop-Service w32time
+        $script:clock = @{ at = Get-Date; watch = [System.Diagnostics.Stopwatch]::StartNew() }
+        Set-Date $script:clock.at.AddMinutes(10) | Out-Null
+        & klist.exe -li 0x3e7 purge | Out-Null
+        try { Test-Install 'clock-10min-fast' 'VTLAB\vt-std' 'vtlocaladm' 'record' 'Kerberos allows 5 minutes: expected refused, either text' }
+        finally {
+            $want = $script:clock.at + $script:clock.watch.Elapsed
+            Set-Date $want | Out-Null
+            $script:clock = $null
+            Start-Service w32time; & w32tm.exe /resync /force | Out-Null
+            $skew = [math]::Abs(((Get-Date) - ($want + [timespan]::FromSeconds(1))).TotalSeconds)
+            $last = $results[$results.Count - 1]
+            if ($last.case -eq 'clock-10min-fast') { $last.note = "$($last.note) clock set back, off by about $([int]$skew) s".Trim() }
+            if ($skew -gt 60) { throw "the clock is $([int]$skew) s off after the case" }
+        }
+    }
+
+    # ---- 8. The token Windows builds for S4U (by UPN: WindowsIdentity's
+    # way; the connector's own logon uses the name's two halves, which the
+    # cases above test) against real sign-ins (interactive, batch,
+    # service), per account, and the check's decision against the full
+    # sign-in token: groups (deny-only ones marked) and privileges only in
+    # the sign-in token, any of them in Administrators, and whether the
+    # full token is an administrator's or holds a refused privilege. A
+    # split token (User Account Control) is compared by its full half. A
+    # sign-in that fails is "not shown", never agreement. ----
+    Invoke-Case 'token-comparison' {
+        $refusedPrivs = 'SeDebugPrivilege', 'SeBackupPrivilege', 'SeRestorePrivilege', 'SeTakeOwnershipPrivilege', 'SeLoadDriverPrivilege',
+        'SeTcbPrivilege', 'SeImpersonatePrivilege', 'SeCreateTokenPrivilege', 'SeAssignPrimaryTokenPrivilege', 'SeManageVolumePrivilege', 'SeRelabelPrivilege'
+        $adminSids = @(Get-LocalGroupMember -SID S-1-5-32-544 | ForEach-Object { $_.SID.Value })
+        $upns = @{ 'vt-upn' = 'upn.differs@vt.lab'; 'vt-upnsfx' = 'vt-upnsfx@corp.example'; 'vt-a' = 'a.real@vt.lab' }
+        # Accounts whose decision is not about their token's groups: the
+        # network sign-in is denied to vt-denynet, and Protected Users may
+        # refuse the S4U logon.
+        $exceptions = 'vt-denynet', 'vt-prot'
+        foreach ($a in $compared) {
+            $row = [ordered]@{ account = $a }
+            $upn = if ($upns[$a]) { $upns[$a] } else { "$a@vt.lab" }
+            try { $s4u = [VtTok]::S4U($upn) } catch { $s4u = $null; $row.s4u_error = $_.Exception.GetBaseException().Message }
+            $first = $results | Where-Object { $_.member -eq "VTLAB\$a" -and $_.installer -eq 'vtlocaladm' -and $_.matches -ne 'ERROR' } | Select-Object -First 1
+            $row.check = if ($first) { "$($first.result): $($first.text)" } else { 'not installed for' }
+            $pw = Get-Pw $a
+            foreach ($kind in @(@('interactive', 2), @('batch', 4), @('service', 5))) {
+                $k = $kind[0]
+                try {
+                    $si = [VtTok]::SignIn($a, 'VTLAB', $pw, $kind[1])
+                    $groups, $privs = $si[0], $si[1]
+                    $row["${k}_shown"] = 'yes'
+                    $plain = @($groups | ForEach-Object { $_ -replace '\(deny-only\)$', '' })
+                    $row["${k}_deny_only"] = (@($groups | Where-Object { $_ -like '*(deny-only)' }) -join ' ')
+                    $row["${k}_administrator"] = ($plain -contains 'S-1-5-32-544') -or [bool]@($plain | Where-Object { $adminSids -contains $_ }).Count
+                    $row["${k}_refused_privileges"] = (@($privs | Where-Object { $refusedPrivs -contains $_ }) -join ' ')
+                    if ($s4u) {
+                        $s4uPlain = @($s4u[0] | ForEach-Object { $_ -replace '\(deny-only\)$', '' })
+                        $only = @($plain | Where-Object { $s4uPlain -notcontains $_ })
+                        $row["only_in_$k"] = ($only -join ' ')
+                        $row["only_in_${k}_in_admins"] = (@($only | Where-Object { $adminSids -contains $_ }) -join ' ')
+                        $row["privileges_only_in_$k"] = (@($privs | Where-Object { $s4u[1] -notcontains $_ }) -join ' ')
+                    }
+                    # The decision against the full sign-in token: one that
+                    # is an administrator's or holds a refused privilege must
+                    # have been refused for that; one that is neither must
+                    # have installed.
+                    $bad = $row["${k}_administrator"] -or $row["${k}_refused_privileges"]
+                    $row["${k}_agrees"] = if (-not $first) { 'not installed for' }
+                    elseif ($exceptions -contains $a) { 'n/a' }
+                    elseif ($bad) { [bool]($first.result -eq 'refused' -and ($first.text -like "*$admin*" -or $first.text -like "*$right*")) }
+                    else { [bool]($first.result -eq 'installed') }
+                } catch {
+                    $row["${k}_shown"] = 'no'
+                    $row["${k}_agrees"] = 'not shown'
+                    $row["${k}_error"] = $_.Exception.GetBaseException().Message
+                }
+            }
+            Remove-Variable pw
+            $tokens.Add([pscustomobject]$row)
+            Save-Results
+        }
+    }
+} finally {
+    Restore-All
+    foreach ($u in @($local.Keys)) { Remove-LocalUser -Name $u -ErrorAction SilentlyContinue }
+    $local.Clear()
+    Log "run $RunId ended"
+    Save-Results
+    Write-S3Object -BucketName $Bucket -Key "results/$RunId/done" -Content (Get-Date -Format o) -Region $Region | Out-Null
+}

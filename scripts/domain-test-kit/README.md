@@ -4,17 +4,19 @@ One run of the installer's domain-member check (a domain member checked
 against its own token, by a one-shot SYSTEM service) on a real domain:
 one domain controller (`vt.lab`) and one member computer (`VTMEMBER`),
 throwaway, in an AWS **staging** account. Not yet run against AWS:
-`stack.yaml` passes `cfn-lint`, the shell scripts pass `shellcheck`, and
-the PowerShell scripts parse in Windows PowerShell 5.1. Nothing more has
-been tried.
+`stack.yaml` passes `cfn-lint`, the shell scripts pass `shellcheck` and
+their tests against a stand-in AWS CLI (`test/test.sh`, below), and the
+PowerShell scripts parse in Windows PowerShell 5.1. Nothing more has been
+tried.
 
 ## What it makes
 
 - **A network of its own:** a VPC with one private subnet. It has no
   internet gateway, no NAT and no peering, so it can reach nothing else
   in the account. The machines can reach each other, the S3 gateway
-  endpoint and the Systems Manager endpoints (ssm, ssmmessages,
-  ec2messages), and nothing else.
+  endpoint (whose policy allows the lab's own bucket only) and the
+  Systems Manager endpoints (ssm, ssmmessages, ec2messages), and nothing
+  else.
 - **No way in:** no key pair, no open port, no public address, and no
   sessions. The machines' role has no data-channel permission, so
   Session Manager can't reach them even where it is allowed. The kit
@@ -24,24 +26,34 @@ been tried.
 - **Their role:** only what the SSM agent needs for Run Command, plus
   each machine's own part of the bucket and of the password
   parameters. It does not use `AmazonSSMManagedInstanceCore`, which can
-  read every parameter in the account.
+  read every parameter in the account, and has no compliance or package
+  reports. The document reads (`ssm:GetDocument` and the like) are the
+  agent's usual ones: they can read the account's SSM documents, nothing
+  of another machine.
 - **Two machines, Windows Server 2025 (license included):** the DC is a
   t3.medium and the member a t3.large. Disks are encrypted gp3, IMDSv2
   only.
-- **A private bucket,** reachable only through the lab's endpoint and by
-  the operator, for four things: the scripts, the one-time domain-join
-  file (deleted once used), the test build, and the results. Its objects
-  expire after 2 days.
+- **A private bucket** for the scripts, the one-time domain-join file
+  (deleted once used), the two test builds, the machines' logs
+  (`status/`) and the results. Its objects can be read or written only
+  through the lab's endpoint or by the operator's role (the IAM ARN of
+  the role `up.sh` runs as, path included); the bucket itself and its
+  policy can always be deleted. Its objects expire after 2 days.
 - **Password parameters (SecureString),** under `/vtlab/<stack>/pw/`. The
   DC may write them and the member may read them, nothing else.
 - **They end by themselves:** each machine shuts itself down at the end
   time, and shutdown terminates it. An EventBridge Scheduler entry also
   terminates both at that time, in case Windows hangs. The default end is
-  24 hours after `up.sh` (`--hours` changes it).
+  24 hours after `up.sh` (`--hours`, 1 to 48, changes it). **The
+  endpoints, the bucket and the parameters stay until `down.sh`:** the
+  endpoints go on costing about $0.72 a day.
 - **Everything goes with one command:** `down.sh` deletes the parameters,
   empties the bucket and deletes the stack. It then lists anything still
   there: machines, disks, network interfaces, endpoints, the VPC,
-  parameters, the bucket, schedules, roles and policies.
+  parameters, the bucket, schedules, roles and policies. It says
+  "gone" only when every check ran: a check that fails (an expired
+  login, a wrong profile or region) is listed as not checked, and it
+  exits 1.
 
 **Passwords** are generated on the DC: 24 random bytes per account. Each
 is set in AD and stored only as its SecureString parameter. They are
@@ -55,30 +67,66 @@ password is discarded.
 From Linux, with bash, the AWS CLI v2, GNU date and `sha256sum`:
 
 ```sh
-./up.sh   --profile P --account ACCOUNT_ID       # refuses if the profile reaches another account; prints the stack name
-./run.sh  --profile P --stack vtlab-xxxxxx --build DIR \
-          --agent-sha256 HEX --launcher-sha256 HEX
-./down.sh --profile P --stack vtlab-xxxxxx
+./up.sh   --profile P --account ACCOUNT_ID       # prints the stack name first
+./run.sh  --profile P --account ACCOUNT_ID --stack vtlab-xxxxxx \
+          --build DIR --agent-sha256 HEX --launcher-sha256 HEX \
+          --build2 DIR2 --agent2-sha256 HEX --launcher2-sha256 HEX
+./down.sh --profile P --account ACCOUNT_ID --stack vtlab-xxxxxx
 ```
 
+Each refuses if the profile reaches another account than `--account`,
+or if its login does not work.
+
 - **Room first:** `up.sh` checks there is room for one more VPC and 4
-  more running on-demand vCPUs before it makes anything.
-- **The build** in `DIR` is a release-shape Windows build
-  (`GOOS=windows go build ./cmd/vettid-agent`, and the launcher built
-  with `-ldflags -H=windowsgui`), not the `runtest` build. It is named
-  by its two sha256 hashes. `run.sh` checks them before uploading, and
-  the member checks them again before running anything. A mismatch
-  stops the run.
-- **Results** land in `results/<time>/` beside the scripts (ignored by
-  git):
-- `results.csv`: one row per case. It gives the expected outcome, the
-  result, whether it matched, the exit code, the text shown, what was
-  there while installed, and what was left after uninstall.
-- `tokens.json`: the token comparison and its agreement with the check (case 30).
-- `runner.log`: step names only.
+  more running on-demand vCPUs, plus a margin of 8 (`--margin-vcpus`)
+  for a staging host replaced that day, before it makes anything. Better
+  still, no staging release while the lab is up.
+- **The builds.** `DIR` is a release-shape Windows build of the commit
+  under test (`GOOS=windows go build -o vettid-agent.exe
+  ./cmd/vettid-agent`, and the launcher built with `-ldflags
+  -H=windowsgui`), not the `runtest` build. `DIR2` is the same commit
+  built again with another release stamp, so that its program has
+  another hash: add `-ldflags "-X
+  main.releaseStamp=vettid-agent-release/labtest2/<commit>"` to the
+  program's build (the launcher may be the same file). The upgrade case
+  upgrades from the first to the second, and only with two hashes can
+  the put-back of the old files be seen. Each file is named by its
+  sha256. `run.sh` checks them before uploading, and the member checks
+  them again before running anything. A mismatch stops the run.
+- **Waiting:** `run.sh` waits for both machines' "ready" markers, at
+  most `--ready-minutes` (90). If either machine's set-up fails, or the
+  time runs out, it shows the machines' logs and errors (they upload
+  them to `status/` at each stage) and runs nothing.
+- **Results** land in `results/<run id>/` beside the scripts (ignored by
+  git). The runner saves them after every case, so a run that stops
+  part way keeps what it did; `run.sh` says so, and shows the runner's
+  own error output when it ends badly. A case that fails with an error
+  is recorded as `ERROR` and the next one runs. Whatever the run changes
+  on the member (a firewall rule, the clock, group members, user rights)
+  is put back at its end, and a second run starts by putting back what
+  an earlier one left.
+  - `results.csv`: one row per case. It gives the expected outcome, the
+    result, whether it matched, the exit code, the text shown, what was
+    there while installed, and what was left after uninstall.
+  - `tokens.json`: the token comparison and its agreement with the check.
+  - `runner.log`: step names only.
 
 Results hold no password. They do hold the texts install shows and the
 test accounts' SIDs.
+
+**Mails.** The one Run Command sends one "VaultHostAccess" security mail.
+The roles, policies and bucket policy are made and deleted with the
+operator's own login, which the account's audit rules report as changes
+outside a deploy: about 11 at `up.sh` (CreateRole, AttachRolePolicy,
+PutRolePolicy, PutBucketPolicy and the like) and 4 or more at `down.sh`
+(DeleteRole, DeleteBucketPolicy and the like).
+
+**Tests of the scripts:** `test/test.sh` runs `up.sh`, `run.sh` and
+`down.sh` against `test/aws`, a stand-in for the AWS CLI: a working
+login, an expired one, a wrong account, a bad `--hours`, a copy or a
+deployment that fails half way, a deletion not confirmed, a check that
+fails, a machine whose set-up failed, a runner that failed, and builds
+with the wrong or the same hash. CI runs it.
 
 ## The cases
 
@@ -87,76 +135,96 @@ token as a consent prompt gives it. Each install case installs a pairing
 for one account, records the outcome and what is there, and uninstalls
 when it installed. Cases run in this order.
 
-| # | Member | Set-up | Expected |
-|---|---|---|---|
-| 1 | `VTLAB\vt-upn` | UPN `upn.differs@vt.lab`: its name part is not the account's name | installs. The first case: the logon is made with `DOMAIN\name`'s two halves, where Windows documents a UPN |
-| 2 | `VTLAB\vt-upnsfx` | UPN `vt-upnsfx@corp.example`, a second suffix | installs |
-| 3 | `VTLAB\vt-std` | Domain Users only | installs; no check service afterwards |
-| 4 | `VTLAB\vt-ladm` | itself in the member's Administrators | refused: administrator |
-| 5 | `VTLAB\vt-g1` | global group VT-LocalAdmins in Administrators | refused: administrator |
-| 6 | `VTLAB\vt-nest` | VT-Inner (global) in VT-Outer (universal) in Administrators | refused: administrator. A lookup by name sees only direct members |
-| 7 | `VTLAB\vt-dl` | domain-local VT-DomLocal in Administrators | refused: administrator |
-| 8 | `VTLAB\vt-dadm` | Domain Admins (in Administrators by the join) | refused: administrator |
-| 9 | `VTLAB\vt-backup` | VT-Backup in the member's Backup Operators | refused: a right |
-| 10 | `VTLAB\vt-debug` | VT-Debug given SeDebugPrivilege on the member | refused: a right |
-| 11 | `VTLAB\vt-rdu` | VT-RDP in Remote Desktop Users | installs |
-| 12 | `VTLAB\vt-prot` | Protected Users | recorded; installs, I expect |
-| 13 | `VTLAB\vt-off` | disabled | refused: "the account is disabled" |
-| 14 | `VTLAB\vt-hours` | no logon hours | recorded; refused, outside its logon hours, I expect |
-| 15 | `VTLAB\vt-expired` | expired yesterday | refused: "the account has expired" |
-| 16 | `VTLAB\vt-denynet` | denied access to the member from the network (the S4U logon is a network logon) | refused: "may not access this computer from the network" |
-| 17 | `VTLAB\vt-denyloc` | denied local sign-in on the member | recorded; installs, I expect |
-| 18 | `VTLAB\vt-std` | INTERACTIVE put in Backup Operators for this case | refused: a right, through Backup Operators |
-| 19 | `vt-std@vt.lab` | named by UPN | recorded |
-| 20 | `vtlocalstd` | a local standard account | installs, by the local path (no check service) |
-| 21 | `VTLAB\vt-std` | installed by `VTLAB\vt-inst`, a domain account in Administrators | installs |
-| 22 | `VTLAB\vt-std` | the controller blocked by the member's firewall, SYSTEM's tickets purged | refused: "no domain controller could be reached"; nothing left |
-| 23 | `VTLAB\vt-std` | the same, retried with the controller reachable again | installs |
-| 24 | `VTLAB\vt-std` | the member's clock 10 minutes fast | recorded; refused, I expect |
-| 25 | `VTLAB\vt-std` | installed, then put in Administrators, then `install --upgrade` | refused: "no longer passes install's checks"; the old files back |
-| 26 | `VTLAB\vt-std` | a leftover check service (`vettid-agent-member-check-` and 16 hex digits) as an interrupted install leaves it | `status` names it; the install removes it and installs |
-| 27 | `VTLAB\vt-std` | a foreign service under such a name | refused, naming it ("left alone"); it is not touched |
-| 28 | `VTLAB\vt-std` | `status --name` as the member, ordinary token | "Not paired" |
-| 29 | `VTLAB\vt-rdu` | `status --name` as another domain user | refused |
-| 30 | 15 accounts | the S4U token (what the check reads) against real interactive and batch sign-ins, the full half of a split token | per account: the groups (deny-only marked) and privileges only a real sign-in has, any of them in Administrators, and whether the full sign-in token is an administrator's or holds a refused privilege. `*_agrees` compares that with the check's decision: it must be "refused" for such a token (nested and domain-local groups, deny-only groups, restricted rights), and not a refusal as administrator or for a right otherwise |
+A row **matches** only when all of it holds: for "installs", the install
+passed and, after the uninstall, nothing of the pairing is left (no
+service, folder, configuration or `vtdr-*` account). The uninstall may
+exit 1 for one thing only: the service account's profile, which Windows
+may hold for a while (uninstall waits about 2 minutes for it); that is
+expected and named in the row's note. For a refusal: the exit is not 0,
+the text has the refusal's words, and nothing is left.
 
-For every case that installed, after uninstall: no services, no folders,
-no `vtdr-*` accounts. Each check leaves one event 7024 in the member's
-System log; that is expected.
+| Case | Member | Set-up | Expected |
+|---|---|---|---|
+| upn-differs | `VTLAB\vt-upn` | UPN `upn.differs@vt.lab`: its name part is not the account's name | installs. The first case: the logon is made with `DOMAIN\name`'s two halves, where Windows documents a UPN |
+| upn-suffix | `VTLAB\vt-upnsfx` | UPN `vt-upnsfx@corp.example`, a second suffix | installs |
+| name-is-upn-prefix | `VTLAB\vt-a` (UPN `a.real@vt.lab`) | `vt-b`, in VT-LocalAdmins, has the UPN `vt-a@vt.lab` | installs; never checked as `vt-b` (a refusal as administrator would say it was) |
+| std | `VTLAB\vt-std` | Domain Users only | installs; no check service afterwards |
+| direct-admin | `VTLAB\vt-ladm` | itself in the member's Administrators | refused: administrator |
+| group-admin | `VTLAB\vt-g1` | global group VT-LocalAdmins in Administrators | refused: administrator |
+| nested-admin | `VTLAB\vt-nest` | VT-Inner (global) in VT-Outer (universal) in Administrators | refused: administrator. A lookup by name sees only direct members |
+| domlocal-admin | `VTLAB\vt-dl` | domain-local VT-DomLocal in Administrators | refused: administrator |
+| domain-admins | `VTLAB\vt-dadm` | Domain Admins (in Administrators by the join) | refused: administrator |
+| backup-operators | `VTLAB\vt-backup` | VT-Backup in the member's Backup Operators | refused: a right |
+| debug-right | `VTLAB\vt-debug` | VT-Debug given SeDebugPrivilege on the member | refused: a right |
+| rdp-users | `VTLAB\vt-rdu` | VT-RDP in Remote Desktop Users | installs |
+| protected-users | `VTLAB\vt-prot` | Protected Users | recorded; installs, I expect |
+| disabled | `VTLAB\vt-off` | disabled | refused: "the account is disabled" |
+| no-logon-hours | `VTLAB\vt-hours` | no logon hours | recorded; refused, outside its logon hours, I expect |
+| expired | `VTLAB\vt-expired` | expired yesterday | refused: "the account has expired" |
+| locked-out | `VTLAB\vt-locked` | locked out just before (six wrong passwords; the lab's threshold is 5) | refused: "the account is locked out" |
+| deny-network | `VTLAB\vt-denynet` | denied access to the member from the network (the S4U logon is a network logon) | refused: "may not access this computer from the network" |
+| deny-local | `VTLAB\vt-denyloc` | denied local sign-in on the member | recorded; installs, I expect |
+| interactive-in-backup | `VTLAB\vt-std` | INTERACTIVE put in Backup Operators for this case | refused: a right, through Backup Operators |
+| upn-name | `vt-std@vt.lab` | named by UPN | recorded |
+| local-std | `vtlocalstd` | a local standard account | installs, by the local path (no check service) |
+| installer-domain | `VTLAB\vt-std` | installed by `VTLAB\vt-inst`, a domain account in Administrators | installs |
+| dc-unreachable | `VTLAB\vt-std` | the controller blocked by the member's firewall, SYSTEM's tickets purged | refused: "no domain controller could be reached"; nothing left |
+| dc-back | `VTLAB\vt-std` | the same, retried with the controller reachable again | installs |
+| upgrade-refused | `VTLAB\vt-upg` | installed with the first build; then VT-Later, a group it is in, put in Administrators (which only the token check sees, after the files are swapped); `install --upgrade` with the second build | refused: administrator, "its program is as it was"; both installed files have the first build's hashes again; the service's start is not disabled, and it starts |
+| repair-refused | `VTLAB\vt-upg` | VT-Later in Administrators again; `install --repair` with the installed program | refused: administrator, "no password or file was changed"; the program's hash unchanged |
+| repair-passes | `VTLAB\vt-upg` | VT-Later out again; `install --repair` | "Repaired pairing" |
+| upgrade-uninstall | `VTLAB\vt-upg` | the upgrade cases' pairing uninstalled | nothing left |
+| leftover-check-service | `VTLAB\vt-std` | installed; a leftover check service made with `New-Service` exactly as the connector makes it (its stored command line checked); `status --name`; uninstall; then another leftover and another install | `status` names the leftover; uninstall removes it; the next install removes the other and installs |
+| foreign-check-name | `VTLAB\vt-std` | a foreign service under a check's name | refused, naming it ("left alone"); it is still there |
+| sign-in-rights | 16 accounts | the 16 accounts of the token comparison given "log on as a batch job" and "as a service" on the member (put back at the end) | done; not a check of the connector |
+| member-status | `VTLAB\vt-std` | `status --name` as the member, ordinary token | exit 0, "Not paired." |
+| other-user-status | `VTLAB\vt-rdu` | `status --name` as another domain user | refused, telling nothing of the pairing |
+| clock-10min-fast | `VTLAB\vt-std` | the member's clock 10 minutes fast; set back by a stopwatch afterwards, and checked to be within a minute | recorded; refused, I expect |
+| token-comparison | 16 accounts | the S4U token against real interactive, batch and service sign-ins, the full half of a split token; the accounts are given "log on as a batch job" and "as a service" for this and the two status cases only | see below |
+
+**The token comparison** (`tokens.json`), per account: the groups
+(deny-only marked) and privileges only a real sign-in has, any of them in
+Administrators, and whether the full sign-in token is an administrator's
+or holds a refused privilege. `<kind>_agrees` compares that with the
+check's decision: for such a token the check must have refused as an
+administrator or for a right; for any other token it must have
+installed. `vt-denynet` and `vt-prot` are named exceptions (`n/a`): the
+network sign-in is denied to the one, and Protected Users may refuse the
+S4U logon. A sign-in that fails is `<kind>_shown: no`, never agreement.
+The S4U token here is made by the account's UPN (`WindowsIdentity`'s
+way); the connector's own logon gives the name's two halves, which the
+install cases test.
+
+Each check leaves one event 7024 in the member's System log; that is
+expected.
 
 **Not covered:**
 - Entra ID: refused before any logon; there is no tenant here.
 - SID history and trusts between forests: SID history can only be
-  given from another forest's account, which needs a second forest (one
-  more controller, about $3.20 a day, and a trust).
+  given from another forest's account, which needs a second forest.
 - A roaming profile.
 - Windows 11 as the member: EC2 has no license-included Windows 11.
 - Killing an install partway through: the check takes a fraction of a
-  second, so that race is left to CI's held-check test. Case 26 covers
-  the leftover it would leave.
+  second, so that race is left to CI's held-check tests. The leftover
+  case covers what it would leave.
 
 ## Cost of one day (us-east-1, on demand)
 
 | Item | Per hour | 24 h |
 |---|---|---|
-| DC t3.medium: $0.0416 instance + 2 vCPU × $0.046 Windows license | $0.134 | $3.21 |
-| Member t3.large: $0.0832 + 2 × $0.046 | $0.175 | $4.20 |
-| Disks: 2 × 50 GB gp3 at $0.08 per GB-month | | $0.27 |
+| DC t3.medium, Windows | about $0.0602 | $1.44 |
+| Member t3.large, Windows | about $0.1111 | $2.67 |
+| Disks: 2 × 50 GB gp3 at $0.08 per GB-month | | $0.26 |
 | Three interface endpoints at $0.01 an hour each | $0.03 | $0.72 |
 | S3, parameters (standard), Scheduler, CloudFormation, data | | ≈ $0 |
-| **Total** | | **≈ $8.40** (say under $10) |
+| **Total** | | **≈ $5.10** (say under $10) |
 
-There is no NAT gateway and no public IPv4 address, so neither is
-charged. Where the figures come from:
-- The $0.046 per vCPU-hour Windows license rate is from AWS's "Optimize
-  CPUs for license-included instances" page.
-- The base instance prices are the published Linux on-demand rates.
-- The endpoint rate is from AWS's PrivateLink pricing example.
-- The gp3 rate is from the EBS pricing page's example. That page names no
-  region for it.
-
-I could not read the Windows rows of the EC2 price table itself, so
-check it in the Pricing Calculator before you ask.
+T3 CPU credits under steady load may add a few dollars. There is no NAT
+gateway and no public IPv4 address, so neither is charged. The Windows
+T3 rates are AWS's published ones as quoted in its T3 announcement; I
+could not read the EC2 price table itself, so check them in the Pricing
+Calculator before you ask. After the machines end, the endpoints go on
+costing $0.72 a day until `down.sh`.
 
 ## Known unknowns
 
@@ -164,11 +232,19 @@ check it in the Pricing Calculator before you ask.
   as from a consent prompt). The runner gets it through a scheduled task
   with "run with highest privileges" and a stored password. If Windows
   gives that logon a token install doesn't accept, every case shows the
-  same "not elevated" text, and the runner needs another way in. Case 1
-  shows this at once.
+  same "not elevated" text and none matches. The first case shows this
+  at once.
 - **Endpoint use by the SSM agent:** recent SSM agents may fetch Run
   Command messages over the ssmmessages control channel. The role allows
   only the control channel, so if a run never starts, check the agent's
   log on the member for refused calls.
-- **The member-status cases** grant two accounts "log on as a batch job"
-  for their duration only, and set it back after.
+- **Who runs the user data:** EC2Launch runs it as the local
+  administrator when it generates a random password, otherwise as
+  SYSTEM. Each machine's log says which.
+- **The domain's second boot:** the controller fetches its script again
+  before stage 2 adds the DNS forwarder, so it relies on the promotion
+  having set one. If not, the controller's log in `status/` shows it.
+- **AWS's own buckets:** the S3 endpoint lets the machines reach the
+  lab's bucket only, so the SSM agent cannot update itself from AWS's
+  buckets during the day. Run Command needs no S3; an agent too old for
+  the control channel would show in its log as above.

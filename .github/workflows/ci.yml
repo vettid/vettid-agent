@@ -1019,7 +1019,10 @@ jobs:
       - name: shellcheck scripts/
         # The files directly in scripts/, and the domain test kit's shell
         # scripts (its other files are PowerShell and CloudFormation).
-        run: ./shellcheck-v0.11.0/shellcheck --version && find scripts -maxdepth 1 -type f -exec ./shellcheck-v0.11.0/shellcheck {} + && ./shellcheck-v0.11.0/shellcheck scripts/domain-test-kit/*.sh
+        run: ./shellcheck-v0.11.0/shellcheck --version && find scripts -maxdepth 1 -type f -exec ./shellcheck-v0.11.0/shellcheck {} + && ./shellcheck-v0.11.0/shellcheck scripts/domain-test-kit/*.sh scripts/domain-test-kit/test/test.sh scripts/domain-test-kit/test/aws scripts/domain-test-kit/test/sleep
+      - name: the domain test kit's scripts against a stand-in AWS CLI
+        # No AWS call: test/aws answers instead.
+        run: scripts/domain-test-kit/test/test.sh
 
   gitleaks:
     # Pinned binary over the full history (the gitleaks action fails on a

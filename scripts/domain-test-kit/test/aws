@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# A stand-in for the AWS CLI, for test.sh: answers the calls up.sh, run.sh
+# and down.sh make, from a state folder ($STUB_DIR), and logs each call
+# to $STUB_DIR/calls. STUB_EXPIRED=1 fails every call as an expired login
+# would; STUB_FAIL=<words> fails the first call whose arguments contain
+# them, once.
+set -uo pipefail
+dir=${STUB_DIR:?}
+args=()
+while [ $# -gt 0 ]; do
+  case $1 in --profile|--region) shift 2 ;; *) args+=("$1"); shift ;; esac
+done
+all="${args[*]}"
+echo "$all" >>"$dir/calls"
+if [ "${STUB_EXPIRED:-}" = 1 ]; then
+  echo "An error occurred (ExpiredToken) when calling the operation: The security token included in the request is expired" >&2
+  exit 254
+fi
+if [ -n "${STUB_FAIL:-}" ] && [[ $all == *"$STUB_FAIL"* ]] && [ ! -e "$dir/failed-once" ]; then
+  touch "$dir/failed-once"
+  echo "An error occurred (InternalError) when calling the operation: made to fail ($STUB_FAIL)" >&2
+  exit 254
+fi
+acct=${STUB_ACCOUNT:-123456789012}
+q() { # the value of --query, if any
+  local i; for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[$i]}" = --query ] && { echo "${args[$((i + 1))]}"; return; }; done
+}
+gone() { [ -e "$dir/deleted" ]; }
+case "${args[0]} ${args[1]}" in
+  "sts get-caller-identity")
+    case $(q) in Account) echo "$acct" ;; Arn) echo "arn:aws:sts::$acct:assumed-role/AWSReservedSSO_Admin_0123abcd/someone" ;; esac ;;
+  "iam get-role") echo "arn:aws:iam::$acct:role/aws-reserved/sso.amazonaws.com/${args[3]}" ;;
+  "ec2 describe-vpcs")
+    case $all in *Name=tag:Name*|*vpc-id*) gone || echo vpc-0lab ;; *) echo 3 ;; esac ;;
+  "service-quotas get-service-quota") case $all in *L-F678F1CE*) echo 5.0 ;; *) echo 64.0 ;; esac ;;
+  "ec2 describe-instances") case $all in *CpuOptions*) printf '2\t2\n' ;; *) gone || echo i-0abc123 ;; esac ;;
+  "cloudformation deploy") echo "deployed" ;;
+  "cloudformation describe-stacks")
+    if gone; then echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id x does not exist" >&2; exit 254; fi
+    case $(q) in *StackStatus*) echo CREATE_COMPLETE ;; *Bucket*) echo vtlab-bucket-0lab ;; *MemberId*) echo i-0abc123 ;; esac ;;
+  "cloudformation describe-stack-resources") case $(q) in *Vpc*) echo vpc-0lab ;; *Bucket*) echo vtlab-bucket-0lab ;; esac ;;
+  "cloudformation delete-stack") ;;
+  "cloudformation wait") touch "$dir/deleted" ;;
+  "ssm get-parameters-by-path") [ -e "$dir/params-deleted" ] || printf '/vtlab/x/pw/vt-std\t/vtlab/x/pw/vt-upn\n' ;;
+  "ssm delete-parameter") touch "$dir/params-deleted" ;;
+  "s3 rm") ;;
+  "s3 cp")
+    # results/<run id>/ to a folder: what the runner saved.
+    if [[ ${args[2]} == s3://*/results/*/ ]]; then
+      mkdir -p "${args[3]}"
+      [ "${STUB_RESULTS:-full}" = none ] || printf '"case","member","expected","result","matches","exit"\n"std","VTLAB\\vt-std","pass","installed","yes","0"\n' >"${args[3]}/results.csv"
+      [ "${STUB_RESULTS:-full}" = full ] && touch "${args[3]}/done"
+    elif [[ ${args[2]} == s3://*/status/* && ${args[3]} == - ]]; then
+      echo "log line of ${args[2]##*/}"
+    fi ;;
+  "s3api head-object")
+    key=${args[*]: -1}
+    case $all in
+      *status/dc-ready*|*status/member-ready*) [ "${STUB_NOT_READY:-}" = 1 ] && exit 254 ;;
+      *status/member-error*) [ "${STUB_MEMBER_ERROR:-}" = 1 ] || exit 254 ;;
+      *status/member.log*) [ "${STUB_MEMBER_ERROR:-}" = 1 ] || exit 254 ;;
+      *) exit 254 ;;
+    esac
+    : "$key" ;;
+  "s3api head-bucket")
+    if gone; then echo "An error occurred (404) when calling the HeadBucket operation: Not Found" >&2; exit 254; fi ;;
+  "ssm send-command") echo cmd-0123 ;;
+  "ssm get-command-invocation")
+    case $(q) in Status) echo "${STUB_RUN_STATUS:-Success}" ;; *) printf 'runner output\tWrite-S3Object: access denied\n' ;; esac ;;
+  "ec2 describe-volumes"|"ec2 describe-network-interfaces"|"ec2 describe-vpc-endpoints"|"scheduler list-schedules"|"iam list-roles"|"iam list-policies") ;;
+  *) echo "stub aws: no answer for: $all" >&2; exit 99 ;;
+esac
