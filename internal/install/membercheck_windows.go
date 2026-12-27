@@ -78,6 +78,11 @@ const (
 	codeTimeLimit     = 0x56450007 // the check's own time limit
 	codeTokenBase     = 0x56460000 // | Windows' error
 	codePrivilegeBase = 0x56470000 // | 1 + the privilege's place in PrivilegesRefused
+	// A refused logon with a substatus: | the status's Windows error << 12
+	// | the substatus's, both from 1 to 0xFFF. Otherwise codeTokenBase.
+	codeTokenSubBase = 0x58000000
+	codeTokenSubMask = 0xFF000000
+	codeTokenSubMax  = 0xFFF
 )
 
 // MemberCheckLimitCode is the check's exit code at its own time limit.
@@ -143,6 +148,8 @@ func verdictCode(err error) uint32 {
 			return codePrivilegeBase | uint32(i+1)
 		}
 		return codePrivileged
+	case errors.Is(err, ErrTokenNotBuilt) && logonSubCode(err) != 0:
+		return logonSubCode(err)
 	case errors.Is(err, ErrTokenNotBuilt) && errors.As(err, &errno) && errno != 0 && uint32(errno) <= 0xFFFF:
 		return codeTokenBase | uint32(errno)
 	case errors.Is(err, ErrTokenNotBuilt):
@@ -150,6 +157,21 @@ func verdictCode(err error) uint32 {
 	default:
 		return codeNotChecked
 	}
+}
+
+// logonSubCode is the verdict for a refused logon with a substatus that
+// maps to a Windows error, both errors small enough for the code; 0
+// otherwise.
+func logonSubCode(err error) uint32 {
+	var le logonError
+	if !errors.As(err, &le) || le.sub == 0 {
+		return 0
+	}
+	st, sub := uint32(le.status), uint32(le.sub)
+	if st == 0 || st > codeTokenSubMax || sub > codeTokenSubMax {
+		return 0
+	}
+	return codeTokenSubBase | st<<12 | sub
 }
 
 // refusedPrivilege is the place in PrivilegesRefused of the privilege an
@@ -191,8 +213,11 @@ func verdictError(code uint32) error {
 		return ErrEntraID
 	case code == codeTokenUnknown:
 		return fmt.Errorf("%w: Windows gave no error code", ErrTokenNotBuilt)
+	case code&codeTokenSubMask == codeTokenSubBase && code>>12&codeTokenSubMax != 0 && code&codeTokenSubMax != 0:
+		st, sub := code>>12&codeTokenSubMax, code&codeTokenSubMax
+		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code: st, err: windows.Errno(st), sub: sub, subErr: windows.Errno(sub)})
 	case code&0xFFFF0000 == codeTokenBase:
-		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code & 0xFFFF, windows.Errno(code & 0xFFFF)})
+		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code: code & 0xFFFF, err: windows.Errno(code & 0xFFFF)})
 	case code == codeNotChecked:
 		return fmt.Errorf("%w: the check of the member's own token could not be made", ErrNotChecked)
 	default:

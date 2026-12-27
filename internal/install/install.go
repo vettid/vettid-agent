@@ -203,12 +203,21 @@ const (
 
 // windowsError is a Windows error with its code: Windows' message, then
 // the code.
+// sub and subErr, when sub is not 0, are the substatus of a refused
+// logon: the account restriction it was refused for.
 type windowsError struct {
-	code uint32
-	err  error
+	code   uint32
+	err    error
+	sub    uint32
+	subErr error
 }
 
-func (e windowsError) Error() string { return fmt.Sprintf("%v, error %d", e.err, e.code) }
+func (e windowsError) Error() string {
+	if e.sub != 0 {
+		return fmt.Sprintf("%v, error %d (%v, error %d)", e.err, e.code, e.subErr, e.sub)
+	}
+	return fmt.Sprintf("%v, error %d", e.err, e.code)
+}
 func (e windowsError) Unwrap() error { return e.err }
 
 // tokenCode is the Windows error code err carries, or 0.
@@ -229,9 +238,25 @@ func noDomainController(err error) bool {
 
 // tokenReason is what Windows said, in words, for a token that could not
 // be built; otherwise Windows' message and its code (AGENT-PLAN §11,
-// 0.1.51).
+// 0.1.51). A substatus Windows gave is the reason when it has words here,
+// since it says which restriction refused the logon; which text is shown
+// still follows the status (noDomainController).
 func tokenReason(err error) string {
-	switch tokenCode(err) {
+	var w windowsError
+	if errors.As(err, &w) && w.sub != 0 {
+		if r := reasonWords(w.sub); r != "" {
+			return r
+		}
+	}
+	if r := reasonWords(tokenCode(err)); r != "" {
+		return r
+	}
+	return detail(err)
+}
+
+// reasonWords is a Windows error of a refused logon in words, or "".
+func reasonWords(code uint32) string {
+	switch code {
 	case errLogonTypeNotGranted:
 		return "the account may not access this computer from the network"
 	case errAccountDisabled:
@@ -245,7 +270,7 @@ func tokenReason(err error) string {
 	case errNoSuchUser:
 		return "the account is unknown to the domain"
 	}
-	return detail(err)
+	return ""
 }
 
 // detail is err's text without the sentinel's own words, for Refusal.

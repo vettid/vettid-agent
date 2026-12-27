@@ -449,3 +449,63 @@ func TestEndProcessNotEnded(t *testing.T) {
 		t.Errorf("ended: %v", err)
 	}
 }
+
+// A refused logon's substatus crosses the check service: the reason names
+// the restriction it gives, while the text shown (A or B) still follows
+// the status, so a substatus never makes a refusal read as "no domain
+// controller". A substatus Windows has no error for is not carried.
+func TestLogonSubstatus(t *testing.T) {
+	const restriction, disabled, noLogonServers = 1327, 1331, 1311
+	refused := func(le logonError) error { return fmt.Errorf("%w: %w", ErrTokenNotBuilt, le) }
+	for _, c := range []struct {
+		name     string
+		le       logonError
+		code     uint32
+		text, in string // words of the text shown, and of its reason
+	}{
+		{"restriction, disabled", logonError{pkg: "Kerberos", status: restriction, sub: disabled},
+			codeTokenSubBase | restriction<<12 | disabled, "and Windows refused", "(the account is disabled)"},
+		{"no logon servers, disabled", logonError{pkg: "Kerberos", status: noLogonServers, sub: disabled},
+			codeTokenSubBase | noLogonServers<<12 | disabled, "no domain controller could be reached", "(the account is disabled)"},
+		{"restriction, a substatus saying no logon servers", logonError{pkg: "Kerberos", status: restriction, sub: noLogonServers},
+			codeTokenSubBase | restriction<<12 | noLogonServers, "and Windows refused", "error 1311"},
+		{"a substatus with no Windows error", logonError{pkg: "Kerberos", status: restriction, rawSub: 0xC0FFFFFF},
+			codeTokenBase | restriction, "and Windows refused", "error 1327"},
+		{"a substatus too large for the code", logonError{pkg: "Kerberos", status: restriction, sub: 0x1000},
+			codeTokenBase | restriction, "and Windows refused", "error 1327"},
+	} {
+		code := verdictCode(refused(c.le))
+		if code != c.code {
+			t.Errorf("%s: code %#x, want %#x", c.name, code, c.code)
+			continue
+		}
+		back := verdictError(code)
+		if !errors.Is(back, ErrTokenNotBuilt) {
+			t.Errorf("%s: back as %v", c.name, back)
+			continue
+		}
+		text := Refusal(back, dom.Name)
+		if !strings.Contains(text, c.text) || !strings.Contains(text, c.in) {
+			t.Errorf("%s: %q, want %q and %q", c.name, text, c.text, c.in)
+		}
+	}
+	// Codes of the substatus form with a part missing are no verdict.
+	for _, code := range []uint32{codeTokenSubBase, codeTokenSubBase | disabled, codeTokenSubBase | restriction<<12} {
+		if err := verdictError(code); !errors.Is(err, ErrNotChecked) || !strings.Contains(err.Error(), "no verdict") {
+			t.Errorf("%#x: %v", code, err)
+		}
+	}
+	// Windows' own mapping: STATUS_ACCOUNT_RESTRICTION with
+	// STATUS_ACCOUNT_DISABLED; and a substatus it has no error for.
+	le := newLogonError("Kerberos", 0xC000006E, 0xC0000072)
+	if le.status != restriction || le.sub != disabled || !strings.Contains(le.Error(), windows.Errno(disabled).Error()) {
+		t.Errorf("mapped: %+v, %v", le, le)
+	}
+	le = newLogonError("Kerberos", 0xC000006E, 0xC0FFFFFF)
+	if le.sub != 0 || le.rawSub != 0xC0FFFFFF || !strings.Contains(le.Error(), "0xc0ffffff") {
+		t.Errorf("unmapped: %+v, %v", le, le)
+	}
+	if le = newLogonError("Kerberos", 0xC000006E, 0); le.sub != 0 || le.rawSub != 0 {
+		t.Errorf("none: %+v", le)
+	}
+}

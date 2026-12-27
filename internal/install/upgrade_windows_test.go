@@ -520,7 +520,7 @@ func TestUpgradeChecksMemberToken(t *testing.T) {
 	// Refused: the old files put back, the hold removed, the start set
 	// back, nothing started.
 	f = newFakeUpgrade(t)
-	f.tokenErr = fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{1311, errors.New("no logon servers")})
+	f.tokenErr = fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code: 1311, err: errors.New("no logon servers")})
 	u, err := f.upgrade()
 	if !errors.Is(err, ErrUpgradeStopped) || !errors.Is(err, ErrTokenNotBuilt) ||
 		!strings.Contains(err.Error(), "the old files were put back") {
