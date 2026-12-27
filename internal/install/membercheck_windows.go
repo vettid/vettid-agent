@@ -80,6 +80,9 @@ const (
 	codePrivilegeBase = 0x56470000 // | 1 + the privilege's place in PrivilegesRefused
 	// A refused logon with a substatus: | the status's Windows error << 12
 	// | the substatus's, both from 1 to 0xFFF. Otherwise codeTokenBase.
+	// In a take-over group: | the group's place in takeOverList << 8 |
+	// how (takeOverDirectly...).
+	codeTakeOverBase = 0x56480000
 	codeTokenSubBase = 0x58000000
 	codeTokenSubMask = 0xFF000000
 	codeTokenSubMax  = 0xFFF
@@ -126,11 +129,15 @@ func memberCheckBySID(sidString string) error {
 	if err != nil {
 		return fmt.Errorf("%w: the members of Administrators: %v", ErrNotChecked, err)
 	}
+	tgs, err := takeOverGroups()
+	if err != nil {
+		return fmt.Errorf("%w: the groups that can take over this computer: %v", ErrNotChecked, err)
+	}
 	facts, err := memberToken(name, kind)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, err)
 	}
-	return checkTokenFacts(Member{Name: name, SID: sid.String()}, sid, facts, members)
+	return checkTokenFacts(Member{Name: name, SID: sid.String()}, sid, facts, members, tgs)
 }
 
 // verdictCode is err as the check's exit code.
@@ -141,6 +148,12 @@ func verdictCode(err error) uint32 {
 		return codePassed
 	case errors.Is(err, ErrEntraID):
 		return codeEntraID
+	case errors.Is(err, ErrTakeOverGroup):
+		var to takeOverError
+		if errors.As(err, &to) && to.index >= 1 && to.index <= len(takeOverList) && to.how >= takeOverDirectly && to.how <= takeOverThroughAll {
+			return codeTakeOverBase | uint32(to.index)<<8 | uint32(to.how)
+		}
+		return codeNotChecked
 	case errors.Is(err, ErrAdministrator):
 		return codeAdministrator
 	case errors.Is(err, ErrPrivileged):
@@ -207,6 +220,23 @@ func verdictError(code uint32) error {
 		return fmt.Errorf("%w: a right of its own token", ErrPrivileged)
 	case code&0xFFFF0000 == codePrivilegeBase && code&0xFFFF >= 1 && int(code&0xFFFF) <= len(PrivilegesRefused):
 		return fmt.Errorf("%w: %s, in its own token", ErrPrivileged, PrivilegesRefused[code&0xFFFF-1])
+	case code&0xFFFF0000 == codeTakeOverBase:
+		idx, how := int(code>>8&0xFF), int(code&0xFF)
+		if idx < 1 || idx > len(takeOverList) || how < takeOverDirectly || how > takeOverThroughAll {
+			return fmt.Errorf("%w: the check of the member's own token gave no verdict (code %#x)", ErrNotChecked, code)
+		}
+		to := takeOverError{Group: takeOverList[idx-1].label, index: idx, how: how, What: "that group"}
+		switch how {
+		case takeOverDirectly:
+			to.Detail, to.What = "directly", "the account"
+		case takeOverThroughOwn:
+			to.Detail = "through one of its groups"
+		case takeOverThroughSign:
+			to.Detail = "through a group every signed-in account is in"
+		case takeOverThroughAll:
+			to.Detail = "through a group every account is in"
+		}
+		return to
 	case code == codeTimeLimit:
 		return fmt.Errorf("%w: the check of the member's own token reached its own time limit (%s)", ErrNotChecked, MemberCheckLimit)
 	case code == codeEntraID:
@@ -252,11 +282,54 @@ func CheckMemberToken(m Member, program string) (note string, err error) {
 		return note, fmt.Errorf("%w: the check of the member's own token: %v", ErrNotChecked, err)
 	}
 	if err := verdictError(code); err != nil {
-		return note, err
+		return note, nameTakeOver(err, m, local)
 	}
 	// The check read the account by its SID: the name must still be the
 	// member's.
 	return note, bound(sid, m.Name)
+}
+
+// nameTakeOver fills in a take-over refusal from the check service with
+// what this computer says: the group's name as Windows gives it, the
+// member's name, and the domain group of the take-over group's members
+// it is in it through, when the group holds just one (otherwise each of
+// them is named). Any other error is returned as it is.
+func nameTakeOver(err error, m Member, local *windows.SID) error {
+	var to takeOverError
+	if !errors.As(err, &to) {
+		return err
+	}
+	if to.how == takeOverDirectly {
+		to.What = m.Name
+	}
+	tgs, terr := takeOverGroups()
+	if terr != nil {
+		return to
+	}
+	for _, g := range tgs {
+		if g.Index != to.index {
+			continue
+		}
+		to.Group = g.Name
+		if to.how != takeOverThroughOwn {
+			break
+		}
+		var names []string
+		for _, s := range g.Members {
+			if domainUser(s) && !inDomain(s, local) {
+				names = append(names, displayName(s))
+			}
+		}
+		switch len(names) {
+		case 0:
+		case 1:
+			to.Detail, to.What = "through "+names[0], names[0]
+		default:
+			to.Detail = "through one of its groups: " + strings.Join(names, " or ")
+			to.What = strings.Join(names, " or ")
+		}
+	}
+	return to
 }
 
 // memberCheckRun runs the check service; a test seam.

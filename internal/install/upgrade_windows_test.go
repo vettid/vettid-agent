@@ -1595,7 +1595,11 @@ func TestUpgradeErrorText(t *testing.T) {
 		{"repair half", fmt.Errorf("%w: %w; the start could not be set back", ErrRepairHalf, refused), []string{text, "\n", "the start could not be set back"}, ""},
 		{"repair runs held", errors.Join(fmt.Errorf("%w: %w", ErrRepairStopped, refused), fmt.Errorf("%w: kept", ErrRepairRunsHeld)), []string{text, "\n", "kept"}, ""},
 	} {
-		got := UpgradeErrorText(c.err, `DOM\bob`)
+		act := ActUpgrade
+		if strings.HasPrefix(c.name, "repair") {
+			act = ActRepair
+		}
+		got := UpgradeErrorText(c.err, `DOM\bob`, act)
 		for _, w := range c.want {
 			if !strings.Contains(got, w) {
 				t.Errorf("%s: %q lacks %q", c.name, got, w)

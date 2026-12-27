@@ -75,7 +75,7 @@ func TestCheckTokenFacts(t *testing.T) {
 		for _, s := range f.admins {
 			members = append(members, mustSID(t, s))
 		}
-		err := checkTokenFacts(dom, mustSID(t, dom.SID), tf, members)
+		err := checkTokenFacts(dom, mustSID(t, dom.SID), tf, members, tgsOf(t, f))
 		if c.want == nil && err != nil || c.want != nil && (!errors.Is(err, c.want) || !strings.Contains(err.Error(), c.inMessage)) {
 			t.Errorf("%s: %v, want %v (%q)", c.name, err, c.want, c.inMessage)
 		}
@@ -473,6 +473,14 @@ func TestLogonSubstatus(t *testing.T) {
 			codeTokenBase | restriction, "and Windows refused", "error 1327"},
 		{"a substatus too large for the code", logonError{pkg: "Kerberos", status: restriction, sub: 0x1000},
 			codeTokenBase | restriction, "and Windows refused", "error 1327"},
+		// A status above 0xFFF is carried whole, the substatus dropped; it
+		// is never cut to another error (8453 & 0xFFF would be 261).
+		{"a status above 0xFFF, with a substatus", logonError{pkg: "Kerberos", status: 8453, sub: disabled},
+			codeTokenBase | 8453, "and Windows refused", "error 8453"},
+		{"no logon servers, a substatus above 0xFFF", logonError{pkg: "Kerberos", status: noLogonServers, sub: 0x2000},
+			codeTokenBase | noLogonServers, "no domain controller could be reached", "error 1311"},
+		{"a status that cut to 12 bits would read as 1311", logonError{pkg: "Kerberos", status: 0x1000 | noLogonServers, sub: disabled},
+			codeTokenBase | 0x1000 | noLogonServers, "and Windows refused", "error 5407"},
 	} {
 		code := verdictCode(refused(c.le))
 		if code != c.code {
@@ -507,5 +515,80 @@ func TestLogonSubstatus(t *testing.T) {
 	}
 	if le = newLogonError("Kerberos", 0xC000006E, 0); le.sub != 0 || le.rawSub != 0 {
 		t.Errorf("none: %+v", le)
+	}
+}
+
+// A domain member's token: in a take-over group through a group of its
+// token, or itself; and the verdict crosses the service and is named
+// again by the installer.
+func TestTakeOverToken(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		edit   func(*fake, *tokenFacts)
+		detail string
+	}{
+		{"through a domain group", func(f *fake, tf *tokenFacts) {
+			hv := hyperV
+			hv.members = []string{"S-1-5-21-7-8-9-1200"}
+			f.takeover = []fakeTakeOver{hv}
+			f.names["S-1-5-21-7-8-9-1200"] = `DOM\devs`
+			tf.Groups = append(tf.Groups, tokenGroup{SID: mustSID(t, "S-1-5-21-7-8-9-1200"), Attributes: windows.SE_GROUP_ENABLED})
+		}, `through DOM\devs`},
+		{"the alias in its token, no member matched", func(f *fake, tf *tokenFacts) {
+			f.takeover = []fakeTakeOver{docker}
+			tf.Groups = append(tf.Groups, tokenGroup{SID: mustSID(t, docker.sid), Attributes: windows.SE_GROUP_ENABLED})
+		}, "through one of its groups"},
+		{"itself", func(f *fake, _ *tokenFacts) {
+			d := docker
+			d.members = []string{dom.SID}
+			f.takeover = []fakeTakeOver{d}
+		}, "directly"},
+	} {
+		f := install(t)
+		tf := domFacts(t)
+		c.edit(f, &tf)
+		err := checkTokenFacts(dom, mustSID(t, dom.SID), tf, nil, tgsOf(t, f))
+		var to takeOverError
+		if !errors.As(err, &to) || to.Detail != c.detail {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		// Across the service and back.
+		back := verdictError(verdictCode(err))
+		var bto takeOverError
+		if !errors.As(back, &bto) || bto.index != to.index || bto.how != to.how {
+			t.Errorf("%s: back as %v", c.name, back)
+		}
+	}
+
+	// The installer names the group as Windows does, and the domain group
+	// of its members.
+	f := install(t)
+	hv := hyperV
+	hv.name = "Hyper-V-Administratoren"
+	hv.members = []string{"S-1-5-21-7-8-9-1200", std.SID, "S-1-5-4"}
+	f.takeover = []fakeTakeOver{hv}
+	f.names["S-1-5-21-7-8-9-1200"] = `DOM\devs`
+	local := mustSID(t, "S-1-5-21-1-2-3")
+	err := nameTakeOver(verdictError(codeTakeOverBase|1<<8|takeOverThroughOwn), dom, local)
+	var to takeOverError
+	if !errors.As(err, &to) || to.Group != "Hyper-V-Administratoren" || to.Detail != `through DOM\devs` || to.What != `DOM\devs` {
+		t.Errorf("one group: %+v (%v)", to, err)
+	}
+	hv.members = append(hv.members, "S-1-5-21-7-8-9-1201")
+	f.takeover = []fakeTakeOver{hv}
+	f.names["S-1-5-21-7-8-9-1201"] = `DOM\ops`
+	err = nameTakeOver(verdictError(codeTakeOverBase|1<<8|takeOverThroughOwn), dom, local)
+	if !errors.As(err, &to) || to.Detail != `through one of its groups: DOM\devs or DOM\ops` || to.What != `DOM\devs or DOM\ops` {
+		t.Errorf("two groups: %+v", to)
+	}
+	err = nameTakeOver(verdictError(codeTakeOverBase|2<<8|takeOverDirectly), dom, local)
+	if !errors.As(err, &to) || to.Group != "docker-users" || to.What != dom.Name {
+		t.Errorf("directly, docker-users not present: %+v", to)
+	}
+	// Codes outside the list are no verdict.
+	for _, code := range []uint32{codeTakeOverBase, codeTakeOverBase | 3<<8 | 1, codeTakeOverBase | 1<<8, codeTakeOverBase | 1<<8 | 5} {
+		if err := verdictError(code); !errors.Is(err, ErrNotChecked) {
+			t.Errorf("%#x: %v", code, err)
+		}
 	}
 }

@@ -51,6 +51,13 @@ var (
 	// privilege that reaches other accounts' keys (PrivilegesRefused).
 	// (chosen; not in the spec)
 	ErrPrivileged = errors.New("the member holds a privilege that reaches other accounts' keys")
+	// ErrTakeOverGroup: the member is in a local group whose members can
+	// take over the computer without being administrators (Hyper-V
+	// Administrators, docker-users), itself, through one of its groups, or
+	// through a group every account or every signed-in account is in. It
+	// comes as a takeOverError, which names the group. (chosen; not in
+	// the spec)
+	ErrTakeOverGroup = errors.New("the member is in a group that can take over the computer")
 	// ErrServiceInAdministrators: Administrators holds a service account
 	// (SYSTEM, LOCAL SERVICE, NETWORK SERVICE, an NT SERVICE account...).
 	// (chosen; not in the spec)
@@ -113,12 +120,64 @@ var PrivilegesRefused = []string{
 	"SeRelabelPrivilege",
 }
 
+// Action is what a refusal stopped: an install, an upgrade or a repair.
+type Action int
+
+const (
+	ActInstall Action = iota
+	ActUpgrade
+	ActRepair
+)
+
+// takeOverError is ErrTakeOverGroup with what Refusal names: the group as
+// Windows names it, how the member is in it, and what an administrator
+// takes out of it (the member itself, or the group it is in it through).
+type takeOverError struct {
+	Group, Detail, What string
+	// index is the group's place in takeOverList, from 1; how is one of
+	// the takeOver... ways: both carried by the check service's verdict.
+	index, how int
+}
+
+// How a member is in a take-over group.
+const (
+	takeOverDirectly    = 1 // the member itself
+	takeOverThroughOwn  = 2 // one of its own groups
+	takeOverThroughSign = 3 // a group every signed-in account is in
+	takeOverThroughAll  = 4 // a group every account is in
+)
+
+func (e takeOverError) Error() string {
+	return fmt.Sprintf("%v: %s (%s)", ErrTakeOverGroup, e.Group, e.Detail)
+}
+func (e takeOverError) Unwrap() error { return ErrTakeOverGroup }
+
+// takeOverText is the refusal for ErrTakeOverGroup at act. (chosen; not
+// in the spec)
+func takeOverText(e takeOverError, user string, act Action) string {
+	t := user + " is in the group " + e.Group + " on this computer (" + e.Detail + "). Its members can take over the computer, even though they are not administrators, so the connector could not protect its keys from this account."
+	switch act {
+	case ActUpgrade:
+		return t + " It was not updated. An administrator can remove " + e.What + " from " + e.Group + "."
+	case ActRepair:
+		return t + " It was not repaired. An administrator can remove " + e.What + " from " + e.Group + "."
+	}
+	return t + " It was not installed. An administrator can remove " + e.What + " from " + e.Group + ". Or make a standard account for the agent, and run this again naming it."
+}
+
 // Refusal is the text the installer shows for a refusal of CheckMember
 // (AGENT-PLAN §11, "Administrator member, install stops", GC #15862 a).
 // user is the member's name as given. A refusal the plan has no text for
 // (ErrNotChecked, ErrNotUser) gets one marked as chosen in the code, not
 // in the spec.
-func Refusal(err error, user string) string {
+func Refusal(err error, user string) string { return RefusalFor(err, user, ActInstall) }
+
+// RefusalFor is Refusal for an install, an upgrade or a repair.
+func RefusalFor(err error, user string, act Action) string {
+	var to takeOverError
+	if errors.As(err, &to) {
+		return takeOverText(to, user, act)
+	}
 	switch {
 	case errors.Is(err, ErrUACOff):
 		return "User Account Control is off on this computer, so every program runs with full rights and the connector cannot protect its keys. Turn it on and run this again."

@@ -555,15 +555,15 @@ func MemberRefusal(err error) error {
 // refusal of the member in install's words (Refusal), any other error as
 // it is. When files are left to put back or runs stay held, the full
 // error follows the refusal, so that what is left is named.
-func UpgradeErrorText(err error, member string) string {
+func UpgradeErrorText(err error, member string, act Action) string {
 	r := MemberRefusal(err)
 	switch {
 	case r == nil:
 		return err.Error()
 	case errors.Is(err, ErrUpgradeHalf), errors.Is(err, ErrUpgradeRunsHeld), errors.Is(err, ErrRepairHalf), errors.Is(err, ErrRepairRunsHeld):
-		return Refusal(r, member) + "\n" + err.Error()
+		return RefusalFor(r, member, act) + "\n" + err.Error()
 	}
-	return Refusal(r, member)
+	return RefusalFor(r, member, act)
 }
 
 // realSteps are Install's changes on this computer.

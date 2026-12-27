@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -48,6 +49,35 @@ type fake struct {
 	onGroups  func()              // called when the groups are read
 	local     map[string][]string // local group SID -> its members
 	localErr  error
+	takeover  []fakeTakeOver // the take-over groups present
+	toErr     error
+}
+
+// fakeTakeOver is a take-over group present on the fake computer.
+type fakeTakeOver struct {
+	index     int
+	sid, name string
+	members   []string
+}
+
+// hyperV and docker are the two take-over groups, as Windows gives them.
+var (
+	hyperV = fakeTakeOver{index: 1, sid: "S-1-5-32-578", name: "Hyper-V Administrators"}
+	docker = fakeTakeOver{index: 2, sid: "S-1-5-21-1-2-3-1009", name: "docker-users"}
+)
+
+// tgsOf is f's take-over groups as takeOverGroups gives them.
+func tgsOf(t *testing.T, f *fake) []takeOverGroup {
+	t.Helper()
+	var out []takeOverGroup
+	for _, g := range f.takeover {
+		tg := takeOverGroup{Index: g.index, SID: mustSID(t, g.sid), Name: g.name}
+		for _, m := range g.members {
+			tg.Members = append(tg.Members, mustSID(t, m))
+		}
+		out = append(out, tg)
+	}
+	return out
 }
 
 var std = Member{Name: `PC\agent`, SID: "S-1-5-21-1-2-3-1001"}
@@ -71,10 +101,18 @@ func install(t *testing.T) *fake {
 	}
 	oldLUA, oldElev, oldDomain, oldName, oldSID := readEnableLUA, elevationType, localAccountDomain, accountName, accountSID
 	oldAdmins, oldGroups, oldRights, oldDC, oldLocal := administratorsMembers, memberGroups, accountRights, refuseDomainController, localGroups
+	oldTO := takeOverGroups
 	t.Cleanup(func() {
 		readEnableLUA, elevationType, localAccountDomain, accountName, accountSID = oldLUA, oldElev, oldDomain, oldName, oldSID
 		administratorsMembers, memberGroups, accountRights, refuseDomainController, localGroups = oldAdmins, oldGroups, oldRights, oldDC, oldLocal
+		takeOverGroups = oldTO
 	})
+	takeOverGroups = func() ([]takeOverGroup, error) {
+		if f.toErr != nil {
+			return nil, f.toErr
+		}
+		return tgsOf(t, f), nil
+	}
 	localGroups = func() ([]localGroup, error) {
 		var out []localGroup
 		for g, ms := range f.local {
@@ -651,5 +689,168 @@ func TestLocalGroupSID(t *testing.T) {
 		case !c.ok && (err == nil || !strings.Contains(err.Error(), c.inMessage)):
 			t.Errorf("%s: %v, want an error with %q", c.name, err, c.inMessage)
 		}
+	}
+}
+
+// A member in Hyper-V Administrators or docker-users is refused as one in
+// Administrators is, whichever way it is in: itself, through one of its
+// groups, or through a group every account or every signed-in account is
+// in. The text names the group and what to take out of it.
+func TestTakeOverGroups(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		m            Member
+		edit         func(*fake)
+		detail, what string // "" for no refusal
+	}{
+		{"none present", std, func(*fake) {}, "", ""},
+		{"present, holding others only", std, func(f *fake) {
+			hv := hyperV
+			hv.members = []string{"S-1-5-21-1-2-3-1002"}
+			f.takeover = []fakeTakeOver{hv, docker}
+		}, "", ""},
+		{"the member in Hyper-V Administrators", std, func(f *fake) {
+			hv := hyperV
+			hv.members = []string{std.SID}
+			f.takeover = []fakeTakeOver{hv}
+		}, "directly", std.Name},
+		{"the member in docker-users", std, func(f *fake) {
+			d := docker
+			d.members = []string{std.SID}
+			f.takeover = []fakeTakeOver{d}
+			f.groups = append(f.groups, docker.sid)
+		}, "directly", std.Name},
+		{"docker-users among its groups, no member matched", std, func(f *fake) {
+			f.takeover = []fakeTakeOver{docker}
+			f.groups = append(f.groups, docker.sid)
+		}, "through one of its groups", "the group it is in docker-users through"},
+		{"INTERACTIVE in docker-users", std, func(f *fake) {
+			d := docker
+			d.members = []string{"S-1-5-4"}
+			f.takeover = []fakeTakeOver{d}
+			f.names["S-1-5-4"] = `NT AUTHORITY\INTERACTIVE`
+		}, `through NT AUTHORITY\INTERACTIVE, which every signed-in account is in`, `NT AUTHORITY\INTERACTIVE`},
+		{"a Microsoft account SID in docker-users", std, func(f *fake) {
+			d := docker
+			d.members = []string{"S-1-11-96-1-2-3-4"}
+			f.takeover = []fakeTakeOver{d}
+		}, "through S-1-11-96-1-2-3-4, which every signed-in account is in", "S-1-11-96-1-2-3-4"},
+		{"Everyone in Hyper-V Administrators", std, func(f *fake) {
+			hv := hyperV
+			hv.members = []string{"S-1-1-0"}
+			f.takeover = []fakeTakeOver{hv}
+			f.names["S-1-1-0"] = `\Everyone`
+		}, "through Everyone, which every account is in", "Everyone"},
+		{"every account's group in docker-users", std, func(f *fake) {
+			d := docker
+			d.members = []string{"S-1-5-21-1-2-3-513"}
+			f.takeover = []fakeTakeOver{d}
+			f.names["S-1-5-21-1-2-3-513"] = `PC\None`
+		}, `through PC\None, which every account is in`, `PC\None`},
+		{"Backup Operators in docker-users", std, func(f *fake) {
+			d := docker
+			d.members = []string{"S-1-5-32-551"}
+			f.takeover = []fakeTakeOver{d}
+			f.names["S-1-5-32-551"] = `BUILTIN\Backup Operators`
+		}, `through BUILTIN\Backup Operators, which any account may be in`, `BUILTIN\Backup Operators`},
+		{"a service account in docker-users", std, func(f *fake) {
+			d := docker
+			d.members = []string{"S-1-5-18", "S-1-5-80-1-2-3-4-5"}
+			f.takeover = []fakeTakeOver{d}
+		}, "", ""},
+		{"a domain member in docker-users, before its token", dom, func(f *fake) {
+			d := docker
+			d.members = []string{dom.SID}
+			f.takeover = []fakeTakeOver{d}
+		}, "directly", dom.Name},
+		{"a domain member, INTERACTIVE in Hyper-V Administrators", dom, func(f *fake) {
+			hv := hyperV
+			hv.members = []string{"S-1-5-4"}
+			f.takeover = []fakeTakeOver{hv}
+		}, "through S-1-5-4, which every signed-in account is in", "S-1-5-4"},
+	} {
+		f := install(t)
+		c.edit(f)
+		err := checkAccount(c.m)
+		if c.detail == "" {
+			if err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			}
+			continue
+		}
+		var to takeOverError
+		if !errors.As(err, &to) || !errors.Is(err, ErrTakeOverGroup) {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if to.Detail != c.detail || to.What != c.what {
+			t.Errorf("%s: (%q, %q), want (%q, %q)", c.name, to.Detail, to.What, c.detail, c.what)
+		}
+	}
+	f := install(t)
+	f.toErr = errors.New("NetLocalGroupGetMembers: 5")
+	if err := checkAccount(std); !errors.Is(err, ErrNotChecked) || !strings.Contains(err.Error(), "take over") {
+		t.Errorf("unreadable: %v", err)
+	}
+}
+
+// The refusal's text names the group, how, and what an administrator
+// takes out of it; an upgrade and a repair say so, and don't ask for
+// another account.
+func TestTakeOverText(t *testing.T) {
+	to := takeOverError{Group: "docker-users", Detail: `through DOM\devs`, What: `DOM\devs`}
+	head := `DOM\bob is in the group docker-users on this computer (through DOM\devs). Its members can take over the computer, even though they are not administrators, so the connector could not protect its keys from this account.`
+	for _, c := range []struct {
+		act  Action
+		want string
+	}{
+		{ActInstall, head + ` It was not installed. An administrator can remove DOM\devs from docker-users. Or make a standard account for the agent, and run this again naming it.`},
+		{ActUpgrade, head + ` It was not updated. An administrator can remove DOM\devs from docker-users.`},
+		{ActRepair, head + ` It was not repaired. An administrator can remove DOM\devs from docker-users.`},
+	} {
+		if got := RefusalFor(fmt.Errorf("wrapped: %w", to), `DOM\bob`, c.act); got != c.want {
+			t.Errorf("%d:\n%s\nwant\n%s", c.act, got, c.want)
+		}
+	}
+	if Refusal(to, `DOM\bob`) != RefusalFor(to, `DOM\bob`, ActInstall) {
+		t.Error("Refusal is not the install's text")
+	}
+}
+
+// docker-users counts only as this computer's own local group: a domain
+// group or account of that name, or none, is left out without an error.
+func TestReadTakeOverGroupsDocker(t *testing.T) {
+	old := lookupName
+	t.Cleanup(func() { lookupName = old })
+	for _, c := range []struct {
+		name string
+		sid  string
+		typ  uint32
+		err  error
+	}{
+		{"none", "", 0, windows.ERROR_NONE_MAPPED},
+		{"a domain's group", "S-1-5-21-7-8-9-1200", windows.SidTypeGroup, nil},
+		{"another domain's alias", "S-1-5-21-7-8-9-1201", windows.SidTypeAlias, nil},
+		{"an account", "S-1-5-21-7-8-9-1105", windows.SidTypeUser, nil},
+	} {
+		lookupName = func(string) (*windows.SID, uint32, error) {
+			if c.err != nil {
+				return nil, 0, c.err
+			}
+			return mustSID(t, c.sid), c.typ, nil
+		}
+		tgs, err := readTakeOverGroups()
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		for _, g := range tgs {
+			if g.Index == 2 {
+				t.Errorf("%s: taken as docker-users: %v", c.name, g.SID)
+			}
+		}
+	}
+	lookupName = func(string) (*windows.SID, uint32, error) { return nil, 0, windows.ERROR_ACCESS_DENIED }
+	if _, err := readTakeOverGroups(); err == nil {
+		t.Error("a failed lookup of docker-users was not an error")
 	}
 }
