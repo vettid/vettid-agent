@@ -185,6 +185,29 @@ func takeOverText(e takeOverError, user string, act Action) string {
 	return t
 }
 
+// adminGroupError: Administrators holds a group many accounts are in.
+// It is ErrAdministrator.
+type adminGroupError struct {
+	Group, Why string
+}
+
+func (e adminGroupError) Error() string {
+	return fmt.Sprintf("%v: Administrators holds %s, %s", ErrAdministrator, e.Group, e.Why)
+}
+func (e adminGroupError) Unwrap() error { return ErrAdministrator }
+
+// adminGroupText is the refusal when Administrators holds a group many
+// accounts are in, at act. (chosen; not in the spec)
+func adminGroupText(e adminGroupError, user string, act Action) string {
+	t := "The group Administrators on this computer holds " + e.Group + ", " + e.Why + ". So every program " + user + " runs could get an administrator's rights, and the connector could not protect its keys."
+	if act != ActInstall {
+		t += " The pairing was not " + act.done() + "."
+	} else {
+		t += " It was not installed."
+	}
+	return t + " An administrator can remove " + e.Group + " from Administrators. Then sign " + user + " out and in again, and run this again."
+}
+
 // laterText is the text for a refusal at an upgrade or a repair where
 // install's names another account to install for, which can't be done
 // there; "" for the others, whose text is install's. (chosen; not in the
@@ -223,6 +246,10 @@ func RefusalFor(err error, user string, act Action) string {
 	var to takeOverError
 	if errors.As(err, &to) {
 		return takeOverText(to, user, act)
+	}
+	var ag adminGroupError
+	if errors.As(err, &ag) {
+		return adminGroupText(ag, user, act)
 	}
 	if act != ActInstall {
 		if t := laterText(err, user, act); t != "" {

@@ -102,3 +102,23 @@ func TestRefusalMore(t *testing.T) {
 		t.Errorf("not elevated: %q", got)
 	}
 }
+
+// Administrators holding a group: its own text at every act.
+func TestAdminGroupText(t *testing.T) {
+	e := adminGroupError{Group: `NT AUTHORITY\INTERACTIVE`, Why: "which every signed-in account is in"}
+	err := fmt.Errorf("x: %w", e)
+	lead := `The group Administrators on this computer holds NT AUTHORITY\INTERACTIVE, which every signed-in account is in. So every program PC\agent runs could get an administrator's rights, and the connector could not protect its keys.`
+	end := ` An administrator can remove NT AUTHORITY\INTERACTIVE from Administrators. Then sign PC\agent out and in again, and run this again.`
+	for _, c := range []struct {
+		act    Action
+		result string
+	}{
+		{ActInstall, " It was not installed."},
+		{ActUpgrade, " The pairing was not upgraded."},
+		{ActRepair, " The pairing was not repaired."},
+	} {
+		if got, want := RefusalFor(err, `PC\agent`, c.act), lead+c.result+end; got != want {
+			t.Errorf("act %v:\n got %s\nwant %s", c.act, got, want)
+		}
+	}
+}

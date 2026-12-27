@@ -252,8 +252,8 @@ func TestCheckAccount(t *testing.T) {
 		{"a domain account, Administrators unreadable", dom, func(f *fake) { f.adminsErr = errors.New("NetLocalGroupGetMembers: 5") }, ErrNotChecked, "members of Administrators"},
 		{"an Entra ID account", Member{Name: `AzureAD\bob`, SID: "S-1-12-1-1-2-3-4"}, func(*fake) {}, ErrEntraID, ""},
 		{"neither local nor a domain's", Member{Name: `X\bob`, SID: "S-1-5-21-7-8-1001"}, func(*fake) {}, ErrNotChecked, "neither"},
-		{"INTERACTIVE in Administrators", std, func(f *fake) { f.admins = append(f.admins, "S-1-5-4") }, ErrAdministrator, "which a signed-in member's token holds"},
-		{"CONSOLE LOGON in Administrators, for a domain account", dom, func(f *fake) { f.admins = append(f.admins, "S-1-2-1") }, ErrAdministrator, "which a signed-in member's token holds"},
+		{"INTERACTIVE in Administrators", std, func(f *fake) { f.admins = append(f.admins, "S-1-5-4") }, ErrAdministrator, "which every signed-in account is in"},
+		{"CONSOLE LOGON in Administrators, for a domain account", dom, func(f *fake) { f.admins = append(f.admins, "S-1-2-1") }, ErrAdministrator, "which every signed-in account is in"},
 		{"domain unreadable", std, func(f *fake) { f.domainErr = windows.ERROR_ACCESS_DENIED }, ErrNotChecked, "this computer's accounts"},
 		{"SID unnamed", std, func(f *fake) { delete(f.names, std.SID) }, ErrNotChecked, "name"},
 		{"renamed", std, func(f *fake) { f.names[std.SID] = `PC\other`; f.sids[`PC\other`] = std.SID }, ErrNotChecked, "now named"},
@@ -298,7 +298,7 @@ func TestCheckAccount(t *testing.T) {
 		}, nil, ""},
 		{"Administrators holding a sign-in group, read as a local group", std, func(f *fake) {
 			f.local["S-1-5-32-544"] = []string{"S-1-18-1"}
-		}, ErrAdministrator, "which a signed-in member's token holds"},
+		}, ErrAdministrator, "which every signed-in account is in"},
 		{"local groups unreadable", std, func(f *fake) { f.localErr = errors.New("NetLocalGroupEnum: 5") }, ErrNotChecked, "this computer's groups"},
 		{"SYSTEM in Administrators", std, func(f *fake) { f.admins = append(f.admins, "S-1-5-18"); f.names["S-1-5-18"] = `NT AUTHORITY\SYSTEM` }, ErrServiceInAdministrators, `NT AUTHORITY\SYSTEM, S-1-5-18`}} {
 		f := install(t)
@@ -634,7 +634,7 @@ func TestImplicitGroupsLater(t *testing.T) {
 	for _, s := range []string{"S-1-5-1", "S-1-5-13", "S-1-5-65-1", "S-1-5-64-14", "S-1-5-64-21", "S-1-5-64-36", "S-1-11-96-3623454863-58364-18864-2661722203-1597581903-1234567890"} {
 		f := install(t)
 		f.admins = append(f.admins, s)
-		if err := checkAccount(std); !errors.Is(err, ErrAdministrator) || !strings.Contains(err.Error(), "which a signed-in member's token holds") {
+		if err := checkAccount(std); !errors.Is(err, ErrAdministrator) || !strings.Contains(err.Error(), "which every signed-in account is in") {
 			t.Errorf("%s in Administrators: %v", s, err)
 		}
 		f = install(t)
@@ -1105,5 +1105,126 @@ func TestDisplayNameMicrosoftAccount(t *testing.T) {
 	f.names["S-1-11-96-1-2-3-4-5-6"] = `MicrosoftAccount\member@example.com`
 	if got := displayName(mustSID(t, "S-1-11-96-1-2-3-4-5-6")); got != "S-1-11-96-1-2-3-4-5-6" {
 		t.Errorf("got %q", got)
+	}
+}
+
+// Local account (S-1-5-113) and this computer's None (RID 513): a domain
+// account is in neither, so for a domain member they don't count in the
+// installer's check, nor in its token check unless the token holds one.
+// A local member is refused as before. In Administrators, in a take-over
+// group, and as the holder of a refused right alike.
+func TestNotADomainAccounts(t *testing.T) {
+	const localAccount, none = "S-1-5-113", "S-1-5-21-1-2-3-513"
+	for _, g := range []string{localAccount, none} {
+		f := install(t)
+		f.admins = append(f.admins, g)
+		var ag adminGroupError
+		if err := checkAccount(dom); err != nil {
+			t.Errorf("%s in Administrators, a domain member: %v", g, err)
+		}
+		if err := checkAccount(std); !errors.As(err, &ag) {
+			t.Errorf("%s in Administrators, a local member: %v", g, err)
+		}
+
+		f = install(t)
+		d := docker
+		d.members = []string{g}
+		f.takeover = []fakeTakeOver{d}
+		var to takeOverError
+		if err := checkAccount(dom); err != nil {
+			t.Errorf("%s in docker-users, a domain member: %v", g, err)
+		}
+		if err := checkAccount(std); !errors.As(err, &to) {
+			t.Errorf("%s in docker-users, a local member: %v", g, err)
+		}
+	}
+
+	// The token check: Local account counts only if the token holds it.
+	f := install(t)
+	d := docker
+	d.members = []string{localAccount}
+	f.takeover = []fakeTakeOver{d}
+	tgs := tgsOf(t, f)
+	var to takeOverError
+	tf := domFacts(t)
+	if err := checkTokenFacts(dom, mustSID(t, dom.SID), tf, nil, tgs); err != nil {
+		t.Errorf("token without Local account, docker-users holds it: %v", err)
+	}
+	held := domFacts(t)
+	held.Groups = append(held.Groups, tokenGroup{SID: mustSID(t, localAccount), Attributes: windows.SE_GROUP_ENABLED})
+	if err := checkTokenFacts(dom, mustSID(t, dom.SID), held, nil, tgs); !errors.As(err, &to) {
+		t.Errorf("token holding Local account, docker-users holds it: %v", err)
+	}
+	f.takeover = nil
+	f.rights[localAccount] = []string{"SeBackupPrivilege"}
+	if err := checkTokenFacts(dom, mustSID(t, dom.SID), tf, nil, nil); err != nil {
+		t.Errorf("token without Local account, which holds a right: %v", err)
+	}
+	if err := checkTokenFacts(dom, mustSID(t, dom.SID), held, nil, nil); !errors.Is(err, ErrPrivileged) {
+		t.Errorf("token holding Local account, which holds a right: %v", err)
+	}
+	if err := checkAccount(std); !errors.Is(err, ErrPrivileged) {
+		t.Errorf("a local member, Local account holds a right: %v", err)
+	}
+	// A local group holding Local account, with a right.
+	delete(f.rights, localAccount)
+	f.local["S-1-5-21-1-2-3-1050"] = []string{localAccount}
+	f.rights["S-1-5-21-1-2-3-1050"] = []string{"SeDebugPrivilege"}
+	if err := checkTokenFacts(dom, mustSID(t, dom.SID), tf, nil, nil); err != nil {
+		t.Errorf("token without Local account, a group holding it has a right: %v", err)
+	}
+	if err := checkTokenFacts(dom, mustSID(t, dom.SID), held, nil, nil); !errors.Is(err, ErrPrivileged) {
+		t.Errorf("token holding Local account, a group holding it has a right: %v", err)
+	}
+	// Administrators holding Local account, read as a local group.
+	delete(f.local, "S-1-5-21-1-2-3-1050")
+	f.local["S-1-5-32-544"] = []string{localAccount}
+	if err := checkTokenFacts(dom, mustSID(t, dom.SID), tf, nil, nil); err != nil {
+		t.Errorf("token without Local account, Administrators holds it: %v", err)
+	}
+	var ag adminGroupError
+	if err := checkTokenFacts(dom, mustSID(t, dom.SID), held, nil, nil); !errors.As(err, &ag) {
+		t.Errorf("token holding Local account, Administrators holds it: %v", err)
+	}
+}
+
+// Administrators holding a group many accounts are in: its own error,
+// with the group and why; a member that is an administrator itself, or
+// through its own group, gets that text first.
+func TestAdminGroupRefusal(t *testing.T) {
+	for _, c := range []struct {
+		sid, why string
+	}{
+		{"S-1-5-4", "which every signed-in account is in"},
+		{"S-1-1-0", "which every account is in"},
+		{"S-1-5-21-1-2-3-513", "which every account is in"},
+		{"S-1-5-3", "which an account's scheduled tasks run in"},
+		{"S-1-5-6", "which an account's services run in"},
+		{"S-1-5-32-551", "which any account may be in"},
+	} {
+		f := install(t)
+		f.admins = append(f.admins, c.sid)
+		var ag adminGroupError
+		err := checkAccount(std)
+		if !errors.As(err, &ag) || ag.Why != c.why || !errors.Is(err, ErrAdministrator) {
+			t.Errorf("%s: %v", c.sid, err)
+		}
+	}
+	f := install(t)
+	f.admins = append(f.admins, "S-1-5-4", std.SID)
+	var ag adminGroupError
+	if err := checkAccount(std); errors.As(err, &ag) || !errors.Is(err, ErrAdministrator) {
+		t.Errorf("itself in Administrators too: %v", err)
+	}
+	f = install(t)
+	f.admins = append(f.admins, "S-1-5-4")
+	f.groups = append(f.groups, "S-1-5-32-544")
+	if err := checkAccount(std); errors.As(err, &ag) || !errors.Is(err, ErrAdministrator) {
+		t.Errorf("through its own group too: %v", err)
+	}
+	f = install(t)
+	f.admins = append(f.admins, "S-1-5-4", dom.SID)
+	if err := checkAccount(dom); errors.As(err, &ag) || !errors.Is(err, ErrAdministrator) {
+		t.Errorf("a domain member itself in Administrators too: %v", err)
 	}
 }

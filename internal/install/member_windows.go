@@ -353,25 +353,45 @@ func checkAccount(m Member) error {
 	if err != nil {
 		return fmt.Errorf("%w: the members of Administrators: %v", ErrNotChecked, err)
 	}
+	// A domain account is in neither Local account nor this computer's
+	// group of every account: for one, they don't count here; its token
+	// check would see them if it held them.
+	skip := func(*windows.SID) bool { return false }
+	if kind == kindDomain {
+		skip = func(s *windows.SID) bool { return notADomainAccounts(s, everyAccount) }
+	}
+	for _, s := range members {
+		if s.Equals(sid) {
+			return fmt.Errorf("%w: in Administrators", ErrAdministrator)
+		}
+	}
+	// Administrators holding a group many accounts are in: refused once
+	// the member is known not to be an administrator itself, whose text
+	// is the one that helps then.
+	var viaGroup error
 	for _, s := range members {
 		switch {
-		case s.Equals(sid):
-			return fmt.Errorf("%w: in Administrators", ErrAdministrator)
 		case serviceAccount(s):
 			entry := s.String()
 			if n, err := accountName(s); err == nil {
 				entry = n + ", " + entry
 			}
 			return fmt.Errorf("%w: %s", ErrServiceInAdministrators, entry)
-		case implicitGroup(s):
-			return fmt.Errorf("%w: Administrators holds %s, which a signed-in member's token holds", ErrAdministrator, s)
-		case wellKnownGroup(s), s.Equals(everyAccount):
-			return fmt.Errorf("%w: Administrators holds %s, which every account may be in", ErrAdministrator, s)
+		case skip(s):
+		case viaGroup != nil:
+		case implicitGroup(s), wellKnownGroup(s), s.Equals(everyAccount):
+			viaGroup = adminGroupRefusal(s, everyAccount)
 		}
 	}
 	tgs, err := takeOverGroups()
 	if err != nil {
 		return fmt.Errorf("%w: the groups that can take over this computer: %v", ErrNotChecked, err)
+	}
+	if kind == kindDomain {
+		tgs = withoutMembers(tgs, skip)
+	}
+	if viaGroup != nil && kind == kindDomain {
+		return viaGroup
 	}
 	if err := takeOverRefusal(sid, m.Name, nil, nil, everyAccount, tgs); err != nil {
 		return err
@@ -401,10 +421,13 @@ func checkAccount(m Member) error {
 		}
 		holders = append(holders, g)
 	}
+	if viaGroup != nil {
+		return viaGroup
+	}
 	if err := takeOverRefusal(sid, m.Name, groups, groups, everyAccount, tgs); err != nil {
 		return err
 	}
-	if err := refuseRights(sid, holders); err != nil {
+	if err := refuseRights(sid, holders, nil); err != nil {
 		return err
 	}
 	return refuseMicrosoftAccountRights(m.Name)
@@ -453,13 +476,21 @@ func refuseMicrosoftAccountRights(member string) error {
 // policy: a signed-in member is in such a group by how it signed in,
 // which neither its own group list nor an S4U token shows. A local
 // group like that which is Administrators is ErrAdministrator.
-func refuseRights(sid *windows.SID, holders []*windows.SID) error {
+//
+// skip, if not nil, names groups the member is known not to be in: they
+// are left out.
+func refuseRights(sid *windows.SID, holders []*windows.SID, skip func(*windows.SID) bool) error {
+	if skip == nil {
+		skip = func(*windows.SID) bool { return false }
+	}
 	for _, s := range implicitGroups {
 		g, err := windows.StringToSid(s)
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrNotChecked, err)
 		}
-		holders = append(holders, g)
+		if !skip(g) {
+			holders = append(holders, g)
+		}
 	}
 	groups, err := localGroups()
 	if err != nil {
@@ -472,11 +503,11 @@ func refuseRights(sid *windows.SID, holders []*windows.SID) error {
 	via := map[string]string{} // a local group: the sign-in group in it
 	for _, g := range groups {
 		for _, m := range g.Members {
-			if !implicitGroup(m) {
+			if !implicitGroup(m) || skip(m) {
 				continue
 			}
 			if g.SID.Equals(admins) {
-				return fmt.Errorf("%w: Administrators holds %s, which a signed-in member's token holds", ErrAdministrator, m)
+				return adminGroupRefusal(m, nil)
 			}
 			if _, ok := via[g.SID.String()]; !ok && !implicitGroup(g.SID) {
 				via[g.SID.String()] = displayName(m)
@@ -557,7 +588,20 @@ func checkTokenFacts(m Member, sid *windows.SID, facts tokenFacts, members []*wi
 		}
 		holders = append(holders, g.SID)
 	}
-	if err := takeOverRefusal(sid, m.Name, holders[1:], holders[1:], nil, tgs); err != nil {
+	// Local account: counted only if the token holds it (a domain
+	// account's doesn't).
+	skip := func(s *windows.SID) bool {
+		if !notADomainAccounts(s, nil) {
+			return false
+		}
+		for _, h := range holders {
+			if h.Equals(s) {
+				return false
+			}
+		}
+		return true
+	}
+	if err := takeOverRefusal(sid, m.Name, holders[1:], holders[1:], nil, withoutMembers(tgs, skip)); err != nil {
 		return err
 	}
 	for _, p := range facts.Privileges {
@@ -567,7 +611,7 @@ func checkTokenFacts(m Member, sid *windows.SID, facts tokenFacts, members []*wi
 			}
 		}
 	}
-	if err := refuseRights(sid, holders); err != nil {
+	if err := refuseRights(sid, holders, skip); err != nil {
 		return err
 	}
 	// The token was built by name: the name must still be the member's.
@@ -855,6 +899,38 @@ func takeOverClass(s *windows.SID, everyAccount *windows.SID) (int, string) {
 		return takeOverThroughAll, "which any account may be in"
 	}
 	return 0, ""
+}
+
+// notADomainAccounts reports whether s is a group no domain account is
+// in: Local account (S-1-5-113), or this computer's group of every
+// account (everyAccount, if not nil).
+func notADomainAccounts(s, everyAccount *windows.SID) bool {
+	return s.String() == "S-1-5-113" || everyAccount != nil && s.Equals(everyAccount)
+}
+
+// withoutMembers is tgs with the members skip names left out.
+func withoutMembers(tgs []takeOverGroup, skip func(*windows.SID) bool) []takeOverGroup {
+	out := make([]takeOverGroup, len(tgs))
+	for i, g := range tgs {
+		out[i] = g
+		out[i].Members = nil
+		for _, s := range g.Members {
+			if !skip(s) {
+				out[i].Members = append(out[i].Members, s)
+			}
+		}
+	}
+	return out
+}
+
+// adminGroupRefusal is the refusal for Administrators holding s, a group
+// of takeOverClass's kinds.
+func adminGroupRefusal(s, everyAccount *windows.SID) error {
+	_, why := takeOverClass(s, everyAccount)
+	if why == "" {
+		why = "which any account may be in"
+	}
+	return adminGroupError{Group: displayName(s), Why: why}
 }
 
 // localGroup is a local group and its direct members.
