@@ -239,8 +239,9 @@ type fakeUpgrade struct {
 	addExtra          string
 	undone            int
 	// tokenChecked is what CheckMemberToken was asked: member SID and
-	// program; tokenErr its answer.
+	// program; tokenNote and tokenErr its answer.
 	tokenChecked []string
+	tokenNote    string
 	tokenErr     error
 	// tokenSaw is the program file's content when the token was checked,
 	// tokenAt the steps done by then.
@@ -271,7 +272,7 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 	}
 	oldToken := checkMemberToken
 	t.Cleanup(func() { checkMemberToken = oldToken })
-	checkMemberToken = func(m Member, program string) error {
+	checkMemberToken = func(m Member, program string) (string, error) {
 		f.tokenChecked = append(f.tokenChecked, m.SID+" "+program)
 		b, err := os.ReadFile(program)
 		if err != nil {
@@ -279,7 +280,7 @@ func newFakeUpgrade(t *testing.T) *fakeUpgrade {
 		}
 		f.tokenSaw = append(f.tokenSaw, string(b))
 		f.tokenAt = append(f.tokenAt, strings.Join(f.log, " "))
-		return f.tokenErr
+		return f.tokenNote, f.tokenErr
 	}
 	// The right is there unless a test says otherwise; reads aren't
 	// logged.
@@ -519,10 +520,17 @@ func TestUpgradeChecksMemberToken(t *testing.T) {
 	// Refused: the old files put back, the hold removed, the start set
 	// back, nothing started.
 	f = newFakeUpgrade(t)
-	f.tokenErr = fmt.Errorf("%w: no logon servers", ErrTokenNotBuilt)
-	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || !errors.Is(err, ErrTokenNotBuilt) ||
+	f.tokenErr = fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{1311, errors.New("no logon servers")})
+	u, err := f.upgrade()
+	if !errors.Is(err, ErrUpgradeStopped) || !errors.Is(err, ErrTokenNotBuilt) ||
 		!strings.Contains(err.Error(), "the old files were put back") {
 		t.Errorf("refused: %v", err)
+	}
+	// Shown in install's words: text A, with the member's name.
+	if r := MemberRefusal(err); r == nil || u.Member == "" ||
+		!strings.HasPrefix(Refusal(r, u.Member), u.Member+" is a domain account.") ||
+		!strings.Contains(Refusal(r, u.Member), "no domain controller could be reached (no logon servers, error 1311). It installs only for an account it has checked. Connect this computer") {
+		t.Errorf("as a refusal (%q): %v", u.Member, r)
 	}
 	f.programIs(t, "x")
 	f.holdIs(t, false)
@@ -544,11 +552,25 @@ func TestUpgradeChecksMemberToken(t *testing.T) {
 	}
 	f = newFakeUpgrade(t)
 	f.tokenErr = fmt.Errorf("%w: by its own token", ErrAdministrator)
-	if _, err := f.repair(); !errors.Is(err, ErrRepairStopped) || !errors.Is(err, ErrAdministrator) {
+	u, err = f.repair()
+	if !errors.Is(err, ErrRepairStopped) || !errors.Is(err, ErrAdministrator) {
 		t.Errorf("repair refused: %v", err)
+	}
+	if r := MemberRefusal(err); r == nil || !strings.HasPrefix(Refusal(r, u.Member), u.Member+" is an administrator on this computer.") {
+		t.Errorf("repair as a refusal (%q): %v", u.Member, r)
 	}
 	if got := strings.Join(f.log, " "); strings.Contains(got, "hold") || strings.Contains(got, "stop") {
 		t.Errorf("the repair changed something: %s", got)
+	}
+	// Any other stop is not the member's refusal.
+	if MemberRefusal(fmt.Errorf("%w: the service could not be confirmed stopped", ErrUpgradeStopped)) != nil {
+		t.Error("another stop taken for the member's refusal")
+	}
+	// A check service still listed: a note, the upgrade going on.
+	f = newFakeUpgrade(t)
+	f.tokenNote = "still listed"
+	if u, err := f.upgrade(); err != nil || !strings.Contains(u.Note, "still listed") {
+		t.Errorf("a note: %q, %v", u.Note, err)
 	}
 }
 

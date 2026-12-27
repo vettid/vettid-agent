@@ -40,6 +40,19 @@ const MemberCheckPrefix = "vettid-agent-member-check-"
 // service's process is ended. (chosen; not in the spec)
 var memberCheckTimeout = 2 * time.Minute
 
+// MemberCheckLimit is the check's own time limit, shorter than
+// memberCheckTimeout: past it, the check stops with MemberCheckLimitCode,
+// never a pass, so that one waiting for a domain controller ends even if
+// the installer that started it has gone. (chosen; not in the spec)
+const MemberCheckLimit = 100 * time.Second
+
+// MemberCheckRelease is the control the installer sends the check once it
+// holds the check's process: the check answers only after it, so that
+// its process is held, and can be waited for, whenever a verdict comes.
+// It carries nothing; only SYSTEM and administrators may send it
+// (memberCheckSDDL). (chosen; not in the spec)
+const MemberCheckRelease = 141
+
 // memberCheckTestArgs is added to the check service's command line; empty
 // but in tests, which hold the check open with the runtest build's
 // --test-hold to reach the time limit.
@@ -62,8 +75,13 @@ const (
 	codeNotChecked    = 0x56450004
 	codeEntraID       = 0x56450005
 	codeTokenUnknown  = 0x56450006 // not built, Windows' error not a code
+	codeTimeLimit     = 0x56450007 // the check's own time limit
 	codeTokenBase     = 0x56460000 // | Windows' error
+	codePrivilegeBase = 0x56470000 // | 1 + the privilege's place in PrivilegesRefused
 )
+
+// MemberCheckLimitCode is the check's exit code at its own time limit.
+const MemberCheckLimitCode = codeTimeLimit
 
 // memberCheckSDDL is the check service's access list: SYSTEM and
 // administrators only.
@@ -121,6 +139,9 @@ func verdictCode(err error) uint32 {
 	case errors.Is(err, ErrAdministrator):
 		return codeAdministrator
 	case errors.Is(err, ErrPrivileged):
+		if i := refusedPrivilege(err); i >= 0 {
+			return codePrivilegeBase | uint32(i+1)
+		}
 		return codePrivileged
 	case errors.Is(err, ErrTokenNotBuilt) && errors.As(err, &errno) && errno != 0 && uint32(errno) <= 0xFFFF:
 		return codeTokenBase | uint32(errno)
@@ -129,6 +150,27 @@ func verdictCode(err error) uint32 {
 	default:
 		return codeNotChecked
 	}
+}
+
+// refusedPrivilege is the place in PrivilegesRefused of the privilege an
+// ErrPrivileged refusal names first, or -1.
+func refusedPrivilege(err error) int {
+	s := err.Error()
+	i := strings.Index(s, ErrPrivileged.Error()+": ")
+	if i < 0 {
+		return -1
+	}
+	s = s[i+len(ErrPrivileged.Error())+2:]
+	for j, p := range PrivilegesRefused {
+		if strings.HasPrefix(s, p) && (len(s) == len(p) || !isWordByte(s[len(p)])) {
+			return j
+		}
+	}
+	return -1
+}
+
+func isWordByte(b byte) bool {
+	return b == '_' || '0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
 }
 
 // verdictError is the check's exit code as the installer's error; any
@@ -141,6 +183,10 @@ func verdictError(code uint32) error {
 		return fmt.Errorf("%w: by its own token", ErrAdministrator)
 	case code == codePrivileged:
 		return fmt.Errorf("%w: a right of its own token", ErrPrivileged)
+	case code&0xFFFF0000 == codePrivilegeBase && code&0xFFFF >= 1 && int(code&0xFFFF) <= len(PrivilegesRefused):
+		return fmt.Errorf("%w: %s, in its own token", ErrPrivileged, PrivilegesRefused[code&0xFFFF-1])
+	case code == codeTimeLimit:
+		return fmt.Errorf("%w: the check of the member's own token reached its own time limit (%s)", ErrNotChecked, MemberCheckLimit)
 	case code == codeEntraID:
 		return ErrEntraID
 	case code == codeTokenUnknown:
@@ -158,32 +204,34 @@ func verdictError(code uint32) error {
 // service (memberCheckRun) running program, the installed copy in its
 // administrator-only folder. It does nothing for a local member, whose
 // groups CheckMember read; an Entra ID member is refused (ErrEntraID).
-// Install, Upgrade and Repair call it themselves.
-func CheckMemberToken(m Member, program string) error {
+// Install, Upgrade and Repair call it themselves. note says what else
+// the person should know, if anything (a check service Windows still
+// lists after it was deleted).
+func CheckMemberToken(m Member, program string) (note string, err error) {
 	sid, err := windows.StringToSid(m.SID)
 	if err != nil {
-		return fmt.Errorf("%w: the account's SID: %v", ErrNotChecked, err)
+		return "", fmt.Errorf("%w: the account's SID: %v", ErrNotChecked, err)
 	}
 	if entraAccount(sid) {
-		return fmt.Errorf("%w: %s", ErrEntraID, m.Name)
+		return "", fmt.Errorf("%w: %s", ErrEntraID, m.Name)
 	}
 	local, err := localAccountDomain()
 	if err != nil {
-		return fmt.Errorf("%w: this computer's accounts: %v", ErrNotChecked, err)
+		return "", fmt.Errorf("%w: this computer's accounts: %v", ErrNotChecked, err)
 	}
 	if inDomain(sid, local) {
-		return nil
+		return "", nil
 	}
-	code, err := memberCheckRun(program, sid.String())
+	code, note, err := memberCheckRun(program, sid.String())
 	if err != nil {
-		return fmt.Errorf("%w: the check of the member's own token: %v", ErrNotChecked, err)
+		return note, fmt.Errorf("%w: the check of the member's own token: %v", ErrNotChecked, err)
 	}
 	if err := verdictError(code); err != nil {
-		return err
+		return note, err
 	}
 	// The check read the account by its SID: the name must still be the
 	// member's.
-	return bound(sid, m.Name)
+	return note, bound(sid, m.Name)
 }
 
 // memberCheckRun runs the check service; a test seam.
@@ -203,51 +251,63 @@ func checkCommandLine(program, sid string) string {
 // runMemberCheckService creates the check service for program and sid,
 // under a name of its own (MemberCheckPrefix and a random suffix),
 // starts it, waits for it to stop within memberCheckTimeout, and returns
-// its service-specific exit code. Its process is opened as soon as it
-// runs, and checked to be program; it is ended if it still runs at the
-// time limit. The service is deleted on every path, and waited for until
-// it and its process are gone. Leftovers of earlier runs are removed
-// first.
-func runMemberCheckService(program, sid string) (uint32, error) {
-	if err := RemoveMemberCheckService(); err != nil {
-		return 0, fmt.Errorf("a check service left from before: %w", err)
+// its service-specific exit code. Its process is opened once it runs,
+// and checked to be program; only then is the check told it may answer
+// (MemberCheckRelease), so that the process is held, and waited for,
+// whenever a verdict comes. It is ended if it still runs at the time
+// limit. The service is deleted on every path, and waited for until it
+// and its process are gone; one Windows still lists after that is
+// named in note. Leftovers of earlier runs are removed first.
+func runMemberCheckService(program, sid string) (code uint32, note string, err error) {
+	note, err = RemoveMemberCheckService()
+	if err != nil {
+		return 0, note, fmt.Errorf("a check service left from before: %w", err)
 	}
 	name, err := newCheckName()
 	if err != nil {
-		return 0, err
+		return 0, note, err
 	}
 	h, err := createCheckService(name, checkCommandLine(program, sid))
 	if err != nil {
-		return 0, err
+		return 0, note, err
 	}
 	var proc windows.Handle // the check's process, once it runs and is checked
-	var code uint32
 	err = func() error {
 		if err := windows.StartService(h, 0, nil); err != nil {
 			return fmt.Errorf("starting the check: %w", err)
 		}
 		deadline := time.Now().Add(memberCheckTimeout)
 		for {
+			// The time limit first: a verdict seen after it is not taken.
+			if time.Now().After(deadline) {
+				return fmt.Errorf("the check did not end within %s", memberCheckTimeout)
+			}
 			st, err := queryStatus(h)
 			if err != nil {
 				return fmt.Errorf("the check's status: %w", err)
 			}
 			if proc == 0 && st.CurrentState == windows.SERVICE_RUNNING && st.ProcessId != 0 {
-				// Its process ID is valid while it runs: opened now, the
-				// process stays known even after it ends.
 				if proc, err = openCheckProcess(h, st.ProcessId, program); err != nil {
 					return err
 				}
+				if proc != 0 {
+					var ss windows.SERVICE_STATUS
+					if err := windows.ControlService(h, MemberCheckRelease, &ss); err != nil {
+						return fmt.Errorf("telling the check it may answer: %w", err)
+					}
+				}
 			}
 			if st.CurrentState == windows.SERVICE_STOPPED {
+				if proc == 0 {
+					// It stopped before it was told it may answer: a crash
+					// or a stop, never a verdict.
+					return fmt.Errorf("the check ended without a verdict, before its process was held (Windows code %d)", st.Win32ExitCode)
+				}
 				if st.Win32ExitCode != uint32(windows.ERROR_SERVICE_SPECIFIC_ERROR) {
 					return fmt.Errorf("the check ended without a verdict (Windows code %d)", st.Win32ExitCode)
 				}
 				code = st.ServiceSpecificExitCode
 				return nil
-			}
-			if time.Now().After(deadline) {
-				return fmt.Errorf("the check did not end within %s", memberCheckTimeout)
 			}
 			if proc == 0 {
 				time.Sleep(20 * time.Millisecond)
@@ -256,13 +316,15 @@ func runMemberCheckService(program, sid string) (uint32, error) {
 			}
 		}
 	}()
-	if rerr := endAndDelete(h, name, program, proc); rerr != nil {
+	rnote, rerr := endAndDelete(h, name, program, proc)
+	note = joinNote(note, rnote)
+	if rerr != nil {
 		err = errors.Join(err, fmt.Errorf("removing the check service %s: %w", name, rerr))
 	}
 	if err != nil {
-		return 0, err
+		return 0, note, err
 	}
-	return code, nil
+	return code, note, nil
 }
 
 // newCheckName is a check service's name: MemberCheckPrefix and 16
@@ -336,11 +398,12 @@ func settled(h windows.Handle) (windows.SERVICE_STATUS_PROCESS, error) {
 	}
 }
 
-// openCheckProcess opens process pid of the check service h, settled and
-// not stopped, and checks that it runs program. It returns 0 and no error
-// if the service stopped meanwhile: the ID may then name another
-// process, which is not touched. A process that is not program is left
-// alone, and named in the error.
+// openCheckProcess opens process pid of the check service h and checks
+// that it runs program. The service is queried again once the process is
+// open: unless it is then running or paused with the same process ID,
+// what was opened may be another process, so it is closed again and 0
+// returned with no error, for the caller to try again. A process that is
+// not program is left alone, and named in the error.
 func openCheckProcess(h windows.Handle, pid uint32, program string) (windows.Handle, error) {
 	p, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	st, serr := queryStatus(h)
@@ -350,8 +413,7 @@ func openCheckProcess(h windows.Handle, pid uint32, program string) (windows.Han
 		}
 		return 0, fmt.Errorf("its status: %w", serr)
 	}
-	if st.CurrentState == windows.SERVICE_STOPPED || st.ProcessId != pid {
-		// Ended meanwhile: what was opened, if anything, may be another's.
+	if (st.CurrentState != windows.SERVICE_RUNNING && st.CurrentState != windows.SERVICE_PAUSED) || st.ProcessId != pid {
 		if err == nil {
 			windows.CloseHandle(p)
 		}
@@ -394,17 +456,15 @@ func sameProgram(p windows.Handle, program string) error {
 // process already opened and checked (openCheckProcess), or 0: then one
 // still running is found once the service is settled, and checked to be
 // program before it is ended. A process that does not end is an error.
-func endAndDelete(h windows.Handle, name, program string, proc windows.Handle) error {
+// A service Windows still lists once its process has ended and its
+// deletion was accepted (a program holds it open) is no error: note
+// names it, and it goes when that program closes it.
+func endAndDelete(h windows.Handle, name, program string, proc windows.Handle) (note string, err error) {
 	var errs []error
 	if proc == 0 {
-		st, err := settled(h)
-		switch {
-		case err != nil:
+		var err error
+		if proc, err = findCheckProcess(h, program); err != nil {
 			errs = append(errs, err)
-		case st.CurrentState != windows.SERVICE_STOPPED && st.ProcessId != 0:
-			if proc, err = openCheckProcess(h, st.ProcessId, program); err != nil {
-				errs = append(errs, err)
-			}
 		}
 	}
 	if proc != 0 {
@@ -417,16 +477,45 @@ func endAndDelete(h windows.Handle, name, program string, proc windows.Handle) e
 		// Not deleted while its process may run: the next install or an
 		// uninstall tries again.
 		windows.CloseServiceHandle(h)
-		return errors.Join(errs...)
+		return "", errors.Join(errs...)
 	}
-	if err := windows.DeleteService(h); err != nil && !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
-		errs = append(errs, err)
-	}
+	err = windows.DeleteService(h)
 	windows.CloseServiceHandle(h)
-	if len(errs) == 0 {
-		errs = append(errs, waitGone(name))
+	if err != nil && !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+		return "", err
 	}
-	return errors.Join(errs...)
+	gone, err := waitGone(name)
+	if err != nil {
+		return "", err
+	}
+	if !gone {
+		note = fmt.Sprintf("The member-check service %s was deleted and its process has ended, but Windows still lists it after %s, as a program holds it open; it goes once that program closes it, or at the next restart.", name, memberCheckSettle)
+	}
+	return note, nil
+}
+
+// findCheckProcess is the process of check service h, once h is settled,
+// opened and checked to be program (openCheckProcess), trying again
+// within memberCheckSettle; 0 if the service is stopped.
+func findCheckProcess(h windows.Handle, program string) (windows.Handle, error) {
+	deadline := time.Now().Add(memberCheckSettle)
+	for {
+		st, err := settled(h)
+		if err != nil {
+			return 0, err
+		}
+		if st.CurrentState == windows.SERVICE_STOPPED || st.ProcessId == 0 {
+			return 0, nil
+		}
+		p, err := openCheckProcess(h, st.ProcessId, program)
+		if err != nil || p != 0 {
+			return p, err
+		}
+		if time.Now().After(deadline) {
+			return 0, fmt.Errorf("its process could not be confirmed within %s", memberCheckSettle)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // endProcess lets the check's process end by itself for a moment (it
@@ -456,19 +545,19 @@ func endProcess(p windows.Handle) error {
 
 // waitGone waits, within memberCheckSettle, until service name is no
 // longer there: a deleted service goes once it is stopped and every
-// handle to it is closed.
-func waitGone(name string) error {
+// handle to it is closed. It reports whether it went.
+func waitGone(name string) (bool, error) {
 	deadline := time.Now().Add(memberCheckSettle)
 	for {
 		there, err := serviceExists(name)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !there {
-			return nil
+			return true, nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the service %s, deleted, was still there after %s", name, memberCheckSettle)
+			return false, nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -477,43 +566,46 @@ func waitGone(name string) error {
 // RemoveMemberCheckService removes the check services earlier installs
 // left, if any: each found by MemberCheckPrefix, checked to be the
 // connector's check (leftoverProgram), its process ended, the service
-// deleted and waited for until gone. A service of that name that is not
-// the connector's check is left alone, and named in the error.
-func RemoveMemberCheckService() error {
+// deleted and waited for until gone (one still listed is named in note).
+// A service of that name that is not the connector's check is left
+// alone, and named in the error.
+func RemoveMemberCheckService() (note string, err error) {
 	names, err := MemberCheckServicesLeft()
 	if err != nil {
-		return err
+		return "", err
 	}
 	var errs []error
 	for _, n := range names {
-		if err := removeLeftover(n); err != nil {
+		nt, err := removeLeftover(n)
+		note = joinNote(note, nt)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", n, err))
 		}
 	}
-	return errors.Join(errs...)
+	return note, errors.Join(errs...)
 }
 
-func removeLeftover(name string) error {
+func removeLeftover(name string) (string, error) {
 	m, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
-		return fmt.Errorf("the service manager: %w", err)
+		return "", fmt.Errorf("the service manager: %w", err)
 	}
 	defer windows.CloseServiceHandle(m)
 	p, err := windows.UTF16PtrFromString(name)
 	if err != nil {
-		return err
+		return "", err
 	}
 	h, err := windows.OpenService(m, p, windows.SERVICE_QUERY_STATUS|windows.SERVICE_QUERY_CONFIG|windows.DELETE)
 	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-		return nil
+		return "", nil
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	program, err := leftoverProgram(h, name)
 	if err != nil {
 		windows.CloseServiceHandle(h)
-		return fmt.Errorf("not the connector's member check, so it is left alone: %w", err)
+		return "", fmt.Errorf("not the connector's member check, so it is left alone: %w", err)
 	}
 	return endAndDelete(h, name, program, 0)
 }

@@ -162,8 +162,12 @@ func Uninstall(o UninstallOptions) (Uninstalled, error) {
 	if err == nil {
 		// A member-check service an interrupted install left, while the
 		// install lock still keeps any install from making one.
-		if rerr := removeLeftCheck(); rerr != nil {
+		note, rerr := removeLeftCheck()
+		if rerr != nil {
 			u.Left = append(u.Left, "a member-check service ("+rerr.Error()+")")
+		}
+		if note != "" {
+			u.Notes = append(u.Notes, note)
 		}
 	}
 	_ = sunlock()

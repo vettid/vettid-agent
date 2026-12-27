@@ -66,7 +66,7 @@ type Installed struct {
 	Config, RunConfig string
 	// Runners are the pairing's two runner accounts, slot 1 then 2.
 	Runners []string
-	// Note is what the hand-over leaves to say, if anything.
+	// Note is what the install leaves to say, if anything.
 	Note string
 	// Shortcuts are the Start menu's shortcuts made for pair and forget.
 	Shortcuts []string
@@ -262,7 +262,7 @@ func Install(o Options) (Installed, error) {
 }
 
 func installLocked(o Options, in *Installed) error {
-	if err := preflight(o.Name, *in); err != nil {
+	if err := preflight(o.Name, in); err != nil {
 		return err
 	}
 	steps, err := installSteps(o, in)
@@ -284,9 +284,11 @@ func installLocked(o Options, in *Installed) error {
 
 // preflight refuses, before anything is changed, a name that is in use
 // and a shared folder another account could change.
-func preflight(n string, in Installed) error {
+func preflight(n string, in *Installed) error {
 	// A member-check service an interrupted install left is removed.
-	if err := removeLeftCheck(); err != nil {
+	note, err := removeLeftCheck()
+	in.Note = joinNote(in.Note, note)
+	if err != nil {
 		return fmt.Errorf("%w: removing a member-check service an earlier install left: %v", ErrInstallFailed, err)
 	}
 	exists, err := serviceExists(in.Service)
@@ -539,6 +541,16 @@ type memberRefused struct{ err error }
 func (e *memberRefused) Error() string { return e.err.Error() }
 func (e *memberRefused) Unwrap() error { return e.err }
 
+// MemberRefusal is the member's refusal err carries, from an upgrade's or
+// a repair's checks of the member, for Refusal; nil if it carries none.
+func MemberRefusal(err error) error {
+	var r *memberRefused
+	if errors.As(err, &r) {
+		return r.err
+	}
+	return nil
+}
+
 // realSteps are Install's changes on this computer.
 func realSteps(o Options, in *Installed) ([]step, error) {
 	// From a folder only an administrator can change, and by handles that
@@ -662,7 +674,9 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 		// member, whose groups CheckMember read.
 		what: "the check of the member's own token",
 		do: func() error {
-			if err := checkMemberToken(o.Member, in.Program); err != nil {
+			note, err := checkMemberToken(o.Member, in.Program)
+			in.Note = joinNote(in.Note, note)
+			if err != nil {
 				return &memberRefused{err}
 			}
 			return nil

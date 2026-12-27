@@ -58,9 +58,10 @@ type fakeUninstall struct {
 	asideThere  []string
 	shareLocked bool
 	// leftCheckAt is the steps done when a left member-check service was
-	// removed; leftCheckErr its error.
-	leftCheckAt  []string
-	leftCheckErr error
+	// removed; leftCheckNote and leftCheckErr its answer.
+	leftCheckAt   []string
+	leftCheckNote string
+	leftCheckErr  error
 }
 
 func (f *fakeUninstall) state() string { return filepath.Join(filepath.Dir(f.cfg), "work") }
@@ -143,9 +144,9 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		}
 		return 0
 	}
-	removeLeftCheck = func() error {
+	removeLeftCheck = func() (string, error) {
 		f.leftCheckAt = append(f.leftCheckAt, strings.Join(f.log, " "))
-		return f.leftCheckErr
+		return f.leftCheckNote, f.leftCheckErr
 	}
 	installLock = func(string, bool) (func(bool) error, error) {
 		logf("lock")
@@ -334,6 +335,13 @@ func TestUninstallRemovesLeftCheck(t *testing.T) {
 	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
 	if !errors.Is(err, ErrUninstallLeft) || len(u.Left) != 1 || !strings.Contains(u.Left[0], "a member-check service (vettid-agent-member-check-0123456789abcdef: not") {
 		t.Errorf("Uninstall: %v, left %q", err, u.Left)
+	}
+	// One deleted but still listed is a note, not something left.
+	f = newFakeUninstall(t)
+	f.leftCheckNote = "The member-check service x was deleted and its process has ended, but Windows still lists it"
+	u, err = Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if err != nil || len(u.Left) != 0 || len(u.Notes) != 1 || u.Notes[0] != f.leftCheckNote {
+		t.Errorf("still listed: %v, left %q, notes %q", err, u.Left, u.Notes)
 	}
 }
 

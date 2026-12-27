@@ -23,9 +23,9 @@ func runMemberCheck(args []string, _, stderr io.Writer) int {
 	fs := flag.NewFlagSet("member-check", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	sid := fs.String("sid", "", "the member's `SID`")
-	var hold, startHold *time.Duration
-	if memberCheckHoldFlags != nil {
-		hold, startHold = memberCheckHoldFlags(fs)
+	var test *memberCheckTest
+	if memberCheckTestFlags != nil {
+		test = memberCheckTestFlags(fs)
 	}
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: vettid-agent member-check --sid SID (started by install, as a service, only)")
@@ -49,9 +49,12 @@ func runMemberCheck(args []string, _, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "vettid-agent member-check: install starts this as a service; it does nothing on its own.")
 		return 2
 	}
-	s := memberCheckService{sid: *sid}
-	if hold != nil {
-		s.hold, s.startHold = *hold, *startHold
+	s := memberCheckService{sid: *sid, limit: installer.MemberCheckLimit}
+	if test != nil {
+		s.hold, s.startHold = *test.hold, *test.startHold
+		if *test.limit != 0 {
+			s.limit = *test.limit
+		}
 	}
 	// A service of its own process: svc.Run doesn't use the name.
 	if err := svc.Run(installer.MemberCheckPrefix, s); err != nil {
@@ -60,20 +63,30 @@ func runMemberCheck(args []string, _, stderr io.Writer) int {
 	return 0
 }
 
-// memberCheckHoldFlags is set only in the runtest build (CI's tests): it
-// adds --test-hold, a wait before the check, so that its time limit and
-// its end part way can be tested, and --test-start-hold, a wait before
-// it reports running, for the cleanup's wait on a pending state.
-var memberCheckHoldFlags func(fs *flag.FlagSet) (hold, startHold *time.Duration)
+// memberCheckTestFlags is set only in the runtest build (CI's tests): it
+// adds --test-hold, a wait before the check, so that the time limits and
+// its end part way can be tested; --test-start-hold, a wait before it
+// reports running, for the cleanup's wait on a pending state; and
+// --test-limit, its own time limit in place of
+// installer.MemberCheckLimit.
+var memberCheckTestFlags func(fs *flag.FlagSet) *memberCheckTest
+
+type memberCheckTest struct{ hold, startHold, limit *time.Duration }
 
 type memberCheckService struct {
-	sid             string
-	hold, startHold time.Duration
+	sid                    string
+	hold, startHold, limit time.Duration
 }
 
-// Execute runs the check and stops with its verdict. A stop asked for
-// before it ends stops it with no verdict.
+// Execute runs the check and stops with its verdict, once the installer
+// has said it holds this process (installer.MemberCheckRelease). A stop
+// asked for before then stops it with no verdict; at its own time limit
+// it stops with installer.MemberCheckLimitCode, never a pass. The check
+// itself can't be cancelled (a logon waiting for a domain controller):
+// the process ends with it left running.
 func (s memberCheckService) Execute(_ []string, reqs <-chan svc.ChangeRequest, st chan<- svc.Status) (bool, uint32) {
+	limit := time.NewTimer(s.limit)
+	defer limit.Stop()
 	st <- svc.Status{State: svc.StartPending}
 	time.Sleep(s.startHold)
 	done := make(chan uint32, 1)
@@ -82,13 +95,23 @@ func (s memberCheckService) Execute(_ []string, reqs <-chan svc.ChangeRequest, s
 		done <- installer.MemberCheckCode(s.sid)
 	}()
 	st <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
+	var verdict *uint32
+	released := false
 	for {
+		if verdict != nil && released {
+			st <- svc.Status{State: svc.StopPending}
+			return true, *verdict
+		}
 		select {
 		case code := <-done:
+			verdict = &code
+		case <-limit.C:
 			st <- svc.Status{State: svc.StopPending}
-			return true, code
+			return true, installer.MemberCheckLimitCode
 		case r := <-reqs:
 			switch r.Cmd {
+			case installer.MemberCheckRelease:
+				released = true
 			case svc.Interrogate:
 				st <- r.CurrentStatus
 			case svc.Stop, svc.Shutdown:

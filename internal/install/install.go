@@ -142,13 +142,13 @@ func Refusal(err error, user string) string {
 		// (chosen; not in the spec)
 		return user + " holds a right on this computer that lets a program read or replace other accounts' files (" + detail(err) + "). The connector cannot protect its keys from such an account. Name a standard account with no such right, and run this again."
 	case errors.Is(err, ErrEntraID):
-		// (chosen; not in the spec)
+		// AGENT-PLAN §11 (0.1.51)
 		return user + " is a work account (Entra ID). The connector can't yet check whether such an account is an administrator on this computer, so it cannot be installed for this one. Make a local standard account for the agent, and run this again naming it."
 	case errors.Is(err, ErrTokenNotBuilt) && noDomainController(err):
-		// (chosen; not in the spec)
+		// AGENT-PLAN §11 (0.1.51)
 		return user + " is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, and no domain controller could be reached (" + tokenReason(err) + "). It installs only for an account it has checked. Connect this computer to the domain's network, and run this again; or make a local standard account for the agent and name it."
 	case errors.Is(err, ErrTokenNotBuilt):
-		// (chosen; not in the spec)
+		// AGENT-PLAN §11 (0.1.51)
 		return user + " is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, and Windows refused (" + tokenReason(err) + "). It installs only for an account it has checked. A domain administrator can check that the account is enabled, not locked out or expired, and allowed to access this computer from the network; then run this again. Or make a local standard account for the agent and name it."
 	case errors.Is(err, ErrInstalled):
 		// (chosen; not in the spec)
@@ -198,6 +198,7 @@ const (
 	errNoSuchUser          = 1317 // ERROR_NO_SUCH_USER
 	errNoLogonServers      = 1311 // ERROR_NO_LOGON_SERVERS
 	errNoSuchDomain        = 1355 // ERROR_NO_SUCH_DOMAIN
+	errNoDCFound           = 1908 // ERROR_DOMAIN_CONTROLLER_NOT_FOUND
 )
 
 // windowsError is a Windows error with its code: Windows' message, then
@@ -223,12 +224,12 @@ func tokenCode(err error) uint32 {
 // reached.
 func noDomainController(err error) bool {
 	c := tokenCode(err)
-	return c == errNoLogonServers || c == errNoSuchDomain
+	return c == errNoLogonServers || c == errNoSuchDomain || c == errNoDCFound
 }
 
 // tokenReason is what Windows said, in words, for a token that could not
-// be built; otherwise Windows' message and its code. (chosen; not in the
-// spec)
+// be built; otherwise Windows' message and its code (AGENT-PLAN §11,
+// 0.1.51).
 func tokenReason(err error) string {
 	switch tokenCode(err) {
 	case errLogonTypeNotGranted:

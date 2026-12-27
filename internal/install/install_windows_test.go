@@ -264,7 +264,7 @@ func withInstallSeams(t *testing.T) (pf, pd string) {
 	eventSourceExists = func(string) (bool, error) { return false, nil }
 	oldLeftCheck := removeLeftCheck
 	t.Cleanup(func() { removeLeftCheck = oldLeftCheck })
-	removeLeftCheck = func() error { return nil }
+	removeLeftCheck = func() (string, error) { return "", nil }
 	return pf, pd
 }
 
@@ -301,8 +301,8 @@ func TestInstallPreflight(t *testing.T) {
 	})
 	t.Run("a member-check service left that can't be removed", func(t *testing.T) {
 		setup(t)
-		removeLeftCheck = func() error {
-			return errors.New("vettid-agent-member-check-0123456789abcdef: not the connector's member check, so it is left alone")
+		removeLeftCheck = func() (string, error) {
+			return "", errors.New("vettid-agent-member-check-0123456789abcdef: not the connector's member check, so it is left alone")
 		}
 		try(t, "work", ErrInstallFailed, "removing a member-check service an earlier install left: vettid-agent-member-check-0123456789abcdef")
 	})
@@ -578,9 +578,9 @@ func TestRealStepsOrder(t *testing.T) {
 	old := checkMemberToken
 	t.Cleanup(func() { checkMemberToken = old })
 	var asked []string
-	checkMemberToken = func(m Member, program string) error {
+	checkMemberToken = func(m Member, program string) (string, error) {
 		asked = append(asked, m.SID+" "+program)
-		return ErrAdministrator
+		return "", ErrAdministrator
 	}
 	err = steps[1].do()
 	var refused *memberRefused

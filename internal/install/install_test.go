@@ -35,29 +35,33 @@ func TestRefusal(t *testing.T) {
 	if got := Refusal(fmt.Errorf("%w: AzureAD\\bob", ErrEntraID), "AzureAD\\bob"); !strings.HasPrefix(got, "AzureAD\\bob is a work account (Entra ID).") || !strings.Contains(got, "local standard account") {
 		t.Errorf("Entra ID: %q", got)
 	}
-	// A token not built: no domain controller reached (1311, 1355), or
-	// Windows refused, with its reason in words where it has one.
+	// A token not built: no domain controller reached (1311, 1355, 1908),
+	// or Windows refused, with its reason in words where it has one; each
+	// text word for word to its end.
+	const textA = "It installs only for an account it has checked. Connect this computer to the domain's network, and run this again; or make a local standard account for the agent and name it."
+	const textB = "It installs only for an account it has checked. A domain administrator can check that the account is enabled, not locked out or expired, and allowed to access this computer from the network; then run this again. Or make a local standard account for the agent and name it."
 	tokenErr := func(code uint32, msg string) error {
 		return fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code, errors.New(msg)})
 	}
 	for _, c := range []struct {
-		err        error
-		first, why string
+		err         error
+		first, tail string
 	}{
-		{tokenErr(1311, "no logon servers"), "and no domain controller could be reached (no logon servers, error 1311).", "Connect this computer to the domain's network"},
-		{tokenErr(1355, "no such domain"), "and no domain controller could be reached (no such domain, error 1355).", "Connect this computer to the domain's network"},
-		{tokenErr(1385, "x"), "and Windows refused (the account may not access this computer from the network).", "A domain administrator can check"},
-		{tokenErr(1331, "x"), "and Windows refused (the account is disabled).", "A domain administrator can check"},
-		{tokenErr(1909, "x"), "and Windows refused (the account is locked out).", "A domain administrator can check"},
-		{tokenErr(1793, "x"), "and Windows refused (the account has expired).", "A domain administrator can check"},
-		{tokenErr(1328, "x"), "and Windows refused (the account is outside its logon hours).", "A domain administrator can check"},
-		{tokenErr(1317, "x"), "and Windows refused (the account is unknown to the domain).", "A domain administrator can check"},
-		{tokenErr(5, "Access is denied."), "and Windows refused (Access is denied., error 5).", "A domain administrator can check"},
-		{fmt.Errorf("%w: Windows gave no error code", ErrTokenNotBuilt), "and Windows refused (Windows gave no error code).", "A domain administrator can check"},
+		{tokenErr(1311, "no logon servers"), "and no domain controller could be reached (no logon servers, error 1311).", textA},
+		{tokenErr(1355, "no such domain"), "and no domain controller could be reached (no such domain, error 1355).", textA},
+		{tokenErr(1908, "no domain controller found"), "and no domain controller could be reached (no domain controller found, error 1908).", textA},
+		{tokenErr(1385, "x"), "and Windows refused (the account may not access this computer from the network).", textB},
+		{tokenErr(1331, "x"), "and Windows refused (the account is disabled).", textB},
+		{tokenErr(1909, "x"), "and Windows refused (the account is locked out).", textB},
+		{tokenErr(1793, "x"), "and Windows refused (the account has expired).", textB},
+		{tokenErr(1328, "x"), "and Windows refused (the account is outside its logon hours).", textB},
+		{tokenErr(1317, "x"), "and Windows refused (the account is unknown to the domain).", textB},
+		{tokenErr(5, "Access is denied."), "and Windows refused (Access is denied., error 5).", textB},
+		{fmt.Errorf("%w: Windows gave no error code", ErrTokenNotBuilt), "and Windows refused (Windows gave no error code).", textB},
 	} {
 		got := Refusal(c.err, "DOM\\bob")
 		if !strings.HasPrefix(got, "DOM\\bob is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, "+c.first) ||
-			!strings.Contains(got, c.why) || !strings.Contains(got, "installs only for an account it has checked") || !strings.HasSuffix(got, "Or make a local standard account for the agent and name it.") && !strings.HasSuffix(got, "or make a local standard account for the agent and name it.") {
+			!strings.HasSuffix(got, c.first+" "+c.tail) {
 			t.Errorf("token not built (%v): %q", c.err, got)
 		}
 	}

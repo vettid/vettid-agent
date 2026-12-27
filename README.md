@@ -237,7 +237,8 @@ pairing's name (1 to 32 lowercase letters, digits or hyphens) and
   or in a local group holding one of the refused privileges. For that,
   install runs a check as SYSTEM, in a service of its own
   (`vettid-agent-member-check-` and a random suffix) that is removed as
-  soon as it ends, and the domain must be reachable; an upgrade and a
+  soon as it ends, and that stops by itself, without a pass, after 100
+  seconds; the domain must be reachable; an upgrade and a
   repair check again, and need the domain too. If the token can't be
   built (no domain controller reached, an account disabled, locked out
   or not allowed to access this computer from the network), the install

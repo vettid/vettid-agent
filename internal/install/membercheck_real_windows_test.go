@@ -33,6 +33,12 @@ func makeLeftover(t *testing.T, bin, sid, args string, start bool) string {
 // LocalSystem, started if start is set.
 func makeService(t *testing.T, cmdline string, start bool) string {
 	t.Helper()
+	return makeServiceAs(t, cmdline, windows.SERVICE_WIN32_OWN_PROCESS, "", start)
+}
+
+// makeServiceAs is makeService of type typ, as account ("": LocalSystem).
+func makeServiceAs(t *testing.T, cmdline string, typ uint32, account string, start bool) string {
+	t.Helper()
 	name, err := newCheckName()
 	if err != nil {
 		t.Fatal(err)
@@ -43,9 +49,13 @@ func makeService(t *testing.T, cmdline string, start bool) string {
 	}
 	defer windows.CloseServiceHandle(m)
 	u := func(s string) *uint16 { p, _ := windows.UTF16PtrFromString(s); return p }
+	var acct *uint16
+	if account != "" {
+		acct = u(account)
+	}
 	h, err := windows.CreateService(m, u(name), u("left"), windows.SERVICE_ALL_ACCESS,
-		windows.SERVICE_WIN32_OWN_PROCESS, windows.SERVICE_DEMAND_START, windows.SERVICE_ERROR_NORMAL,
-		u(cmdline), nil, nil, nil, nil, nil)
+		typ, windows.SERVICE_DEMAND_START, windows.SERVICE_ERROR_NORMAL,
+		u(cmdline), nil, nil, nil, acct, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +191,7 @@ func TestMemberCheckServiceReal(t *testing.T) {
 	}
 
 	t.Run("a standard member passes", func(t *testing.T) {
-		code, err := runMemberCheckService(bin, m.SID)
+		code, _, err := runMemberCheckService(bin, m.SID)
 		if err != nil || code != codePassed {
 			t.Errorf("code %#x, %v", code, err)
 		}
@@ -189,7 +199,7 @@ func TestMemberCheckServiceReal(t *testing.T) {
 	})
 	t.Run("a member of Administrators is refused", func(t *testing.T) {
 		remove := addToGroup(t, "S-1-5-32-544", sid)
-		code, err := runMemberCheckService(bin, m.SID)
+		code, _, err := runMemberCheckService(bin, m.SID)
 		remove()
 		if err != nil || code != codeAdministrator {
 			t.Errorf("code %#x, %v", code, err)
@@ -200,7 +210,7 @@ func TestMemberCheckServiceReal(t *testing.T) {
 		checkGone(t)
 	})
 	t.Run("a SID of no account is not checked", func(t *testing.T) {
-		code, err := runMemberCheckService(bin, "S-1-5-21-1-2-3-4999")
+		code, _, err := runMemberCheckService(bin, "S-1-5-21-1-2-3-4999")
 		if err != nil || code == codePassed || verdictError(code) == nil {
 			t.Errorf("code %#x, %v", code, err)
 		}
@@ -215,7 +225,7 @@ func TestMemberCheckServiceReal(t *testing.T) {
 		start := time.Now()
 		var code uint32
 		var err error
-		withArgs(holdArgs, func() { code, err = runMemberCheckService(bin, m.SID) })
+		withArgs(holdArgs, func() { code, _, err = runMemberCheckService(bin, m.SID) })
 		memberCheckTimeout = oldT
 		if err == nil || !strings.Contains(err.Error(), "did not end within 3s") || code != 0 {
 			t.Errorf("code %#x, %v", code, err)
@@ -225,11 +235,120 @@ func TestMemberCheckServiceReal(t *testing.T) {
 		}
 		checkGone(t)
 	})
+	t.Run("the check's own time limit ends it without a pass", func(t *testing.T) {
+		// Held past its own limit, the check stops by itself with the
+		// limit's code, well within the installer's.
+		var code uint32
+		var err error
+		withArgs(holdArgs+" --test-limit 2s", func() { code, _, err = runMemberCheckService(bin, m.SID) })
+		if err != nil || code != codeTimeLimit {
+			t.Errorf("code %#x, %v", code, err)
+		}
+		if verr := verdictError(code); !errors.Is(verr, ErrNotChecked) || !strings.Contains(verr.Error(), "its own time limit") {
+			t.Errorf("as a refusal: %v", verr)
+		}
+		checkGone(t)
+	})
+	t.Run("a verdict is taken only once its process is held", func(t *testing.T) {
+		// A check started by hand, never told it may answer, gives no
+		// verdict until its own limit.
+		var n string
+		withArgs(" --test-limit 3s", func() { n = makeLeftover(t, bin, m.SID, " --test-limit 3s", true) })
+		h, err := openServiceByName(n, windows.SERVICE_QUERY_STATUS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		st, err := queryStatus(h)
+		if err != nil || st.CurrentState != windows.SERVICE_RUNNING {
+			t.Errorf("before the release: state %d, %v", st.CurrentState, err)
+		}
+		for i := 0; i < 100; i++ {
+			if st, err = queryStatus(h); err != nil || st.CurrentState == windows.SERVICE_STOPPED {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		windows.CloseServiceHandle(h)
+		if st.CurrentState != windows.SERVICE_STOPPED || st.ServiceSpecificExitCode != codeTimeLimit {
+			t.Errorf("at its own limit: state %d, code %#x, %v", st.CurrentState, st.ServiceSpecificExitCode, err)
+		}
+		withArgs(" --test-limit 3s", func() {
+			if _, err := RemoveMemberCheckService(); err != nil {
+				t.Error(err)
+			}
+		})
+		checkGone(t)
+	})
+	t.Run("a process is taken as the check's only while the service runs it", func(t *testing.T) {
+		withArgs(holdArgs, func() {
+			n := makeLeftover(t, bin, m.SID, holdArgs, true)
+			h, err := openServiceByName(n, windows.SERVICE_QUERY_STATUS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err := queryStatus(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Another process ID than the service's: the second status
+			// query doesn't confirm it, and it is not taken.
+			if p, err := openCheckProcess(h, windows.GetCurrentProcessId(), bin); p != 0 || err != nil {
+				t.Errorf("another process ID: %v, %v", p, err)
+			}
+			// The service's own process, but another program asked for: left
+			// alone, and named.
+			if p, err := openCheckProcess(h, st.ProcessId, `C:\Windows\System32\cmd.exe`); p != 0 || err == nil || !strings.Contains(err.Error(), "is left alone") {
+				t.Errorf("another program: %v, %v", p, err)
+			}
+			p, err := openCheckProcess(h, st.ProcessId, bin)
+			if p == 0 || err != nil {
+				t.Errorf("its own: %v, %v", p, err)
+			} else {
+				windows.CloseHandle(p)
+			}
+			windows.CloseServiceHandle(h)
+			if _, err := RemoveMemberCheckService(); err != nil {
+				t.Error(err)
+			}
+		})
+		checkGone(t)
+		// Stopped, no process ID is confirmed.
+		n := makeLeftover(t, bin, m.SID, "", false)
+		h, err := openServiceByName(n, windows.SERVICE_QUERY_STATUS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p, err := openCheckProcess(h, windows.GetCurrentProcessId(), bin); p != 0 || err != nil {
+			t.Errorf("stopped: %v, %v", p, err)
+		}
+		windows.CloseServiceHandle(h)
+		if _, err := RemoveMemberCheckService(); err != nil {
+			t.Error(err)
+		}
+		checkGone(t)
+	})
+	t.Run("a deleted service still listed is a note", func(t *testing.T) {
+		n := makeLeftover(t, bin, m.SID, "", false)
+		h, err := openServiceByName(n, windows.SERVICE_QUERY_STATUS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := memberCheckSettle
+		memberCheckSettle = time.Second
+		note, err := RemoveMemberCheckService()
+		memberCheckSettle = old
+		windows.CloseServiceHandle(h)
+		if err != nil || !strings.Contains(note, n) || !strings.Contains(note, "still lists it") {
+			t.Errorf("note %q, %v", note, err)
+		}
+		checkGone(t)
+	})
 	t.Run("a stop gives no verdict", func(t *testing.T) {
 		var code uint32
 		var err error
 		stopped := stopRunningCheck(t)
-		withArgs(holdArgs, func() { code, err = runMemberCheckService(bin, m.SID) })
+		withArgs(holdArgs, func() { code, _, err = runMemberCheckService(bin, m.SID) })
 		if serr := <-stopped; serr != nil {
 			t.Fatal(serr)
 		}
@@ -243,7 +362,7 @@ func TestMemberCheckServiceReal(t *testing.T) {
 		if left, err := MemberCheckServicesLeft(); err != nil || len(left) != 1 || left[0] != n {
 			t.Fatalf("left %v, %v", left, err)
 		}
-		if err := RemoveMemberCheckService(); err != nil {
+		if _, err := RemoveMemberCheckService(); err != nil {
 			t.Error(err)
 		}
 		checkGone(t)
@@ -251,7 +370,7 @@ func TestMemberCheckServiceReal(t *testing.T) {
 	t.Run("a running leftover is ended and removed", func(t *testing.T) {
 		withArgs(holdArgs, func() {
 			makeLeftover(t, bin, m.SID, holdArgs, true)
-			if err := RemoveMemberCheckService(); err != nil {
+			if _, err := RemoveMemberCheckService(); err != nil {
 				t.Error(err)
 			}
 		})
@@ -273,7 +392,7 @@ func TestMemberCheckServiceReal(t *testing.T) {
 			// Past the bound, it is not touched and not deleted.
 			old := memberCheckSettle
 			memberCheckSettle = time.Second
-			err = RemoveMemberCheckService()
+			_, err = RemoveMemberCheckService()
 			memberCheckSettle = old
 			if err == nil || !strings.Contains(err.Error(), "pending state") {
 				t.Errorf("a short bound: %v", err)
@@ -282,7 +401,7 @@ func TestMemberCheckServiceReal(t *testing.T) {
 				t.Errorf("left %v", left)
 			}
 			// Within it, it is ended and removed once it is running.
-			if err := RemoveMemberCheckService(); err != nil {
+			if _, err := RemoveMemberCheckService(); err != nil {
 				t.Error(err)
 			}
 		})
@@ -290,7 +409,7 @@ func TestMemberCheckServiceReal(t *testing.T) {
 	})
 	t.Run("the next check removes a leftover first", func(t *testing.T) {
 		makeLeftover(t, bin, m.SID, "", false)
-		code, err := runMemberCheckService(bin, m.SID)
+		code, _, err := runMemberCheckService(bin, m.SID)
 		if err != nil || code != codePassed {
 			t.Errorf("code %#x, %v", code, err)
 		}
@@ -302,16 +421,34 @@ func TestMemberCheckServiceReal(t *testing.T) {
 			`"C:\Windows\System32\cmd.exe" member-check --sid ` + m.SID,
 		} {
 			n := makeService(t, cmdline, false)
-			err := RemoveMemberCheckService()
+			_, err := RemoveMemberCheckService()
 			if err == nil || !strings.Contains(err.Error(), n) || !strings.Contains(err.Error(), "left alone") {
 				t.Errorf("%s: %v", cmdline, err)
 			}
-			code, err := runMemberCheckService(bin, m.SID)
+			code, _, err := runMemberCheckService(bin, m.SID)
 			if err == nil || code != 0 {
 				t.Errorf("a check beside it: code %#x, %v", code, err)
 			}
 			if left, _ := MemberCheckServicesLeft(); len(left) != 1 || left[0] != n {
 				t.Errorf("left %v", left)
+			}
+			deleteService(t, n)
+			checkGone(t)
+		}
+	})
+	t.Run("a leftover of another type or account is left alone", func(t *testing.T) {
+		for _, c := range []struct {
+			typ     uint32
+			account string
+			want    string
+		}{
+			{windows.SERVICE_WIN32_SHARE_PROCESS, "", "its type is"},
+			{windows.SERVICE_WIN32_OWN_PROCESS, `NT AUTHORITY\LocalService`, "not LocalSystem"},
+		} {
+			n := makeServiceAs(t, `"`+bin+`" member-check --sid `+m.SID, c.typ, c.account, false)
+			_, err := RemoveMemberCheckService()
+			if err == nil || !strings.Contains(err.Error(), n) || !strings.Contains(err.Error(), "left alone") || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%s: %v", c.want, err)
 			}
 			deleteService(t, n)
 			checkGone(t)
@@ -341,7 +478,7 @@ func TestMemberCheckServiceReal(t *testing.T) {
 			t.Fatal(err)
 		}
 		sd, err := windows.GetSecurityInfo(h, windows.SE_SERVICE, windows.DACL_SECURITY_INFORMATION)
-		if derr := endAndDelete(h, n, bin, 0); derr != nil {
+		if _, derr := endAndDelete(h, n, bin, 0); derr != nil {
 			t.Error(derr)
 		}
 		if err != nil {

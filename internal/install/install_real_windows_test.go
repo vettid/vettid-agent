@@ -51,9 +51,9 @@ func TestInstallRollbackReal(t *testing.T) {
 	// The member is made up, not of this computer: its token check is
 	// faked, and must be asked with the installed program.
 	var tokenChecked []string
-	checkMemberToken = func(m Member, program string) error {
+	checkMemberToken = func(m Member, program string) (string, error) {
 		tokenChecked = append(tokenChecked, program)
-		return nil
+		return "", nil
 	}
 	installSteps = func(o Options, in *Installed) ([]step, error) {
 		steps, err := realSteps(o, in)

@@ -4,6 +4,7 @@ package install
 
 import (
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
@@ -135,7 +136,7 @@ func TestMemberCheckCode(t *testing.T) {
 			tf := domFacts(t)
 			tf.Privileges = []string{"SeBackupPrivilege"}
 			fakeToken(t, tf, nil)
-		}, codePrivileged},
+		}, codePrivilegeBase | 2},
 	} {
 		f = install(t)
 		asked = fakeToken(t, domFacts(t), nil)
@@ -160,6 +161,11 @@ func TestVerdictError(t *testing.T) {
 		{codePassed, nil, ""},
 		{codeAdministrator, ErrAdministrator, ""},
 		{codePrivileged, ErrPrivileged, ""},
+		{codePrivilegeBase | 1, ErrPrivileged, "SeDebugPrivilege, in its own token"},
+		{codePrivilegeBase | 11, ErrPrivileged, "SeRelabelPrivilege, in its own token"},
+		{codePrivilegeBase | 12, ErrNotChecked, "no verdict"},
+		{codePrivilegeBase, ErrNotChecked, "no verdict"},
+		{codeTimeLimit, ErrNotChecked, "its own time limit (1m40s)"},
 		{codeEntraID, ErrEntraID, ""},
 		{codeTokenUnknown, ErrTokenNotBuilt, ""},
 		{codeTokenBase | 1311, ErrTokenNotBuilt, windows.Errno(1311).Error()},
@@ -178,6 +184,20 @@ func TestVerdictError(t *testing.T) {
 			t.Errorf("%v: back as %v", err, back)
 		}
 	}
+	// A domain member's refused privilege is named, as for a local one,
+	// in each form the checks give it.
+	for _, p := range PrivilegesRefused {
+		for _, err := range []error{
+			fmt.Errorf("%w: %s, in its own token", ErrPrivileged, p),
+			fmt.Errorf("%w: %s, through S-1-5-32-551", ErrPrivileged, p),
+			fmt.Errorf("%w: %s", ErrPrivileged, p),
+		} {
+			back := verdictError(verdictCode(err))
+			if !errors.Is(back, ErrPrivileged) || detail(back) != p+", in its own token" {
+				t.Errorf("%v: back as %v", err, back)
+			}
+		}
+	}
 }
 
 // The installer's side: a local member needs no check service, an Entra
@@ -188,40 +208,55 @@ func TestCheckMemberToken(t *testing.T) {
 	old := memberCheckRun
 	t.Cleanup(func() { memberCheckRun = old })
 	var ran []string
-	code, runErr := uint32(codePassed), error(nil)
-	memberCheckRun = func(program, sid string) (uint32, error) {
+	code, runNote, runErr := uint32(codePassed), "", error(nil)
+	memberCheckRun = func(program, sid string) (uint32, string, error) {
 		ran = append(ran, program+" "+sid)
-		return code, runErr
+		return code, runNote, runErr
 	}
-	if err := CheckMemberToken(std, `C:\P\vettid-agent.exe`); err != nil || len(ran) != 0 {
+	ck := func(m Member, program string) error {
+		_, err := CheckMemberToken(m, program)
+		return err
+	}
+	if err := ck(std, `C:\P\vettid-agent.exe`); err != nil || len(ran) != 0 {
 		t.Errorf("local: %v, ran %q", err, ran)
 	}
-	if err := CheckMemberToken(Member{Name: `AzureAD\bob`, SID: "S-1-12-1-1-2-3-4"}, `C:\P\vettid-agent.exe`); !errors.Is(err, ErrEntraID) || len(ran) != 0 {
+	if err := ck(Member{Name: `AzureAD\bob`, SID: "S-1-12-1-1-2-3-4"}, `C:\P\vettid-agent.exe`); !errors.Is(err, ErrEntraID) || len(ran) != 0 {
 		t.Errorf("Entra ID: %v, ran %q", err, ran)
 	}
-	if err := CheckMemberToken(dom, `C:\P\vettid-agent.exe`); err != nil || strings.Join(ran, ";") != `C:\P\vettid-agent.exe `+dom.SID {
+	if err := ck(dom, `C:\P\vettid-agent.exe`); err != nil || strings.Join(ran, ";") != `C:\P\vettid-agent.exe `+dom.SID {
 		t.Errorf("domain: %v, ran %q", err, ran)
 	}
 	code = codeAdministrator
-	if err := CheckMemberToken(dom, "p"); !errors.Is(err, ErrAdministrator) {
+	if err := ck(dom, "p"); !errors.Is(err, ErrAdministrator) {
 		t.Errorf("administrator: %v", err)
 	}
 	code = 0
-	if err := CheckMemberToken(dom, "p"); !errors.Is(err, ErrNotChecked) {
+	if err := ck(dom, "p"); !errors.Is(err, ErrNotChecked) {
 		t.Errorf("code 0: %v", err)
 	}
 	code, runErr = codePassed, errors.New("the check did not end within 2m0s")
-	if err := CheckMemberToken(dom, "p"); !errors.Is(err, ErrNotChecked) || !strings.Contains(err.Error(), "did not end") {
+	if err := ck(dom, "p"); !errors.Is(err, ErrNotChecked) || !strings.Contains(err.Error(), "did not end") {
 		t.Errorf("timed out: %v", err)
 	}
 	runErr = nil
+	// A check service still listed after it was deleted: a note, the
+	// verdict standing.
+	runNote = "still listed"
+	if note, err := CheckMemberToken(dom, "p"); err != nil || note != "still listed" {
+		t.Errorf("still listed: %q, %v", note, err)
+	}
+	code = codePrivilegeBase | 2
+	if note, err := CheckMemberToken(dom, "p"); !errors.Is(err, ErrPrivileged) || note != "still listed" {
+		t.Errorf("a refusal with a note: %q, %v", note, err)
+	}
+	code, runNote = codePassed, ""
 	f.names[dom.SID] = `DOM\other`
 	f.sids[`DOM\other`] = dom.SID
-	if err := CheckMemberToken(dom, "p"); !errors.Is(err, ErrNotChecked) || !strings.Contains(err.Error(), "now named") {
+	if err := ck(dom, "p"); !errors.Is(err, ErrNotChecked) || !strings.Contains(err.Error(), "now named") {
 		t.Errorf("renamed during the check: %v", err)
 	}
 	f.domainErr = errors.New("domain read")
-	if err := CheckMemberToken(dom, "p"); !errors.Is(err, ErrNotChecked) {
+	if err := ck(dom, "p"); !errors.Is(err, ErrNotChecked) {
 		t.Errorf("domain unreadable: %v", err)
 	}
 }
