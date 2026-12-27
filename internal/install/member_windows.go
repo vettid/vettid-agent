@@ -92,14 +92,20 @@ var (
 // INTERACTIVE (S-1-5-4), REMOTE INTERACTIVE LOGON (S-1-5-14),
 // Authenticated Users (S-1-5-11), This Organization (S-1-5-15), NTLM
 // Authentication (S-1-5-64-10), Local account (S-1-5-113), Users
-// (S-1-5-32-545), and the identity's origin a sign-in adds: Authentication
+// (S-1-5-32-545), DIALUP (S-1-5-1), Terminal Server User (S-1-5-13), This
+// Organization Certificate (S-1-5-65-1), the authentication packages'
+// groups SChannel (S-1-5-64-14), Digest (S-1-5-64-21) and Cloud account
+// (S-1-5-64-36), and the identity's origin a sign-in adds: Authentication
 // authority asserted identity (S-1-18-1), Fresh public key identity
 // (S-1-18-3), Key trust (S-1-18-4), MFA key property (S-1-18-5),
 // Attestation key property (S-1-18-6). An S4U token, built for a network logon, lacks the
 // ones of an interactive sign-in (LOCAL, CONSOLE LOGON, INTERACTIVE...):
-// they are checked here by this list. The account domain's own group of
-// every account (RID 513) is added by checkAccount.
+// they are checked here by this list. Any SID of authority 11 (a
+// Microsoft account's, S-1-11-96-...) counts as one too (implicitGroup);
+// there is no list of them to read rights for. The account domain's own
+// group of every account (RID 513) is added by checkAccount.
 var implicitGroups = []string{"S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-2", "S-1-5-3", "S-1-5-4", "S-1-5-14", "S-1-5-11", "S-1-5-15", "S-1-5-64-10", "S-1-5-113", "S-1-5-32-545",
+	"S-1-5-1", "S-1-5-13", "S-1-5-65-1", "S-1-5-64-14", "S-1-5-64-21", "S-1-5-64-36",
 	"S-1-18-1", "S-1-18-3", "S-1-18-4", "S-1-18-5", "S-1-18-6"}
 
 // ridAllAccounts is the RID of an account domain's group of all its
@@ -522,8 +528,16 @@ func domainUser(sid *windows.SID) bool {
 		sid.SubAuthority(0) == 21
 }
 
-// implicitGroup reports whether s is one of implicitGroups.
+// microsoftAccountAuthority is the identifier authority of a Microsoft
+// account's SIDs (S-1-11-...).
+var microsoftAccountAuthority = windows.SidIdentifierAuthority{Value: [6]byte{0, 0, 0, 0, 0, 11}}
+
+// implicitGroup reports whether s is one of implicitGroups, or any SID of
+// a Microsoft account (S-1-11-...), which a sign-in with one adds.
 func implicitGroup(s *windows.SID) bool {
+	if s.IdentifierAuthority() == microsoftAccountAuthority {
+		return true
+	}
 	for _, g := range implicitGroups {
 		if s.String() == g {
 			return true
@@ -605,11 +619,46 @@ type localGroup struct {
 	Members []*windows.SID
 }
 
+// lookupName gives a name's SID and its type; a test seam.
+var lookupName = func(name string) (*windows.SID, uint32, error) {
+	sid, _, typ, err := windows.LookupSID("", name)
+	return sid, typ, err
+}
+
+// localGroupSID looks up the name of one of this computer's local groups
+// and checks that the SID it gives is one: a local group (an alias) of
+// the built-in groups or of this computer's accounts, local. Anything
+// else, a domain's group or account of the same name, is an error.
+func localGroupSID(name string, local *windows.SID) (*windows.SID, error) {
+	sid, typ, err := lookupName(name)
+	if err != nil {
+		return nil, fmt.Errorf("the group %s: %w", name, err)
+	}
+	if typ != windows.SidTypeAlias {
+		return nil, fmt.Errorf("the group %s is looked up as %s, of type %d, not a local group", name, sid, typ)
+	}
+	if !inDomain(sid, builtinDomain32()) && !inDomain(sid, local) {
+		return nil, fmt.Errorf("the group %s is looked up as %s, neither a built-in group nor one of this computer's", name, sid)
+	}
+	return sid, nil
+}
+
+// builtinDomain32 is S-1-5-32, the built-in groups' domain.
+func builtinDomain32() *windows.SID {
+	s, _ := windows.StringToSid("S-1-5-32")
+	return s
+}
+
 // readLocalGroups reads this computer's local groups (NetLocalGroupEnum,
 // level 0) and each one's direct members; any group that can't be read
-// is an error. A group's name is looked up unqualified: Windows looks in
-// the built-in and the computer's own groups before any domain's.
+// is an error. A group's name is looked up unqualified (Windows looks in
+// the built-in and the computer's own groups before any domain's), and
+// the SID it gives is checked to be a local group (localGroupSID).
 func readLocalGroups() ([]localGroup, error) {
+	local, err := localAccountDomain()
+	if err != nil {
+		return nil, fmt.Errorf("this computer's accounts: %w", err)
+	}
 	var buf *byte // LOCALGROUP_INFO_0: one name each
 	var read, total uint32
 	var resume uintptr
@@ -630,9 +679,9 @@ func readLocalGroups() ([]localGroup, error) {
 	var out []localGroup
 	for _, n := range unsafe.Slice((**uint16)(unsafe.Pointer(buf)), read) {
 		name := windows.UTF16PtrToString(n)
-		sid, _, _, err := windows.LookupSID("", name)
+		sid, err := localGroupSID(name, local)
 		if err != nil {
-			return nil, fmt.Errorf("the group %s: %w", name, err)
+			return nil, err
 		}
 		members, err := groupMembers(name)
 		if err != nil {

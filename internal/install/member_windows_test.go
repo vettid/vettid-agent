@@ -568,3 +568,88 @@ func TestImplicitGroups(t *testing.T) {
 		}
 	}
 }
+
+// The sign-in groups added later are checked too: in Administrators, and
+// in a local group holding a refused privilege. Any Microsoft account SID
+// (S-1-11-...) counts as one.
+func TestImplicitGroupsLater(t *testing.T) {
+	for _, s := range []string{"S-1-5-1", "S-1-5-13", "S-1-5-65-1", "S-1-5-64-14", "S-1-5-64-21", "S-1-5-64-36", "S-1-11-96-3623454863-58364-18864-2661722203-1597581903-1234567890"} {
+		f := install(t)
+		f.admins = append(f.admins, s)
+		if err := checkAccount(std); !errors.Is(err, ErrAdministrator) || !strings.Contains(err.Error(), "which a signed-in member's token holds") {
+			t.Errorf("%s in Administrators: %v", s, err)
+		}
+		f = install(t)
+		f.local["S-1-5-21-1-2-3-1010"] = []string{s}
+		f.rights["S-1-5-21-1-2-3-1010"] = []string{"SeDebugPrivilege"}
+		if err := checkAccount(std); !errors.Is(err, ErrPrivileged) || !strings.Contains(err.Error(), "which holds "+s) {
+			t.Errorf("%s in a local group with SeDebugPrivilege: %v", s, err)
+		}
+		f = install(t)
+		f.local["S-1-5-32-544"] = []string{s}
+		if err := checkAccount(std); !errors.Is(err, ErrAdministrator) {
+			t.Errorf("%s in Administrators, read as a local group: %v", s, err)
+		}
+	}
+	// Their own rights are read, as every listed one's.
+	f := install(t)
+	if err := checkAccount(std); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"S-1-5-1", "S-1-5-13", "S-1-5-65-1", "S-1-5-64-14", "S-1-5-64-21", "S-1-5-64-36"} {
+		found := false
+		for _, a := range f.asked {
+			found = found || a == s
+		}
+		if !found {
+			t.Errorf("the rights of %s not read", s)
+		}
+	}
+	// A SID of another authority that only looks alike is not one.
+	if implicitGroup(mustSID(t, "S-1-12-1-11-96")) || implicitGroup(mustSID(t, "S-1-5-11-96")) {
+		t.Error("a non-Microsoft-account SID counted as one")
+	}
+}
+
+// A local group's name must give a local group: an alias of the built-in
+// groups or of this computer's accounts. A domain's group, an account or
+// an alias of another domain is refused, as is a failed lookup.
+func TestLocalGroupSID(t *testing.T) {
+	local := mustSID(t, "S-1-5-21-1-2-3")
+	old := lookupName
+	t.Cleanup(func() { lookupName = old })
+	for _, c := range []struct {
+		name, sid string
+		typ       uint32
+		err       error
+		ok        bool
+		inMessage string
+	}{
+		{"Administrators", "S-1-5-32-544", windows.SidTypeAlias, nil, true, ""},
+		{"docker-users", "S-1-5-21-1-2-3-1009", windows.SidTypeAlias, nil, true, ""},
+		{"a domain group", "S-1-5-21-7-8-9-1200", windows.SidTypeGroup, nil, false, "not a local group"},
+		{"an account", "S-1-5-21-1-2-3-1001", windows.SidTypeUser, nil, false, "not a local group"},
+		{"a well-known group", "S-1-5-4", windows.SidTypeWellKnownGroup, nil, false, "not a local group"},
+		{"another domain's alias", "S-1-5-21-7-8-9-1201", windows.SidTypeAlias, nil, false, "neither a built-in group nor one of this computer's"},
+		{"a deeper built-in SID", "S-1-5-32-544-1", windows.SidTypeAlias, nil, false, "neither"},
+		{"not found", "S-1-5-32-544", 0, windows.ERROR_NONE_MAPPED, false, "the group not found"},
+	} {
+		lookupName = func(string) (*windows.SID, uint32, error) {
+			if c.err != nil {
+				return nil, 0, c.err
+			}
+			return mustSID(t, c.sid), c.typ, nil
+		}
+		n := c.name
+		if c.err != nil {
+			n = "not found"
+		}
+		sid, err := localGroupSID(n, local)
+		switch {
+		case c.ok && (err != nil || sid.String() != c.sid):
+			t.Errorf("%s: %v, %v", c.name, sid, err)
+		case !c.ok && (err == nil || !strings.Contains(err.Error(), c.inMessage)):
+			t.Errorf("%s: %v, want an error with %q", c.name, err, c.inMessage)
+		}
+	}
+}
