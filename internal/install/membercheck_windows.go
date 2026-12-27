@@ -326,7 +326,7 @@ func nameTakeOver(err error, m Member, local *windows.SID) error {
 			to.Detail, to.What = "through "+names[0], names[0]
 		default:
 			to.Detail = "through one of its groups: " + strings.Join(names, " or ")
-			to.What = strings.Join(names, " or ")
+			to.What = strings.Join(names, " or ") + ", whichever this account is in,"
 		}
 	}
 	return to

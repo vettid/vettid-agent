@@ -123,6 +123,18 @@ var PrivilegesRefused = []string{
 // Action is what a refusal stopped: an install, an upgrade or a repair.
 type Action int
 
+// done is the act's word for the pairing it was run on: "installed",
+// "upgraded" or "repaired".
+func (a Action) done() string {
+	switch a {
+	case ActUpgrade:
+		return "upgraded"
+	case ActRepair:
+		return "repaired"
+	}
+	return "installed"
+}
+
 const (
 	ActInstall Action = iota
 	ActUpgrade
@@ -156,13 +168,36 @@ func (e takeOverError) Unwrap() error { return ErrTakeOverGroup }
 // in the spec)
 func takeOverText(e takeOverError, user string, act Action) string {
 	t := user + " is in the group " + e.Group + " on this computer (" + e.Detail + "). Its members can take over the computer, even though they are not administrators, so the connector could not protect its keys from this account."
-	switch act {
-	case ActUpgrade:
-		return t + " It was not updated. An administrator can remove " + e.What + " from " + e.Group + "."
-	case ActRepair:
-		return t + " It was not repaired. An administrator can remove " + e.What + " from " + e.Group + "."
+	if act != ActInstall {
+		return t + " The pairing was not " + act.done() + ". An administrator can remove " + e.What + " from " + e.Group + "."
 	}
 	return t + " It was not installed. An administrator can remove " + e.What + " from " + e.Group + ". Or make a standard account for the agent, and run this again naming it."
+}
+
+// laterText is the text for a refusal at an upgrade or a repair where
+// install's names another account to install for, which can't be done
+// there; "" for the others, whose text is install's. (chosen; not in the
+// spec)
+func laterText(err error, user string, act Action) string {
+	x := "so the pairing was not " + act.done() + "."
+	switch {
+	case errors.Is(err, ErrAdministrator):
+		return user + " is an administrator on this computer. The connector's own account protects its keys only from a standard account, " + x + " Make " + user + " a standard account again, and run this again."
+	case errors.Is(err, ErrPrivileged):
+		return user + " holds a right on this computer that lets a program read or replace other accounts' files (" + detail(err) + "). The connector cannot protect its keys from such an account, " + x + " An administrator can take that right away; then run this again."
+	case errors.Is(err, ErrEntraID):
+		return user + " is a work account (Entra ID). The connector can't yet check whether such an account is an administrator on this computer, " + x + " To use the connector on this computer, uninstall it and install it again for a standard local account."
+	case errors.Is(err, ErrTokenNotBuilt) && noDomainController(err):
+		return user + " is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, and no domain controller could be reached (" + tokenReason(err) + "), " + x + " Connect this computer to the domain's network, and run this again."
+	case errors.Is(err, ErrTokenNotBuilt):
+		return user + " is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, and Windows refused (" + tokenReason(err) + "), " + x + " A domain administrator can check that the account is enabled, not locked out or expired, and allowed to access this computer from the network; then run this again."
+	case errors.Is(err, ErrNotUser):
+		return user + " is not a user account on this computer, " + x + " Check that the account the connector was installed for is still there, and run this again."
+	case errors.Is(err, ErrUACOff), errors.Is(err, ErrNotElevated), errors.Is(err, ErrServiceInAdministrators), errors.Is(err, ErrDomainController):
+		return "" // install's text names no other account
+	}
+	// ErrNotChecked and any other error, as at an install.
+	return "The connector could not check " + user + "'s account (" + detail(err) + "), " + x + " Run this again; if it keeps failing, check that the account exists on this computer."
 }
 
 // Refusal is the text the installer shows for a refusal of CheckMember
@@ -177,6 +212,11 @@ func RefusalFor(err error, user string, act Action) string {
 	var to takeOverError
 	if errors.As(err, &to) {
 		return takeOverText(to, user, act)
+	}
+	if act != ActInstall {
+		if t := laterText(err, user, act); t != "" {
+			return t
+		}
 	}
 	switch {
 	case errors.Is(err, ErrUACOff):

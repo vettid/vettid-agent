@@ -578,7 +578,7 @@ func TestTakeOverToken(t *testing.T) {
 	f.takeover = []fakeTakeOver{hv}
 	f.names["S-1-5-21-7-8-9-1201"] = `DOM\ops`
 	err = nameTakeOver(verdictError(codeTakeOverBase|1<<8|takeOverThroughOwn), dom, local)
-	if !errors.As(err, &to) || to.Detail != `through one of its groups: DOM\devs or DOM\ops` || to.What != `DOM\devs or DOM\ops` {
+	if !errors.As(err, &to) || to.Detail != `through one of its groups: DOM\devs or DOM\ops` || to.What != `DOM\devs or DOM\ops, whichever this account is in,` {
 		t.Errorf("two groups: %+v", to)
 	}
 	err = nameTakeOver(verdictError(codeTakeOverBase|2<<8|takeOverDirectly), dom, local)

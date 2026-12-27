@@ -753,6 +753,18 @@ func TestTakeOverGroups(t *testing.T) {
 			f.takeover = []fakeTakeOver{d}
 			f.names["S-1-5-32-551"] = `BUILTIN\Backup Operators`
 		}, `through BUILTIN\Backup Operators, which any account may be in`, `BUILTIN\Backup Operators`},
+		{"SERVICE in docker-users", std, func(f *fake) {
+			d := docker
+			d.members = []string{"S-1-5-6"}
+			f.takeover = []fakeTakeOver{d}
+			f.names["S-1-5-6"] = `NT AUTHORITY\SERVICE`
+		}, `through NT AUTHORITY\SERVICE, which any account may be in`, `NT AUTHORITY\SERVICE`},
+		{"BATCH in Hyper-V Administrators", std, func(f *fake) {
+			hv := hyperV
+			hv.members = []string{"S-1-5-3"}
+			f.takeover = []fakeTakeOver{hv}
+			f.names["S-1-5-3"] = `NT AUTHORITY\BATCH`
+		}, `through NT AUTHORITY\BATCH, which every signed-in account is in`, `NT AUTHORITY\BATCH`},
 		{"a service account in docker-users", std, func(f *fake) {
 			d := docker
 			d.members = []string{"S-1-5-18", "S-1-5-80-1-2-3-4-5"}
@@ -805,8 +817,8 @@ func TestTakeOverText(t *testing.T) {
 		want string
 	}{
 		{ActInstall, head + ` It was not installed. An administrator can remove DOM\devs from docker-users. Or make a standard account for the agent, and run this again naming it.`},
-		{ActUpgrade, head + ` It was not updated. An administrator can remove DOM\devs from docker-users.`},
-		{ActRepair, head + ` It was not repaired. An administrator can remove DOM\devs from docker-users.`},
+		{ActUpgrade, head + ` The pairing was not upgraded. An administrator can remove DOM\devs from docker-users.`},
+		{ActRepair, head + ` The pairing was not repaired. An administrator can remove DOM\devs from docker-users.`},
 	} {
 		if got := RefusalFor(fmt.Errorf("wrapped: %w", to), `DOM\bob`, c.act); got != c.want {
 			t.Errorf("%d:\n%s\nwant\n%s", c.act, got, c.want)
@@ -852,5 +864,41 @@ func TestReadTakeOverGroupsDocker(t *testing.T) {
 	lookupName = func(string) (*windows.SID, uint32, error) { return nil, 0, windows.ERROR_ACCESS_DENIED }
 	if _, err := readTakeOverGroups(); err == nil {
 		t.Error("a failed lookup of docker-users was not an error")
+	}
+}
+
+// At an upgrade or a repair, the texts that would name another account
+// to install for say what to do with this one instead.
+func TestLaterTexts(t *testing.T) {
+	u := `DOM\bob`
+	nodc := fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code: 1311, err: errors.New("no logon servers")})
+	refused := fmt.Errorf("%w: %w", ErrTokenNotBuilt, windowsError{code: 1327, err: errors.New("account restriction")})
+	for _, c := range []struct {
+		err  error
+		act  Action
+		want string
+	}{
+		{ErrAdministrator, ActUpgrade, u + ` is an administrator on this computer. The connector's own account protects its keys only from a standard account, so the pairing was not upgraded. Make ` + u + ` a standard account again, and run this again.`},
+		{fmt.Errorf("%w: SeBackupPrivilege", ErrPrivileged), ActRepair, u + ` holds a right on this computer that lets a program read or replace other accounts' files (SeBackupPrivilege). The connector cannot protect its keys from such an account, so the pairing was not repaired. An administrator can take that right away; then run this again.`},
+		{ErrEntraID, ActUpgrade, u + ` is a work account (Entra ID). The connector can't yet check whether such an account is an administrator on this computer, so the pairing was not upgraded. To use the connector on this computer, uninstall it and install it again for a standard local account.`},
+		{nodc, ActUpgrade, u + ` is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, and no domain controller could be reached (no logon servers, error 1311), so the pairing was not upgraded. Connect this computer to the domain's network, and run this again.`},
+		{refused, ActRepair, u + ` is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, and Windows refused (`},
+		{fmt.Errorf("%w: reading its groups", ErrNotChecked), ActUpgrade, `The connector could not check ` + u + `'s account (reading its groups), so the pairing was not upgraded. Run this again; if it keeps failing, check that the account exists on this computer.`},
+		{errors.New("something else"), ActRepair, `The connector could not check ` + u + `'s account (something else), so the pairing was not repaired.`},
+		{ErrNotUser, ActUpgrade, u + ` is not a user account on this computer, so the pairing was not upgraded. Check that`},
+	} {
+		got := RefusalFor(c.err, u, c.act)
+		if !strings.HasPrefix(got, c.want) || strings.Contains(got, "naming it") || strings.Contains(got, "name it") || strings.Contains(got, "installs only") {
+			t.Errorf("%v at %d:\n%s\nwant\n%s", c.err, c.act, got, c.want)
+		}
+	}
+	if got := RefusalFor(refused, u, ActRepair); !strings.HasSuffix(got, "), so the pairing was not repaired. A domain administrator can check that the account is enabled, not locked out or expired, and allowed to access this computer from the network; then run this again.") {
+		t.Errorf("B at a repair: %s", got)
+	}
+	// Texts that name no other account are install's.
+	for _, err := range []error{ErrUACOff, ErrNotElevated, ErrDomainController, fmt.Errorf("%w: S-1-5-18", ErrServiceInAdministrators)} {
+		if RefusalFor(err, u, ActUpgrade) != Refusal(err, u) {
+			t.Errorf("%v: changed at an upgrade", err)
+		}
 	}
 }
