@@ -948,22 +948,26 @@ type userInfo24 struct {
 	sid              *windows.SID
 }
 
-// InternetPrincipal is the Microsoft account a local user is linked to
-// (its principal name), or "" for one that isn't (NetUserGetInfo level
-// 24). The name is compared, never written anywhere.
-func InternetPrincipal(user string) (string, error) {
+// MicrosoftAccountLinked reports whether the local user is linked to a
+// Microsoft account (NetUserGetInfo level 24), and the SID that answer is
+// for. The account's address is never read.
+func MicrosoftAccountLinked(user string) (bool, *windows.SID, error) {
 	n, err := windows.UTF16PtrFromString(user)
 	if err != nil {
-		return "", err
+		return false, nil, err
 	}
 	var buf *userInfo24
 	r, _, _ := procNetUserGetInfo.Call(0, uintptr(unsafe.Pointer(n)), 24, uintptr(unsafe.Pointer(&buf)))
 	if r != 0 {
-		return "", fmt.Errorf("reading a local user: NetUserGetInfo: %w", windows.Errno(r))
+		return false, nil, fmt.Errorf("reading a local user: NetUserGetInfo: %w", windows.Errno(r))
 	}
 	defer procNetAPIBufferFree.Call(uintptr(unsafe.Pointer(buf)))
-	if buf.internetIdentity == 0 || buf.principalName == nil {
-		return "", nil
+	if buf.sid == nil || !buf.sid.IsValid() {
+		return false, nil, fmt.Errorf("reading a local user: no SID")
 	}
-	return windows.UTF16PtrToString(buf.principalName), nil
+	sid, err := buf.sid.Copy()
+	if err != nil {
+		return false, nil, err
+	}
+	return buf.internetIdentity != 0, sid, nil
 }

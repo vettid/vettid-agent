@@ -211,6 +211,7 @@ var (
 // runs held (ErrRunnersNotStored) or its outcome not known
 // (ErrRunnersUnknown), and the Installed returned with the error.
 func Install(o Options) (Installed, error) {
+	defer beginNotes()()
 	if !channel.ValidName(o.Name) {
 		return Installed{}, fmt.Errorf("%w: %q is not a pairing's name", ErrInstallFailed, o.Name)
 	}
@@ -1621,6 +1622,9 @@ func handOverOutcome(o Options, in *Installed) error {
 func joinNote(a, b string) string {
 	if a == "" {
 		return b
+	}
+	if b == "" {
+		return a
 	}
 	return a + " " + b
 }

@@ -146,6 +146,9 @@ const (
 // takes out of it (the member itself, or the group it is in it through).
 type takeOverError struct {
 	Group, Detail, What string
+	// MSA: What is a Microsoft account's SID, which may be the member's
+	// own.
+	MSA bool
 	// index is the group's place in takeOverList, from 1; how is one of
 	// the takeOver... ways: both carried by the check service's verdict.
 	index, how int
@@ -167,13 +170,19 @@ func (e takeOverError) Unwrap() error { return ErrTakeOverGroup }
 // takeOverText is the refusal for ErrTakeOverGroup at act. (chosen; not
 // in the spec)
 func takeOverText(e takeOverError, user string, act Action) string {
-	t := user + " is in the group " + e.Group + " on this computer (" + e.Detail + "). Its members can take over the computer, even though they are not administrators, so the connector could not protect its keys from this account."
+	detail := e.Detail
+	if e.MSA {
+		detail += ", a Microsoft account that may be " + user + "'s own"
+	}
+	t := user + " is in the group " + e.Group + " on this computer (" + detail + "). Its members can take over the computer, even though they are not administrators, so the connector could not protect its keys from this account."
 	if act != ActInstall {
 		t += " The pairing was not " + act.done() + "."
 	} else {
 		t += " It was not installed."
 	}
-	if e.What != "" {
+	if e.MSA {
+		t += " An administrator can check whose " + e.What + " is, and remove it from " + e.Group + " if it is " + user + "'s or isn't needed."
+	} else if e.What != "" {
 		t += " An administrator can remove " + e.What + " from " + e.Group + "."
 	} else {
 		t += " An administrator can find the group through which " + user + " is in " + e.Group + ", and remove it from " + e.Group + "."
@@ -189,9 +198,15 @@ func takeOverText(e takeOverError, user string, act Action) string {
 // It is ErrAdministrator.
 type adminGroupError struct {
 	Group, Why string
+	// MSA: Group is a Microsoft account's SID, which may be the member's
+	// own.
+	MSA bool
 }
 
 func (e adminGroupError) Error() string {
+	if e.MSA {
+		return fmt.Sprintf("%v: Administrators holds %s, a Microsoft account", ErrAdministrator, e.Group)
+	}
 	return fmt.Sprintf("%v: Administrators holds %s, %s", ErrAdministrator, e.Group, e.Why)
 }
 func (e adminGroupError) Unwrap() error { return ErrAdministrator }
@@ -199,13 +214,22 @@ func (e adminGroupError) Unwrap() error { return ErrAdministrator }
 // adminGroupText is the refusal when Administrators holds a group many
 // accounts are in, at act. (chosen; not in the spec)
 func adminGroupText(e adminGroupError, user string, act Action) string {
-	t := "The group Administrators on this computer holds " + e.Group + ", " + e.Why + ". So every program " + user + " runs could get an administrator's rights, and the connector could not protect its keys."
+	why := e.Why
+	if e.MSA {
+		why = "a Microsoft account that may be " + user + "'s own"
+	}
+	t := "The group Administrators on this computer holds " + e.Group + ", " + why + ". So every program " + user + " runs could get an administrator's rights, and the connector could not protect its keys."
 	if act != ActInstall {
 		t += " The pairing was not " + act.done() + "."
 	} else {
 		t += " It was not installed."
 	}
-	return t + " An administrator can remove " + e.Group + " from Administrators. Then sign " + user + " out and in again, and run this again."
+	if e.MSA {
+		t += " An administrator can check whose it is, and remove it from Administrators if it is " + user + "'s or isn't needed."
+	} else {
+		t += " An administrator can remove " + e.Group + " from Administrators."
+	}
+	return t + " Then sign " + user + " out and in again, and run this again."
 }
 
 // laterText is the text for a refusal at an upgrade or a repair where
@@ -350,7 +374,9 @@ type windowsError struct {
 }
 
 func (e windowsError) Error() string {
-	if e.sub != 0 {
+	// With no domain controller reached, a substatus says nothing true:
+	// it is left out wherever the error is shown.
+	if e.sub != 0 && !noDomainController(e) {
 		return fmt.Sprintf("%v, error %d (%v, error %d)", e.err, e.code, e.subErr, e.sub)
 	}
 	return fmt.Sprintf("%v, error %d", e.err, e.code)
@@ -381,12 +407,9 @@ func noDomainController(err error) bool {
 func tokenReason(err error) string {
 	var w windowsError
 	// A substatus is the domain controller's reason for refusing; with
-	// no controller reached (text A) it says nothing true, and is left
-	// out.
-	if errors.As(err, &w) && w.sub != 0 && noDomainController(err) {
-		return windowsError{code: w.code, err: w.err}.Error()
-	}
-	if errors.As(err, &w) && w.sub != 0 {
+	// no controller reached (text A) it says nothing true, and
+	// windowsError leaves it out.
+	if errors.As(err, &w) && w.sub != 0 && !noDomainController(err) {
 		if r := reasonWords(w.sub); r != "" {
 			return r
 		}

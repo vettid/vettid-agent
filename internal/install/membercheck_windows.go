@@ -340,15 +340,16 @@ func nameTakeOver(err error, m Member, local *windows.SID) error {
 		if to.how != takeOverThroughSign && to.how != takeOverThroughAll {
 			break
 		}
-		var found []string
+		var found []*windows.SID
 		var why string
 		for _, s := range g.Members {
 			if how, w := takeOverClass(s, nil); how == to.how {
-				found, why = append(found, displayName(s)), w
+				found, why = append(found, s), w
 			}
 		}
 		if len(found) == 1 {
-			to.Detail, to.What = "through "+found[0]+", "+why, found[0]
+			named := takeOverThrough(g, to.how, found[0], why)
+			to.Detail, to.What, to.MSA = named.Detail, named.What, named.MSA
 		}
 	}
 	return to
@@ -756,19 +757,38 @@ var (
 	removeLeftCheckService = removeLeftover
 )
 
-// notedServices is the check services a note has named in this process:
-// an install removes leftovers, then its own check does again, and a
-// service still listed is named once.
+// notedServices is the check services a note has named in the install,
+// upgrade or repair under way (nil outside one): an install removes
+// leftovers, then its own check does again, and a service still listed
+// is named once in it. A new operation names it again.
 var (
 	notedMu       sync.Mutex
-	notedServices = map[string]bool{}
+	notedServices map[string]bool
 )
 
-// notedBefore reports whether a note named the service name already, and
-// records that one does now.
+// beginNotes starts an operation's record of the services named; the
+// function it returns ends it, putting back the one before.
+func beginNotes() (end func()) {
+	notedMu.Lock()
+	defer notedMu.Unlock()
+	prev := notedServices
+	notedServices = map[string]bool{}
+	return func() {
+		notedMu.Lock()
+		defer notedMu.Unlock()
+		notedServices = prev
+	}
+}
+
+// notedBefore reports whether a note in this operation named the service
+// name already, and records that one does now. Outside an operation it
+// is always false.
 func notedBefore(name string) bool {
 	notedMu.Lock()
 	defer notedMu.Unlock()
+	if notedServices == nil {
+		return false
+	}
 	if notedServices[name] {
 		return true
 	}

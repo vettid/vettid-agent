@@ -775,11 +775,13 @@ func TestEndAndDeleteMarked(t *testing.T) {
 	}
 }
 
-// A check service still listed is named once per process, however often
-// the leftovers are removed; another one is still named.
+// A check service still listed is named once per operation, however
+// often the leftovers are removed in it; another one is still named, and
+// a new operation names it again. Outside one, every call names it.
 func TestLeftoverNotedOnce(t *testing.T) {
 	oldLeft, oldRemove := checkServicesLeft, removeLeftCheckService
 	t.Cleanup(func() { checkServicesLeft, removeLeftCheckService = oldLeft, oldRemove })
+	end := beginNotes()
 	left := []string{"VettIDMemberCheck-test-a"}
 	checkServicesLeft = func() ([]string, error) { return left, nil }
 	removeLeftCheckService = func(n string) (string, error) { return "still listed: " + n + ".", nil }
@@ -792,5 +794,16 @@ func TestLeftoverNotedOnce(t *testing.T) {
 	left = append(left, "VettIDMemberCheck-test-b")
 	if note, err := RemoveMemberCheckService(); err != nil || note != "still listed: VettIDMemberCheck-test-b." {
 		t.Errorf("another: %q, %v", note, err)
+	}
+	end()
+	end = beginNotes()
+	if note, err := RemoveMemberCheckService(); err != nil || note != "still listed: VettIDMemberCheck-test-a. still listed: VettIDMemberCheck-test-b." {
+		t.Errorf("a new operation: %q, %v", note, err)
+	}
+	end()
+	for i := 0; i < 2; i++ {
+		if note, err := RemoveMemberCheckService(); err != nil || note != "still listed: VettIDMemberCheck-test-a. still listed: VettIDMemberCheck-test-b." {
+			t.Errorf("outside an operation, call %d: %q, %v", i, note, err)
+		}
 	}
 }

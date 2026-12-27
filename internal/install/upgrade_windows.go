@@ -207,6 +207,7 @@ var (
 // install from before the record of the run accounts' SIDs gets it at 1,
 // once its run accounts pass the other checks.
 func Upgrade(o UpgradeOptions) (Upgraded, error) {
+	defer beginNotes()()
 	oc := upgradeOutcomes
 	if o.repair {
 		oc = repairOutcomes

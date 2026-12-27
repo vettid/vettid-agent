@@ -10,40 +10,41 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// The Microsoft account a signed-in user is linked to is the name Windows
-// gives its token's S-1-11 SID. Neither name is printed.
-func TestInternetPrincipalMatchesToken(t *testing.T) {
+// MicrosoftAccountLinked answers for the signed-in user's own SID; a
+// linked user's token holds a Microsoft account's SID. No address is read.
+func TestMicrosoftAccountLinkedReal(t *testing.T) {
 	u, err := user.Current()
 	if err != nil {
 		t.Fatal(err)
 	}
+	me, err := windows.StringToSid(u.Uid)
+	if err != nil {
+		t.Fatal(err)
+	}
 	name := u.Username[strings.LastIndex(u.Username, `\`)+1:]
-	p, err := InternetPrincipal(name)
+	linked, sid, err := MicrosoftAccountLinked(name)
 	if err != nil {
 		t.Skipf("not a local user here: %v", err)
 	}
-	if p == "" {
-		t.Skip("not a Microsoft account here")
+	if sid == nil || !sid.Equals(me) {
+		t.Fatalf("answered for %v, not %v", sid, me)
 	}
-	groups := windows.GetCurrentProcessToken()
-	tg, err := groups.GetTokenGroups()
+	if !linked {
+		t.Logf("not linked")
+		return
+	}
+	tg, err := windows.GetCurrentProcessToken().GetTokenGroups()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ms := windows.SidIdentifierAuthority{Value: [6]byte{0, 0, 0, 0, 0, 11}}
-	found := 0
 	for _, g := range tg.AllGroups() {
-		if g.Sid.IdentifierAuthority() != ms {
-			continue
-		}
-		acct, _, _, err := g.Sid.LookupAccount("")
-		if err == nil && strings.EqualFold(acct, p) {
-			found++
+		if g.Sid.IdentifierAuthority() == ms {
+			t.Logf("linked; the token holds a Microsoft account's SID")
+			return
 		}
 	}
-	if found != 1 {
-		t.Errorf("the token's Microsoft account SIDs named as its principal: %d, want 1", found)
-	}
+	t.Errorf("linked, but the token holds no Microsoft account's SID")
 }
 
 // RightHolders reads who is given a right; Administrators holds
