@@ -353,9 +353,10 @@ func checkTreeIn(sid *windows.SID, folders []string) error {
 	})
 }
 
-// Count is the number of explicit deny entries for sid on both task
-// folders and every task file and folder under them: 0 once Remove took
-// them all off. An item whose list is NULL holds none.
+// Count is the number of explicit (not inherited) deny entries for sid
+// on both task folders and every task file and folder under them: 0 once
+// Remove took them all off. An item with no list, or a NULL one, holds
+// none.
 func Count(sid *windows.SID) (int, error) {
 	folders, err := Folders()
 	if err != nil {
@@ -374,8 +375,14 @@ func countIn(sid *windows.SID, folders []string) (int, error) {
 				if err != nil {
 					return fmt.Errorf("%s: %w", it.path, err)
 				}
-				if acl, _, _ := sd.DACL(); acl == nil {
-					return nil
+				acl, _, err := sd.DACL()
+				switch {
+				case errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND):
+					return nil // no list
+				case err != nil:
+					return fmt.Errorf("%s: its list: %w", it.path, err)
+				case acl == nil:
+					return nil // a NULL list
 				}
 				c, err := countEntries(sd, sid, true)
 				if err != nil {

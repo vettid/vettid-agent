@@ -154,17 +154,32 @@ func (p *realPairing) cleanUp(t *testing.T) {
 	if err != nil {
 		t.Errorf("cleanup: the service: %v", err)
 	}
-	_, perr := os.Lstat(p.in.ProgramDir)
-	if exists || p.in.ProgramDir != "" && perr == nil {
+	there := false
+	if p.in.ProgramDir != "" {
+		_, perr := os.Lstat(p.in.ProgramDir)
+		if perr != nil && !errors.Is(perr, os.ErrNotExist) {
+			t.Errorf("cleanup: the program folder: %v", perr)
+		}
+		there = perr == nil
+	}
+	if exists || there {
 		if _, err := Uninstall(UninstallOptions{Name: p.n, Forget: forgotten, KeysOverwrite: true}); err != nil && !errors.Is(err, ErrAccountsUntouched) {
 			t.Errorf("cleanup: Uninstall: %v", err)
 		}
 	}
-	// By the run accounts' names (none was there before), then by every
-	// SID made (a renamed one).
+	// An account under a run account's name now is this test's: the name
+	// was free before (free), and an account the test made itself
+	// (makeUser) is removed by its own cleanup, which runs first. Its SID
+	// is looked up and kept before it is deleted (an install cut off
+	// before lookUp), so that its rights and deny entries go too; then
+	// every SID made, a renamed one included.
 	for slot := 1; slot <= runner.Slots; slot++ {
-		if _, ok, err := runner.LocalSID(p.n, slot); err == nil && ok {
-			deleteUser(t, p.name(t, slot))
+		sid, ok, err := runner.LocalSID(p.n, slot)
+		switch {
+		case err != nil:
+			t.Errorf("cleanup: run account %d: %v", slot, err)
+		case ok && !slices.ContainsFunc(p.made, sid.Equals):
+			p.made = append(p.made, sid)
 		}
 	}
 	for _, sid := range p.made {
@@ -188,8 +203,11 @@ func (p *realPairing) cleanUp(t *testing.T) {
 // cleanSID deletes the account of sid, if there is one, and takes its
 // rights and deny entries off.
 func cleanSID(t *testing.T, sid *windows.SID) {
-	if acct, _, _, err := sid.LookupAccount(""); err == nil {
+	switch acct, _, _, err := sid.LookupAccount(""); {
+	case err == nil:
 		deleteUser(t, acct)
+	case !errors.Is(err, windows.ERROR_NONE_MAPPED):
+		t.Errorf("cleanup: the account of %s: %v", sid, err)
 	}
 	if err := taskdeny.Remove(sid); err != nil {
 		t.Errorf("cleanup: the deny entries of %s: %v", sid, err)
@@ -436,6 +454,7 @@ func allowOn(t *testing.T, folder string, sid *windows.SID) {
 // The plain case: everything install made is removed, both run accounts
 // with their rights and deny entries.
 func TestUninstallReal(t *testing.T) {
+	requireRealInstall(t)
 	p := installReal(t)
 	for slot := 1; slot <= runner.Slots; slot++ {
 		s := stateOf(t, p.sids[slot], p.name(t, slot))
@@ -462,6 +481,7 @@ func TestUninstallReal(t *testing.T) {
 // pairing stays but the old name on the hidden list, which uninstall
 // leaves as it is for an account it does not touch.
 func TestUninstallRealRenamed(t *testing.T) {
+	requireRealInstall(t)
 	p := installReal(t)
 	to := randomName("vren")
 	renameUser(t, p.name(t, 1), to)
@@ -489,6 +509,7 @@ func TestUninstallRealRenamed(t *testing.T) {
 // entries on the folder are taken off; the state folder, the service and
 // the program are gone.
 func TestUninstallRealReplaced(t *testing.T) {
+	requireRealInstall(t)
 	p := installReal(t)
 	folder := p.shareReal(t)
 	for slot := 1; slot <= runner.Slots; slot++ {
@@ -545,6 +566,7 @@ func TestUninstallRealReplaced(t *testing.T) {
 // Case 3: no record of the SIDs: both accounts are left as they are and
 // named, and the rest is removed.
 func TestUninstallRealNoRecord(t *testing.T) {
+	requireRealInstall(t)
 	p := installReal(t)
 	if err := os.Remove(filepath.Join(p.in.ProgramDir, sidRecordName)); err != nil {
 		t.Fatal(err)
@@ -570,6 +592,7 @@ func TestUninstallRealNoRecord(t *testing.T) {
 // Case 4: an install cut off between the two accounts, its record
 // holding only the first: that one is removed, the other left and named.
 func TestUninstallRealRecordOfOne(t *testing.T) {
+	requireRealInstall(t)
 	p := installReal(t)
 	if err := writeSIDRecord(p.in.ProgramDir, map[int]*windows.SID{1: p.sids[1]}); err != nil {
 		t.Fatal(err)
@@ -592,6 +615,7 @@ func TestUninstallRealRecordOfOne(t *testing.T) {
 // accounts deleted by hand as uninstall says, install again, which works,
 // and its uninstall removes everything.
 func TestUninstallRealChain(t *testing.T) {
+	requireRealInstall(t)
 	p := installReal(t)
 	first := map[int]*windows.SID{1: p.sids[1], 2: p.sids[2]}
 	if err := os.Remove(filepath.Join(p.in.ProgramDir, sidRecordName)); err != nil {
@@ -654,12 +678,13 @@ func startTypeOf(t *testing.T, name string) uint32 {
 }
 
 // Case 6: upgrade and repair refuse a missing or incomplete record
-// before their first change: the record, the program (a new one of other
-// bytes was offered), the service and its start type, the accounts as
+// before their first change: the record, the program (the upgrade is
+// offered a new one of other bytes; a repair takes none), the service and its start type, the accounts as
 // they were, no hold file, the member's token not checked and no
 // password handed over. The member is a real local user: both look it
 // up, and check it (faked here), before the record; reads only.
 func TestUpgradeRealRecordUntrusted(t *testing.T) {
+	requireRealInstall(t) // before the member's account is made
 	user := newStandardUser(t)
 	usid, _, _, err := windows.LookupSID("", user)
 	if err != nil {
