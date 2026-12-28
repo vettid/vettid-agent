@@ -9,9 +9,10 @@ package checker
 //   - a file changed after install (this test changes it) is "changed";
 //   - a %ghost file is "not checked" (no digest);
 //   - a %ghost link on a path (FirewallD's .policy, when firewalld is
-//     installed, as the job does) counts as listed by its package (some rpm
-//     versions record a target for it, and then it is the link's own), and
-//     the file it leads to is checked;
+//     installed, as the job does) counts as listed by its package, and the
+//     file it leads to is checked. Whether the link has a recorded target
+//     depends on the package, not on rpm's version: on AlmaLinux 10.3
+//     FirewallD's path is an ordinary link, not a %ghost;
 //   - a `.policy` file no package owns is "unowned";
 //
 // and compares a sample of the whole image with `rpm -Va`: the files that
@@ -30,6 +31,10 @@ import (
 	"strings"
 	"testing"
 )
+
+// rpmRealMinShare is the least percentage of the sampled files that have a
+// digest that must be ok (95; measured 99.7 to 99.8, see below).
+const rpmRealMinShare = 95
 
 func rpmReal(args ...string) ([]byte, error) {
 	cmd := exec.Command("/usr/bin/rpm", args...)
@@ -70,22 +75,25 @@ func TestRpmRealDatabase(t *testing.T) {
 	}
 
 	// the image's regular files, with their flags
-	out, err := rpmReal("-qa", "--qf", "[%{FILENAMES}\x1f%{FILEFLAGS}\x1f%{FILEMODES}\x1f%{FILESTATES}\x1f%{FILEVERIFYFLAGS}\n]")
+	out, err := rpmReal("-qa", "--qf", "[%{FILENAMES}\x1f%{FILEFLAGS}\x1f%{FILEMODES}\x1f%{FILESTATES}\x1f%{FILEVERIFYFLAGS}\x1f%{FILEDIGESTS}\n]")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var plain, ghosts []string
+	// the files rpm does not verify the digest of (%verify(not filedigest))
+	// or that have none recorded: "not checked" is the right answer for them
+	noDigest := map[string]bool{}
 	seen := map[string]int{}
 	for _, l := range strings.Split(string(out), "\n") {
 		f := strings.Split(l, "\x1f")
-		if len(f) != 5 || !plainText(f[0]) || !strings.HasPrefix(f[0], "/") || filepath.Clean(f[0]) != f[0] {
+		if len(f) != 6 || !plainText(f[0]) || !strings.HasPrefix(f[0], "/") || filepath.Clean(f[0]) != f[0] {
 			continue
 		}
 		seen[f[0]]++
 	}
 	for _, l := range strings.Split(string(out), "\n") {
 		f := strings.Split(l, "\x1f")
-		if len(f) != 5 || seen[f[0]] != 1 {
+		if len(f) != 6 || seen[f[0]] != 1 {
 			continue
 		}
 		fi, err := os.Lstat(f[0])
@@ -99,6 +107,11 @@ func TestRpmRealDatabase(t *testing.T) {
 			ghosts = append(ghosts, f[0])
 		case f[3] == "0":
 			plain = append(plain, f[0])
+			var vf uint64
+			fmt.Sscan(f[4], &vf)
+			if vf&rpmverifyFileDigest == 0 || f[5] == "" {
+				noDigest[f[0]] = true
+			}
 		}
 	}
 	sort.Strings(plain)
@@ -128,7 +141,7 @@ func TestRpmRealDatabase(t *testing.T) {
 	}
 	fmt.Printf("CASE ghost=%s status=%s\n", gp, check(gp).Status)
 
-	// FirewallD's .policy, a ghost that the system makes a link
+	// FirewallD's .policy, when it is a link (a %ghost one in some packagings)
 	const fw = "/usr/share/polkit-1/actions/org.fedoraproject.FirewallD1.policy"
 	fwSeen := false
 	if fi, err := os.Lstat(fw); err == nil && fi.Mode()&os.ModeSymlink != 0 {
@@ -186,10 +199,13 @@ func TestRpmRealDatabase(t *testing.T) {
 		t.Fatalf("the sample check was not made: %v", err)
 	}
 	hist := map[PkgStatus]int{}
-	agree, changed := 0, 0
+	agree, changed, excluded := 0, 0, 0
 	for i, f := range verdicts {
 		p := sample[i]
 		hist[f.Status]++
+		if noDigest[p] {
+			excluded++
+		}
 		switch {
 		case f.Status == PkgAbsent:
 		case f.Status == PkgOK && !rpmChanged[p], f.Status == PkgChanged && rpmChanged[p]:
@@ -206,19 +222,26 @@ func TestRpmRealDatabase(t *testing.T) {
 	if changed < 3 {
 		t.Errorf("only %d changed files seen: the comparison proves little", changed)
 	}
-	// most of the sample must be read: a run that is mostly "not checked"
-	// proves little (measured: 94 to 99 percent ok, on rpm 4.19 and 6.0)
-	if hist[PkgOK]*100 < len(sample)*85 {
-		t.Errorf("only %d of %d sampled files are ok", hist[PkgOK], len(sample))
+	// Most of the sample must be read: a run that is mostly "not checked"
+	// proves little. The share is of the files that have a digest to compare:
+	// the files with %verify(not filedigest) (nearly all of
+	// selinux-policy-targeted's) and those with no digest are left out of the
+	// denominator, as "not checked" is the right answer for them. The limit is
+	// ok * 100 >= withDigest * rpmRealMinShare (measured: 99.8 percent on Fedora 45 with rpm 6.1.0, 1384 of 1387, and
+	// 99.7 percent on AlmaLinux 10.3 with rpm 4.19.1.1, 1377 of 1382; the
+	// limit is 95 percent).
+	withDigest := len(sample) - excluded
+	if withDigest <= 0 || hist[PkgOK]*100 < withDigest*rpmRealMinShare {
+		t.Errorf("only %d of %d sampled files with a digest are ok", hist[PkgOK], withDigest)
 	}
 	keys := make([]string, 0, len(hist))
 	for k, n := range hist {
 		keys = append(keys, fmt.Sprintf("%s=%d", k, n))
 	}
 	sort.Strings(keys)
-	fmt.Printf("IMAGE files=%d ghosts=%d sample=%d agree=%d changed=%d statuses=%s\n", len(plain), len(ghosts), len(sample), agree, changed, strings.Join(keys, ","))
+	fmt.Printf("IMAGE files=%d ghosts=%d sample=%d withdigest=%d excluded=%d agree=%d changed=%d statuses=%s\n", len(plain), len(ghosts), len(sample), withDigest, excluded, agree, changed, strings.Join(keys, ","))
 	if !t.Failed() {
-		fmt.Printf("PASS rpm-real: firewalld=%v sample=%d agree=%d changed=%d ok=%d\n", fwSeen, len(sample), agree, changed, hist[PkgOK])
+		fmt.Printf("PASS rpm-real: firewalld=%v sample=%d withdigest=%d excluded=%d agree=%d changed=%d ok=%d\n", fwSeen, len(sample), withDigest, excluded, agree, changed, hist[PkgOK])
 	}
 }
 

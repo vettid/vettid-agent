@@ -957,12 +957,14 @@ jobs:
   # (rpm 6.1) and AlmaLinux 10.3 (rpm 4.19, as RHEL 10 and its rebuilds have;
   # no :json there). The images are pinned by version, and the job fails if
   # the rpm in one is not the generation named. The test binary runs as root
-  # with firewalld installed (whose .policy file is a %ghost the system makes
-  # a link) and rpm-build: a file changed after install is "changed", a %ghost
+  # with firewalld installed (whose .policy path is a link: a %ghost one in
+  # some packagings, an ordinary one in others) and rpm-build: a file changed after install is "changed", a %ghost
   # file is not checked, FirewallD's link counts as listed by its package, a
   # `.policy` file no package owns is unowned, a sample of the image agrees
-  # with `rpm -Va` on size and digest (and at least 85 percent of the sample
-  # is "ok", so a run that is mostly "not checked" fails), and a package whose
+  # with `rpm -Va` on size and digest (and at least 95 percent of the sampled
+  # files that have a digest are "ok", so a run that is mostly "not checked"
+  # fails; files with %verify(not filedigest), %ghost files and files with no
+  # digest are counted apart, as "excluded", and are not in that share), and a package whose
   # file names hold a space, a quote, a backslash and the like is read as it
   # is. Each step fails unless it prints its PASS line, and a skip fails it.
   rpm-real:
@@ -995,11 +997,11 @@ jobs:
           grep -q -- '^--- PASS: TestRpmRealOddNames ' "$f" || { echo "::error::the odd-names test did not pass"; exit 1; }
           grep -q '^RPM RPM version ${{ matrix.rpm }}\.' "$f" || { echo "::error::the image's rpm is not the generation ${{ matrix.rpm }}"; grep '^RPM ' "$f"; exit 1; }
           line="$(grep '^PASS rpm-real: ' "$f" | tail -n 1)"
-          re='^PASS rpm-real: firewalld=true sample=([0-9]+) agree=([0-9]+) changed=([0-9]+) ok=([0-9]+)$'
+          re='^PASS rpm-real: firewalld=true sample=([0-9]+) withdigest=([0-9]+) excluded=([0-9]+) agree=([0-9]+) changed=([0-9]+) ok=([0-9]+)$'
           [[ "$line" =~ $re ]] || { echo "::error::no PASS line with counts"; exit 1; }
-          sample="${BASH_REMATCH[1]}" agree="${BASH_REMATCH[2]}" changed="${BASH_REMATCH[3]}" ok="${BASH_REMATCH[4]}"
-          (( sample >= 100 && agree >= 1 && changed >= 3 )) || { echo "::error::the counts are too small: $line"; exit 1; }
-          (( ok * 100 >= sample * 85 )) || { echo "::error::fewer than 85 percent of the sample are ok: $line"; exit 1; }
+          sample="${BASH_REMATCH[1]}" withdigest="${BASH_REMATCH[2]}" excluded="${BASH_REMATCH[3]}" agree="${BASH_REMATCH[4]}" changed="${BASH_REMATCH[5]}" ok="${BASH_REMATCH[6]}"
+          (( sample >= 100 && withdigest >= 100 && withdigest + excluded == sample && agree >= 1 && changed >= 3 )) || { echo "::error::the counts are too small: $line"; exit 1; }
+          (( ok * 100 >= withdigest * 95 )) || { echo "::error::fewer than 95 percent of the sampled files with a digest are ok: $line"; exit 1; }
           grep -q '^PASS rpm-real-names: names=[1-9][0-9]*$' "$f" || { echo "::error::no PASS line for the names"; exit 1; }
           if grep -q -- '--- SKIP' "$f"; then echo "::error::a test skipped"; exit 1; fi
           grep '^RPM \|^CASE \|^IMAGE ' "$f"
