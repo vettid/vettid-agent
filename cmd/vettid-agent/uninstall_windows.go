@@ -138,16 +138,16 @@ The vault is not told: remove the agent in the VettID app as well.
 		case u.NotForgotten != "":
 			// --keys-overwrite went on without forget, then a later
 			// step stopped it before the overwrite.
-			fmt.Fprintf(stdout, "The service did not delete the pairing's keys (%s), and this uninstall has not overwritten them yet; it removed nothing.%s The vault still lists the agent. Once the reason is dealt with, run uninstall again with --keys-overwrite.\n", u.NotForgotten, disabled)
+			fmt.Fprintf(stdout, "The service did not confirm that it deleted the pairing's keys (%s), and this uninstall has not overwritten them. Nothing else was removed.%s Once the reason is dealt with, run uninstall again with --keys-overwrite. The vault is not told: remove the agent in the VettID app as well.\n", u.NotForgotten, disabled)
 		case errors.Is(err, installer.ErrKeysNotDeleted):
-			fmt.Fprintf(stdout, "This uninstall removed nothing: the connector is still installed, and the vault still lists the agent.%s Once the reason is dealt with, run uninstall again; or run it with --keys-overwrite to overwrite the pairing's keys as an administrator and go on.\n", disabled)
+			fmt.Fprintf(stdout, "It is not confirmed that the pairing's keys were deleted. Nothing else was removed.%s Once the reason is dealt with, run uninstall again; or run it with --keys-overwrite to overwrite the pairing's keys as an administrator and go on. The vault is not told: remove the agent in the VettID app as well.\n", disabled)
 		default:
-			fmt.Fprintf(stdout, "This uninstall removed nothing: the connector is still installed, and the vault still lists the agent.%s Once the reason is dealt with, run uninstall again.\n", disabled)
+			fmt.Fprintf(stdout, "This uninstall removed nothing.%s Once the reason is dealt with, run uninstall again. The vault is not told: remove the agent in the VettID app as well.\n", disabled)
 		}
 		return 1
 	}
 	if u.NotForgotten != "" {
-		fmt.Fprintf(stdout, "The service did not delete the pairing's keys (%s).\n", u.NotForgotten)
+		fmt.Fprintf(stdout, "The service did not confirm that it deleted the pairing's keys (%s).\n", u.NotForgotten)
 	}
 	if u.Ended > 0 {
 		fmt.Fprintf(stdout, "Ended %d processes of the run accounts.\n", u.Ended)

@@ -167,7 +167,7 @@ func checkSIDRecord(dir string, now map[int]*windows.SID) error {
 		}
 		if !s.Equals(rec[slot]) {
 			name, _ := runner.Name(filepath.Base(dir), slot)
-			return fmt.Errorf("the run account %s now has the SID %s, not %s, which install gave it: it is not this install's account. If the account now under that name is someone else's, an administrator gives it another name, or removes it; then run this again", name, s, rec[slot])
+			return fmt.Errorf("the run account %s now has the SID %s, not %s, which install gave it: %w, and an administrator deals with it", name, s, rec[slot], errNotThisInstalls)
 		}
 	}
 	return nil
@@ -194,11 +194,18 @@ func checkRecorded(dir string, now map[int]*windows.SID) error {
 			return fmt.Errorf("the record of the run accounts' SIDs can't be inspected: %w", err)
 		}
 	}
-	if err := checkSIDRecord(dir, now); err != nil && !errors.Is(err, errNoRecord) {
+	switch err := checkSIDRecord(dir, now); {
+	case errors.Is(err, errNotThisInstalls):
+		return fmt.Errorf("%w: if it is someone else's, give it another name, then run uninstall again", err)
+	case err != nil && !errors.Is(err, errNoRecord):
 		return err
 	}
 	return nil
 }
+
+// errNotThisInstalls: a run account's name now has another SID than the
+// one install recorded.
+var errNotThisInstalls = errors.New("it is not this install's account")
 
 // runnerSIDs looks up the SIDs pairing n's run accounts have now, by
 // slot; a slot with no account is not in it.
@@ -217,8 +224,7 @@ func runnerSIDs(n string) (map[int]*windows.SID, error) {
 }
 
 // sameSIDs refuses when pairing n's run accounts now differ from snap:
-// an account made, gone by its name or given another SID since. Run
-// again, the uninstall checks them against install's record afresh.
+// an account made, gone by its name or given another SID since.
 func sameSIDs(n string, snap, now map[int]*windows.SID) error {
 	for slot := 1; slot <= runner.Slots; slot++ {
 		a, b := snap[slot], now[slot]
@@ -235,7 +241,7 @@ func sameSIDs(n string, snap, now map[int]*windows.SID) error {
 		default:
 			what = fmt.Sprintf("%s now has the SID %s, not %s", name, b, a)
 		}
-		return fmt.Errorf("the run accounts changed while this uninstall ran: %s. Nothing more was removed; run uninstall again, which checks them against install's record", what)
+		return fmt.Errorf("the run accounts changed while this uninstall ran: %s. Nothing more was removed. If an account that isn't the connector's now has that name, an administrator gives it another name first; then run uninstall again", what)
 	}
 	return nil
 }

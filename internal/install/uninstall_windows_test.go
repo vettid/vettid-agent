@@ -1484,7 +1484,7 @@ func TestUninstallSIDSnapshot(t *testing.T) {
 				return err
 			}
 			_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
-			if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "the run accounts changed while this uninstall ran") || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "Nothing more was removed; run uninstall again") {
+			if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "the run accounts changed while this uninstall ran") || !strings.Contains(err.Error(), c.want) || !strings.HasSuffix(err.Error(), ". Nothing more was removed. If an account that isn't the connector's now has that name, an administrator gives it another name first; then run uninstall again") {
 				t.Fatalf("Uninstall: %v", err)
 			}
 			if got := strings.Join(f.log, " "); got != "lock check forget disable stop unlock" {
@@ -1529,6 +1529,7 @@ func TestUninstallSIDSnapshot(t *testing.T) {
 
 	// The second lookup failing stops it too.
 	f = newFakeUninstall(t)
+	lookup = runnerLocalSID // this fixture's
 	calls = 0
 	runnerLocalSID = func(n string, slot int) (*windows.SID, bool, error) {
 		calls++
@@ -1564,7 +1565,7 @@ func TestUninstallRecordDiffers(t *testing.T) {
 		return map[int]*windows.SID{1: f.sids[1], 2: other}, nil
 	}
 	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
-	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "not this install's account") || !strings.Contains(err.Error(), "gives it another name, or removes it; then run this again") {
+	if !errors.Is(err, ErrUninstallStopped) || !strings.HasSuffix(err.Error(), "which install gave it: it is not this install's account, and an administrator deals with it: if it is someone else's, give it another name, then run uninstall again") {
 		t.Fatalf("Uninstall: %v", err)
 	}
 	if got := strings.Join(f.log, " "); got != "lock check unlock" {
