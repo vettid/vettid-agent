@@ -255,6 +255,11 @@ func tokens(value []byte, maximal bool) []token {
 	return out
 }
 
+// IllFormedSubpart is the length of the maximal ill-formed subpart
+// (Unicode §3.9) at the start of b, which does not start a well-formed
+// sequence: what a decoder that writes one U+FFFD per subpart replaces.
+func IllFormedSubpart(b []byte) int { return illFormedSubpart(b) }
+
 // illFormedSubpart is the length of the maximal ill-formed subpart at
 // the start of b, which does not start a well-formed sequence: its lead
 // byte and the continuation bytes after it that Table 3-7 allows there,
@@ -484,23 +489,10 @@ var ErrTooLong = errors.New("the redacted bytes pass the limit")
 // found, so a short value repeated cannot grow the output past it.
 // Overlapping occurrences are replaced together, adjacent ones each. One
 // pass, keeping no list of matches: its memory is the output's.
-func redactMax(data []byte, forms []form, limit int) ([]byte, int, error) {
-	var first [256]bool
-	for _, f := range forms {
-		first[f.b[0]] = true // a form never starts with an escape's digit
-	}
-	// longest is the length of the longest form at data[i:], 0 for none.
-	longest := func(i int) int {
-		if !first[data[i]] {
-			return 0
-		}
-		for _, f := range forms { // longest first
-			if f.match(data[i:]) {
-				return len(f.b)
-			}
-		}
-		return 0
-	}
+func redactMax(data []byte, m *matcher, limit int) ([]byte, int, error) {
+	// longest is the length of the longest form at data[i:], 0 for none,
+	// asked for each i in order.
+	longest := m.scan(data).at
 	var out bytes.Buffer
 	count := 0
 	pos := 0
@@ -546,11 +538,16 @@ func redactMax(data []byte, forms []form, limit int) ([]byte, int, error) {
 // zero or cleared Set redacts nothing.
 type Set struct{ f *forms }
 
-type forms struct{ list []form }
+type forms struct {
+	list []form
+	m    *matcher // finds them; holds copies of some
+}
+
+func newForms(list []form) *forms { return &forms{list: list, m: newMatcher(list)} }
 
 // NewSet is value's forms; the caller clears value, and Clear clears the
 // set's copies.
-func NewSet(value []byte) Set { return Set{f: &forms{list: formsOf(value)}} }
+func NewSet(value []byte) Set { return Set{f: newForms(formsOf(value))} }
 
 // MaxValue bounds the value a run's Set is made for: the vault's own
 // limit on an item's value (VAULT-MESSAGING §10, 16 KiB per value). The
@@ -585,10 +582,17 @@ func (s Set) list() []form {
 	return s.f.list
 }
 
+func (s Set) matcher() *matcher {
+	if s.f == nil {
+		return nil
+	}
+	return s.f.m
+}
+
 // Redact returns data with every occurrence of the value's forms
 // replaced with Mark, and whether any was found.
 func (s Set) Redact(data []byte) ([]byte, bool) {
-	out, n, _ := redactMax(data, s.list(), -1)
+	out, n, _ := redactMax(data, s.matcher(), -1)
 	return out, n > 0
 }
 
@@ -596,7 +600,7 @@ func (s Set) Redact(data []byte) ([]byte, bool) {
 // answer's `redacted`, AGENT-PLAN §4.9 "The output"). Occurrences that
 // overlap are one replacement.
 func (s Set) RedactCount(data []byte) ([]byte, int) {
-	out, n, _ := redactMax(data, s.list(), -1)
+	out, n, _ := redactMax(data, s.matcher(), -1)
 	return out, n
 }
 
@@ -604,7 +608,7 @@ func (s Set) RedactCount(data []byte) ([]byte, int) {
 // would pass limit (a negative limit: none); the limit applies whether or
 // not anything is found, and to a zero or cleared Set too.
 func (s Set) RedactMax(data []byte, limit int) ([]byte, bool, error) {
-	out, n, err := redactMax(data, s.list(), limit)
+	out, n, err := redactMax(data, s.matcher(), limit)
 	return out, n > 0, err
 }
 
@@ -620,6 +624,8 @@ func (s Set) Clear() {
 		clear(f.fold)
 	}
 	s.f.list = nil
+	s.f.m.clear()
+	s.f.m = nil
 }
 
 // String keeps a value's forms out of a formatted string.
@@ -694,22 +700,7 @@ type Span struct {
 // hide a match.
 func (s Set) Spans(data []byte, end int) ([]Span, int) {
 	end = min(max(end, 0), len(data))
-	forms := s.list()
-	var first [256]bool
-	for _, f := range forms {
-		first[f.b[0]] = true
-	}
-	longest := func(i int) int {
-		if !first[data[i]] {
-			return 0
-		}
-		for _, f := range forms { // longest first
-			if f.match(data[i:]) {
-				return len(f.b)
-			}
-		}
-		return 0
-	}
+	longest := s.matcher().scan(data).at // each i in order
 	var spans []Span
 	count, pos := 0, 0
 	for i := 0; i < end; {
@@ -756,11 +747,13 @@ func Merge(sets ...Set) Set {
 		all = append(all, s.list()...)
 		if s.f != nil {
 			s.f.list = nil
+			s.f.m.clear() // its copies: the merged set makes its own
+			s.f.m = nil
 		}
 	}
 	out := uniqueForms(all)
 	sort.SliceStable(out, func(i, j int) bool { return len(out[i].b) > len(out[j].b) })
-	return Set{f: &forms{list: out}}
+	return Set{f: newForms(out)}
 }
 
 // Longest is the length of the set's longest form, 0 for an empty set:
