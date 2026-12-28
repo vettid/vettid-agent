@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/run"
 )
 
 // The Start menu's shortcuts (AGENT-PLAN A5.5, AGENT-SEPARATE-ACCOUNT §5):
@@ -41,6 +43,9 @@ var shortcutSDDL = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)"
 // user: %ProgramData%\Microsoft\Windows\Start Menu\Programs\VettID.
 func shortcutsFolder() (string, error) {
 	p, err := knownFolder(windows.FOLDERID_CommonPrograms)
+	if missingFolder(err) {
+		return "", fmt.Errorf("%w: Windows has no path for it (%v)", ErrProgramsMissing, err)
+	}
 	if err != nil {
 		return "", fmt.Errorf("the Start menu's shared programs folder: %w", err)
 	}
@@ -109,9 +114,27 @@ const shortcutsParentRights = fileAddFile | fileAddSubdirectory | windows.WRITE_
 //     (Windows lets Users add folders to C:\ and C:\ProgramData).
 //
 // Then the rest of the program folder's rule (adminOnlyAncestors). A
-// link is ErrProgramsLink, a folder others can change ErrProgramsFolder,
-// one that could not be read errFolderUnchecked; each names the folder.
+// link or a file is ErrProgramsLink, a folder others can change
+// ErrProgramsFolder, one not there ErrProgramsMissing, one the rest of the
+// rule refuses ErrProgramsPlace, and one that could not be read
+// errFolderUnchecked; each names the folder.
 var checkShortcutsParent = func(parent string) error {
+	// Each level is there and a folder, from the drive's root down: the
+	// highest that is missing, a file or a link is the one named.
+	var levels []string
+	for d := parent; ; d = filepath.Dir(d) {
+		levels = append(levels, d)
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	for i := len(levels) - 1; i >= 0; i-- {
+		h, err := openProgramsLevel(levels[i])
+		if err != nil {
+			return err
+		}
+		windows.CloseHandle(h)
+	}
 	if err := checkProgramsLevel(parent, shortcutsParentRights, "add to it or change its permissions"); err != nil {
 		return err
 	}
@@ -126,36 +149,68 @@ var checkShortcutsParent = func(parent string) error {
 		}
 	}
 	if err := adminOnlyAncestors(menu); err != nil {
-		return fmt.Errorf("above %s, a folder %w: %v", parent, errFolderUnchecked, err)
+		if errors.Is(err, run.ErrUnchecked) || errors.Is(err, admincheck.ErrUnreadable) {
+			return fmt.Errorf("above %s, a folder %w: %v", parent, errFolderUnchecked, err)
+		}
+		return fmt.Errorf("%w: above %s, %v", ErrProgramsPlace, parent, err)
 	}
 	return nil
+}
+
+// openProgramsLevel opens one level of checkShortcutsParent's walk, by
+// one handle that follows no link, for its access: one not there is
+// ErrProgramsMissing, a link or a file ErrProgramsLink, one that could
+// not be opened or read errFolderUnchecked.
+func openProgramsLevel(dir string) (windows.Handle, error) {
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return 0, fmt.Errorf("%s %w: %w", dir, errFolderUnchecked, err)
+	}
+	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if missingFolder(err) {
+		return 0, fmt.Errorf("%w: %s is not there", ErrProgramsMissing, dir)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("%s %w: %w", dir, errFolderUnchecked, err)
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		windows.CloseHandle(h)
+		return 0, fmt.Errorf("%s %w: %w", dir, errFolderUnchecked, err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		windows.CloseHandle(h)
+		return 0, fmt.Errorf("%w: %s is a link or junction", ErrProgramsLink, dir)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		windows.CloseHandle(h)
+		return 0, fmt.Errorf("%w: %s %w", ErrProgramsLink, dir, errProgramsNotFolder)
+	}
+	return h, nil
+}
+
+// missingFolder says whether err is Windows' answer that a folder is not
+// there, as an error code or as the HRESULT a shell call gives for it
+// (compared in its low 32 bits, all an HRESULT has).
+func missingFolder(err error) bool {
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		return true
+	}
+	var e syscall.Errno
+	return errors.As(err, &e) && (uint32(e) == 0x80070002 || uint32(e) == 0x80070003)
 }
 
 // checkProgramsLevel checks one folder of checkShortcutsParent's walk, by
 // one handle that follows no link: a folder, not a link, that no one but
 // an administrator holds rights on (what says what they would allow).
 func checkProgramsLevel(dir string, rights uint32, what string) error {
-	p, err := windows.UTF16PtrFromString(dir)
+	h, err := openProgramsLevel(dir)
 	if err != nil {
-		return fmt.Errorf("%s %w: %w", dir, errFolderUnchecked, err)
-	}
-	h, err := windows.CreateFile(p, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
-		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
-	if err != nil {
-		return fmt.Errorf("%s %w: %w", dir, errFolderUnchecked, err)
+		return err
 	}
 	defer windows.CloseHandle(h)
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		return fmt.Errorf("%s %w: %w", dir, errFolderUnchecked, err)
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return fmt.Errorf("%w: %s is a link or junction", ErrProgramsLink, dir)
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-		return fmt.Errorf("%w: %s is not a folder", ErrProgramsLink, dir)
-	}
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("%s %w (its access): %w", dir, errFolderUnchecked, err)

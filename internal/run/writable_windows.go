@@ -335,6 +335,16 @@ var processUser = func() (string, error) {
 // checks any --run-path or starts any run. There is no way back.
 func UseServiceRules() { serviceRules.Store(true) }
 
+// ErrUnchecked marks a folder the walk could not read (opened, its
+// attributes, its access, its drive): not found unsafe, only not checked.
+// Its text is not added to the error's.
+var ErrUnchecked = errors.New("could not be read")
+
+// unchecked is err, marked ErrUnchecked.
+type unchecked struct{ error }
+
+func (u unchecked) Unwrap() []error { return []error{u.error, ErrUnchecked} }
+
 // adminOnlyLevel is the separate-account rule for one level of a walk
 // (unchangeable): a plain entry (plainEntry) that no one but
 // Administrators, SYSTEM or TrustedInstaller can change, judged on its
@@ -358,12 +368,12 @@ func adminOnlyCheck(dir string, parent bool, extra func(*windows.SID) bool) erro
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	if err != nil {
-		return fmt.Errorf("can't be checked: %w", err)
+		return unchecked{fmt.Errorf("can't be checked: %w", err)}
 	}
 	defer windows.CloseHandle(h)
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		return fmt.Errorf("can't be checked: %w", err)
+		return unchecked{fmt.Errorf("can't be checked: %w", err)}
 	}
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return fmt.Errorf("is a junction, link or other reparse point (a OneDrive or deduplicated folder, for example); use a plain local directory")
@@ -376,7 +386,7 @@ func adminOnlyCheck(dir string, parent bool, extra func(*windows.SID) bool) erro
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
-		return fmt.Errorf("its access can't be read: %w", err)
+		return unchecked{fmt.Errorf("its access can't be read: %w", err)}
 	}
 	want := uint32(dirRights)
 	if parent {
@@ -525,7 +535,7 @@ func fixedLocalDrive(root string) error {
 	buf := make([]uint16, 1024)
 	n, err := windows.QueryDosDevice(name, &buf[0], uint32(len(buf)))
 	if err != nil {
-		return fmt.Errorf("its drive can't be checked: %w", err)
+		return unchecked{fmt.Errorf("its drive can't be checked: %w", err)}
 	}
 	// The first target is what the letter maps to: a device for a disk,
 	// \??\<path> for a letter mapped to a folder.
