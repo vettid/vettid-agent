@@ -869,12 +869,16 @@ func TestRunnerStep(t *testing.T) {
 		t.Errorf("a refused sign-in, its removal failed: %v", err)
 	}
 	// A record that can't be written: the account made is removed again,
-	// and no password is kept.
+	// with no second write (the record never named it), no cleanup said
+	// to be left, and no password kept.
 	log, logonErr, removeErr, recordErr = nil, nil, nil, errors.New("disk full")
 	s, in = mk()
 	if err := s.do(); err == nil || !strings.Contains(err.Error(), "it was made, but the record of the run accounts' SIDs") || !strings.Contains(err.Error(), "disk full") ||
-		strings.Join(log, ",") != "create work 2,record [2],remove work 2,record []" || len(in.runnerPasswords) != 0 {
+		strings.Contains(err.Error(), "could not be written again") || strings.Join(log, ",") != "create work 2,record [2],remove work 2" || len(in.runnerPasswords) != 0 {
 		t.Errorf("a record not written: %v, %v", err, log)
+	}
+	if strings.Trim(string(lastPW), "\x00") != "" {
+		t.Errorf("the password was not cleared: %q", lastPW)
 	}
 	// Removed again, but its record not written again: said, so an
 	// uninstall removes what is left of it by the SID still recorded.

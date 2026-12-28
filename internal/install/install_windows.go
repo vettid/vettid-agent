@@ -860,7 +860,11 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			}
 			// Off the record once it is gone; while the record still
 			// names it, an uninstall removes what is left of it by its
-			// SID.
+			// SID. One the record never named (its write failed) needs
+			// no write.
+			if _, recorded := madeSIDs[slot]; !recorded {
+				return nil
+			}
 			delete(madeSIDs, slot)
 			if err := recordWrite(in.ProgramDir, madeSIDs); err != nil {
 				return fmt.Errorf("the run account %s is removed, but the record of the run accounts' SIDs %s could not be written again without it: %w", name, record, err)
@@ -888,6 +892,7 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				// install's (option b, GC #36358).
 				if err := recordWrite(in.ProgramDir, madeSIDs); err != nil {
 					delete(madeSIDs, slot)
+					clear(pw)
 					return withCleanup(fmt.Errorf("it was made, but the record of the run accounts' SIDs %s could not be written: %v", record, err), removeRunner())
 				}
 				// Its logon's token is kept for the deny step's access

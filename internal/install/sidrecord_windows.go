@@ -190,7 +190,7 @@ func checkSIDRecord(dir string, now map[int]*windows.SID) error {
 	case errors.Is(err, errNoRecord):
 		return untrusted("is missing")
 	case err != nil:
-		return untrusted(fmt.Sprintf("can't be read (%v)", err))
+		return untrusted(fmt.Sprintf("can't be read (%s)", withoutPath(err, filepath.Join(dir, sidRecordName))))
 	case len(rec) != runner.Slots:
 		return untrusted("lists only one of them")
 	}
@@ -235,9 +235,15 @@ func uninstallRecord(dir string) (map[int]*windows.SID, string) {
 	case errors.Is(err, errNoRecord):
 		return nil, ""
 	case err != nil:
-		return nil, fmt.Sprintf("%s can't be read (%v)", path, err)
+		return nil, fmt.Sprintf("%s can't be read (%s)", path, withoutPath(err, path))
 	}
 	return rec, ""
+}
+
+// withoutPath is err's text without the path it starts with, for a text
+// that names the path itself.
+func withoutPath(err error, path string) string {
+	return strings.TrimPrefix(err.Error(), path+": ")
 }
 
 // errNotThisInstalls: a run account's name now has another SID than the

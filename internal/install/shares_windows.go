@@ -452,6 +452,9 @@ func reportShares(u *Uninstalled, s sharesUndone, slots []slotGone, kept bool) {
 			} else {
 				each = append(each, fmt.Sprintf("Once the SID %s of slot %d's run account can be looked up, run uninstall again.", sid, slot))
 			}
+		case g.Untouched:
+			left = true
+			each = append(each, fmt.Sprintf("The account %s (%s) has the name of slot %d's run account, and no record of this install vouches for it, so it was left as it is and entries for it may give it access: an administrator takes them off by hand, in the folder's Properties, Security.", g.Name, g.SID, slot))
 		case g.Gone && s.SIDs[slot] == nil:
 			each = append(each, fmt.Sprintf("The run account of slot %d is deleted; its SID is not known, so whether its entries give an account access can't be told.", slot))
 		case g.Gone:
@@ -498,6 +501,10 @@ type slotGone struct {
 	// the run account's name.
 	Named bool
 	Name  string
+	// Untouched: an account under the run account's name that no record
+	// vouches for, left as it is; SID is its SID.
+	Untouched bool
+	SID       string
 }
 
 // asideAdvice is what is said of a list of shares left moved aside.

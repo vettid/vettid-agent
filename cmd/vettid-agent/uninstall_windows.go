@@ -203,9 +203,6 @@ func printUntouched(w io.Writer, n string, u installer.Uninstalled) {
 	if len(u.Untouched) == 0 {
 		return
 	}
-	if u.RecordUnread != "" {
-		fmt.Fprintf(w, "The record of the run accounts' SIDs %s, so it vouches for no account.\n", u.RecordUnread)
-	}
 	byName := false
 	for _, a := range u.Untouched {
 		if a.Now == "" {
@@ -213,7 +210,7 @@ func printUntouched(w io.Writer, n string, u installer.Uninstalled) {
 			fmt.Fprintf(w, "The account %s (%s) was not touched: no record of this install says the connector made it. If it is a run account of this pairing, delete it: net user %s /delete. If it isn't, give it another name.\n", a.Name, a.SID, a.Name)
 			continue
 		}
-		fmt.Fprintf(w, "The run account the connector made as %s (%s) is now named %s, and was not touched. If it is no longer in use, delete it: net user \"%s\" /delete.\n", a.Name, a.SID, a.Now, accountOnly(a.Now))
+		fmt.Fprintf(w, "The run account the connector made as %s (%s) is now named %s, and was not touched. If it is no longer in use, delete it: net user \"%s\" /delete, then run uninstall again, which removes what is left of it; until then pairing %s can't be installed again.\n", a.Name, a.SID, a.Now, accountOnly(a.Now), n)
 	}
 	if byName {
 		fmt.Fprintf(w, "Pairing %s can't be installed again while an account has one of its run accounts' names.\n", n)
