@@ -122,12 +122,18 @@ func (l *limitedBuf) Write(d []byte) (int, error) {
 // runProgram is the production PacmanRun: no PATH, no locale but C, no
 // standard input, the root folder as the working folder.
 func runProgram(ctx context.Context, prog string, args ...string) ([]byte, []byte, int, error) {
+	return runProgramWith(ctx, maxPacmanOut, []string{"LC_ALL=C", "PATH=/usr/bin"}, prog, args...)
+}
+
+// runProgramWith is runProgram with the environment and the most bytes of
+// each output given (the rpm backend's answers are longer).
+func runProgramWith(ctx context.Context, maxOut int, env []string, prog string, args ...string) ([]byte, []byte, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, pacmanRunTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, prog, args...) // #nosec G204: prog is one of the two fixed paths
-	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin"}
+	cmd := exec.CommandContext(ctx, prog, args...) // #nosec G204: prog is one of the fixed paths
+	cmd.Env = env
 	cmd.Dir = "/"
-	out, errb := &limitedBuf{max: maxPacmanOut}, &limitedBuf{max: maxPacmanOut}
+	out, errb := &limitedBuf{max: maxOut}, &limitedBuf{max: maxOut}
 	cmd.Stdout, cmd.Stderr = out, errb
 	cmd.WaitDelay = 2 * time.Second
 	err := cmd.Run()

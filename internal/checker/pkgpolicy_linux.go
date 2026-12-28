@@ -53,10 +53,9 @@ const (
 	CodePkgCanceled    = "pkg_canceled"      // the wait for the lock was canceled
 )
 
-// NewPkgChecker is the production package check: dpkg and pacman until the
-// rpm backend is built.
+// NewPkgChecker is the production package check: dpkg, pacman and rpm.
 func NewPkgChecker() *PkgChecker {
-	return &PkgChecker{Backends: []PkgBackend{NewDpkg(), NewPacman()}, Polkitd: PolkitdPrograms}
+	return &PkgChecker{Backends: []PkgBackend{NewDpkg(), NewPacman(), NewRpm()}, Polkitd: PolkitdPrograms}
 }
 
 // HelperPrograms are the allowed helper programs of §11.4: each program on
