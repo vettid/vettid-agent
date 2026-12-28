@@ -44,8 +44,13 @@ func TestDonePendingRefusal(t *testing.T) {
 		}
 		return errors.New("the job is not confirmed ended")
 	})
-	if _, err := l.Done(nil, fmt.Errorf("starting: %w", refusal)); err == nil {
+	res, err := l.Done(nil, fmt.Errorf("starting: %w", refusal))
+	if err == nil {
 		t.Fatal("Done with a pending cleanup freed the slot")
+	}
+	// Done's copy of Pending, read under the lock.
+	if res.RefusalSettled {
+		t.Error("Done did not say the cleanup is pending")
 	}
 	wantState(t, s, 1, OutOfUse)
 	slot := filepath.Join(c.RunsDir, "1")
@@ -136,6 +141,9 @@ func TestDoneRefusalProcesses(t *testing.T) {
 		want := runstart.EndResult{Processes: 2, JobEnded: finishInDone}
 		if res.Processes != want.Processes || res.JobEnded != want.JobEnded || (err == nil) != finishInDone {
 			t.Fatalf("finished in Done %v: Done gave %d processes, confirmed %v, %v", finishInDone, res.Processes, res.JobEnded, err)
+		}
+		if res.RefusalSettled != finishInDone {
+			t.Fatalf("finished in Done %v: Done said settled %v", finishInDone, res.RefusalSettled)
 		}
 		if !finishInDone {
 			ok = true
