@@ -86,7 +86,7 @@ func shareFolder(n, folder string, write, remove bool, stdout, stderr io.Writer)
 	plan, code, err := channel.ReadSharePlan(conn, stdout)
 	switch {
 	case err != nil:
-		return fail(fmt.Sprintf("the connector service's answer can't be read, so nothing was changed: %v", err))
+		return fail(shareNoAnswerText(remove, err))
 	case plan == nil:
 		return code
 	}
@@ -287,4 +287,16 @@ func shareWrite(f *share.Folder, a share.Accounts, write, remove bool, out io.Wr
 		}
 	}
 	return nil
+}
+
+// shareNoAnswerText is the client's text when the service's answer can't
+// be read: neither a plan nor an exit code came. The client can't tell
+// whether the service recorded the share before the channel ended (it
+// records before it sends the plan), so it says what it knows: it wrote
+// nothing, and the record may say unfinished (chosen; not in the spec).
+func shareNoAnswerText(remove bool, err error) string {
+	if remove {
+		return fmt.Sprintf("the connector service's answer can't be read (%v). No entry was removed, but the folder may already be recorded as being removed, which keeps runs from starting in it: `vettid-agent status` shows it. Run share --remove again.", err)
+	}
+	return fmt.Sprintf("the connector service's answer can't be read (%v). No access list was written, but the share may already be recorded as unfinished, which keeps runs from starting in the folder: `vettid-agent status` shows it. Run share again.", err)
 }
