@@ -82,6 +82,18 @@ var (
 	// ErrProgramsLink: that folder, or a folder above it, is a link or
 	// not a folder. (chosen; not in the spec)
 	ErrProgramsLink = errors.New("the Start menu's shared programs folder is under a link")
+	// ErrProgramsMissing: that folder, or a folder above it, is not
+	// there. Windows makes it; the connector doesn't make one in its
+	// place. (chosen; not in the spec)
+	ErrProgramsMissing = errors.New("the Start menu's shared programs folder is missing")
+	// ErrProgramsPlace: a folder above it is somewhere its shortcuts can't
+	// be trusted: a name Windows reads as another, a drive that isn't a
+	// fixed local one, or a folder someone other than an administrator
+	// can change by the program folder's rule. (chosen; not in the spec)
+	ErrProgramsPlace = errors.New("the Start menu's shared programs folder is in a place that can't be trusted")
+	// errProgramsNotFolder marks ErrProgramsLink for a file where a
+	// folder should be.
+	errProgramsNotFolder = errors.New("is not a folder")
 	// ErrInstallFailed: a step of the install failed; what it made has
 	// been undone, or what is left is named.
 	ErrInstallFailed = errors.New("the install failed")
@@ -376,12 +388,8 @@ func RefusalFor(err error, user string, act Action) string {
 	case errors.Is(err, ErrRunnersUnknown):
 		// (chosen; not in the spec)
 		return "The connector is installed, but whether its run accounts' passwords reached its service is not known (" + detail(err) + "). Runs work only if they did."
-	case errors.Is(err, ErrProgramsLink):
-		// (chosen; not in the spec)
-		return "Windows' Start menu folder shared by every user, or a folder above it, is a link or junction, or not a folder (" + detail(err) + "), so the connector's shortcuts could end up somewhere else. On Windows as installed, none of them is. An administrator should find out why the folder named is one; don't remove the Start menu folder, which holds every program's shortcuts. Then run this again."
-	case errors.Is(err, ErrProgramsFolder):
-		// (chosen; not in the spec)
-		return "Windows' Start menu folder shared by every user, or a folder above it, can be changed by an account that is not an administrator (" + detail(err) + "). An administrator should compare the permissions of the folder named with Windows' own, and set them back if they were changed; don't remove the Start menu folder, which holds every program's shortcuts. Then run this again."
+	case programsRefusal(err):
+		return programsGuidance(err) + " Then run this again."
 	case errors.Is(err, ErrSharedFolder):
 		// (chosen; not in the spec)
 		return "The connector's shared folder can be changed by an account that is not an administrator (" + detail(err) + "). The connector doesn't install into it or take it over. An administrator should check who made it, remove it, and run this again."
@@ -493,13 +501,43 @@ func reasonWords(code uint32) string {
 	return ""
 }
 
+// programsRefusal says whether err is a refusal of the Start menu's
+// shared programs folder or a folder above it.
+func programsRefusal(err error) bool {
+	for _, e := range []error{ErrProgramsLink, ErrProgramsFolder, ErrProgramsMissing, ErrProgramsPlace} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// programsGuidance is what a refusal of the Start menu's shared programs
+// folder says: which folder, what is wrong with it, and what an
+// administrator does; never to remove that folder. (chosen; not in the
+// spec)
+func programsGuidance(err error) string {
+	const keep = "don't remove the Start menu folder, which holds every program's shortcuts."
+	switch {
+	case errors.Is(err, errProgramsNotFolder):
+		return "Windows' Start menu folder shared by every user, or a folder above it, is a file, not a folder (" + detail(err) + "). On Windows as installed, none of them is. An administrator should find out what the file is and why it is there; " + keep
+	case errors.Is(err, ErrProgramsLink):
+		return "Windows' Start menu folder shared by every user, or a folder above it, is a link or junction (" + detail(err) + "), so the connector's shortcuts could end up somewhere else. On Windows as installed, none of them is. An administrator should find out why the folder named is one; " + keep
+	case errors.Is(err, ErrProgramsMissing):
+		return "Windows' Start menu folder shared by every user, or a folder above it, is missing (" + detail(err) + "). Windows makes it, and the connector doesn't make one in its place. An administrator should find out why it is missing, and restore it (from a backup, or by repairing Windows)."
+	case errors.Is(err, ErrProgramsPlace):
+		return "Windows' Start menu folder shared by every user is in a place the connector can't trust (" + detail(err) + "), so it can't be sure that only an administrator can change its shortcuts. On Windows as installed, it isn't. An administrator should find out why Windows has this folder there, and set its place back to Windows' own (%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs, on this computer's own disk); " + keep
+	}
+	return "Windows' Start menu folder shared by every user, or a folder above it, can be changed by an account that is not an administrator (" + detail(err) + "). An administrator should compare the permissions of the folder named with Windows' own, and set them back if they were changed; " + keep
+}
+
 // detail is err's text without the sentinel's own words, for Refusal.
 func detail(err error) string {
 	if err == nil {
 		return "no reason given"
 	}
 	s := err.Error()
-	for _, e := range []error{ErrNotChecked, ErrTokenNotBuilt, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrProgramsFolder, ErrProgramsLink, ErrInstallKept, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
+	for _, e := range []error{ErrNotChecked, ErrTokenNotBuilt, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrProgramsFolder, ErrProgramsLink, ErrProgramsMissing, ErrProgramsPlace, ErrInstallKept, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
 		s = strings.TrimPrefix(s, e.Error()+": ")
 	}
 	return s

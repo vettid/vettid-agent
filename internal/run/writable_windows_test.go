@@ -3,6 +3,7 @@
 package run
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -253,5 +254,23 @@ func TestChangesCountsWriteAttributes(t *testing.T) {
 		if got, err := changes(sd, false); err != nil || got != c.want {
 			t.Errorf("mask %s: changes %v, %v; want %v", c.mask, got, err, c.want)
 		}
+	}
+}
+
+// A level the walk could not open is ErrUnchecked, its text unchanged;
+// one it refuses (a junction) is not.
+func TestAdminOnlyLevelUnchecked(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	err := adminOnlyLevel(missing, true)
+	if !errors.Is(err, ErrUnchecked) || !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || !strings.HasPrefix(err.Error(), "can't be checked: ") {
+		t.Errorf("missing: %v", err)
+	}
+	dir := t.TempDir()
+	link := filepath.Join(dir, "j")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, dir).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	if err := adminOnlyLevel(link, true); err == nil || errors.Is(err, ErrUnchecked) {
+		t.Errorf("a junction: %v", err)
 	}
 }

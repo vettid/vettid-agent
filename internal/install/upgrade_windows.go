@@ -242,6 +242,10 @@ func Upgrade(o UpgradeOptions) (Upgraded, error) {
 		switch {
 		case errors.Is(serr, errShortcutUnchecked):
 			u.Note = joinNote(u.Note, fmt.Sprintf("A Start menu shortcut was written again, but the check that only an administrator can change it failed (%v).", serr))
+		case programsRefusal(serr):
+			// (chosen; not in the spec)
+			// A repair runs only from the installed program.
+			u.Note = joinNote(u.Note, "The Start menu shortcuts were not written again. "+programsGuidance(serr)+" Then write them again from the installed program, "+filepath.Join(u.ProgramDir, programName)+", with vettid-agent install --repair --name "+o.Name+". A repair gives the run accounts new passwords and ends runs in progress.")
 		case serr != nil:
 			u.Note = joinNote(u.Note, fmt.Sprintf("The Start menu shortcuts could not be written again (%v).", serr))
 		}
