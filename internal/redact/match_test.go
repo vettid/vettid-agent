@@ -207,8 +207,13 @@ func TestMatcherHostileTime(t *testing.T) {
 		set.Spans(data, len(data))
 		set.RedactCount(data)
 		// About 50 ms here, where trying every form at every position
-		// took about 7 s; the bound leaves room for a slow machine.
-		if d := time.Since(start); d > 2*time.Second {
+		// took about 7 s; the bound leaves room for a slow machine. The
+		// race detector slows both by tens of times.
+		bound := 2 * time.Second
+		if raceOn {
+			bound = 60 * time.Second
+		}
+		if d := time.Since(start); d > bound {
 			t.Errorf("%s: %v for 1 MiB twice", c.name, d)
 		} else {
 			t.Logf("%s: %v for 1 MiB twice", c.name, d)
