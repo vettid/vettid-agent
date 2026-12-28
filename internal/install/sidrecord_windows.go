@@ -167,18 +167,18 @@ func checkSIDRecord(dir string, now map[int]*windows.SID) error {
 		}
 		if !s.Equals(rec[slot]) {
 			name, _ := runner.Name(filepath.Base(dir), slot)
-			return fmt.Errorf("the run account %s now has the SID %s, not %s, which install gave it: it is not this install's account, and an administrator deals with it", name, s, rec[slot])
+			return fmt.Errorf("the run account %s now has the SID %s, not %s, which install gave it: %w, and an administrator deals with it", name, s, rec[slot], errNotThisInstalls)
 		}
 	}
 	return nil
 }
 
-// checkRecorded is checkSIDRecord for pairing n's run accounts as they
-// are now. No record (an install from before it) and no program folder
+// checkRecorded is checkSIDRecord for pairing n's run accounts by now,
+// the SIDs they have (runnerSIDs). No record (an install from before it) and no program folder
 // pass; a record that can't be inspected (its folder can't be read, is a
 // link, or the record is not as written) refuses, so nothing is removed
 // by name that the record might say is another account.
-func checkRecorded(dir, n string) error {
+func checkRecorded(dir string, now map[int]*windows.SID) error {
 	// The folder above it first: a link there would hide a record, so a
 	// pairing's folder missing through one is not "no record".
 	if err := notLink(filepath.Dir(dir)); err != nil && !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
@@ -194,18 +194,54 @@ func checkRecorded(dir, n string) error {
 			return fmt.Errorf("the record of the run accounts' SIDs can't be inspected: %w", err)
 		}
 	}
+	switch err := checkSIDRecord(dir, now); {
+	case errors.Is(err, errNotThisInstalls):
+		return fmt.Errorf("%w: if it is someone else's, give it another name, then run uninstall again", err)
+	case err != nil && !errors.Is(err, errNoRecord):
+		return err
+	}
+	return nil
+}
+
+// errNotThisInstalls: a run account's name now has another SID than the
+// one install recorded.
+var errNotThisInstalls = errors.New("it is not this install's account")
+
+// runnerSIDs looks up the SIDs pairing n's run accounts have now, by
+// slot; a slot with no account is not in it.
+func runnerSIDs(n string) (map[int]*windows.SID, error) {
 	now := map[int]*windows.SID{}
 	for slot := 1; slot <= runner.Slots; slot++ {
 		sid, ok, err := runnerLocalSID(n, slot)
 		if err != nil {
-			return fmt.Errorf("the run account of slot %d could not be looked up: %v", slot, err)
+			return nil, fmt.Errorf("the run account of slot %d could not be looked up: %v", slot, err)
 		}
 		if ok {
 			now[slot] = sid
 		}
 	}
-	if err := checkSIDRecord(dir, now); err != nil && !errors.Is(err, errNoRecord) {
-		return err
+	return now, nil
+}
+
+// sameSIDs refuses when pairing n's run accounts now differ from snap:
+// an account made, gone by its name or given another SID since.
+func sameSIDs(n string, snap, now map[int]*windows.SID) error {
+	for slot := 1; slot <= runner.Slots; slot++ {
+		a, b := snap[slot], now[slot]
+		if a == nil && b == nil || a != nil && b != nil && a.Equals(b) {
+			continue
+		}
+		name, _ := runner.Name(n, slot)
+		var what string
+		switch {
+		case a == nil:
+			what = fmt.Sprintf("%s is there now (%s), and was not when it began", name, b)
+		case b == nil:
+			what = fmt.Sprintf("%s (%s) is gone by its name", name, a)
+		default:
+			what = fmt.Sprintf("%s now has the SID %s, not %s", name, b, a)
+		}
+		return fmt.Errorf("the run accounts changed while this uninstall ran: %s. Nothing more was removed. If an account that isn't the connector's now has that name, an administrator gives it another name first; then run uninstall again", what)
 	}
 	return nil
 }
