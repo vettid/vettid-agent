@@ -782,7 +782,8 @@ func TestRunnerStep(t *testing.T) {
 	// What has the SID goes once it names no account: none here.
 	od, orr, osa := taskDenyRemove, runnerRights, sidAccount
 	t.Cleanup(func() { taskDenyRemove, runnerRights, sidAccount = od, orr, osa })
-	taskDenyRemove = func(*windows.SID) error { return nil }
+	var undenyErr error
+	taskDenyRemove = func(*windows.SID) error { return undenyErr }
 	runnerRights = func(*windows.SID) error { return nil }
 	sidAccount = func(*windows.SID) (string, bool, error) { return "", false, nil }
 	madeSID, _ := windows.StringToSid("S-1-5-21-1-2-3-2001")
@@ -887,6 +888,14 @@ func TestRunnerStep(t *testing.T) {
 	if strings.Trim(string(lastPW), "\x00") != "" {
 		t.Errorf("the password was not cleared: %q", lastPW)
 	}
+	// Its deny entries can't be taken off either: no record names it, and
+	// that is what is said.
+	log, undenyErr = nil, errors.New("a task file refused")
+	s, _ = mk()
+	if err := s.do(); err == nil || !strings.Contains(err.Error(), "could not all be taken off (a task file refused); no record of this install names its SID (the record of the run accounts' SIDs ") || strings.Contains(err.Error(), "keeps its SID") {
+		t.Errorf("a record not written, deny entries left: %v", err)
+	}
+	undenyErr = nil
 	// Removed again, but its record not written again: said, so an
 	// uninstall removes what is left of it by the SID still recorded.
 	log, recordErr = nil, nil
@@ -1192,7 +1201,11 @@ func TestTaskDenyStep(t *testing.T) {
 	// a slot whose SID names an account (by that name) after its
 	// removal; absent, a slot whose name is gone before the undo.
 	removeSlot, renamed, absent := 1, map[int]string{}, map[int]bool{}
-	t.Cleanup(func() { sidAccount, runnerRights = osa, orr })
+	ok := taskDenyAddKeeping
+	t.Cleanup(func() { sidAccount, runnerRights, taskDenyAddKeeping = osa, orr, ok })
+	// entries: the deny entries each slot's SID has, as the real add and
+	// remove leave them; a failed add leaves what it made (AddForKeeping).
+	entries := map[int]int{}
 	recordWrite = func(_ string, m map[int]*windows.SID) error {
 		log = append(log, fmt.Sprintf("record %d", len(m)))
 		return nil
@@ -1256,8 +1269,9 @@ func TestTaskDenyStep(t *testing.T) {
 		}
 		return nil
 	}
-	taskDenyAdd = func(sid *windows.SID, tok windows.Token) error {
+	taskDenyAddKeeping = func(sid *windows.SID, tok windows.Token) error {
 		log = append(log, fmt.Sprintf("deny %d", slotOf(sid)))
+		entries[slotOf(sid)]++
 		if tok == 0 || tok != toks[slotOf(sid)] {
 			t.Errorf("slot %d's deny step got the token %v, not its logon's %v", slotOf(sid), tok, toks[slotOf(sid)])
 		}
@@ -1268,9 +1282,10 @@ func TestTaskDenyStep(t *testing.T) {
 	}
 	taskDenyRemove = func(sid *windows.SID) error {
 		log = append(log, fmt.Sprintf("undeny %d", slotOf(sid)))
-		if slotOf(sid) == 1 {
+		if slotOf(sid) == 1 && undenyErr != nil {
 			return undenyErr
 		}
+		entries[slotOf(sid)] = 0
 		return nil
 	}
 	in := &Installed{Service: "vettid-agent-work", ServiceSID: "S-1-5-80-1-2-3-4-5", ProgramDir: `C:\PF\VettID\work`,
@@ -1311,11 +1326,12 @@ func TestTaskDenyStep(t *testing.T) {
 	if got := undone(); got != "deny 2,remove 2,undeny 2,unright 2,record 1,remove 1" || !strings.Contains(fmt.Sprint(err), "in use") {
 		t.Errorf("an account not removed: %v, %s", err, got)
 	}
-	// The same slot: its deny step fails, then its removal is refused.
-	log, removeSlot = nil, 2
+	// The same slot: its deny step fails part way, then its removal is
+	// refused: the account stays with what the add made.
+	log, removeSlot, entries = nil, 2, map[int]int{}
 	err = runSteps(runnerSteps)
-	if got := undone(); got != "deny 2,remove 2,remove 1,undeny 1,unright 1,record 1" || !strings.Contains(fmt.Sprint(err), "removing the run account "+r2name+": in use") {
-		t.Errorf("deny and removal refused on one slot: %v, %s", err, got)
+	if got := undone(); got != "deny 2,remove 2,remove 1,undeny 1,unright 1,record 1" || !strings.Contains(fmt.Sprint(err), "removing the run account "+r2name+": in use") || entries[2] == 0 {
+		t.Errorf("deny and removal refused on one slot: %v, %s, entries %v", err, got, entries)
 	}
 	removeSlot, removeErr = 1, nil
 	// Rights left on a deleted account's SID keep it in the record.

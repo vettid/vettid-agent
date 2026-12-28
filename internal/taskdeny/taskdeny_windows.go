@@ -112,11 +112,23 @@ func AddFor(sid *windows.SID, tok windows.Token) error {
 	if err != nil {
 		return err
 	}
-	return addTo(sid, tok, folders)
+	return addTo(sid, tok, folders, false)
 }
 
-// addTo is AddFor for the task folders given.
-func addTo(sid *windows.SID, tok windows.Token, folders []string) error {
+// AddForKeeping is AddFor that leaves the entries it made when a change
+// fails, for an account that may stay: install's, whose undo takes them
+// off by the SID once the account is known to be gone (AGENT-PLAN A5.5).
+func AddForKeeping(sid *windows.SID, tok windows.Token) error {
+	folders, err := Folders()
+	if err != nil {
+		return err
+	}
+	return addTo(sid, tok, folders, true)
+}
+
+// addTo is AddFor for the task folders given; with keep, the entries
+// made before a failure stay.
+func addTo(sid *windows.SID, tok windows.Token, folders []string, keep bool) error {
 	return withBackup(func() error {
 		// Read everything first: nothing is written until every list is
 		// known to be there and readable.
@@ -137,6 +149,9 @@ func addTo(sid *windows.SID, tok windows.Token, folders []string) error {
 		defer ac.close()
 		done := map[string]bool{}
 		fail := func(err error) error {
+			if keep {
+				return fmt.Errorf("%w (the entries already made stay, for the undo)", err)
+			}
 			var errs []error
 			for _, f := range folders {
 				if werr := walkHeld(f, true, func(it item) error {

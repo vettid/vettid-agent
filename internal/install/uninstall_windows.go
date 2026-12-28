@@ -529,12 +529,24 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			}
 			// The account first, then what has its SID: an account that
 			// stays keeps every right and deny entry it has.
-			if err := runnerRemove(n, slot, sid); err != nil {
+			switch err := runnerRemove(n, slot, sid); {
+			case errors.Is(err, runner.ErrNotMade):
+				// Another account took the name meanwhile: it is left as
+				// it is and named, and the recorded SID is settled.
+				now, lerr := runnerSIDs(n)
+				if lerr != nil || now[slot] == nil {
+					left(fmt.Sprintf("the run account %s (%s), with its rights and scheduled-task deny entries", name, sid), err)
+					runnerLeft = true
+					continue
+				}
+				untouchedAt[slot] = append(untouchedAt[slot], UntouchedAccount{Name: name, SID: now[slot].String()})
+			case err != nil:
 				left(fmt.Sprintf("the run account %s (%s), with its rights and scheduled-task deny entries", name, sid), err)
 				runnerLeft = true
 				continue
+			default:
+				removed = true
 			}
-			removed = true
 		}
 		g := settleGone(sid)
 		switch {

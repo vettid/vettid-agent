@@ -200,6 +200,10 @@ var (
 	installLock = realInstallLock
 )
 
+// taskDenyAddKeeping is install's taskDenyAdd: a failed add leaves what
+// it made, for the runner's undo (settleGone).
+var taskDenyAddKeeping = taskdeny.AddForKeeping
+
 // Install installs pairing o.Name for o.Member (AGENT-PLAN §6 A5.5): the
 // program in %ProgramFiles%\VettID\<n>\, the shared folders under
 // %ProgramData%\VettID, the configuration file, the Event Log source, and
@@ -864,21 +868,31 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			// account. While any may be left, or it names one, the record
 			// keeps its SID, so that uninstall takes them off or names it.
 			g := settleGone(made)
+			// keeps is what the record does for what is left: one the
+			// record never named (its write failed) is found by no
+			// uninstall.
+			_, recorded := madeSIDs[slot]
+			keeps := func(then string) string {
+				if !recorded {
+					return fmt.Sprintf("no record of this install names its SID (the record of the run accounts' SIDs %s could not be written), so an administrator deals with it by hand", record)
+				}
+				return fmt.Sprintf("the record of the run accounts' SIDs %s keeps its SID, so that uninstall %s", record, then)
+			}
 			switch {
 			case g.LookupErr != nil:
-				return fmt.Errorf("the run account %s: whether it is deleted could not be looked up (%v); the record of the run accounts' SIDs %s keeps its SID, so that uninstall finds out", name, g.LookupErr, record)
+				return fmt.Errorf("the run account %s: whether it is deleted could not be looked up (%v); %s", name, g.LookupErr, keeps("finds out"))
 			case g.There:
-				return fmt.Errorf("the run account %s (%s) is now named %s, so it was left as it is, with its rights and scheduled-task deny entries; the record of the run accounts' SIDs %s keeps its SID, so that uninstall names it", name, made, g.Now, record)
+				return fmt.Errorf("the run account %s (%s) is now named %s, so it was left as it is, with its rights and scheduled-task deny entries; %s", name, made, g.Now, keeps("names it"))
 			case g.DenyErr != nil && g.RightsErr != nil:
-				return fmt.Errorf("the run account %s is removed, but its scheduled-task deny entries (%v) and its rights (%v) could not all be taken off; the record of the run accounts' SIDs %s keeps its SID, so that uninstall takes them off", name, g.DenyErr, g.RightsErr, record)
+				return fmt.Errorf("the run account %s is removed, but its scheduled-task deny entries (%v) and its rights (%v) could not all be taken off; %s", name, g.DenyErr, g.RightsErr, keeps("takes them off"))
 			case g.DenyErr != nil:
-				return fmt.Errorf("the run account %s is removed, but its scheduled-task deny entries could not all be taken off (%v); the record of the run accounts' SIDs %s keeps its SID, so that uninstall takes them off", name, g.DenyErr, record)
+				return fmt.Errorf("the run account %s is removed, but its scheduled-task deny entries could not all be taken off (%v); %s", name, g.DenyErr, keeps("takes them off"))
 			case g.RightsErr != nil:
-				return fmt.Errorf("the run account %s is removed, but its rights could not all be taken off (%v); the record of the run accounts' SIDs %s keeps its SID, so that uninstall takes them off", name, g.RightsErr, record)
+				return fmt.Errorf("the run account %s is removed, but its rights could not all be taken off (%v); %s", name, g.RightsErr, keeps("takes them off"))
 			}
 			// Off the record once it is gone. One the record never named
 			// (its write failed) needs no write.
-			if _, recorded := madeSIDs[slot]; !recorded {
+			if !recorded {
 				return nil
 			}
 			delete(madeSIDs, slot)
@@ -935,7 +949,7 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				// logon's token: every group Windows gives a run. One folder
 				// may have it when the other refuses: whatever was added is
 				// taken off by the runner's undo, after the account.
-				err := taskDenyAdd(made, tok)
+				err := taskDenyAddKeeping(made, tok)
 				if tok != 0 {
 					tok.Close()
 					tok = 0

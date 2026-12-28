@@ -302,7 +302,7 @@ func TestAddToRoots(t *testing.T) {
 	if err := checkTreeIn(guest, []string{root}); !errors.Is(err, ErrMissing) {
 		t.Errorf("checkTreeIn before: %v", err)
 	}
-	if err := addTo(guest, 0, []string{root}); err != nil {
+	if err := addTo(guest, 0, []string{root}, false); err != nil {
 		t.Fatalf("addTo: %v", err)
 	}
 	if err := checkTreeIn(guest, []string{root}); err != nil {
@@ -317,8 +317,22 @@ func TestAddToRoots(t *testing.T) {
 	unchanged(lists)
 
 	root, lists = tree(t, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FW;;;%G)(A;;SD;;;%G)", guest)
-	if err := addTo(guest, 0, []string{root}); err == nil || !strings.Contains(err.Error(), "could still change the task folder") {
+	if err := addTo(guest, 0, []string{root}, false); err == nil || !strings.Contains(err.Error(), "could still change the task folder") {
 		t.Errorf("addTo, a root it may delete: %v", err)
+	}
+	unchanged(lists)
+
+	// Keeping: what it made stays, so an account that stays keeps it;
+	// Remove takes it off by the SID.
+	root, lists = tree(t, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FW;;;%G)(A;;SD;;;%G)", guest)
+	if err := addTo(guest, 0, []string{root}, true); err == nil || !strings.Contains(err.Error(), "the entries already made stay, for the undo") {
+		t.Errorf("addTo keeping, a root it may delete: %v", err)
+	}
+	if n, err := entries(root, guest); err != nil || n == 0 {
+		t.Errorf("the root after a refused add, keeping: %d entries for the account, %v", n, err)
+	}
+	if err := removeFrom(guest, []string{root}); err != nil {
+		t.Errorf("removeFrom: %v", err)
 	}
 	unchanged(lists)
 }
@@ -408,7 +422,7 @@ func TestAddRemove(t *testing.T) {
 func TestRemoveNullListItem(t *testing.T) {
 	guest := localGuest(t)
 	root, _ := tree(t, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FW;;;%G)", guest)
-	if err := addTo(guest, 0, []string{root}); err != nil {
+	if err := addTo(guest, 0, []string{root}, false); err != nil {
 		t.Fatalf("addTo: %v", err)
 	}
 	task := filepath.Join(root, "Microsoft", "Windows", "task")

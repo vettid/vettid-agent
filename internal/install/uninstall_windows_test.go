@@ -89,6 +89,9 @@ type fakeUninstall struct {
 	sidAccountErr error
 	// rightsErr fails taking a run account's rights off by its SID.
 	rightsErr error
+	// replaceOnRemove: slot 1's account is deleted and another, with
+	// this SID, takes its name just before the remover opens it.
+	replaceOnRemove *windows.SID
 }
 
 func (f *fakeUninstall) state() string { return filepath.Join(filepath.Dir(f.cfg), "work") }
@@ -248,6 +251,14 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		if slot == 1 && f.sids[slot] != nil {
 			if f.removeErr != nil {
 				return f.removeErr
+			}
+			if f.replaceOnRemove != nil {
+				if f.removed == nil {
+					f.removed = map[string]bool{}
+				}
+				f.removed[sid.String()] = true
+				f.sids[1] = f.replaceOnRemove
+				return fmt.Errorf("%w: another SID", runner.ErrNotMade)
 			}
 			if f.removed == nil {
 				f.removed = map[string]bool{}
@@ -2165,4 +2176,31 @@ func runnerName(t *testing.T, slot int) string {
 		t.Fatal(err)
 	}
 	return name
+}
+
+// Another account takes a run account's name just before the remover
+// opens it: that account is named as not touched, and the recorded SID,
+// which names no account, is settled; with a list of shares left that
+// can't be written, the keys, the service and the program still go.
+func TestUninstallReplacedAtRemoval(t *testing.T) {
+	f := newFakeUninstall(t)
+	ds := withShares(t, f, "a")
+	f.leftWriteErr = errors.New("disk full")
+	f.replaceOnRemove = mustSID(t, "S-1-5-21-1-2-3-2777")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	name := runnerName(t, 1)
+	if !slices.Contains(u.Untouched, UntouchedAccount{Name: name, SID: "S-1-5-21-1-2-3-2777"}) || !slices.Equal(u.Unattributed, ds) {
+		t.Fatalf("Uninstall: %v, left %q, untouched %+v, unattributed %v", err, u.Left, u.Untouched, u.Unattributed)
+	}
+	got := strings.Join(f.log, " ")
+	if !strings.Contains(got, "remove 1 undeny 1 unright S-1-5-21-1-2-3-2001") || !strings.Contains(got, " delete event ") {
+		t.Errorf("steps: %s", got)
+	}
+	if _, err := os.Lstat(f.state()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the state folder: %v", err)
+	}
+	if f.programThere() {
+		t.Error("the program folder is still there")
+	}
+	notTouched(t, f, f.replaceOnRemove)
 }
