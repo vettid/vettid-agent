@@ -951,6 +951,40 @@ jobs:
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/pacman-real-polkit.txt"; then echo "::error::a test skipped"; exit 1; fi
           grep '^WALK\|^READER\|^REFUSED\|^IMAGE' "$RUNNER_TEMP/pacman-real-polkit.txt"
 
+  # The rpm backend against the real rpm of a throwaway Fedora
+  # (AGENT-LINUX-RUNTIME §11.4; internal/checker/pkgrpm_real_linux_test.go,
+  # build tag rpmdiff). The test binary runs as root in a fedora container
+  # with firewalld installed (whose .policy file is a %ghost the system makes
+  # a link) and rpm-build: a file changed after install is "changed", a %ghost
+  # file is not checked, FirewallD's link counts as listed by its package, a
+  # `.policy` file no package owns is unowned, a sample of the image agrees
+  # with `rpm -Va` on size and digest, and a package whose file names hold a
+  # space, a quote, a backslash and the like is read as it is. Each step fails
+  # unless it prints its PASS line, and a skip fails it.
+  rpm-real:
+    name: rpm real (fedora)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: build the checker's test binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/rpm-real"
+          CGO_ENABLED=0 go test -tags rpmdiff -c -o "$RUNNER_TEMP/rpm-real/real.test" ./internal/checker
+      - name: the real rpm database
+        run: |
+          set -o pipefail
+          docker run --rm -v "$RUNNER_TEMP/rpm-real:/work:ro" -e VETTID_TEST_RPM_REAL=1 -e VETTID_TEST_RPM_REAL_FIREWALLD=1 -e VETTID_TEST_RPM_REAL_BUILD=1 \
+            fedora:latest sh -c 'dnf -y install --setopt=install_weak_deps=False firewalld polkit rpm-build >/dev/null && /work/real.test -test.run "^(TestRpmRealDatabase|TestRpmRealOddNames)$" -test.v -test.timeout 30m' | tee "$RUNNER_TEMP/rpm-real.txt"
+          grep -q -- '^--- PASS: TestRpmRealDatabase ' "$RUNNER_TEMP/rpm-real.txt" || { echo "::error::the real-database test did not pass"; exit 1; }
+          grep -q -- '^--- PASS: TestRpmRealOddNames ' "$RUNNER_TEMP/rpm-real.txt" || { echo "::error::the odd-names test did not pass"; exit 1; }
+          grep -q '^PASS rpm-real: firewalld=true sample=[1-9][0-9][0-9]* agree=[1-9][0-9][0-9]* changed=[3-9] ' "$RUNNER_TEMP/rpm-real.txt" || { echo "::error::no PASS line with counts"; exit 1; }
+          grep -q '^PASS rpm-real-names: names=[1-9][0-9]*' "$RUNNER_TEMP/rpm-real.txt" || { echo "::error::no PASS line for the names"; exit 1; }
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/rpm-real.txt"; then echo "::error::a test skipped"; exit 1; fi
+          grep '^RPM \|^CASE \|^IMAGE ' "$RUNNER_TEMP/rpm-real.txt"
+
   # The subgid reader against the real newgidmap and getent
   # (AGENT-LINUX-RUNTIME §11.4; internal/checker/subgid_diff_linux_test.go):
   # a corpus and generated /etc/subgid and /etc/passwd contents are judged by
