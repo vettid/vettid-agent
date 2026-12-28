@@ -47,6 +47,12 @@ type realPairing struct {
 // the folders) is removed at the end.
 func installReal(t *testing.T) *realPairing {
 	t.Helper()
+	return installRealFor(t, Member{Name: `PC\bob`, SID: "S-1-5-21-1-2-3-1001"})
+}
+
+// installRealFor is installReal for the member given.
+func installRealFor(t *testing.T, m Member) *realPairing {
+	t.Helper()
 	anySource(t)
 	requireElevatedInstall(t)
 	prog, err := os.Executable()
@@ -60,7 +66,7 @@ func installReal(t *testing.T) *realPairing {
 	_, _ = rand.Read(b)
 	p := &realPairing{n: "rare" + hex.EncodeToString(b), prog: prog, sids: map[int]*windows.SID{}}
 	t.Cleanup(func() { p.cleanUp(t) })
-	if p.in, err = Install(Options{Name: p.n, Member: Member{Name: `PC\bob`, SID: "S-1-5-21-1-2-3-1001"}, Program: prog}); err != nil {
+	if p.in, err = Install(Options{Name: p.n, Member: m, Program: prog}); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
 	p.lookUp(t)
@@ -433,9 +439,18 @@ func TestUninstallRealChain(t *testing.T) {
 
 // Case 6: upgrade and repair refuse a missing or incomplete record
 // before their first change: the service, the accounts, the record and
-// the program as they were, the member not checked.
+// the program as they were, the member's token not checked. The member
+// is a real local user: both look it up, and check it, before the
+// record (reads only).
 func TestUpgradeRealRecordUntrusted(t *testing.T) {
-	p := installReal(t)
+	user := newStandardUser(t)
+	usid, _, _, err := windows.LookupSID("", user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := installRealFor(t, Member{Name: user, SID: usid.String()})
+	tokenChecked := 0
+	checkMemberToken = func(Member, string) (string, error) { tokenChecked++; return "", nil }
 	rec := filepath.Join(p.in.ProgramDir, sidRecordName)
 	program, err := os.ReadFile(p.in.Program)
 	if err != nil {
@@ -453,8 +468,7 @@ func TestUpgradeRealRecordUntrusted(t *testing.T) {
 				t.Fatal(err)
 			}
 			before, _ := os.ReadFile(rec)
-			checked := false
-			check := func(Member) error { checked = true; return nil }
+			check := func(Member) error { return nil }
 			var err error
 			stopped := ErrUpgradeStopped
 			if repair {
@@ -466,8 +480,8 @@ func TestUpgradeRealRecordUntrusted(t *testing.T) {
 			if !errors.Is(err, stopped) || !errors.Is(err, ErrNeedsReinstall) || !strings.Contains(err.Error(), c.want) {
 				t.Errorf("%s, repair %v: %v", name, repair, err)
 			}
-			if checked {
-				t.Errorf("%s, repair %v: the member was checked", name, repair)
+			if tokenChecked > 0 {
+				t.Errorf("%s, repair %v: the member's token was checked", name, repair)
 			}
 			if after, _ := os.ReadFile(rec); !bytes.Equal(before, after) {
 				t.Errorf("%s, repair %v: the record changed: %q, was %q", name, repair, after, before)
@@ -487,9 +501,10 @@ func TestUpgradeRealRecordUntrusted(t *testing.T) {
 				}
 				kept(t, p.name(t, slot), p.sids[slot])
 			}
-		}
-		if err := writeSIDRecord(p.in.ProgramDir, p.sids); err != nil {
-			t.Fatal(err)
+			// Whole again for the next.
+			if err := writeSIDRecord(p.in.ProgramDir, p.sids); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }
