@@ -219,8 +219,8 @@ jobs:
           VETTID_AGENT_TEST_OTHER_USER: "1"
         run: |
           set -o pipefail
-          go test -count=1 -v -run "TestReal" ./internal/share | tee "$RUNNER_TEMP/share.txt"
-          for t in TestRealReadOnlyShare TestRealWriteThenReadOnly TestRealInheritedWriteDenied TestRealWalkLinks TestRealHeldFolderMadeASymlink TestRealOwnEntriesDenied TestRealOwnerAndListTogether TestRealRunnerOwnedFolderRefused TestRealHandleKeptAcrossReadOnly TestRealHoldWithoutWriteDAC; do
+          go test -count=1 -v -run "TestReal|TestRemoveOneRunnerKnown" ./internal/share | tee "$RUNNER_TEMP/share.txt"
+          for t in TestRemoveOneRunnerKnown TestRealReadOnlyShare TestRealWriteThenReadOnly TestRealInheritedWriteDenied TestRealWalkLinks TestRealHeldFolderMadeASymlink TestRealOwnEntriesDenied TestRealOwnerAndListTogether TestRealRunnerOwnedFolderRefused TestRealHandleKeptAcrossReadOnly TestRealHoldWithoutWriteDAC; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/share.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The installer's member checks (AGENT-PLAN A5.5): a throwaway standard
@@ -251,7 +251,8 @@ jobs:
                    TestSIDRecordHeldOpen TestUpgradeRecordUntrusted TestTaskDenyStep TestRunnerStep TestUninstallRecord TestUninstallNoRecordLeavesAccounts \
                    TestUninstallRecordOneSlot TestUninstallGoneByNameCleaned TestUninstallThenInstall TestUninstallRenamedAtRemoval TestUninstallRightsLeft \
                    TestUninstallRecordedLookupFails TestUninstallRecordNextRemoved TestUninstallUntouchedKeepsNothing TestUninstallShareUntouchedAccount \
-                   TestUninstallShareUnreachableKeepsNoKeys TestUninstallGoneAccountNoShares TestUninstallLeft; do
+                   TestUninstallShareUnreachableKeepsNoKeys TestUninstallGoneAccountNoShares TestUninstallLeft \
+                   TestUpgradeRecordHeld TestUninstallFoldersNamed TestUninstallShareOnlyUnknownEntry; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):

@@ -11,6 +11,10 @@ import (
 	installer "github.com/vettid/vettid-agent/internal/install"
 )
 
+// fakeSharesFound, when set, are the shared folders the fake uninstall
+// tells of as found.
+var fakeSharesFound []string
+
 func fakeUninstallCmd(t *testing.T, elevated bool, answer string, u installer.Uninstalled, err error) *int {
 	t.Helper()
 	oldRun, oldE, oldIn := uninstallRun, uninstallElevated, installStdin
@@ -20,6 +24,9 @@ func fakeUninstallCmd(t *testing.T, elevated bool, answer string, u installer.Un
 		calls++
 		if o.Name != "work" || o.Forget == nil {
 			t.Errorf("options %+v", o)
+		}
+		if o.SharesFound != nil && len(fakeSharesFound) > 0 {
+			o.SharesFound(fakeSharesFound)
 		}
 		return u, err
 	}
@@ -99,14 +106,14 @@ func TestRunUninstall(t *testing.T) {
 			u: installer.Uninstalled{RecordUnread: `C:\PF\VettID\work\runners.sid can't be read (it is owned by S-1-5-21-9)`,
 				Untouched: []installer.UntouchedAccount{{Name: "vtdr-00e13ed7-1", SID: "S-1-5-21-1-2-3-2001"}}},
 			err: installer.ErrAccountsUntouched,
-			out: "The record of the run accounts' SIDs C:\\PF\\VettID\\work\\runners.sid can't be read (it is owned by S-1-5-21-9), so it vouches for no account.\n" +
+			out: "The record of the run accounts' SIDs C:\\PF\\VettID\\work\\runners.sid can't be read (it is owned by S-1-5-21-9), so it vouches for no account. Rights and scheduled-task deny entries of run accounts already deleted may be left on their SIDs, which name no account.\n" +
 				"The account vtdr-00e13ed7-1 (S-1-5-21-1-2-3-2001) was not touched: the record of this install's run accounts can't be trusted, so it can't be told from someone else's. If it is a run account of this pairing, delete it: net user vtdr-00e13ed7-1 /delete. If it isn't, give it another name.\n" +
 				"Pairing work can't be installed again while an account has one of its run accounts' names.\n" +
 				"Uninstalled the connector for pairing work, except for what is named above. The vault still lists the agent: remove it in the VettID app.\n"},
 		{name: "record not trusted, no account", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 3,
 			u:   installer.Uninstalled{RecordUnread: `C:\PF\VettID\work\runners.sid can't be read (x)`},
 			err: installer.ErrAccountsUntouched,
-			out: "The record of the run accounts' SIDs C:\\PF\\VettID\\work\\runners.sid can't be read (x), so it vouches for no account.\n" +
+			out: "The record of the run accounts' SIDs C:\\PF\\VettID\\work\\runners.sid can't be read (x), so it vouches for no account. Rights and scheduled-task deny entries of run accounts already deleted may be left on their SIDs, which name no account.\n" +
 				"Uninstalled the connector for pairing work, except for what is named above. The vault still lists the agent: remove it in the VettID app.\n"},
 		// A name an administrator chose, with characters a command line
 		// reads: no command shown.
@@ -120,6 +127,23 @@ func TestRunUninstall(t *testing.T) {
 			err: installer.ErrAccountsUntouched,
 			out: "Entries for an account named above, or for a run account whose SID is not known, may be left on these shared folders: D:\\a; D:\\b. An administrator takes them off by hand, in each folder's Properties, Security.\n" +
 				"Uninstalled the connector for pairing work, except for what is named above. The vault still lists the agent: remove it in the VettID app.\n"},
+		{name: "renamed during the run", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 3,
+			u:   installer.Uninstalled{Untouched: []installer.UntouchedAccount{{Name: "vtdr-00e13ed7-1", SID: "S-1-5-21-1-2-3-2001", Now: `PC\moved`, During: true}}},
+			err: installer.ErrAccountsUntouched,
+			out: "The run account the connector made as vtdr-00e13ed7-1 (S-1-5-21-1-2-3-2001) was renamed PC\\moved while uninstall ran, and was then left as it is: its processes were ended, and its entries on shared folders may have been taken off; its rights (to sign in as a batch job, and the denials of local, network and Remote Desktop sign-in) and its scheduled-task deny entries stay. If it is no longer in use, delete it: net user \"moved\" /delete.\n" +
+				"Uninstalled the connector for pairing work, except for what is named above. The vault still lists the agent: remove it in the VettID app.\n"},
+		// Two SIDs in turn at one name: both said, and no command.
+		{name: "stopped, another SID at the name", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Uninstalled{Untouched: []installer.UntouchedAccount{{Name: "vtdr-00e13ed7-2", SID: "S-1-5-21-1-2-3-2002", Changed: true, Then: "S-1-5-21-1-2-3-2777"}}},
+			err: fmt.Errorf("%w: the run accounts changed", installer.ErrUninstallStopped),
+			out: "This uninstall removed nothing. Once the reason is dealt with, run uninstall again. The vault is not told: remove the agent in the VettID app as well.\n" +
+				"The account vtdr-00e13ed7-2 (S-1-5-21-1-2-3-2002) was not touched, and while uninstall ran the name came to have the SID S-1-5-21-1-2-3-2777, so which account has it is not known and no command is shown: an administrator checks the accounts in Computer Management, under Local Users and Groups.\n" +
+				"Pairing work can't be installed again while an account has one of its run accounts' names.\n"},
+		{name: "stopped, the name gone", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Uninstalled{Untouched: []installer.UntouchedAccount{{Name: "vtdr-00e13ed7-2", SID: "S-1-5-21-1-2-3-2002", Changed: true}}},
+			err: fmt.Errorf("%w: the run accounts changed", installer.ErrUninstallStopped),
+			out: "This uninstall removed nothing. Once the reason is dealt with, run uninstall again. The vault is not told: remove the agent in the VettID app as well.\n" +
+				"The account vtdr-00e13ed7-2 (S-1-5-21-1-2-3-2002) was not touched, and while uninstall ran no account had the name any more, so which account has it is not known and no command is shown: an administrator checks the accounts in Computer Management, under Local Users and Groups.\n"},
 		{name: "left and untouched", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
 			u:   installer.Uninstalled{Left: []string{"the service vettid-agent-work (access denied)"}, Untouched: []installer.UntouchedAccount{{Name: "vtdr-00e13ed7-2", SID: "S-1-5-21-1-2-3-2002"}}},
 			err: installer.ErrUninstallLeft,
@@ -151,5 +175,28 @@ func TestRunUninstall(t *testing.T) {
 				t.Errorf("err does not say %q:\n%s", c.eout, eout.String())
 			}
 		})
+	}
+}
+
+// The shared folders are shown as soon as uninstall finds them, and at
+// the end, each path whole: two long ones that differ only in the middle
+// are told apart.
+func TestRunUninstallFoldersWhole(t *testing.T) {
+	long := strings.Repeat("x", 400)
+	a, b := `D:\`+long+`\a\`+long, `D:\`+long+`\b\`+long
+	fakeSharesFound = []string{a, b}
+	t.Cleanup(func() { fakeSharesFound = nil })
+	fakeUninstallCmd(t, true, "", installer.Uninstalled{Unattributed: []string{a, b}}, installer.ErrAccountsUntouched)
+	var out, eout bytes.Buffer
+	if code := runUninstall([]string{"--name", "work", "--yes"}, &out, &eout); code != 3 {
+		t.Fatalf("exit %d: %s %s", code, out.String(), eout.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, "This pairing's run accounts were given access to these shared folders: "+a+"; "+b+".\n") ||
+		!strings.Contains(got, "may be left on these shared folders: "+a+"; "+b+". An administrator") {
+		t.Errorf("out: %s", got)
+	}
+	if i, j := strings.Index(got, "were given access"), strings.Index(got, "may be left"); i < 0 || j < i {
+		t.Errorf("the folders found are not shown first: %s", got)
 	}
 }

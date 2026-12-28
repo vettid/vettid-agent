@@ -52,7 +52,7 @@ func TestUninstallSharesOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Uninstall: %v (left %v)", err, u.Left)
 	}
-	if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 2 unshare a unshare b state remove 1 undeny 1") {
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 2 unshare a unshare b state remove 1 undeny 1 unright S-1-5-21-1-2-3-2001") {
 		t.Errorf("steps: %s", got)
 	}
 	for _, d := range ds {
@@ -74,7 +74,7 @@ func TestUninstallShareMissingAmongSeveral(t *testing.T) {
 	if !errors.Is(err, ErrUninstallLeft) {
 		t.Fatalf("Uninstall: %v, want ErrUninstallLeft", err)
 	}
-	if got := strings.Join(f.log, " "); !strings.Contains(got, "unshare a unshare b unshare c state remove 1 undeny 1 remove 2 undeny 2") {
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "unshare a unshare b unshare c state remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 remove 2 undeny 2 unright S-1-5-21-1-2-3-2002") {
 		t.Errorf("steps: %s", got)
 	}
 	l := leftWith(u, ds[1])
@@ -174,7 +174,7 @@ func TestUninstallSharesUnread(t *testing.T) {
 	if !errors.Is(err, ErrUninstallLeft) {
 		t.Fatalf("Uninstall: %v, want ErrUninstallLeft", err)
 	}
-	if got := strings.Join(f.log, " "); !strings.Contains(got, "state remove 1 undeny 1 remove 2 undeny 2") {
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "state remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 remove 2 undeny 2 unright S-1-5-21-1-2-3-2002") {
 		t.Errorf("steps: %s", got)
 	}
 	l := leftWith(u, "record of shared folders")
@@ -990,7 +990,7 @@ func TestUninstallGoneAccountNoShares(t *testing.T) {
 			u.Untouched[0] != (UntouchedAccount{Name: name, SID: gone.String(), Now: `PC\renamed`}) {
 			t.Fatalf("Uninstall: %v, left %q, untouched %+v", err, u.Left, u.Untouched)
 		}
-		if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 1 ") || strings.Contains(got, "undeny 2") || strings.Contains(got, "remove 2") || strings.Contains(got, "unright") {
+		if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 1 ") || strings.Contains(got, "undeny 2") || strings.Contains(got, "remove 2") || strings.Contains(got, "unright "+gone.String()) {
 			t.Errorf("steps: %s", got)
 		}
 		// Nothing is kept for it (the lead's decision 1, GC #36369):
@@ -1018,7 +1018,7 @@ func TestUninstallGoneAccountNoShares(t *testing.T) {
 		if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || len(u.Left) > 0 {
 			t.Errorf("rerun: %v, left %q", err, u.Left)
 		}
-		if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 2 remove 1 undeny 1 undeny 2 unright "+gone.String()+" remove 2") {
+		if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 2 remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 undeny 2 unright "+gone.String()+" remove 2") {
 			t.Errorf("rerun steps: %s", got)
 		}
 		if f.programThere() {
@@ -1273,5 +1273,59 @@ func TestUninstallShareUnreachableKeepsNoKeys(t *testing.T) {
 	}
 	if l := leftWith(u, ds[0]); !strings.Contains(l, "S-1-5-21-1-2-3-2001") || !strings.Contains(l, "S-1-5-21-1-2-3-2002") {
 		t.Errorf("left: %q", l)
+	}
+}
+
+// The one rule for the folders named: an account left as it is, for
+// whatever reason, has every shared folder known named once, and the
+// folders are told as soon as they are known, before any is done.
+func TestUninstallFoldersNamed(t *testing.T) {
+	other, _ := windows.StringToSid("S-1-5-21-1-2-3-2999")
+	for _, c := range []struct {
+		name string
+		set  func(f *fakeUninstall)
+	}{
+		// Deleted and made again under its name, then shared: no SID
+		// unknown, yet its entries may be there.
+		{"another SID than recorded", func(f *fakeUninstall) { f.rec = map[int]*windows.SID{1: f.sids[1], 2: other} }},
+		{"renamed during the run", func(f *fakeUninstall) { f.renameOnRemove = true }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeUninstall(t)
+			ds := withShares(t, f, "a", "b")
+			c.set(f)
+			var found []string
+			u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, SharesFound: func(d []string) {
+				found = d
+				f.log = append(f.log, "found")
+			}})
+			if !errors.Is(err, ErrAccountsUntouched) || len(u.Left) > 0 || !slices.Equal(u.Unattributed, ds) || !slices.Equal(found, ds) {
+				t.Fatalf("Uninstall: %v, left %q, unattributed %v, found %v", err, u.Left, u.Unattributed, found)
+			}
+			if got := strings.Join(f.log, " "); !strings.Contains(got, "found unshare a unshare b") {
+				t.Errorf("steps: %s", got)
+			}
+		})
+	}
+}
+
+// A folder with an entry only for the account whose SID is not known:
+// not "held no entry for the run accounts", and the exit is that of an
+// account left (status 3).
+func TestUninstallShareOnlyUnknownEntry(t *testing.T) {
+	f := newFakeUninstall(t)
+	ds := withShares(t, f, "a")
+	f.rec = map[int]*windows.SID{1: f.sids[1]}
+	f.noEntries = map[string]bool{ds[0]: true}
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrAccountsUntouched) || len(u.Left) > 0 || !slices.Equal(u.Unattributed, ds) {
+		t.Fatalf("Uninstall: %v, left %q, unattributed %v", err, u.Left, u.Unattributed)
+	}
+	// With both SIDs known, it is said.
+	f = newFakeUninstall(t)
+	ds = withShares(t, f, "a")
+	f.noEntries = map[string]bool{ds[0]: true}
+	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); !errors.Is(err, ErrUninstallLeft) || leftWith(u, "held no entry for the run accounts") == "" {
+		t.Errorf("both known: %v, left %q", err, u.Left)
 	}
 }

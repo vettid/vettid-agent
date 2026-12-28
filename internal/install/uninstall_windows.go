@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unsafe"
@@ -37,6 +38,10 @@ type UninstallOptions struct {
 	// the state folder as an administrator before removing it (the
 	// lead's call, GC #27920). Without it, the uninstall stops there.
 	KeysOverwrite bool
+	// SharesFound, if set, is given the shared folders that the run
+	// accounts were given access to, once they are known and before any
+	// entry is taken off, so that they can be shown at once.
+	SharesFound func(folders []string)
 }
 
 // Uninstalled is what an uninstall did.
@@ -85,6 +90,49 @@ type Uninstalled struct {
 // under the run account's name that no record vouches for).
 type UntouchedAccount struct {
 	Name, SID, Now string
+
+	// During: the run account was renamed while this uninstall ran, after
+	// its processes were ended and, it may be, its entries on shared
+	// folders taken off.
+	During bool
+	// Changed: while this uninstall ran, the name came to have another
+	// SID (Then; "" when no account has the name any more), so which
+	// account has it is not known.
+	Changed bool
+	Then    string
+}
+
+// goneSettled is what settleGone found and did for a run account's SID.
+type goneSettled struct {
+	// There: the SID names an account, Now by name, which is left as it
+	// is.
+	There bool
+	Now   string
+	// LookupErr: the SID could not be looked up, so nothing was taken
+	// off it.
+	LookupErr error
+	// The deny entries' and the rights' removal, by the SID, when it
+	// names no account.
+	DenyErr, RightsErr error
+}
+
+// settleGone is the one rule for a run account of this install whose
+// name is gone, or which was just removed by its name, used by uninstall
+// and by install's undo (AGENT-PLAN A5.5): its SID is looked up. One that
+// names no account has its scheduled-task deny entries and its rights
+// taken off by the SID, both tried whatever the remover did (each is a
+// no-op when there is nothing to take off); one that names an account
+// (renamed) is left as it is; a lookup that fails takes nothing off. The
+// caller keeps the SID in the record unless both removals succeeded.
+func settleGone(sid *windows.SID) goneSettled {
+	now, there, err := sidAccount(sid)
+	switch {
+	case err != nil:
+		return goneSettled{LookupErr: err}
+	case there:
+		return goneSettled{There: true, Now: now}
+	}
+	return goneSettled{DenyErr: taskDenyRemove(sid), RightsErr: runnerRights(sid)}
 }
 
 // ErrAccountsUntouched: the uninstall went through, and nothing it could
@@ -377,6 +425,18 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		return stop("%v", err)
 	}
 	if err := sameSIDs(n, sids, now); err != nil {
+		// An account left by its name whose name has another SID now:
+		// which account has it is not known, so no command is given.
+		for slot, us := range untouchedAt {
+			for i := range us {
+				if us[i].Now == "" && (now[slot] == nil || now[slot].String() != us[i].SID) {
+					us[i].Changed = true
+					if now[slot] != nil {
+						us[i].Then = now[slot].String()
+					}
+				}
+			}
+		}
 		return stop("%v", err)
 	}
 	// The processes of the accounts this install made: those it vouches
@@ -424,7 +484,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	// shares are still there (chosen; not in the spec): by the SIDs the
 	// accounts have, or the ones install recorded for an account already
 	// gone.
-	shares := removeShares(n, state, progDir, svcSID, rec, ours)
+	shares := removeShares(n, state, progDir, svcSID, rec, ours, o.SharesFound)
 	u.Unattributed = shares.Unattributed
 	removeState := func() {
 		overwrite := !u.Forgotten
@@ -460,70 +520,79 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	deleted := map[int]bool{}
 	for slot := 1; slot <= runner.Slots; slot++ {
 		name, _ := runner.Name(n, slot)
-		if sid := gone[slot]; sid != nil {
-			// Its rights and deny entries, by its SID, and its name off
-			// the sign-in screen's hidden list; the account itself is
-			// already gone.
-			if err := taskDenyRemove(sid); err != nil {
-				left(fmt.Sprintf("the scheduled-task deny entries for the run account %s (%s), already gone", name, sid), err)
-				runnerLeft = true
-				continue
-			}
-			if err := runnerRights(sid); err != nil {
-				left(fmt.Sprintf("the rights of the run account %s (%s), already gone", name, sid), err)
-				runnerLeft = true
-				continue
-			}
-			// Its name off the hidden list, unless an account has the name
-			// now: that one is left as it is.
-			if sids[slot] != nil {
-				u.Notes = append(u.Notes, fmt.Sprintf("The name %s stays on the sign-in screen's list of hidden accounts: an account has that name now, and was left as it is.", name))
-			} else {
-				if err := runnerRemove(n, slot, sid); err != nil {
-					left(fmt.Sprintf("what is left of the run account %s (%s), already gone", name, sid), err)
-					runnerLeft = true
-					continue
-				}
-			}
-			done(fmt.Sprintf("what was left of the run account %s (%s), already gone: any scheduled-task deny entries and rights of its SID", name, sid))
-			deleted[slot] = true
-			continue
-		}
-		sid := ours[slot]
+		// removed: this uninstall removed the account by its name; else
+		// it was gone by its name at the start.
+		sid, removed := gone[slot], false
 		if sid == nil {
-			continue
+			if sid = ours[slot]; sid == nil {
+				continue
+			}
+			// The account first, then what has its SID: an account that
+			// stays keeps every right and deny entry it has.
+			if err := runnerRemove(n, slot, sid); err != nil {
+				left(fmt.Sprintf("the run account %s (%s), with its rights and scheduled-task deny entries", name, sid), err)
+				runnerLeft = true
+				continue
+			}
+			removed = true
 		}
-		// The account first, then its deny entries by its SID: an
-		// account that stays keeps every deny entry it has.
-		switch err := runnerRemove(n, slot, sid); {
-		case errors.Is(err, runner.ErrRightsLeft):
-			// Deleted: its rights are left on its SID, for a rerun.
-			left(fmt.Sprintf("the rights of the run account %s (%s), which is deleted; the record of the run accounts' SIDs is kept, so that uninstall run again removes them", name, sid), err)
-			runnerLeft = true
-		case err != nil:
-			left(fmt.Sprintf("the run account %s (%s), with its scheduled-task deny entries", name, sid), err)
-			runnerLeft = true
-			continue
-		}
-		// The remover also succeeds when the name is gone, as after a
-		// rename meanwhile: deleted only if the SID names no account.
-		switch now, there, err := sidAccount(sid); {
-		case err != nil:
-			left(fmt.Sprintf("the run account %s (%s), with its scheduled-task deny entries: whether it is deleted could not be looked up, so the record of the run accounts' SIDs is kept, and uninstall run again finds out", name, sid), err)
+		g := settleGone(sid)
+		switch {
+		case g.LookupErr != nil && removed:
+			left(fmt.Sprintf("the run account %s (%s), with its rights and scheduled-task deny entries: whether it is deleted could not be looked up, so the record of the run accounts' SIDs is kept, and uninstall run again finds out", name, sid), g.LookupErr)
 			runnerLeft = true
 			continue
-		case there:
-			untouchedAt[slot] = append(untouchedAt[slot], UntouchedAccount{Name: name, SID: sid.String(), Now: now})
+		case g.LookupErr != nil:
+			left(fmt.Sprintf("the rights and scheduled-task deny entries of the run account %s (%s), already gone: its SID could not be looked up again, so nothing was taken off it, and the record of the run accounts' SIDs is kept; once the SID can be looked up, run uninstall again", name, sid), g.LookupErr)
+			runnerLeft = true
+			continue
+		case g.There:
+			// Renamed while this uninstall ran: left as it is.
+			untouchedAt[slot] = append(untouchedAt[slot], UntouchedAccount{Name: name, SID: sid.String(), Now: g.Now, During: true})
 			continue
 		}
-		done("the run account " + name)
 		deleted[slot] = true
-		if err := taskDenyRemove(sid); err != nil {
-			left(fmt.Sprintf("the scheduled-task deny entries for the run account %s (%s), which is deleted; the record of the run accounts' SIDs is kept, so that uninstall run again removes them", name, sid), err)
+		gone := "which is deleted; the record of the run accounts' SIDs is kept, so that uninstall run again removes them"
+		if removed {
+			done("the run account " + name)
+		} else {
+			gone = "already gone"
+		}
+		if g.DenyErr != nil {
+			left(fmt.Sprintf("the scheduled-task deny entries for the run account %s (%s), %s", name, sid, gone), g.DenyErr)
+			runnerLeft = true
+		}
+		if g.RightsErr != nil {
+			left(fmt.Sprintf("the rights of the run account %s (%s), %s", name, sid, gone), g.RightsErr)
+			runnerLeft = true
+		}
+		if g.DenyErr != nil || g.RightsErr != nil {
+			continue
+		}
+		if removed {
+			done(fmt.Sprintf("the scheduled-task deny entries for the run account %s", name))
+			continue
+		}
+		// Its name off the hidden list, unless an account has the name
+		// now: that one is left as it is.
+		if sids[slot] != nil {
+			u.Notes = append(u.Notes, fmt.Sprintf("The name %s stays on the sign-in screen's list of hidden accounts: an account has that name now, and was left as it is.", name))
+		} else if err := runnerRemove(n, slot, sid); err != nil {
+			left(fmt.Sprintf("what is left of the run account %s (%s), already gone", name, sid), err)
 			runnerLeft = true
 			continue
 		}
-		done(fmt.Sprintf("the scheduled-task deny entries for the run account %s", name))
+		done(fmt.Sprintf("what was left of the run account %s (%s), already gone: any scheduled-task deny entries and rights of its SID", name, sid))
+	}
+
+	// An account left as it is, for whatever reason, may have entries on
+	// any shared folder known (the one rule for the folders named): each
+	// is named once.
+	for slot := 1; slot <= runner.Slots; slot++ {
+		if len(untouchedAt[slot]) > 0 {
+			u.Unattributed = slices.Clone(shares.Folders)
+			break
+		}
 	}
 
 	// What is known of each run account now. One gone before this

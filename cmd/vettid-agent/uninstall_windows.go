@@ -122,7 +122,12 @@ named last; 1, something else was left, or nothing was removed.
 			return 1
 		}
 	}
-	u, err := uninstallRun(installer.UninstallOptions{Name: *name, Forget: forgetService, KeysOverwrite: *overwrite})
+	// The shared folders, as soon as they are known: a stop or a crash
+	// after it doesn't lose them.
+	found := func(ds []string) {
+		fmt.Fprintf(stdout, "This pairing's run accounts were given access to these shared folders: %s.\n", shownFolders(ds))
+	}
+	u, err := uninstallRun(installer.UninstallOptions{Name: *name, Forget: forgetService, KeysOverwrite: *overwrite, SharesFound: found})
 	if u.Forgot != "" {
 		fmt.Fprintf(stdout, "The service answered: %s\n", u.Forgot)
 	}
@@ -204,15 +209,35 @@ named last; 1, something else was left, or nothing was removed.
 // not in the spec).
 const exitAccountsUntouched = 3
 
+// shownFolders is folders as uninstall's reports show them: each path
+// whole, escaped, separated by "; ".
+func shownFolders(ds []string) string {
+	var out []string
+	for _, d := range ds {
+		out = append(out, installer.DisplayPath(d))
+	}
+	return strings.Join(out, "; ")
+}
+
 // printUntouched says which accounts uninstall left as they were, and
 // what an administrator does with each (option b, GC #36358; the texts
 // are chosen, not in the spec).
 func printUntouched(w io.Writer, n string, u installer.Uninstalled) {
 	if u.RecordUnread != "" {
-		fmt.Fprintf(w, "The record of the run accounts' SIDs %s, so it vouches for no account.\n", u.RecordUnread)
+		fmt.Fprintf(w, "The record of the run accounts' SIDs %s, so it vouches for no account. Rights and scheduled-task deny entries of run accounts already deleted may be left on their SIDs, which name no account.\n", u.RecordUnread)
 	}
 	byName := false
 	for _, a := range u.Untouched {
+		if a.Changed {
+			// Which account has the name is not known: no command.
+			then := "no account had the name any more"
+			if a.Then != "" {
+				byName = true
+				then = "the name came to have the SID " + a.Then
+			}
+			fmt.Fprintf(w, "The account %s (%s) was not touched, and while uninstall ran %s, so which account has it is not known and no command is shown: an administrator checks the accounts in Computer Management, under Local Users and Groups.\n", a.Name, a.SID, then)
+			continue
+		}
 		if a.Now == "" {
 			byName = true
 			why := "no record of this install says the connector made it"
@@ -226,14 +251,14 @@ func printUntouched(w io.Writer, n string, u installer.Uninstalled) {
 		if !plainName(accountOnly(a.Now)) {
 			del = "delete it in Computer Management, under Local Users and Groups (its name holds characters a command line could take for more than a name, so no command is shown)"
 		}
+		if a.During {
+			fmt.Fprintf(w, "The run account the connector made as %s (%s) was renamed %s while uninstall ran, and was then left as it is: its processes were ended, and its entries on shared folders may have been taken off; its rights (to sign in as a batch job, and the denials of local, network and Remote Desktop sign-in) and its scheduled-task deny entries stay. If it is no longer in use, %s.\n", a.Name, a.SID, installer.DisplayText(a.Now), del)
+			continue
+		}
 		fmt.Fprintf(w, "The run account the connector made as %s (%s) is now named %s, and was not touched: it keeps its rights (to sign in as a batch job, and the denials of local, network and Remote Desktop sign-in), its scheduled-task deny entries and its entries on shared folders. If it is no longer in use, %s.\n", a.Name, a.SID, installer.DisplayText(a.Now), del)
 	}
 	if len(u.Unattributed) > 0 {
-		var ds []string
-		for _, d := range u.Unattributed {
-			ds = append(ds, installer.DisplayText(d))
-		}
-		fmt.Fprintf(w, "Entries for an account named above, or for a run account whose SID is not known, may be left on these shared folders: %s. An administrator takes them off by hand, in each folder's Properties, Security.\n", strings.Join(ds, "; "))
+		fmt.Fprintf(w, "Entries for an account named above, or for a run account whose SID is not known, may be left on these shared folders: %s. An administrator takes them off by hand, in each folder's Properties, Security.\n", shownFolders(u.Unattributed))
 	}
 	if byName {
 		fmt.Fprintf(w, "Pairing %s can't be installed again while an account has one of its run accounts' names.\n", n)

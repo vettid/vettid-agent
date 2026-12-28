@@ -186,10 +186,14 @@ func checkSIDRecord(dir string, now map[int]*windows.SID) error {
 	untrusted := func(what string) error {
 		return &recordUntrusted{fmt.Sprintf("the record of this install's run accounts, %s, %s, so they can't be told from someone else's. Nothing was changed. Run uninstall, then install and pair again", filepath.Join(dir, sidRecordName), what)}
 	}
-	rec, err := recordRead(dir)
+	rec, err := readRecordRetrying(dir)
 	switch {
 	case errors.Is(err, errNoRecord):
 		return untrusted("is missing")
+	case busy(err):
+		// Held open by another program past the retries: nothing is
+		// wrong with the pairing, so not "uninstall and pair again".
+		return fmt.Errorf("the record of this install's run accounts, %s, is in use by another program, so it can't be read now (%s). Nothing was changed", filepath.Join(dir, sidRecordName), withoutPath(err, filepath.Join(dir, sidRecordName)))
 	case err != nil:
 		return untrusted(fmt.Sprintf("can't be read (%s)", withoutPath(err, filepath.Join(dir, sidRecordName))))
 	case len(rec) != runner.Slots:
@@ -254,6 +258,19 @@ func uninstallRecord(dir string) (map[int]*windows.SID, string) {
 	// Another program holding it open (an antivirus scan, a backup) is
 	// waited for a few seconds; then it is not trusted, and uninstall
 	// goes on (the lead's call, GC #36371).
+	rec, err := readRecordRetrying(dir)
+	switch {
+	case errors.Is(err, errNoRecord):
+		return nil, ""
+	case err != nil:
+		return nil, fmt.Sprintf("%s can't be read (%s)", path, withoutPath(err, path))
+	}
+	return rec, ""
+}
+
+// readRecordRetrying reads the record, again after each of recordRetries
+// while another program holds it open.
+func readRecordRetrying(dir string) (map[int]*windows.SID, error) {
 	rec, err := recordRead(dir)
 	for _, w := range recordRetries {
 		if !busy(err) {
@@ -262,13 +279,7 @@ func uninstallRecord(dir string) (map[int]*windows.SID, string) {
 		time.Sleep(w)
 		rec, err = recordRead(dir)
 	}
-	switch {
-	case errors.Is(err, errNoRecord):
-		return nil, ""
-	case err != nil:
-		return nil, fmt.Sprintf("%s can't be read (%s)", path, withoutPath(err, path))
-	}
-	return rec, ""
+	return rec, err
 }
 
 // recordRetries are the waits before each new read of a record another

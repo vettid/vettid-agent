@@ -135,7 +135,7 @@ func TestRunRepair(t *testing.T) {
 			out: "Pairing work was not repaired: no password or file was changed, and its runs are as they were.", eout: "confirmed stopped"},
 		{name: "record not whole", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: fmt.Errorf("%w: %w", installer.ErrRepairStopped, reinstallErr("the record of this install's run accounts, C:\\PF\\VettID\\work\\runners.sid, is missing, so they can't be told from someone else's. Nothing was changed. Run uninstall, then install and pair again")),
-			out: "Pairing work was not repaired: no password or file was changed, and its runs are as they were.\n", eout: "Run uninstall, then install and pair again"},
+			out: "Pairing work was not repaired: no password or file was changed, and its runs are as they were.\n", eout: "vettid-agent install: the connector was not repaired: the record of this install's run accounts, C:\\PF\\VettID\\work\\runners.sid, is missing, so they can't be told from someone else's. Nothing was changed. Run uninstall, then install and pair again\n"},
 		{name: "stopped, held", args: []string{"--repair", "--name", "work"}, elevated: true, calls: 1, code: 1,
 			err: errors.Join(fmt.Errorf("%w: x", installer.ErrRepairStopped), fmt.Errorf("%w: the start", installer.ErrRepairRunsHeld)),
 			out: "Pairing work's runs stay held. Once the reason is dealt with, run the repair again.\n", eout: "the start"},

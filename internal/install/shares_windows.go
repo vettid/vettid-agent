@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,6 +77,9 @@ type sharesUndone struct {
 	// may be left.
 	Unknown      []int
 	Unattributed []string
+	// Folders are every shared folder known, from the record of the
+	// shares and the list an earlier uninstall left, before any is done.
+	Folders []string
 }
 
 // removeShares removes every recorded share's entries (final, pending or
@@ -91,7 +95,7 @@ type sharesUndone struct {
 // whole is bounded by shareTime (chosen; not in the spec). Where folders
 // are known and no list is written, Keep is set: the state folder is the
 // only record of them.
-func removeShares(n, state, progDir string, owner *windows.SID, recorded, live map[int]*windows.SID) sharesUndone {
+func removeShares(n, state, progDir string, owner *windows.SID, recorded, live map[int]*windows.SID, found func([]string)) sharesUndone {
 	out := sharesUndone{SIDs: map[int]*windows.SID{}}
 	// For the report, until the SIDs used are known: each account's now,
 	// or the one install recorded.
@@ -157,6 +161,12 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 	}
 	for _, r := range rs {
 		add(r.Folder)
+	}
+	// Told as soon as they are known, so that a stop or a crash from here
+	// on doesn't lose them.
+	out.Folders = folders
+	if found != nil && len(folders) > 0 {
+		found(slices.Clone(folders))
 	}
 	if priorErr {
 		// It may name folders the record doesn't: nothing is removed
@@ -297,7 +307,8 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 		}
 		// Not said after an earlier uninstall's list: that one may have
 		// cleared the folder already.
-		if !had && prior == nil && final(d) {
+		// Said only when both run accounts' entries were looked for.
+		if !had && prior == nil && final(d) && len(out.Unknown) == 0 {
 			out.NoEntries = append(out.NoEntries, d)
 		}
 		list.Folders = withoutFolder(list.Folders, d)
@@ -569,3 +580,7 @@ func displayPath(p string) string { return share.Display(p) }
 // DisplayText is s as uninstall shows a name or a path it did not choose:
 // as displayText.
 func DisplayText(s string) string { return displayText(s) }
+
+// DisplayPath is a folder's path as uninstall's reports show it: whole,
+// with what a terminal could take for more than text escaped.
+func DisplayPath(p string) string { return displayPath(p) }

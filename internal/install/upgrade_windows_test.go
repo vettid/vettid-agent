@@ -2031,3 +2031,44 @@ func TestUpgradeErrorTextNoSubstatus(t *testing.T) {
 		t.Errorf("with a controller: %s", got)
 	}
 }
+
+// A record another program holds open is read again for a few seconds:
+// one freed meanwhile lets the upgrade and the repair go on; one still
+// held stops them before any change, saying to try again, not to
+// uninstall and pair again.
+func TestUpgradeRecordHeld(t *testing.T) {
+	saved := recordRetries
+	t.Cleanup(func() { recordRetries = saved })
+	recordRetries = []time.Duration{0, 0, 0}
+	for _, repair := range []bool{false, true} {
+		for _, held := range []int{2, 100} {
+			f := newFakeUpgrade(t)
+			run, stopped := f.upgrade, ErrUpgradeStopped
+			if repair {
+				run, stopped = f.repair, ErrRepairStopped
+			}
+			ro, reads := recordRead, 0
+			recordRead = func(dir string) (map[int]*windows.SID, error) {
+				if reads++; reads <= held {
+					// As the real read gives it: the path, then why.
+					return nil, fmt.Errorf("%s: %w", filepath.Join(dir, sidRecordName), windows.ERROR_SHARING_VIOLATION)
+				}
+				return ro(dir)
+			}
+			_, err := run()
+			if held == 2 {
+				if errors.Is(err, stopped) && strings.Contains(err.Error(), "in use by another program") {
+					t.Errorf("repair %v, freed: %v", repair, err)
+				}
+				continue
+			}
+			want := ", is in use by another program, so it can't be read now (" + windows.ERROR_SHARING_VIOLATION.Error() + "). Nothing was changed"
+			if !errors.Is(err, stopped) || errors.Is(err, ErrNeedsReinstall) || !strings.HasPrefix(err.Error(), stopped.Error()+": the record of this install's run accounts, ") || !strings.HasSuffix(err.Error(), want) || reads != 1+len(recordRetries) {
+				t.Errorf("repair %v, held: %v (read %d times)", repair, err, reads)
+			}
+			if got := strings.Join(f.log, " "); strings.Contains(got, "hold") || strings.Contains(got, "disable") || len(f.tokenChecked) > 0 {
+				t.Errorf("repair %v, held: steps %s", repair, got)
+			}
+		}
+	}
+}
