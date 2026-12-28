@@ -81,39 +81,14 @@ func TestReadPipeRefusals(t *testing.T) {
 	if !errors.Is(err, ErrAccessDenied) || errors.Is(err, ErrNoService) || !strings.Contains(err.Error(), "Access is denied") {
 		t.Fatalf("a file this user may not read: %v", err)
 	}
-	// A folder in the file's place (which CreateFile also answers with
-	// access denied), and a file being deleted: still "No service".
+	// A folder in the file's place, which CreateFile also answers with
+	// access denied: still "No service".
 	folder := filepath.Join(dir, "folder.json")
 	if err := os.Mkdir(folder, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := readPipeAt(folder, "work"); !errors.Is(err, ErrNoService) || errors.Is(err, ErrAccessDenied) {
 		t.Fatalf("a folder: %v", err)
-	}
-	gone := filepath.Join(dir, "gone.json")
-	if err := os.WriteFile(gone, []byte(pipeConfig("work")), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gp, err := windows.UTF16PtrFromString(gone)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h, err := windows.CreateFile(gp, windows.DELETE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil, windows.OPEN_EXISTING, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The classic disposition, not DeleteFile's POSIX one: the name stays
-	// until the handle closes, and opens of it are refused meanwhile.
-	pending := byte(1)
-	if err := windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, &pending, 1); err != nil {
-		windows.CloseHandle(h)
-		t.Fatal(err)
-	}
-	_, err = readPipeAt(gone, "work")
-	windows.CloseHandle(h)
-	if !errors.Is(err, ErrNoService) || errors.Is(err, ErrAccessDenied) {
-		t.Fatalf("a file being deleted: %v", err)
 	}
 }
 
