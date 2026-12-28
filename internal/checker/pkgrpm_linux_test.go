@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // fakeRpmSys is a system under a temp root with an rpm database folder (a
@@ -920,6 +922,7 @@ func mangleElem(r string, sec, i int, v string) string {
 func TestRpmControlCharactersInANameOrTargetAreNotRead(t *testing.T) {
 	bad := map[string]string{
 		"0x1e": "\x1e", "0x1f": "\x1f", "newline": "\n", "NUL": "\x00", "tab": "\t", "carriage return": "\r", "escape": "\x1b", "DEL": "\x7f",
+		"lone 0xff": "\xff", "truncated sequence": "\xc3\x28", "overlong NUL": "\xc0\x80", "surrogate": "\xed\xa0\x80",
 	}
 	for what, c := range bad {
 		for _, where := range []struct {
@@ -946,6 +949,15 @@ func TestRpmControlCharactersInANameOrTargetAreNotRead(t *testing.T) {
 				}
 			}
 		}
+	}
+	// text that is valid UTF-8 is read, U+FFFD and other non-ASCII included
+	// (raw bytes need no replacement rule)
+	u := newFakeRpmSys(t)
+	u.install("p", "/usr/lib/h", "AAAA")
+	u.install("p", "/usr/lib/\u00e9\ufffd\u4e2d", "BBBB")
+	u.link("p", "/usr/lib/l", "h\ufffd")
+	if got := u.one("/usr/lib/h"); got.Status != PkgOK {
+		t.Errorf("valid UTF-8 names: %+v", got)
 	}
 	// and a plain record with the same shape is read
 	a := newFakeRpmSys(t)
@@ -1389,6 +1401,41 @@ func TestRpmReadLockIsNotTheTransactionLock(t *testing.T) {
 	}
 }
 
+// The lock file must be the owner's regular file (the folders' own checks
+// cannot stand for it: they are of another file).
+func TestRpmLockFileFitPredicate(t *testing.T) {
+	reg := unix.Stat_t{Mode: unix.S_IFREG | 0o644, Uid: 0}
+	if !rpmLockFileFit(&reg, 0) {
+		t.Error("the owner's regular file is not fit")
+	}
+	if rpmLockFileFit(&reg, 1000) {
+		t.Error("a file of another owner is fit")
+	}
+	for _, m := range []uint32{unix.S_IFDIR, unix.S_IFLNK, unix.S_IFIFO, unix.S_IFSOCK, unix.S_IFCHR, unix.S_IFBLK} {
+		st := unix.Stat_t{Mode: m | 0o644, Uid: 0}
+		if rpmLockFileFit(&st, 0) {
+			t.Errorf("mode %o is fit", m)
+		}
+	}
+}
+
+// With root (the root-owned test run), a lock file of another owner in a
+// folder chain that is the checked owner's is refused by the file's own check.
+func TestRpmLockFileOfAnotherOwnerIsNotTrusted(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to give the lock file to another user")
+	}
+	a := newFakeRpmSys(t)
+	if err := os.Chown(filepath.Join(a.fs.root, "var/lib/rpm/.rpm.lock"), 1234, 1234); err != nil {
+		t.Fatal(err)
+	}
+	rp := a.rpm()
+	rp.Owner = 0
+	if err := rp.LockFree(); !errors.Is(err, ErrFile) {
+		t.Fatalf("%v", err)
+	}
+}
+
 func TestRpmLockHeldThenReleased(t *testing.T) {
 	a := newFakeRpmSys(t)
 	rp := a.rpm()
@@ -1533,6 +1580,40 @@ func TestRpmDatabaseChangedDuringTheRead(t *testing.T) {
 	}
 	if _, files, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}}); err != nil || files[0].Status != PkgOK {
 		t.Fatalf("%v %+v", err, files)
+	}
+}
+
+// A change that leaves the inode, size and modification time as they were is
+// seen by its change time (a chmod to the same mode, a link made).
+func TestRpmDatabaseChangeOfTheChangeTimeOnlyIsSeen(t *testing.T) {
+	a := newFakeRpmSys(t)
+	a.install("gnome", "/usr/lib/h", "AAAA")
+	c := a.checker()
+	db := filepath.Join(a.fs.root, "var/lib/rpm/rpmdb.sqlite")
+	first := true
+	a.onRun = func(int) {
+		a.mu.Lock()
+		l := a.log[len(a.log)-1]
+		a.mu.Unlock()
+		if strings.HasSuffix(l, " -- gnome-1.0-1.fc44.x86_64") && first {
+			first = false
+			var st os.FileInfo
+			st, _ = os.Stat(db)
+			time.Sleep(60 * time.Millisecond) // the kernel's clock for a file's times is coarse
+			if err := os.Chmod(db, st.Mode().Perm()); err != nil {
+				t.Error(err)
+			}
+			if st2, _ := os.Stat(db); !st2.ModTime().Equal(st.ModTime()) || st2.Size() != st.Size() {
+				t.Error("the fixture changed more than the change time")
+			}
+		}
+	}
+	_, files, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}})
+	if err == nil && files[0].Status == PkgOK {
+		t.Fatal("a change of the change time alone passed")
+	}
+	if err != nil && !errors.Is(err, ErrPkgLocked) {
+		t.Fatal(err)
 	}
 }
 

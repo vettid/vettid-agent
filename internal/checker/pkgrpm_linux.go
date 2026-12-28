@@ -224,6 +224,11 @@ func (r *Rpm) prepare() error {
 	return nil
 }
 
+// rpmLockFileFit says the lock file is a regular file of the owner's.
+func rpmLockFileFit(st *unix.Stat_t, owner uint32) bool {
+	return st.Mode&unix.S_IFMT == unix.S_IFREG && st.Uid == owner
+}
+
 // lockHeld probes the transaction lock once, without taking it: a lock file
 // that is not there is free, one that is not a regular file of the owner's is
 // an error.
@@ -251,7 +256,7 @@ func (r *Rpm) lockHeld() (bool, error) {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return false, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != r.Owner {
+	if !rpmLockFileFit(&st, r.Owner) {
 		return false, ErrFile
 	}
 	// F_RDLCK: the probe reports only a lock that conflicts with a read
