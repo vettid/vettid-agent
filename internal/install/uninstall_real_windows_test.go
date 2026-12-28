@@ -469,13 +469,18 @@ func TestUpgradeRealRecordUntrusted(t *testing.T) {
 			}
 			before, _ := os.ReadFile(rec)
 			check := func(Member) error { return nil }
+			// Never reached: refused before any change.
+			send := func(string, [][]byte) (string, error) {
+				t.Errorf("%s, repair %v: the new passwords were handed over", name, repair)
+				return "", errors.New("not expected")
+			}
 			var err error
 			stopped := ErrUpgradeStopped
 			if repair {
 				stopped = ErrRepairStopped
-				_, err = Repair(RepairOptions{Name: p.n, Program: p.in.Program, CheckMember: check})
+				_, err = Repair(RepairOptions{Name: p.n, Program: p.in.Program, CheckMember: check, SendRunners: send})
 			} else {
-				_, err = Upgrade(UpgradeOptions{Name: p.n, Program: p.prog, CheckMember: check})
+				_, err = Upgrade(UpgradeOptions{Name: p.n, Program: p.prog, CheckMember: check, SendRunners: send})
 			}
 			if !errors.Is(err, stopped) || !errors.Is(err, ErrNeedsReinstall) || !strings.Contains(err.Error(), c.want) {
 				t.Errorf("%s, repair %v: %v", name, repair, err)
