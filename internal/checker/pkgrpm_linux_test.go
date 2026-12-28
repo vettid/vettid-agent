@@ -28,7 +28,7 @@ type fakeRpmSys struct {
 	pkgs []*fakeRpmPkg
 	log  []string // every program run, as "<base> <args>"
 	// what the fakes say instead of the truth
-	evalErr string // rpm -E: standard error
+	evalErr string                  // rpm -E: standard error
 	evalOut *string                 // rpm -E
 	rawQf   map[string]qoAnswer     // a path: what -qf says instead
 	rawQ    map[string]qoAnswer     // a package argument: what -q says instead
