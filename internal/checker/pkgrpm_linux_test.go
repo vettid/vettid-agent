@@ -1709,6 +1709,13 @@ func TestParseRpmRecordSections(t *testing.T) {
 	if err != nil || len(m) != 1 || m["/x"].digest != sha("x") || m["/x"].algo != "sha256" || m["/x"].count != 1 {
 		t.Fatalf("%v %+v", err, m)
 	}
+	// a file over 4 GB (LONGFILESIZES answers where FILESIZES is empty)
+	p.files[0].size = 4718592000
+	m, err = parseRpmRecord([]byte(p.render()), p.n, map[string]bool{"/x": true}, func(s string) string { return s })
+	if err != nil || m["/x"].size != 4718592000 {
+		t.Fatalf("%v %+v", err, m)
+	}
+	p.files[0].size = 1
 	// a file that is not wanted is not kept, and its numbers are not read
 	p.files = append(p.files, fakeRpmFile{name: "/y", digest: "zz", mode: rpmRegular})
 	m, err = parseRpmRecord([]byte(p.render()), p.n, map[string]bool{"/x": true}, func(s string) string { return s })
