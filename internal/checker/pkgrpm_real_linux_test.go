@@ -9,8 +9,9 @@ package checker
 //   - a file changed after install (this test changes it) is "changed";
 //   - a %ghost file is "not checked" (no digest);
 //   - a %ghost link on a path (FirewallD's .policy, when firewalld is
-//     installed, as the job does) counts as listed by its package, and the
-//     file it leads to is checked;
+//     installed, as the job does) counts as listed by its package (some rpm
+//     versions record a target for it, and then it is the link's own), and
+//     the file it leads to is checked;
 //   - a `.policy` file no package owns is "unowned";
 //
 // and compares a sample of the whole image with `rpm -Va`: the files that
@@ -135,7 +136,7 @@ func TestRpmRealDatabase(t *testing.T) {
 		tgt, _ := os.Readlink(fw)
 		f := check(fw)
 		m, err := rp.Lookup([]string{fw})
-		if err != nil || len(m[fw].Owners) != 1 || m[fw].State != "" || m[fw].Regular || m[fw].Target != nil {
+		if err != nil || len(m[fw].Owners) != 1 || m[fw].State != "" || m[fw].Regular || m[fw].Target != nil && *m[fw].Target != tgt {
 			t.Errorf("FirewallD's link: %+v %v", m[fw], err)
 		}
 		if f.Status != PkgOK || len(f.Records) != 2 {
@@ -205,6 +206,11 @@ func TestRpmRealDatabase(t *testing.T) {
 	if changed < 3 {
 		t.Errorf("only %d changed files seen: the comparison proves little", changed)
 	}
+	// most of the sample must be read: a run that is mostly "not checked"
+	// proves little (measured: 94 to 99 percent ok, on rpm 4.19 and 6.0)
+	if hist[PkgOK]*100 < len(sample)*85 {
+		t.Errorf("only %d of %d sampled files are ok", hist[PkgOK], len(sample))
+	}
 	keys := make([]string, 0, len(hist))
 	for k, n := range hist {
 		keys = append(keys, fmt.Sprintf("%s=%d", k, n))
@@ -212,7 +218,7 @@ func TestRpmRealDatabase(t *testing.T) {
 	sort.Strings(keys)
 	fmt.Printf("IMAGE files=%d ghosts=%d sample=%d agree=%d changed=%d statuses=%s\n", len(plain), len(ghosts), len(sample), agree, changed, strings.Join(keys, ","))
 	if !t.Failed() {
-		fmt.Printf("PASS rpm-real: firewalld=%v sample=%d agree=%d changed=%d\n", fwSeen, len(sample), agree, changed)
+		fmt.Printf("PASS rpm-real: firewalld=%v sample=%d agree=%d changed=%d ok=%d\n", fwSeen, len(sample), agree, changed, hist[PkgOK])
 	}
 }
 
@@ -314,7 +320,7 @@ ln -s "with space" "%{buildroot}/opt/vt/lnk"
 	if len(pk) != 1 {
 		t.Fatalf("built %v", pk)
 	}
-	if out, err := exec.Command("/usr/bin/rpm", "-i", "--nodeps", "--noscripts", pk[0]).CombinedOutput(); err != nil {
+	if out, err := exec.Command("/usr/bin/rpm", "-i", "--nodeps", "--noscripts", "--nosignature", pk[0]).CombinedOutput(); err != nil {
 		t.Fatalf("rpm -i: %v\n%s", err, out)
 	}
 	defer exec.Command("/usr/bin/rpm", "-e", "--nodeps", "--noscripts", "vttest").Run()

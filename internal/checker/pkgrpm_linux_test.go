@@ -4,9 +4,7 @@ package checker
 
 import (
 	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -121,14 +119,6 @@ func (a *fakeRpmSys) link(pkg, p, target string) {
 	a.rec(pkg, fakeRpmFile{name: p, mode: rpmSymlink, link: target, vflags: rpmAllVer})
 }
 
-func jsonStr(s string) string {
-	var b bytes.Buffer
-	e := json.NewEncoder(&b)
-	e.SetEscapeHTML(false)
-	_ = e.Encode(s)
-	return strings.TrimSuffix(b.String(), "\n")
-}
-
 func (n rpmNEVRA) fields() []string {
 	e := n.epoch
 	if e == "" {
@@ -141,17 +131,23 @@ func (n rpmNEVRA) fields() []string {
 func (p *fakeRpmPkg) render() string {
 	var sec [8][]string
 	for _, f := range p.files {
-		sec[0] = append(sec[0], jsonStr(f.name))
+		sec[0] = append(sec[0], f.name)
 		sec[1] = append(sec[1], f.digest)
 		sec[2] = append(sec[2], fmt.Sprint(f.flags))
 		sec[3] = append(sec[3], fmt.Sprint(f.vflags))
 		sec[4] = append(sec[4], fmt.Sprint(f.mode))
 		sec[5] = append(sec[5], fmt.Sprint(f.size))
-		sec[6] = append(sec[6], jsonStr(f.link))
+		sec[6] = append(sec[6], f.link)
 		sec[7] = append(sec[7], fmt.Sprint(f.state))
 	}
 	var b strings.Builder
 	b.WriteString(strings.Join(append(p.n.fields(), p.algo), "\x1f") + "\x1e")
+	// the counts rpm makes (:arraysize): of the files, not of the elements, so
+	// a string that holds a separator is more elements than counted
+	for range sec {
+		b.WriteString(fmt.Sprint(len(p.files)) + "\x1f")
+	}
+	b.WriteString("\x1e")
 	for _, s := range sec {
 		for _, e := range s {
 			b.WriteString(e + "\x1f")
@@ -199,6 +195,9 @@ func (a *fakeRpmSys) run(_ context.Context, prog string, args ...string) ([]byte
 		var out strings.Builder
 		for _, p := range a.pkgs {
 			for _, f := range p.files {
+				if f.state == 2 {
+					continue // rpm -qf does not find a file "not installed" (measured, rpm 4.19 and 6.0)
+				}
 				if f.name == arg || strings.HasPrefix(f.name, "/lib/") && "/usr"+f.name == arg {
 					out.WriteString(strings.Join(p.n.fields(), "\x1f") + "\n")
 					break
@@ -483,27 +482,37 @@ func TestRpmUnreadableRecords(t *testing.T) {
 			i := strings.LastIndex(strings.TrimSuffix(r, "\x1e\n"), "\x1e")
 			return r[:i] + "\x1e\n"
 		},
-		"one section more":  func(r string) string { return strings.TrimSuffix(r, "\n") + "\x1e\n" },
-		"no final newline":  func(r string) string { return strings.TrimSuffix(r, "\n") },
-		"text after":        func(r string) string { return r + "junk\n" },
-		"text before":       func(r string) string { return "junk" + r },
-		"two records":       func(r string) string { return r + r },
-		"empty":             func(string) string { return "" },
-		"header short":      func(r string) string { return strings.Replace(r, "\x1f", "", 1) },
-		"header more":       func(r string) string { return strings.Replace(r, "\x1e", "\x1fx\x1e", 1) },
-		"bad name":          func(r string) string { return strings.Replace(r, "gnome", "gno me", 1) },
-		"name option":       func(r string) string { return strings.Replace(r, "gnome", "-gnome", 1) },
-		"bad epoch":         func(r string) string { return strings.Replace(r, "(none)", "1x", 1) },
-		"epoch sign":        func(r string) string { return strings.Replace(r, "(none)", "-1", 1) },
-		"bad version":       func(r string) string { return strings.Replace(r, "1.0", "1:0", 1) },
-		"name not json":     func(r string) string { return strings.Replace(r, `"/usr/lib/h"`, `/usr/lib/h`, 1) },
-		"name json escape":  func(r string) string { return strings.Replace(r, `"/usr/lib/h"`, `"/usr/lib/h\q"`, 1) },
-		"name two strings":  func(r string) string { return strings.Replace(r, `"/usr/lib/h"`, `"/usr/lib/h""x"`, 1) },
-		"name raw newline":  func(r string) string { return strings.Replace(r, `"/usr/lib/h"`, "\"/usr/lib/h\n\"", 1) },
-		"name invalid utf8": func(r string) string { return strings.Replace(r, `"/usr/lib/h"`, "\"/usr/lib/h\xff\"", 1) },
-		"name replacement":  func(r string) string { return strings.Replace(r, `"/usr/lib/h"`, "\"/usr/lib/h�\"", 1) },
-		"name nul":          func(r string) string { return strings.Replace(r, `"/usr/lib/h"`, `"/usr/lib/h\u0000"`, 1) },
-		"link not json":     func(r string) string { return strings.Replace(r, `""`+"\x1f", `x`+"\x1f", 1) },
+		"one section more": func(r string) string { return strings.TrimSuffix(r, "\n") + "\x1e\n" },
+		"no final newline": func(r string) string { return strings.TrimSuffix(r, "\n") },
+		"text after":       func(r string) string { return r + "junk\n" },
+		"text before":      func(r string) string { return "junk" + r },
+		"two records":      func(r string) string { return r + r },
+		"empty":            func(string) string { return "" },
+		"header short":     func(r string) string { return strings.Replace(r, "\x1f", "", 1) },
+		"header more":      func(r string) string { return strings.Replace(r, "\x1e", "\x1fx\x1e", 1) },
+		"bad name":         func(r string) string { return strings.Replace(r, "gnome", "gno me", 1) },
+		"name option":      func(r string) string { return strings.Replace(r, "gnome", "-gnome", 1) },
+		"bad epoch":        func(r string) string { return strings.Replace(r, "(none)", "1x", 1) },
+		"epoch sign":       func(r string) string { return strings.Replace(r, "(none)", "-1", 1) },
+		"bad version":      func(r string) string { return strings.Replace(r, "1.0", "1:0", 1) },
+		"counts short": func(r string) string {
+			return strings.Replace(r, "1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f\x1e", "1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f\x1e", 1)
+		},
+		"counts differ": func(r string) string {
+			return strings.Replace(r, "1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f\x1e", "1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f2\x1f\x1e", 1)
+		},
+		"counts zero": func(r string) string {
+			return strings.Replace(r, "1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f\x1e", "0\x1f0\x1f0\x1f0\x1f0\x1f0\x1f0\x1f0\x1f\x1e", 1)
+		},
+		"counts none": func(r string) string {
+			return strings.Replace(r, "1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f\x1e", "(none)\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f\x1e", 1)
+		},
+		"counts huge": func(r string) string {
+			return strings.Replace(r, "1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f\x1e", strings.Repeat("4000000000\x1f", 8)+"\x1e", 1)
+		},
+		"counts not number": func(r string) string {
+			return strings.Replace(r, "1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f\x1e", "01\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f1\x1f\x1e", 1)
+		},
 		"flags not number":  func(r string) string { return strings.Replace(r, "\x1e0\x1f", "\x1ex\x1f", 1) },
 		"mode negative":     func(r string) string { return strings.Replace(r, "33188", "-1", 1) },
 		"size negative":     func(r string) string { return strings.Replace(r, "\x1e4\x1f", "\x1e-4\x1f", 1) },
@@ -533,10 +542,10 @@ func TestRpmUnreadableRecords(t *testing.T) {
 func TestRpmInvalidUTF8NameIsNotTheReplacementCharacter(t *testing.T) {
 	a := newFakeRpmSys(t)
 	a.install("gnome", "/usr/lib/h\ufffd", "AAAA")
-	if got := a.one("/usr/lib/h\ufffd"); got.Status != PkgOK && !rpmNotChecked(got.Status) {
+	if got := a.one("/usr/lib/h\ufffd"); got.Status != PkgOK {
 		t.Fatalf("%+v", got)
 	}
-	a.mangle = func(r string) string { return strings.Replace(r, "\"/usr/lib/h\ufffd\"", "\"/usr/lib/h\xff\"", 1) }
+	a.mangle = func(r string) string { return strings.Replace(r, "/usr/lib/h\ufffd\x1f", "/usr/lib/h\xff\x1f", 1) }
 	got := a.one("/usr/lib/h\ufffd")
 	if got.Status == PkgOK || got.Status == PkgChanged || !rpmNotChecked(got.Status) {
 		t.Fatalf("%+v", got)
@@ -581,12 +590,20 @@ func TestRpmEveryFileStateButNormalIsNotChecked(t *testing.T) {
 	if got := a.one("/usr/lib/h"); got.Status != PkgOK {
 		t.Fatalf("normal: %+v", got)
 	}
-	for _, st := range []int{1, 2, 3, 4, 5, 255} { // replaced, not installed, net shared, wrong color, missing, and an unknown
+	for _, st := range []int{1, 3, 4, 5, 255} { // replaced, net shared, wrong color, missing, and an unknown
 		a.last("gnome").state = st
 		if got := a.one("/usr/lib/h"); !rpmNotChecked(got.Status) {
 			t.Fatalf("state %d: %+v", st, got)
 		}
 	}
+	// "not installed" (state 2, what --excludedocs leaves): rpm -qf does not
+	// find the file at all (measured on rpm 4.19.1 and 6.0.2), so it is
+	// unowned here, which is as much a refusal
+	a.last("gnome").state = 2
+	if got := a.one("/usr/lib/h"); got.Status != PkgUnowned {
+		t.Fatalf("state 2: %+v", got)
+	}
+	a.last("gnome").state = 0
 	// the state of a link and of a ghost is read too
 	a.link("gnome", "/usr/lib/l", "h")
 	a.last("gnome").state = 1
@@ -865,23 +882,20 @@ func TestRpmMergedUsrNames(t *testing.T) {
 // ---- names (condition 5)
 
 func TestRpmOddNamesAreReadUnambiguously(t *testing.T) {
-	names := []string{"/opt/with space", `/opt/q"uote`, `/opt/back\slash`, "/opt/utf8-é", "/opt/semi;colon", "/opt/dollar$x", "/opt/%{x}", "/opt/a,b", "/opt/new\nline"}
+	names := []string{"/opt/with space", `/opt/q"uote`, `/opt/back\slash`, "/opt/utf8-é", "/opt/semi;colon", "/opt/dollar$x", "/opt/%{x}", "/opt/a,b"}
 	a := newFakeRpmSys(t)
 	for i, n := range names {
 		a.fs.write("/opt/f"+fmt.Sprint(i), "c"+n)
 		a.rec("odd", fakeRpmFile{name: n, digest: sha("c" + n), mode: rpmRegular, size: int64(1 + len(n)), vflags: rpmAllVer})
-		if i < len(names)-1 { // the path itself must be plain text to be asked for
-			if err := os.Rename(filepath.Join(a.fs.root, "opt/f"+fmt.Sprint(i)), filepath.Join(a.fs.root, n)); err != nil {
-				t.Fatal(err)
-			}
+		if err := os.Rename(filepath.Join(a.fs.root, "opt/f"+fmt.Sprint(i)), filepath.Join(a.fs.root, n)); err != nil {
+			t.Fatal(err)
 		}
 	}
-	for _, n := range names[:len(names)-1] {
+	for _, n := range names {
 		if got := a.one(n); got.Status != PkgOK {
 			t.Errorf("%q: %+v", n, got)
 		}
 	}
-	// the name with a newline is in the record, and is never taken for another
 	rp := a.rpm()
 	m, err := rp.Lookup([]string{"/opt/f0", "/opt/with space"})
 	if err != nil || len(m["/opt/f0"].Owners) != 0 || len(m["/opt/with space"].Owners) != 1 {
@@ -889,26 +903,97 @@ func TestRpmOddNamesAreReadUnambiguously(t *testing.T) {
 	}
 }
 
-func TestRpmNameThatLooksLikeAnotherIsNotTheOther(t *testing.T) {
-	// a name with a newline, a separator or a quote inside is one string,
-	// whatever it holds
+// elemOf replaces element i of section sec (0 is the names, 6 the link
+// targets) of a rendered record with v, which may hold a separator.
+func mangleElem(r string, sec, i int, v string) string {
+	parts := strings.Split(r, "\x1e")
+	el := strings.Split(strings.TrimSuffix(parts[sec+2], "\x1f"), "\x1f")
+	el[i] = v
+	parts[sec+2] = strings.Join(el, "\x1f") + "\x1f"
+	return strings.Join(parts, "\x1e")
+}
+
+// A name or a link target that holds a separator, a newline, a NUL or any
+// other control character is a record that is not read: in the name of the
+// wanted file or of another, and in the target of a link. Nothing in it may
+// be taken for another file.
+func TestRpmControlCharactersInANameOrTargetAreNotRead(t *testing.T) {
+	bad := map[string]string{
+		"0x1e": "\x1e", "0x1f": "\x1f", "newline": "\n", "NUL": "\x00", "tab": "\t", "carriage return": "\r", "escape": "\x1b", "DEL": "\x7f",
+	}
+	for what, c := range bad {
+		for _, where := range []struct {
+			name string
+			sec  int
+			el   int
+		}{{"name of a wanted file", 0, 0}, {"name of another file", 0, 1}, {"target of a wanted link", 6, 1}, {"target of another file", 6, 0}} {
+			a := newFakeRpmSys(t)
+			a.install("p", "/usr/lib/h", "AAAA")
+			a.link("p", "/usr/lib/l", "h")
+			a.mangle = func(r string) string {
+				if !strings.HasPrefix(r, "p\x1f") {
+					return r
+				}
+				v := "/usr/lib/h" + c + "/usr/lib/evil"
+				if where.sec == 6 {
+					v = "h" + c + "x"
+				}
+				return mangleElem(r, where.sec, where.el, v)
+			}
+			for _, f := range []string{"/usr/lib/h", "/usr/lib/l"} {
+				if got := a.one(f); !rpmNotChecked(got.Status) {
+					t.Errorf("%s in the %s: %s: %+v", what, where.name, f, got)
+				}
+			}
+		}
+	}
+	// and a plain record with the same shape is read
 	a := newFakeRpmSys(t)
 	a.install("p", "/usr/lib/h", "AAAA")
-	a.rec("p", fakeRpmFile{name: "/usr/lib/x\n/usr/lib/h", digest: sha("evil"), mode: rpmRegular, size: 4, vflags: rpmAllVer})
-	a.rec("p", fakeRpmFile{name: "/usr/lib/y\x1f/usr/lib/h", digest: sha("evil"), mode: rpmRegular, size: 4, vflags: rpmAllVer})
-	a.rec("p", fakeRpmFile{name: "/usr/lib/z\"\x1e/usr/lib/h", digest: sha("evil"), mode: rpmRegular, size: 4, vflags: rpmAllVer})
-	if got := a.one("/usr/lib/h"); got.Status != PkgOK {
+	a.link("p", "/usr/lib/l", "h")
+	for _, f := range []string{"/usr/lib/h", "/usr/lib/l"} {
+		if got := a.one(f); got.Status != PkgOK {
+			t.Errorf("%s: %+v", f, got)
+		}
+	}
+}
+
+// A separator in a name that would make the arrays look right: the name
+// array has as many elements as the others only because the name holds a
+// separator, while rpm counted fewer names than the others (the counts are
+// rpm's). The record is refused.
+func TestRpmSeparatorInANameCannotBalanceAnotherArrayShort(t *testing.T) {
+	a := newFakeRpmSys(t)
+	a.install("p", "/usr/lib/h", "AAAA")
+	a.install("p", "/usr/lib/i", "BBBB")
+	a.mangle = func(r string) string {
+		if !strings.HasPrefix(r, "p\x1f") {
+			return r
+		}
+		parts := strings.Split(r, "\x1e")
+		// one name that holds a separator: two elements, counted as one
+		parts[1] = "1\x1f2\x1f2\x1f2\x1f2\x1f2\x1f2\x1f2\x1f"
+		parts[2] = "/usr/lib/h\x1f/usr/lib/i\x1f"
+		return strings.Join(parts, "\x1e")
+	}
+	if got := a.one("/usr/lib/i"); !rpmNotChecked(got.Status) {
 		t.Fatalf("%+v", got)
 	}
-	// a name that rpm wrote with a raw separator (not escaped) is a record that
-	// is not read
-	for _, sep := range []string{"\x1f", "\x1e"} {
-		b := newFakeRpmSys(t)
-		b.install("p", "/usr/lib/h", "AAAA")
-		b.mangle = func(r string) string { return strings.Replace(r, `"/usr/lib/h"`, `"/usr/lib/h`+sep+`"`, 1) }
-		if got := b.one("/usr/lib/h"); got.Status == PkgOK || got.Status == PkgChanged {
-			t.Fatalf("raw %q: %+v", sep, got)
+	// the same with the counts made equal to the elements by the name array
+	// alone: the numbers' arrays then have one element too many
+	b := newFakeRpmSys(t)
+	b.install("p", "/usr/lib/h", "AAAA")
+	b.install("p", "/usr/lib/i", "BBBB")
+	b.mangle = func(r string) string {
+		if !strings.HasPrefix(r, "p\x1f") {
+			return r
 		}
+		parts := strings.Split(r, "\x1e")
+		parts[2] = "/usr/lib/h\x1f/usr/lib/i\x1f/usr/lib/j\x1f"
+		return strings.Join(parts, "\x1e")
+	}
+	if got := b.one("/usr/lib/i"); !rpmNotChecked(got.Status) {
+		t.Fatalf("%+v", got)
 	}
 }
 
@@ -1081,6 +1166,19 @@ func TestRpmDatabaseFilesMustBeFit(t *testing.T) {
 			os.Symlink("rpm2", filepath.Join(r, "var/lib/rpm"))
 		},
 		"open parent": func(r string) { os.Chmod(filepath.Join(r, "var/lib"), 0o777) },
+		// the files' own permissions: owner's, no write by group or others
+		"database writable by the group": func(r string) { os.Chmod(filepath.Join(r, "var/lib/rpm/rpmdb.sqlite"), 0o664) },
+		"database writable by others":    func(r string) { os.Chmod(filepath.Join(r, "var/lib/rpm/rpmdb.sqlite"), 0o646) },
+		"empty log writable by the group": func(r string) {
+			p := filepath.Join(r, "var/lib/rpm/rpmdb.sqlite-wal")
+			os.WriteFile(p, nil, 0o600)
+			os.Chmod(p, 0o660)
+		},
+		"log writable by others": func(r string) {
+			p := filepath.Join(r, "var/lib/rpm/rpmdb.sqlite-wal")
+			os.WriteFile(p, []byte("x"), 0o600)
+			os.Chmod(p, 0o602)
+		},
 	} {
 		a := newFakeRpmSys(t)
 		a.install("gnome", "/usr/lib/h", "AAAA")
@@ -1194,8 +1292,18 @@ func TestRpmDBPathAndProgramAskedOnce(t *testing.T) {
 
 func holdRpmLock(t *testing.T, p string) (release func()) {
 	t.Helper()
+	return holdRpmLockKind(t, p, false)
+}
+
+// holdRpmLockKind holds a write lock (rpm's transaction), or a read lock, in
+// another process.
+func holdRpmLockKind(t *testing.T, p string, read bool) (release func()) {
+	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run", "^TestPkgLockHolder$")
 	cmd.Env = append(os.Environ(), "VETTID_TEST_PKG_LOCK="+p)
+	if read {
+		cmd.Env = append(cmd.Env, "VETTID_TEST_PKG_LOCK_READ=1")
+	}
 	in, _ := cmd.StdinPipe()
 	out, _ := cmd.StdoutPipe()
 	if err := cmd.Start(); err != nil {
@@ -1257,6 +1365,27 @@ func TestRpmTransactionLockIsTheLock(t *testing.T) {
 	}
 	if _, _, err := c.Check(context.Background(), []PkgInput{{Path: polkitdPath}}); err != nil {
 		t.Fatalf("released: %v", err)
+	}
+}
+
+// Any user can take a read lock on the world-readable lock file; it must not
+// hold the check off. Only a write lock (rpm's transaction) is "held".
+func TestRpmReadLockIsNotTheTransactionLock(t *testing.T) {
+	a := newFakeRpmSys(t)
+	rp := a.rpm()
+	lck := filepath.Join(a.fs.root, "var/lib/rpm/.rpm.lock")
+	release := holdRpmLockKind(t, lck, true)
+	if err := rp.LockFree(); err != nil {
+		t.Fatalf("a read lock counts as held: %v", err)
+	}
+	if err := rp.WaitLock(context.Background()); err != nil {
+		t.Fatalf("a read lock is waited for: %v", err)
+	}
+	release()
+	release = holdRpmLockKind(t, lck, false)
+	defer release()
+	if err := rp.LockFree(); !errors.Is(err, ErrPkgLocked) {
+		t.Fatalf("a write lock is not held: %v", err)
 	}
 }
 
@@ -1433,6 +1562,38 @@ func TestRpmManagerChoice(t *testing.T) {
 	c = &PkgChecker{Root: e.fs.root, Backends: []PkgBackend{e.rpm()}, Polkitd: []string{polkitdPath}}
 	if _, err := c.Manager(); !errors.Is(err, ErrPkgNoManager) {
 		t.Fatalf("%v", err)
+	}
+}
+
+// A change of the database during Manager's first look is waited for like a
+// lock held and the look is made again, not a result at once; a database that
+// keeps changing is still pkg_locked.
+func TestRpmDatabaseChangedDuringTheManagersFirstLook(t *testing.T) {
+	for _, always := range []bool{false, true} {
+		a := newFakeRpmSys(t)
+		a.install("gnome", "/usr/lib/h", "AAAA")
+		c := a.checker()
+		db := filepath.Join(a.fs.root, "var/lib/rpm/rpmdb.sqlite")
+		seen := 0
+		a.onRun = func(int) {
+			a.mu.Lock()
+			l := a.log[len(a.log)-1]
+			a.mu.Unlock()
+			if strings.HasSuffix(l, " -- polkit-1.0-1.fc44.x86_64") && (always || seen == 0) {
+				seen++
+				os.WriteFile(db, []byte(strings.Repeat("d", 8+seen)), 0o644)
+			}
+		}
+		_, files, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}})
+		if always {
+			if !errors.Is(err, ErrPkgLocked) {
+				t.Errorf("a database that keeps changing: %v", err)
+			}
+			continue
+		}
+		if err != nil || files[0].Status != PkgOK || seen != 1 {
+			t.Errorf("one change: %v %+v (%d)", err, files, seen)
+		}
 	}
 }
 

@@ -415,12 +415,18 @@ func TestPkgLockHolder(t *testing.T) {
 	if p == "" {
 		return
 	}
-	fd, err := unix.Open(p, unix.O_RDWR|unix.O_CREAT, 0o644)
+	// VETTID_TEST_PKG_LOCK_READ=1: a read lock on a file opened for reading,
+	// as any user can take one on a world-readable lock file
+	flags, typ := unix.O_RDWR|unix.O_CREAT, int16(unix.F_WRLCK)
+	if os.Getenv("VETTID_TEST_PKG_LOCK_READ") == "1" {
+		flags, typ = unix.O_RDONLY, int16(unix.F_RDLCK)
+	}
+	fd, err := unix.Open(p, flags, 0o644)
 	if err != nil {
 		fmt.Println("error", err)
 		os.Exit(1)
 	}
-	fl := unix.Flock_t{Type: unix.F_WRLCK}
+	fl := unix.Flock_t{Type: typ}
 	if err := unix.FcntlFlock(uintptr(fd), unix.F_SETLK, &fl); err != nil {
 		fmt.Println("error", err)
 		os.Exit(1)

@@ -323,6 +323,14 @@ func (c *PkgChecker) Manager() (PkgBackend, error) {
 	var owner PkgBackend
 	for _, b := range c.Backends {
 		m, err := b.Lookup([]string{prog})
+		if errors.Is(err, ErrPkgLocked) {
+			// a change of the database during this first look is waited for
+			// like a lock held: the lock is waited for, and asked once more
+			if werr := b.WaitLock(context.Background()); werr != nil {
+				return nil, werr
+			}
+			m, err = b.Lookup([]string{prog})
+		}
 		switch {
 		case errors.Is(err, ErrPkgNone):
 			continue

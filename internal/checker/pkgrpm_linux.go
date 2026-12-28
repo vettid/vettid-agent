@@ -19,30 +19,45 @@ package checker
 //
 // The format of the second question (rpmQueryFormat) is one record: a header
 // of the package's name, epoch, version, release, architecture and digest
-// algorithm, then eight sections, one array each. A file's name and a link's
-// target are JSON strings (rpm's :json), so a space, a quote, a newline or a
-// control character in a name can't be taken for a separator; every other
-// value is a number or hexadecimal digits. The separators are 0x1f (after
-// each element) and 0x1e (after each section): neither can be in what rpm
-// prints between them (a name holding one is not valid JSON and is refused).
-// The sections are read apart, so an array of another length than the
-// others' (a count mismatch) is seen here and not only by rpm.
+// algorithm; a section of eight counts, which rpm itself makes (its
+// :arraysize of each array); then eight sections, one array each. Every
+// string is printed raw, for every rpm version alike (the :json of rpm 4.20
+// and later is not used: older rpm, 4.19 of RHEL 10 and its rebuilds among
+// them, does not have it). The separators are 0x1f (after each element) and
+// 0x1e (after each section).
+//
+// Why a raw name, link target or digest can't be taken for another, or put
+// the arrays out of line: the bytes of a name can only ADD separators to what
+// rpm prints, never take one away, so no name can make a count smaller. This
+// code requires (1) exactly ten 0x1e, so the record has the header, the
+// counts, the eight sections and nothing else (a 0x1e inside a string adds
+// one); (2) eight counts that rpm made and that are all the same number n; (3)
+// that each section holds exactly n elements before it is split (a 0x1f
+// inside a string adds an element, and the number rpm counted is the number
+// of elements without it); and so no string holds a separator, and element i
+// of each section is the file i's. As a second line, every string that is
+// read is valid UTF-8 and holds no control character (0x00-0x1f, 0x7f: no
+// newline, no NUL), and every number is plain digits and every digest
+// hexadecimal.
 //
 // rpm runs from a fixed absolute path with LC_ALL=C and an environment of its
-// own with no HOME (with a HOME, rpm reads ~/.rpmmacros and ~/.config/rpm), and
-// with --dbpath set to the folder this code checked and watches. Any output
+// own, with the root folder as its working folder, and with --dbpath set to
+// the folder this code checked and watches. It gets no HOME: rpm reads
+// ~/.rpmmacros and ~/.config/rpm with one, and without one it looks for
+// .rpmmacros in the working folder (measured on rpm 4.14 to 6.1), which is why
+// the working folder is "/" (cmd.Dir, and the test that guards it). Any output
 // on its standard error, or an exit other than the expected one, is "not
 // checked".
 //
-// The lock is rpm's transaction lock: an fcntl lock on <dbpath>/.rpm.lock
-// (rpm's %_rpmlock_path), probed with F_GETLK, which takes nothing. A reader
+// The lock is rpm's transaction lock: an fcntl write lock on
+// <dbpath>/.rpm.lock (rpm's %_rpmlock_path), probed with F_GETLK for a read
+// lock, which takes nothing and sees only a write lock. A reader
 // (`rpm -q`) does not take it. Quiet: the database's files are looked at
 // before the questions and after; a change is the same result as a lock
 // taken during the read.
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -68,19 +83,23 @@ const (
 	rpmLockName   = ".rpm.lock"
 	rpmSepElement = "\x1f"
 	rpmSepSection = "\x1e"
+	rpmSections   = 8 // the arrays of the second question
 )
 
 // rpmQueryFormat is the second question's --qf (see the comment above). The
+// sizes are LONGFILESIZES (FILESIZES is "(none)" for a file over 4 GB). The
 // sections: names, digests, flags, verify flags, modes, sizes, link targets,
 // states.
 const rpmQueryFormat = "%{NAME}\x1f%{EPOCH}\x1f%{VERSION}\x1f%{RELEASE}\x1f%{ARCH}\x1f%{FILEDIGESTALGO}\x1e" +
-	"[%{FILENAMES:json}\x1f]\x1e" +
+	"%{FILENAMES:arraysize}\x1f%{FILEDIGESTS:arraysize}\x1f%{FILEFLAGS:arraysize}\x1f%{FILEVERIFYFLAGS:arraysize}\x1f" +
+	"%{FILEMODES:arraysize}\x1f%{LONGFILESIZES:arraysize}\x1f%{FILELINKTOS:arraysize}\x1f%{FILESTATES:arraysize}\x1f\x1e" +
+	"[%{FILENAMES}\x1f]\x1e" +
 	"[%{FILEDIGESTS}\x1f]\x1e" +
 	"[%{FILEFLAGS}\x1f]\x1e" +
 	"[%{FILEVERIFYFLAGS}\x1f]\x1e" +
 	"[%{FILEMODES}\x1f]\x1e" +
-	"[%{FILESIZES}\x1f]\x1e" +
-	"[%{FILELINKTOS:json}\x1f]\x1e" +
+	"[%{LONGFILESIZES}\x1f]\x1e" +
+	"[%{FILELINKTOS}\x1f]\x1e" +
 	"[%{FILESTATES}\x1f]\x1e\n"
 
 // rpmOwnerFormat is the first question's --qf: one line for each owner.
@@ -144,8 +163,8 @@ func (r *Rpm) chain(rel ...string) Chain {
 }
 
 // runRpm is the production RpmRun: no PATH but /usr/bin, no locale but C, no
-// HOME (rpm reads macros from ~/.rpmmacros and ~/.config/rpm when it has
-// one), no standard input, the root folder as the working folder.
+// HOME, no standard input, the root folder as the working folder (see the
+// comment at the top: it is what keeps a .rpmmacros out of rpm's reach).
 func runRpm(ctx context.Context, prog string, args ...string) ([]byte, []byte, int, error) {
 	return runProgramWith(ctx, maxRpmOut, []string{"LC_ALL=C", "PATH=/usr/bin"}, prog, args...)
 }
@@ -235,7 +254,12 @@ func (r *Rpm) lockHeld() (bool, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != r.Owner {
 		return false, ErrFile
 	}
-	fl := unix.Flock_t{Type: unix.F_WRLCK, Whence: 0, Start: 0, Len: 0}
+	// F_RDLCK: the probe reports only a lock that conflicts with a read
+	// lock, which is a write lock: rpm's transaction takes one, and only a
+	// writer of the file (root) can. A probe with F_WRLCK would report a read
+	// lock too, which any user can take on this world-readable file (0644)
+	// and so hold the check off for good.
+	fl := unix.Flock_t{Type: unix.F_RDLCK, Whence: 0, Start: 0, Len: 0}
 	if err := unix.FcntlFlock(uintptr(fd), unix.F_GETLK, &fl); err != nil {
 		return false, err
 	}
@@ -307,8 +331,8 @@ type rpmFingerprint struct {
 	present    bool
 }
 
-// fingerprint reads the database's files, as the owner's regular files: the
-// main file or files, and the write-ahead log (looked at only when it holds
+// fingerprint reads the database's files, as the owner's regular files that
+// no group or other can write: the main file or files, and the write-ahead log (looked at only when it holds
 // something: a reader may create it empty). No main file is ErrPkgNone.
 func (r *Rpm) fingerprint(dfd int) ([]rpmFingerprint, error) {
 	var out []rpmFingerprint
@@ -322,7 +346,9 @@ func (r *Rpm) fingerprint(dfd int) ([]rpmFingerprint, error) {
 			}
 			return nil, errUnread
 		}
-		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != r.Owner {
+		// a regular file of the owner's that no group or other can write
+		// (the folders are checked the same way)
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != r.Owner || st.Mode&0o022 != 0 {
 			return nil, errUnread
 		}
 		if n == rpmDBWal {
@@ -466,8 +492,13 @@ func (r *Rpm) readPackage(n rpmNEVRA, want map[string]bool, canon func(string) s
 var errRpmRecord = errors.New("an rpm record is not in the format")
 
 // rpmStrings splits a section into its elements: each ends with the element
-// separator, so an empty element is kept and an empty section has none.
-func rpmStrings(sec string) ([]string, bool) {
+// separator, so an empty element is kept and an empty section has none. With
+// want >= 0 the section must hold exactly that many, counted before it is
+// split (so a count that rpm made bounds what is allocated).
+func rpmStrings(sec string, want int) ([]string, bool) {
+	if want >= 0 && strings.Count(sec, rpmSepElement) != want {
+		return nil, false
+	}
 	if sec == "" {
 		return nil, true
 	}
@@ -478,18 +509,20 @@ func rpmStrings(sec string) ([]string, bool) {
 	return strings.Split(s, rpmSepElement), true
 }
 
-// rpmJSONString reads one element that rpm's :json made: a JSON string, in
-// valid UTF-8, with no U+FFFD (json.Unmarshal puts that for what is not valid,
-// and a name must not be mistaken for another by it).
-func rpmJSONString(raw string) (string, bool) {
-	if !utf8.ValidString(raw) || len(raw) < 2 || raw[0] != '"' {
-		return "", false
+// rpmText checks one string rpm printed raw (a file's name or a link's
+// target): valid UTF-8 and no control character, 0x00-0x1f and 0x7f (a
+// separator, a newline and a NUL among them). A string that is not valid
+// UTF-8 is refused, never read with U+FFFD in its place.
+func rpmText(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
 	}
-	var s string
-	if err := json.Unmarshal([]byte(raw), &s); err != nil || strings.ContainsRune(s, utf8.RuneError) || strings.Contains(s, "\x00") {
-		return "", false
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
 	}
-	return s, true
+	return true
 }
 
 func rpmUint(s string, bits int) (uint64, bool) {
@@ -506,7 +539,7 @@ func rpmUint(s string, bits int) (uint64, bool) {
 // spellings) has count 2.
 func parseRpmRecord(out []byte, asked rpmNEVRA, want map[string]bool, canon func(string) string) (rpmPkg, error) {
 	parts := strings.Split(string(out), rpmSepSection)
-	if len(parts) != 10 || parts[9] != "\n" {
+	if len(parts) != rpmSections+3 || parts[rpmSections+2] != "\n" {
 		return nil, errRpmRecord
 	}
 	h := strings.Split(parts[0], rpmSepElement)
@@ -521,34 +554,33 @@ func parseRpmRecord(out []byte, asked rpmNEVRA, want map[string]bool, canon func
 	case strconv.Itoa(rpmDigestAlgoSHA256):
 		algo = "sha256"
 	}
-	var secs [8][]string
+	// the counts rpm made: eight numbers, all the same, the file count
+	counts, ok := rpmStrings(parts[1], rpmSections)
+	if !ok || len(counts) != rpmSections {
+		return nil, errRpmRecord
+	}
+	nfiles := 0
+	for i, c := range counts {
+		v, ok := rpmUint(c, 32)
+		if !ok || v == 0 || v > maxRpmFiles || i > 0 && int(v) != nfiles {
+			return nil, errRpmRecord
+		}
+		nfiles = int(v)
+	}
+	var secs [rpmSections][]string
 	for i := range secs {
-		v, ok := rpmStrings(parts[i+1])
-		if !ok {
+		v, ok := rpmStrings(parts[i+2], nfiles) // the count, before the split
+		if !ok || len(v) != nfiles {
 			return nil, errRpmRecord
 		}
 		secs[i] = v
 	}
-	nfiles := len(secs[0])
-	if nfiles == 0 || nfiles > maxRpmFiles {
-		return nil, errRpmRecord
-	}
-	for _, s := range secs { // a count mismatch between the arrays
-		if len(s) != nfiles {
-			return nil, errRpmRecord
-		}
-	}
 	m := rpmPkg{}
 	for i := 0; i < nfiles; i++ {
-		raw := secs[0][i]
-		// the name is decoded for each file, so a name that is not valid
-		// JSON anywhere in the record is a record that is not read
-		name, ok := rpmJSONString(raw)
-		if !ok {
-			return nil, errRpmRecord
-		}
-		link, ok := rpmJSONString(secs[6][i])
-		if !ok {
+		// a name or target that is not text is a record that is not read,
+		// whichever file it is of
+		name, link := secs[0][i], secs[6][i]
+		if name == "" || !rpmText(name) || !rpmText(link) {
 			return nil, errRpmRecord
 		}
 		name = canon(name)

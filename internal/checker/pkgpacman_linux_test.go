@@ -1209,10 +1209,15 @@ func TestPacmanEntryVanishingDuringTheScan(t *testing.T) {
 	b.install("foo", "/usr/lib/f", "F")
 	b.extraLocal["foo-3.0-1"] = descFiles("foo", "3.0-1")
 	c := b.checker()
+	scans := 0
 	c.Backends[0].(*Pacman).scanHook = func(n string) {
+		// the first scan is the choice of the manager, whose change is waited
+		// out and looked at again; the second is the check's own
 		if n == "foo-3.0-1" {
-			time.Sleep(30 * time.Millisecond)
-			os.RemoveAll(filepath.Join(b.fs.root, b.dbRel, "local", n))
+			if scans++; scans == 2 {
+				time.Sleep(30 * time.Millisecond)
+				os.RemoveAll(filepath.Join(b.fs.root, b.dbRel, "local", n))
+			}
 		}
 	}
 	if _, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}}); !errors.Is(err, ErrPkgLocked) {
