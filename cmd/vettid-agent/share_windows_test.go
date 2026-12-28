@@ -659,3 +659,46 @@ func TestShareSystemFolderRefused(t *testing.T) {
 		t.Errorf("recorded: %+v", rs)
 	}
 }
+
+// When the service's end goes after the share is recorded but before the
+// plan is sent, the client can't read an answer: it says nothing was
+// written and that the record may say unfinished, never that nothing was
+// changed; the folder's list is untouched and the record is as it says.
+func TestShareNoAnswerAfterRecord(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remove=%v", remove), func(t *testing.T) {
+			th := shareHost(t)
+			dialHost(t, th)
+			dir := testFolder(t)
+			if remove {
+				var out, errOut bytes.Buffer
+				if rc := shareFolder("p", dir, false, false, &out, &errOut); rc != 0 {
+					t.Fatalf("share first: %d %q", rc, errOut.String())
+				}
+			}
+			before := folderList(t, dir)
+			th.h.ShareHoldRuns = func() (func(), error) {
+				lastShareServer.Close() // the plan can't go out; the record is still made
+				return func() {}, nil
+			}
+			var out, errOut bytes.Buffer
+			if rc := shareFolder("p", dir, false, remove, &out, &errOut); rc != 1 {
+				t.Errorf("rc %d, %q %q", rc, out.String(), errOut.String())
+			}
+			text := errOut.String()
+			want, state := "No access list was written, but the share may already be recorded as unfinished", share.Pending
+			if remove {
+				want, state = "No entry was removed, but the folder may already be recorded as being removed", share.Removing
+			}
+			if !strings.Contains(text, want) || !strings.Contains(text, "`vettid-agent status` shows it") || strings.Contains(text, "nothing was changed") {
+				t.Errorf("text: %q", text)
+			}
+			if after := folderList(t, dir); after != before {
+				t.Errorf("the folder's list changed: %s", after)
+			}
+			if rs := records(t, th); len(rs) != 1 || rs[0].State != state {
+				t.Errorf("record: %+v", rs)
+			}
+		})
+	}
+}
