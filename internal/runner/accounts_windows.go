@@ -197,8 +197,15 @@ func Create(n string, slot int) (*Account, []byte, error) {
 	acct, err := setUp(name, made)
 	if err != nil {
 		wipe(pw)
-		if rerr := removeByName(name, made.sid); rerr != nil {
+		deleted, rerr := removeByName(name, made.sid)
+		if rerr != nil {
 			return nil, nil, &HalfMadeError{Err: err, Name: name, Remove: rerr}
+		}
+		if deleted != nil {
+			if e := removeAllRights(deleted); e != nil {
+				return nil, nil, &HalfMadeError{Err: err, Name: name, Deleted: true,
+					Remove: fmt.Errorf("it is deleted, but its rights could not all be taken off its SID %s: %w", deleted, e)}
+			}
 		}
 		return nil, nil, err
 	}
@@ -277,9 +284,9 @@ func setUp(name string, info localUserInfo) (*Account, error) {
 }
 
 // Remove removes pairing n's runner in slot: it disables the account,
-// then removes its account rights, its entry in the sign-in screen's
-// hidden list and the account. A runner that is not there is not an
-// error. Only a local user is touched: a local group or a domain account
+// then removes its entry in the sign-in screen's hidden list, the
+// account, and then its account rights, by its SID. A runner that is not
+// there is not an error. Only a local user is touched: a local group or a domain account
 // of that name is left alone.
 //
 // For callers: call Remove only for a runner this install made.
@@ -287,9 +294,11 @@ func setUp(name string, info localUserInfo) (*Account, error) {
 // hash collision gave to an account this install did not make: that
 // account is not this package's to remove.
 //
-// The account is disabled first and deleted last, so a failure part way
-// leaves a disabled account (never an enabled one without its denies),
-// and no rights are left on a SID that a later Remove could not find.
+// The account is disabled first and its rights go last, after it is
+// deleted, so a failure part way leaves a disabled account with every
+// denied sign-in (never an enabled one without its denies); a failure
+// after the delete leaves rights on a SID that names no account, which
+// RemoveAllRights takes off.
 func Remove(n string, slot int) error {
 	name, err := Name(n, slot)
 	if err != nil {
@@ -298,14 +307,24 @@ func Remove(n string, slot int) error {
 	if err := refuseDomainController(); err != nil {
 		return err
 	}
-	return removeByName(name, nil)
+	deleted, err := removeByName(name, nil)
+	if err != nil || deleted == nil {
+		return err
+	}
+	if err := removeAllRights(deleted); err != nil {
+		return fmt.Errorf("runner %s is deleted, but its rights could not all be taken off its SID %s: %w", name, deleted, err)
+	}
+	return nil
 }
 
 // RemoveMade is Remove for the account Create made, by the SID Create
-// returned: it removes the runner only while its name has that SID,
-// checked before each change and again just before the account is
-// deleted. One under another SID is left as it is, with an error
-// (ErrNotMade); one already gone is removed.
+// returned, without the rights: it removes the runner only while its
+// name has that SID, checked before each change and again just before
+// the account is deleted. One under another SID is left as it is, with
+// an error (ErrNotMade); a name that is gone takes only the hidden
+// list's entry off. The caller looks the SID up after it, and takes the
+// rights off with RemoveAllRights only if it names no account: an
+// account renamed meanwhile keeps them.
 func RemoveMade(n string, slot int, sid *windows.SID) error {
 	if sid == nil || !sid.IsValid() {
 		return fmt.Errorf("%w: no SID to remove it by", ErrNotMade)
@@ -317,16 +336,20 @@ func RemoveMade(n string, slot int, sid *windows.SID) error {
 	if err := refuseDomainController(); err != nil {
 		return err
 	}
-	return removeByName(name, sid)
+	_, err = removeByName(name, sid)
+	return err
 }
 
 // HalfMadeError is Create's failure after it made the account, when its
 // own removal of that half-made account failed too: Err is why Create
-// failed, Remove why the account is left (disabled, as Remove leaves it).
+// failed, Remove why the account is left (disabled, as Remove leaves it),
+// or, with Deleted, why rights are left on the SID of the account it
+// deleted.
 type HalfMadeError struct {
-	Err    error
-	Name   string
-	Remove error
+	Err     error
+	Name    string
+	Remove  error
+	Deleted bool
 }
 
 func (e *HalfMadeError) Error() string {
@@ -339,9 +362,10 @@ func (e *HalfMadeError) Unwrap() []error { return []error{e.Err, e.Remove} }
 // made, so it is not this install's to remove; it is left as it is.
 var ErrNotMade = errors.New("the account under the runner's name is not the one made")
 
-// removeByName removes the runner name; with made, only while the name
-// has that SID.
-func removeByName(name string, made *windows.SID) error {
+// removeByName removes the runner name, without its rights; with made,
+// only while the name has that SID. It returns the SID of the account it
+// deleted, or nil when the name was gone.
+func removeByName(name string, made *windows.SID) (*windows.SID, error) {
 	same := func(info localUserInfo, found bool) error {
 		if made != nil && found && !info.sid.Equals(made) {
 			return fmt.Errorf("%w: %s has the SID %s, not %s; it is left as it is", ErrNotMade, name, info.sid, made)
@@ -350,44 +374,44 @@ func removeByName(name string, made *windows.SID) error {
 	}
 	info, found, err := localUser(name)
 	if err != nil {
-		return fmt.Errorf("removing runner %s: %w", name, err)
+		return nil, fmt.Errorf("removing runner %s: %w", name, err)
 	}
 	if err := same(info, found); err != nil {
-		return err
+		return nil, err
 	}
 	if found {
 		if err := setFlags(name, disabledFlags(info.flags)); err != nil {
-			return fmt.Errorf("removing runner %s: disabling it first (nothing else changed): %w", name, err)
-		}
-		if err := removeAllRights(info.sid); err != nil {
-			return fmt.Errorf("removing runner %s's rights (the account remains, disabled, so a retry finds them): %w", name, err)
+			return nil, fmt.Errorf("removing runner %s: disabling it first (nothing else changed): %w", name, err)
 		}
 	}
 	if err := unhide(name); err != nil {
 		if found {
-			return fmt.Errorf("%w (the account remains, disabled)", err)
+			return nil, fmt.Errorf("%w (the account remains, disabled)", err)
 		}
-		return err
+		return nil, err
 	}
 	if found {
 		// Checked again just before it is deleted, which goes by name.
 		if made != nil {
 			again, there, err := localUser(name)
 			if err != nil {
-				return fmt.Errorf("removing runner %s: %w (the account remains, disabled)", name, err)
+				return nil, fmt.Errorf("removing runner %s: %w (the account remains, disabled)", name, err)
 			}
 			if err := same(again, there); err != nil {
-				return err
+				return nil, err
 			}
 			if !there {
-				return nil
+				return nil, nil
 			}
 		}
 		if err := netUserDel(name); err != nil {
-			return fmt.Errorf("%w (the account remains, disabled)", err)
+			return nil, fmt.Errorf("%w (the account remains, disabled, with its rights)", err)
 		}
+		// Its rights go after it, by its SID (the caller's): an account
+		// that stays keeps its denied sign-ins.
+		return info.sid, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // Report is what Check read about a runner account.

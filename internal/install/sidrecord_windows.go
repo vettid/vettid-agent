@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -18,9 +19,10 @@ import (
 )
 
 // sidRecordName is the file in the program folder that records the SIDs
-// install gave the run accounts, one line per slot ("<slot> <SID>").
-// Uninstall and upgrade refuse a run account whose name now has another
-// SID. It is in a folder only administrators can change, and its own
+// install gave the run accounts, one line per slot ("<slot> <SID>"),
+// written again as each account is made, so it lists one slot until the
+// second is made. Uninstall removes only a run account the record vouches
+// for, and upgrade and repair refuse unless it vouches for both. It is in a folder only administrators can change, and its own
 // owner and access list are checked when it is read, so the service's
 // account can't change it (chosen; not in the spec).
 const sidRecordName = "runners.sid"
@@ -29,21 +31,43 @@ const sidRecordName = "runners.sid"
 // protected (nothing inherited), Administrators and SYSTEM only.
 const recordSDDL = "O:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)"
 
-// errNoRecord: the record is not there (an install from before it).
+// errNoRecord: the record is not there.
 var errNoRecord = errors.New("no record of the run accounts' SIDs")
 
-// writeSIDRecord writes the record in dir, new, with access for
-// administrators and SYSTEM only (recordSDDL).
+// ErrRecordUntrusted: upgrade or repair found the record of the run
+// accounts' SIDs missing, unreadable or without one of them, so the
+// accounts with the runners' names can't be told from someone else's
+// (chosen; not in the spec).
+var ErrRecordUntrusted = errors.New("the record of the run accounts is not whole")
+
+// writeSIDRecord writes the record in dir with the slots in sids, with
+// access for administrators and SYSTEM only (recordSDDL): a new file
+// moved over the old one, so a reader finds the old record or the new,
+// whole. With no slot, the record is removed.
 func writeSIDRecord(dir string, sids map[int]*windows.SID) error {
+	path := filepath.Join(dir, sidRecordName)
+	next := path + ".next"
 	var b strings.Builder
 	for slot := 1; slot <= runner.Slots; slot++ {
-		s, ok := sids[slot]
-		if !ok {
-			return fmt.Errorf("the record of the run accounts' SIDs: slot %d has none", slot)
+		if s := sids[slot]; s != nil {
+			fmt.Fprintf(&b, "%d %s\n", slot, s)
 		}
-		fmt.Fprintf(&b, "%d %s\n", slot, s)
 	}
-	return writeNewWithAccess(filepath.Join(dir, sidRecordName), []byte(b.String()), recordSDDL)
+	if b.Len() == 0 {
+		return errors.Join(removeIfThere(next), removeIfThere(path))
+	}
+	if err := removeIfThere(next); err != nil {
+		return err
+	}
+	if err := writeNewWithAccess(next, []byte(b.String()), recordSDDL); err != nil {
+		return err
+	}
+	from, _ := windows.UTF16PtrFromString(next)
+	to, _ := windows.UTF16PtrFromString(path)
+	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+		return withCleanup(err, removeIfThere(next))
+	}
+	return nil
 }
 
 // readSIDRecord reads the record in dir: not a link, owned by
@@ -90,7 +114,7 @@ func readSIDRecord(dir string) (map[int]*windows.SID, error) {
 			return nil, fmt.Errorf("%s is not of its form", path)
 		}
 	}
-	if len(sids) != runner.Slots {
+	if len(sids) == 0 {
 		return nil, fmt.Errorf("%s is not of its form", path)
 	}
 	return sids, nil
@@ -153,12 +177,27 @@ func adminOrSystem(s *windows.SID) bool {
 	return s.IsWellKnown(windows.WinBuiltinAdministratorsSid) || s.IsWellKnown(windows.WinLocalSystemSid)
 }
 
-// checkSIDRecord compares the run accounts' SIDs now with the record in
-// dir: one that differs is refused; no record is errNoRecord.
+// checkSIDRecord, for upgrade and repair, compares the run accounts'
+// SIDs now with the record in dir. A record missing, unreadable or
+// without one of the slots is ErrRecordUntrusted, with a text that says
+// which and what to do; one that differs is refused (errNotThisInstalls).
+// No migration: an install with no record is uninstalled and made again.
 func checkSIDRecord(dir string, now map[int]*windows.SID) error {
-	rec, err := recordRead(dir)
-	if err != nil {
-		return err
+	untrusted := func(what string) error {
+		return &recordUntrusted{fmt.Sprintf("the record of this install's run accounts, %s, %s, so they can't be told from someone else's. Nothing was changed. Run uninstall, then install and pair again", filepath.Join(dir, sidRecordName), what)}
+	}
+	rec, err := readRecordRetrying(dir)
+	switch {
+	case errors.Is(err, errNoRecord):
+		return untrusted("is missing")
+	case busy(err):
+		// Held open by another program past the retries: nothing is
+		// wrong with the pairing, so not "uninstall and pair again".
+		return fmt.Errorf("the record of this install's run accounts, %s, is in use by another program, so it can't be read now (%s). Nothing was changed", filepath.Join(dir, sidRecordName), withoutPath(err, filepath.Join(dir, sidRecordName)))
+	case err != nil:
+		return untrusted(fmt.Sprintf("can't be read (%s)", withoutPath(err, filepath.Join(dir, sidRecordName))))
+	case len(rec) != runner.Slots:
+		return untrusted("lists only one of them")
 	}
 	for slot := 1; slot <= runner.Slots; slot++ {
 		s, ok := now[slot]
@@ -173,34 +212,85 @@ func checkSIDRecord(dir string, now map[int]*windows.SID) error {
 	return nil
 }
 
-// checkRecorded is checkSIDRecord for pairing n's run accounts by now,
-// the SIDs they have (runnerSIDs). No record (an install from before it) and no program folder
-// pass; a record that can't be inspected (its folder can't be read, is a
-// link, or the record is not as written) refuses, so nothing is removed
-// by name that the record might say is another account.
-func checkRecorded(dir string, now map[int]*windows.SID) error {
+// recordUntrusted is ErrRecordUntrusted with its text alone, as it is
+// shown: the sentinel's own words are not added to it.
+type recordUntrusted struct{ text string }
+
+func (e *recordUntrusted) Error() string { return e.text }
+func (e *recordUntrusted) Is(target error) bool {
+	return target == ErrRecordUntrusted || target == ErrNeedsReinstall
+}
+
+// ErrNeedsReinstall: upgrade or repair refused, before any change, with
+// a text that says to uninstall, then install and pair again: running
+// it again would refuse the same way.
+var ErrNeedsReinstall = errors.New("the pairing must be uninstalled and installed again")
+
+// needsReinstall is ErrNeedsReinstall with its text alone.
+type needsReinstall struct{ text string }
+
+func (e *needsReinstall) Error() string        { return e.text }
+func (e *needsReinstall) Is(target error) bool { return target == ErrNeedsReinstall }
+
+// uninstallRecord reads, for uninstall, the record in the program folder
+// dir: the slots it vouches for, and, when it is there but can't be
+// trusted (a link in its place or above it, a folder that can't be read,
+// a record not as written), why, in words that follow "the record of the
+// run accounts' SIDs". Neither for no program folder or no record. A
+// record not trusted vouches for no account, so none is touched.
+func uninstallRecord(dir string) (map[int]*windows.SID, string) {
+	path := filepath.Join(dir, sidRecordName)
 	// The folder above it first: a link there would hide a record, so a
 	// pairing's folder missing through one is not "no record".
 	if err := notLink(filepath.Dir(dir)); err != nil && !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-		return fmt.Errorf("the record of the run accounts' SIDs can't be inspected: %w", err)
+		return nil, fmt.Sprintf("%s can't be inspected (%v)", path, err)
 	}
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, ""
 	} else if err != nil {
-		return fmt.Errorf("the program folder %s, which holds the record of the run accounts' SIDs, could not be read: %w", dir, err)
+		return nil, fmt.Sprintf("%s can't be read: its folder could not be read (%v)", path, err)
 	}
 	for _, d := range []string{filepath.Dir(dir), dir} {
 		if err := notLink(d); err != nil {
-			return fmt.Errorf("the record of the run accounts' SIDs can't be inspected: %w", err)
+			return nil, fmt.Sprintf("%s can't be inspected (%v)", path, err)
 		}
 	}
-	switch err := checkSIDRecord(dir, now); {
-	case errors.Is(err, errNotThisInstalls):
-		return fmt.Errorf("%w: if it is someone else's, give it another name, then run uninstall again", err)
-	case err != nil && !errors.Is(err, errNoRecord):
-		return err
+	// Another program holding it open (an antivirus scan, a backup) is
+	// waited for a few seconds; then it is not trusted, and uninstall
+	// goes on (the lead's call, GC #36371).
+	rec, err := readRecordRetrying(dir)
+	switch {
+	case errors.Is(err, errNoRecord):
+		return nil, ""
+	case err != nil:
+		return nil, fmt.Sprintf("%s can't be read (%s)", path, withoutPath(err, path))
 	}
-	return nil
+	return rec, ""
+}
+
+// readRecordRetrying reads the record, again after each of recordRetries
+// while another program holds it open.
+func readRecordRetrying(dir string) (map[int]*windows.SID, error) {
+	rec, err := recordRead(dir)
+	for _, w := range recordRetries {
+		if !busy(err) {
+			break
+		}
+		time.Sleep(w)
+		rec, err = recordRead(dir)
+	}
+	return rec, err
+}
+
+// recordRetries are the waits before each new read of a record another
+// program holds open: about four seconds in all (chosen; not in the
+// spec). A variable for tests.
+var recordRetries = []time.Duration{100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
+
+// withoutPath is err's text without the path it starts with, for a text
+// that names the path itself.
+func withoutPath(err error, path string) string {
+	return strings.TrimPrefix(err.Error(), path+": ")
 }
 
 // errNotThisInstalls: a run account's name now has another SID than the
@@ -241,7 +331,7 @@ func sameSIDs(n string, snap, now map[int]*windows.SID) error {
 		default:
 			what = fmt.Sprintf("%s now has the SID %s, not %s", name, b, a)
 		}
-		return fmt.Errorf("the run accounts changed while this uninstall ran: %s. Nothing more was removed. If an account that isn't the connector's now has that name, an administrator gives it another name first; then run uninstall again", what)
+		return fmt.Errorf("the run accounts changed while this uninstall ran: %s. Nothing more was removed. Run uninstall again: it leaves as it is any account that the record of this install doesn't vouch for, and names it", what)
 	}
 	return nil
 }
