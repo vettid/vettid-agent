@@ -167,7 +167,7 @@ func checkSIDRecord(dir string, now map[int]*windows.SID) error {
 		}
 		if !s.Equals(rec[slot]) {
 			name, _ := runner.Name(filepath.Base(dir), slot)
-			return fmt.Errorf("the run account %s now has the SID %s, not %s, which install gave it: it is not this install's account, and an administrator deals with it", name, s, rec[slot])
+			return fmt.Errorf("the run account %s now has the SID %s, not %s, which install gave it: it is not this install's account. If the account now under that name is someone else's, an administrator gives it another name, or removes it; then run this again", name, s, rec[slot])
 		}
 	}
 	return nil
@@ -217,7 +217,8 @@ func runnerSIDs(n string) (map[int]*windows.SID, error) {
 }
 
 // sameSIDs refuses when pairing n's run accounts now differ from snap:
-// an account made, removed or given another SID since.
+// an account made, gone by its name or given another SID since. Run
+// again, the uninstall checks them against install's record afresh.
 func sameSIDs(n string, snap, now map[int]*windows.SID) error {
 	for slot := 1; slot <= runner.Slots; slot++ {
 		a, b := snap[slot], now[slot]
@@ -225,13 +226,16 @@ func sameSIDs(n string, snap, now map[int]*windows.SID) error {
 			continue
 		}
 		name, _ := runner.Name(n, slot)
+		var what string
 		switch {
 		case a == nil:
-			return fmt.Errorf("the run account %s, not there when this uninstall began, now is (%s): it is not this uninstall's to remove, and nothing more was removed", name, b)
+			what = fmt.Sprintf("%s is there now (%s), and was not when it began", name, b)
 		case b == nil:
-			return fmt.Errorf("the run account %s (%s) was removed while this uninstall ran, by something else: nothing more was removed", name, a)
+			what = fmt.Sprintf("%s (%s) is gone by its name", name, a)
+		default:
+			what = fmt.Sprintf("%s now has the SID %s, not %s", name, b, a)
 		}
-		return fmt.Errorf("the run account %s now has the SID %s, not %s, which it had when this uninstall began: nothing more was removed, and an administrator deals with it", name, b, a)
+		return fmt.Errorf("the run accounts changed while this uninstall ran: %s. Nothing more was removed; run uninstall again, which checks them against install's record", what)
 	}
 	return nil
 }

@@ -73,8 +73,8 @@ type Uninstalled struct {
 // ErrUninstallStopped: the uninstall stopped before removing anything,
 // because a step that everything after it relies on did not happen (the
 // pairing's keys deleted by its service, the service stopped, the runner
-// processes ended). What is installed is kept, and running uninstall again
-// tries again.
+// processes ended, the run accounts as they were when it began). What is
+// installed is kept, and running uninstall again tries again.
 var ErrUninstallStopped = errors.New("the connector was not uninstalled")
 
 // ErrKeysNotDeleted: the uninstall stopped because the pairing's keys

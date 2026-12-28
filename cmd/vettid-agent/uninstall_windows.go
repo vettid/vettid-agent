@@ -135,10 +135,14 @@ The vault is not told: remove the agent in the VettID app as well.
 				did = "The service held no pairing's keys"
 			}
 			fmt.Fprintf(stdout, "%s; nothing else was removed yet.%s The vault still lists the agent: remove it in the VettID app. Once the reason is dealt with, run uninstall again to remove the rest.\n", did, disabled)
+		case u.NotForgotten != "":
+			// --keys-overwrite went on without forget, then a later
+			// step stopped it before the overwrite.
+			fmt.Fprintf(stdout, "The service did not delete the pairing's keys (%s), and this uninstall has not overwritten them yet; it removed nothing.%s The vault still lists the agent. Once the reason is dealt with, run uninstall again with --keys-overwrite.\n", u.NotForgotten, disabled)
 		case errors.Is(err, installer.ErrKeysNotDeleted):
-			fmt.Fprintf(stdout, "Nothing was removed: the connector is still installed, and the vault still lists the agent.%s Once the reason is dealt with, run uninstall again; or run it with --keys-overwrite to overwrite the pairing's keys as an administrator and go on.\n", disabled)
+			fmt.Fprintf(stdout, "This uninstall removed nothing: the connector is still installed, and the vault still lists the agent.%s Once the reason is dealt with, run uninstall again; or run it with --keys-overwrite to overwrite the pairing's keys as an administrator and go on.\n", disabled)
 		default:
-			fmt.Fprintf(stdout, "Nothing was removed: the connector is still installed, and the vault still lists the agent.%s Once the reason is dealt with, run uninstall again.\n", disabled)
+			fmt.Fprintf(stdout, "This uninstall removed nothing: the connector is still installed, and the vault still lists the agent.%s Once the reason is dealt with, run uninstall again.\n", disabled)
 		}
 		return 1
 	}
