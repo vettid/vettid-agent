@@ -167,15 +167,63 @@ The vault is not told: remove the agent in the VettID app as well.
 	for _, l := range u.Notes {
 		fmt.Fprintln(stdout, l)
 	}
-	if err != nil {
+	if errors.Is(err, installer.ErrUninstallLeft) {
 		fmt.Fprintf(stderr, "vettid-agent uninstall: %v:\n", err)
 		for _, l := range u.Left {
 			fmt.Fprintf(stderr, "  %s\n", l)
 		}
 		fmt.Fprintln(stdout, "An administrator removes what is listed as left; running uninstall again tries again.")
 		fmt.Fprintln(stdout, "The vault still lists the agent: remove it in the VettID app.")
+		// Last, so that nobody misses it.
+		printUntouched(stdout, *name, u)
+		return 1
+	}
+	if errors.Is(err, installer.ErrAccountsUntouched) {
+		printUntouched(stdout, *name, u)
+		fmt.Fprintf(stdout, "Uninstalled the connector for pairing %s, except for the accounts named above. The vault still lists the agent: remove it in the VettID app.\n", *name)
+		return exitAccountsUntouched
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "vettid-agent uninstall: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Uninstalled the connector for pairing %s. The vault still lists the agent: remove it in the VettID app.\n", *name)
 	return 0
+}
+
+// exitAccountsUntouched is uninstall's exit code when it went through but
+// left accounts as they were for an administrator to deal with (chosen;
+// not in the spec).
+const exitAccountsUntouched = 3
+
+// printUntouched says which accounts uninstall left as they were, and
+// what an administrator does with each (option b, GC #36358; the texts
+// are chosen, not in the spec).
+func printUntouched(w io.Writer, n string, u installer.Uninstalled) {
+	if len(u.Untouched) == 0 {
+		return
+	}
+	if u.RecordUnread != "" {
+		fmt.Fprintf(w, "The record of the run accounts' SIDs %s, so it vouches for no account.\n", u.RecordUnread)
+	}
+	byName := false
+	for _, a := range u.Untouched {
+		if a.Now == "" {
+			byName = true
+			fmt.Fprintf(w, "The account %s (%s) was not touched: no record of this install says the connector made it. If it is a run account of this pairing, delete it: net user %s /delete. If it isn't, give it another name.\n", a.Name, a.SID, a.Name)
+			continue
+		}
+		fmt.Fprintf(w, "The run account the connector made as %s (%s) is now named %s, and was not touched. If it is no longer in use, delete it: net user \"%s\" /delete.\n", a.Name, a.SID, a.Now, accountOnly(a.Now))
+	}
+	if byName {
+		fmt.Fprintf(w, "Pairing %s can't be installed again while an account has one of its run accounts' names.\n", n)
+	}
+}
+
+// accountOnly is a DOMAIN\name account's name, which net user takes.
+func accountOnly(a string) string {
+	if i := strings.LastIndexByte(a, '\\'); i >= 0 {
+		return a[i+1:]
+	}
+	return a
 }

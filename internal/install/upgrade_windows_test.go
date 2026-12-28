@@ -198,9 +198,27 @@ func TestSIDRecordReal(t *testing.T) {
 	if err := checkSIDRecord(dir, map[int]*windows.SID{1: sids[1], 2: other}); err == nil || !strings.Contains(err.Error(), "not this install's account") {
 		t.Errorf("a SID changed: %v", err)
 	}
+	// Written again with one slot, it reads back with that one, and an
+	// upgrade's check refuses it; with none, it is gone.
+	if err := writeSIDRecord(dir, map[int]*windows.SID{2: sids[2]}); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := readSIDRecord(dir); err != nil || len(rec) != 1 || !rec[2].Equals(sids[2]) {
+		t.Errorf("one slot: %v, %v", rec, err)
+	}
+	if err := checkSIDRecord(dir, sids); !errors.Is(err, ErrRecordUntrusted) || !strings.Contains(err.Error(), "lists only one of them") {
+		t.Errorf("one slot, checked: %v", err)
+	}
+	if err := writeSIDRecord(dir, map[int]*windows.SID{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSIDRecord(dir); !errors.Is(err, errNoRecord) {
+		t.Errorf("no slot: %v", err)
+	}
+	gone(t, filepath.Join(dir, sidRecordName+".next"))
 	for name, c := range map[string]struct{ body, sddl, want string }{
 		"Everyone may write": {"1 S-1-5-21-1-2-3-2001\n2 S-1-5-21-1-2-3-2002\n", "O:BAD:P(A;;FA;;;BA)(A;;FW;;;WD)", "lets S-1-1-0 change it"},
-		"one slot":           {"1 S-1-5-21-1-2-3-2001\n", recordSDDL, "not of its form"},
+		"no slot":            {"", recordSDDL, "not of its form"},
 		"a bad SID":          {"1 S-1-5-21-1-2-3-2001\n2 nonsense\n", recordSDDL, "not of its form"},
 		"a slot twice":       {"1 S-1-5-21-1-2-3-2001\n1 S-1-5-21-1-2-3-2002\n", recordSDDL, "not of its form"},
 	} {
@@ -472,8 +490,8 @@ func TestUpgradeOrder(t *testing.T) {
 	}
 	f.programIs(t, "new program")
 	f.holdIs(t, false)
-	if len(u.Replaced) != 2 || u.Recorded || f.disabled {
-		t.Errorf("replaced %v, recorded %v, disabled %v", u.Replaced, u.Recorded, f.disabled)
+	if len(u.Replaced) != 2 || f.disabled {
+		t.Errorf("replaced %v, disabled %v", u.Replaced, f.disabled)
 	}
 	gone(t, filepath.Join(f.pf, "VettID", "work", programName+".old"))
 }
@@ -612,39 +630,41 @@ func TestUpgradeStopsAfterHold(t *testing.T) {
 	}
 }
 
-// An install from before the record gets it, after its run accounts pass
-// the other checks.
-func TestUpgradeRecords(t *testing.T) {
-	f := newFakeUpgrade(t)
-	f.recordErr = errNoRecord
-	u, err := f.upgrade()
-	if err != nil || !u.Recorded {
-		t.Fatalf("Upgrade: %v, recorded %v", err, u.Recorded)
-	}
-	if got := strings.Join(f.log, " "); !strings.HasPrefix(got, "lock check member folders hold record disable stop") {
-		t.Errorf("steps: %s", got)
-	}
-	f = newFakeUpgrade(t)
-	f.recordErr, f.problems = errNoRecord, []string{"it is disabled"}
-	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || strings.Contains(strings.Join(f.log, " "), "record") {
-		t.Errorf("a run account wrong: %v, steps %v", err, f.log)
-	}
-	// A record that can't be written stops the upgrade, and the hold it
-	// wrote goes.
-	f = newFakeUpgrade(t)
-	f.recordErr = errNoRecord
-	saved := recordWrite
-	t.Cleanup(func() { recordWrite = saved })
-	recordWrite = func(string, map[int]*windows.SID) error {
-		f.log = append(f.log, "record")
-		return errors.New("access denied")
-	}
-	if _, err := f.upgrade(); !errors.Is(err, ErrUpgradeStopped) || !strings.Contains(err.Error(), "access denied") {
-		t.Errorf("a record not written: %v", err)
-	}
-	f.holdIs(t, false)
-	if got := strings.Join(f.log, " "); strings.Contains(got, "disable") {
-		t.Errorf("steps after a record not written: %s", got)
+// A record missing, unreadable or with one run account only stops the
+// upgrade and the repair before the hold, with a text that says which and
+// what to do; nothing is written from the names (option b, GC #36358).
+func TestUpgradeRecordUntrusted(t *testing.T) {
+	for name, c := range map[string]struct {
+		err  error
+		one  bool
+		want string
+	}{
+		"missing":    {err: errNoRecord, want: "is missing, so they can't be told from someone else's. Nothing was changed. Run uninstall, then install and pair again"},
+		"unreadable": {err: errors.New("it is owned by S-1-5-21-9"), want: "can't be read (it is owned by S-1-5-21-9), so they can't be told"},
+		"one only":   {one: true, want: "lists only one of them, so they can't be told"},
+	} {
+		for _, repair := range []bool{false, true} {
+			f := newFakeUpgrade(t)
+			f.recordErr = c.err
+			if c.one {
+				f.record = map[int]*windows.SID{1: f.sids[1]}
+			}
+			run := f.upgrade
+			if repair {
+				run = f.repair
+			}
+			_, err := run()
+			stopped := ErrUpgradeStopped
+			if repair {
+				stopped = ErrRepairStopped
+			}
+			if !errors.Is(err, stopped) || !errors.Is(err, ErrRecordUntrusted) || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%s, repair %v: %v", name, repair, err)
+			}
+			if got := strings.Join(f.log, " "); strings.Contains(got, "hold") || strings.Contains(got, "record") || strings.Contains(got, "disable") {
+				t.Errorf("%s, repair %v: steps %s", name, repair, got)
+			}
+		}
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/share"
 )
 
@@ -929,13 +930,10 @@ func TestUninstallSharesSameSIDs(t *testing.T) {
 func slotGoneBefore(t *testing.T, f *fakeUninstall, record, there bool) *windows.SID {
 	t.Helper()
 	gone := f.sids[2]
-	saved := recordRead
-	t.Cleanup(func() { recordRead = saved })
-	rec := map[int]*windows.SID{1: f.sids[1]}
+	f.rec = map[int]*windows.SID{1: f.sids[1]}
 	if record {
-		rec[2] = gone
+		f.rec[2] = gone
 	}
-	recordRead = func(string) (map[int]*windows.SID, error) { return rec, nil }
 	delete(f.sids, 2)
 	f.sidsThere = map[string]bool{gone.String(): there}
 	if !there {
@@ -944,38 +942,57 @@ func slotGoneBefore(t *testing.T, f *fakeUninstall, record, there bool) *windows
 	return gone
 }
 
-// A run account gone by its name whose SID still names an account, or
-// can't be looked up, keeps nothing when there is no share: uninstall
-// succeeds, the record of the SIDs goes, and so does the program folder,
-// so the name can be installed again; a rerun finds nothing to do.
+// A run account gone by its name, with no share: one whose SID names an
+// account under another name is left as it is and named (with that name),
+// and nothing is kept for it: the record of the SIDs goes, and so does
+// the program folder, so the name can be installed again; a rerun finds
+// nothing to do. One whose SID can't be looked up keeps the record, says
+// so, and a rerun once the lookup works removes what is left of it by
+// that SID.
 func TestUninstallGoneAccountNoShares(t *testing.T) {
-	for _, there := range []bool{true, false} {
-		t.Run(fmt.Sprint("there=", there), func(t *testing.T) {
-			f := newFakeUninstall(t)
-			gone := slotGoneBefore(t, f, true, there)
-			rec := filepath.Join(f.pf, "VettID", "work", sidRecordName)
-			if err := os.WriteFile(rec, []byte("x"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
-			if err != nil || len(u.Left) > 0 {
-				t.Fatalf("Uninstall: %v, left %q", err, u.Left)
-			}
-			// One line with the SID, said, not left.
-			if len(u.Notes) != 1 || !strings.Contains(u.Notes[0], gone.String()) || !strings.Contains(u.Notes[0], "did not delete") {
-				t.Errorf("notes: %q", u.Notes)
-			}
-			if _, err := os.Lstat(rec); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("%s: %v, want it gone", sidRecordName, err)
-			}
-			if f.programThere() {
-				t.Error("the program folder is still there")
-			}
-			if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || len(u.Left) > 0 {
-				t.Errorf("rerun: %v, left %q", err, u.Left)
-			}
-		})
-	}
+	t.Run("names another", func(t *testing.T) {
+		f := newFakeUninstall(t)
+		gone := slotGoneBefore(t, f, true, true)
+		u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+		name, _ := runner.Name("work", 2)
+		if !errors.Is(err, ErrAccountsUntouched) || len(u.Left) > 0 || len(u.Untouched) != 1 ||
+			u.Untouched[0] != (UntouchedAccount{Name: name, SID: gone.String(), Now: `PC\renamed`}) {
+			t.Fatalf("Uninstall: %v, left %q, untouched %+v", err, u.Left, u.Untouched)
+		}
+		if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 1 ") || strings.Contains(got, "undeny 2") || strings.Contains(got, "remove 2") || strings.Contains(got, "unright") {
+			t.Errorf("steps: %s", got)
+		}
+		if f.programThere() {
+			t.Error("the program folder is still there")
+		}
+		// Run again, slot 1's account deleted: nothing records slot 2's
+		// any more, and the account under another name is not looked for.
+		delete(f.sids, 1)
+		if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || len(u.Left) > 0 {
+			t.Errorf("rerun: %v, left %q", err, u.Left)
+		}
+	})
+	t.Run("not looked up", func(t *testing.T) {
+		f := newFakeUninstall(t)
+		gone := slotGoneBefore(t, f, true, false)
+		u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+		if !errors.Is(err, ErrUninstallLeft) || !strings.Contains(leftWith(u, "gone by its name: its SID could not be looked up (the lookup failed)"), "the record of the run accounts' SIDs is kept; once the SID can be looked up, run uninstall again") {
+			t.Fatalf("Uninstall: %v, left %q", err, u.Left)
+		}
+		if leftWith(u, sidRecordName+" (kept while a run account is left)") == "" || !f.programThere() {
+			t.Errorf("the record not kept: %q", u.Left)
+		}
+		f.log, f.sidThereErr = nil, nil
+		if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || len(u.Left) > 0 {
+			t.Errorf("rerun: %v, left %q", err, u.Left)
+		}
+		if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 2 undeny 1 remove 1 undeny 2 unright "+gone.String()+" remove 2") {
+			t.Errorf("rerun steps: %s", got)
+		}
+		if f.programThere() {
+			t.Error("rerun: the program folder is still there")
+		}
+	})
 }
 
 // With only an earlier uninstall's list (no record of the shares, no

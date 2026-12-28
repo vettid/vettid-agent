@@ -413,9 +413,10 @@ func TestInstallPreflight(t *testing.T) {
 	})
 	t.Run("a runner account's name taken", func(t *testing.T) {
 		setup(t)
-		runnerLocalSID = func(n string, slot int) (*windows.SID, bool, error) { return nil, slot == 2, nil }
+		other, _ := windows.StringToSid("S-1-5-21-1-2-3-2009")
+		runnerLocalSID = func(n string, slot int) (*windows.SID, bool, error) { return other, slot == 2, nil }
 		name, _ := runner.Name("work", 2)
-		try(t, "work", ErrInstalled, "the runner account "+name+" exists")
+		try(t, "work", ErrRunnerThere, "An account named "+name+" (S-1-5-21-1-2-3-2009) is on this computer. That is the name of one of this pairing's run accounts, and the connector doesn't take an account over. If it is a run account that an earlier install or uninstall of this pairing left, delete it: net user "+name+" /delete. If it isn't, give it another name. Then run this again.")
 	})
 	t.Run("a runner account unreadable", func(t *testing.T) {
 		setup(t)
@@ -598,8 +599,8 @@ func TestRecoveryActions(t *testing.T) {
 
 // realSteps' order: the program, the shared folders, the configuration,
 // the event source, the service, then its account's LSA grant (undone
-// first, before the service is deleted), the run accounts and their
-// entries, the record of their SIDs, the Start menu's shortcuts, then the
+// first, before the service is deleted), the run accounts (each recorded
+// as it is made) and their entries, the Start menu's shortcuts, then the
 // service's handle closed.
 func TestRealStepsOrder(t *testing.T) {
 	anySource(t)
@@ -622,7 +623,7 @@ func TestRealStepsOrder(t *testing.T) {
 	want := []string{"the program folder ", "the check of the member's own token", "the shared folder ", "the configuration file ", "the run configuration ", "the event source ",
 		"the service ", "the service account's privilege ", "the runner account " + r1, "the scheduled-task deny entry for the run account " + r1,
 		"the runner account " + r2, "the scheduled-task deny entry for the run account " + r2,
-		"the record of the run accounts' SIDs ", "the Start menu shortcuts", "closing the service"}
+		"the Start menu shortcuts", "closing the service"}
 	if len(steps) != len(want) {
 		t.Fatalf("%d steps, want %d", len(steps), len(want))
 	}
@@ -776,12 +777,26 @@ func TestRunnerStep(t *testing.T) {
 	if err := os.WriteFile(prog, []byte("program"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	oc, or, ol, os2 := runnerCreate, runnerRemove, runnerToken, runnerLocalSID
-	t.Cleanup(func() { runnerCreate, runnerRemove, runnerToken, runnerLocalSID = oc, or, ol, os2 })
+	oc, or, ol, os2, ow := runnerCreate, runnerRemove, runnerToken, runnerLocalSID, recordWrite
+	t.Cleanup(func() { runnerCreate, runnerRemove, runnerToken, runnerLocalSID, recordWrite = oc, or, ol, os2, ow })
 	madeSID, _ := windows.StringToSid("S-1-5-21-1-2-3-2001")
 	otherSID, _ := windows.StringToSid("S-1-5-21-1-2-3-2002")
 	var log []string
-	var createErr, logonErr, removeErr error
+	var createErr, logonErr, removeErr, recordErr error
+	// The record as each write leaves it: its slots.
+	recordWrite = func(dir string, sids map[int]*windows.SID) error {
+		if dir != `C:\PF\VettID\work` {
+			t.Errorf("the record written in %s", dir)
+		}
+		var slots []string
+		for slot := 1; slot <= runner.Slots; slot++ {
+			if sids[slot] != nil {
+				slots = append(slots, fmt.Sprint(slot))
+			}
+		}
+		log = append(log, "record ["+strings.Join(slots, " ")+"]")
+		return recordErr
+	}
 	var lastPW []byte
 	nowSID := madeSID
 	runnerCreate = func(n string, slot int) (*runner.Account, []byte, error) {
@@ -819,11 +834,12 @@ func TestRunnerStep(t *testing.T) {
 	if err := s.do(); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(log, ","); got != "create work 2,logon work 2 pw2" || len(in.runnerPasswords) != 1 || string(in.runnerPasswords[0]) != "pw2" {
+	// Recorded as soon as it is made, and off the record once removed.
+	if got := strings.Join(log, ","); got != "create work 2,record [2],logon work 2 pw2" || len(in.runnerPasswords) != 1 || string(in.runnerPasswords[0]) != "pw2" {
 		t.Errorf("made: %s, passwords %q", got, in.runnerPasswords)
 	}
 	log = nil
-	if err := s.undo(); err != nil || strings.Join(log, ",") != "remove work 2" {
+	if err := s.undo(); err != nil || strings.Join(log, ",") != "remove work 2,record []" {
 		t.Errorf("undo: %v, %v", err, log)
 	}
 	// Its name now has another SID: not removed.
@@ -841,7 +857,7 @@ func TestRunnerStep(t *testing.T) {
 	s, in = mk()
 	err = s.do()
 	if err == nil || !strings.Contains(err.Error(), "it was made, but it could not sign in as a batch job") || !strings.Contains(err.Error(), "logon type not granted") ||
-		strings.Join(log, ",") != "create work 2,logon work 2 pw2,remove work 2" || len(in.runnerPasswords) != 0 {
+		strings.Join(log, ",") != "create work 2,record [2],logon work 2 pw2,remove work 2,record []" || len(in.runnerPasswords) != 0 {
 		t.Errorf("a refused sign-in: %v, %v", err, log)
 	}
 	if string(lastPW) != "\x00\x00\x00" {
@@ -852,7 +868,26 @@ func TestRunnerStep(t *testing.T) {
 	if err := s.do(); err == nil || !strings.Contains(err.Error(), "so it is left: removing the run account "+name+": in use") {
 		t.Errorf("a refused sign-in, its removal failed: %v", err)
 	}
-	log, logonErr, removeErr, createErr = nil, nil, nil, runner.ErrExists
+	// A record that can't be written: the account made is removed again,
+	// and no password is kept.
+	log, logonErr, removeErr, recordErr = nil, nil, nil, errors.New("disk full")
+	s, in = mk()
+	if err := s.do(); err == nil || !strings.Contains(err.Error(), "it was made, but the record of the run accounts' SIDs") || !strings.Contains(err.Error(), "disk full") ||
+		strings.Join(log, ",") != "create work 2,record [2],remove work 2,record []" || len(in.runnerPasswords) != 0 {
+		t.Errorf("a record not written: %v, %v", err, log)
+	}
+	// Removed again, but its record not written again: said, so an
+	// uninstall removes what is left of it by the SID still recorded.
+	log, recordErr = nil, nil
+	s, _ = mk()
+	if err := s.do(); err != nil {
+		t.Fatal(err)
+	}
+	log, recordErr = nil, errors.New("disk full")
+	if err := s.undo(); err == nil || !strings.Contains(err.Error(), "is removed, but the record of the run accounts' SIDs") || strings.Join(log, ",") != "remove work 2,record []" {
+		t.Errorf("undo, the record not written again: %v, %v", err, log)
+	}
+	log, logonErr, removeErr, createErr, recordErr = nil, nil, nil, runner.ErrExists, nil
 	s, _ = mk()
 	if err := s.do(); !errors.Is(err, runner.ErrExists) || strings.Join(log, ",") != "create work 2" {
 		t.Errorf("a refused Create: %v, %v", err, log)
@@ -1138,7 +1173,10 @@ func TestTaskDenyStep(t *testing.T) {
 		t.Fatal(err)
 	}
 	oc, or, ol, os2, oa, od := runnerCreate, runnerRemove, runnerToken, runnerLocalSID, taskDenyAdd, taskDenyRemove
+	ow := recordWrite
+	recordWrite = func(string, map[int]*windows.SID) error { return nil }
 	t.Cleanup(func() {
+		recordWrite = ow
 		runnerCreate, runnerRemove, runnerToken, runnerLocalSID, taskDenyAdd, taskDenyRemove = oc, or, ol, os2, oa, od
 	})
 	sids := map[int]*windows.SID{}

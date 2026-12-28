@@ -203,9 +203,6 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 	}
 	u, err := installUpgrade(installer.UpgradeOptions{Name: name, Program: prog, SendRunners: sendRunnersRestored, CheckMember: installCheck,
 		Say: func(line string) { fmt.Fprintln(stdout, line) }})
-	if u.Recorded {
-		fmt.Fprintln(stdout, "Recorded the run accounts' SIDs, which this install had not.")
-	}
 	// A stop can carry a hold that stays (the start not set back): the
 	// half and held outcomes are read first.
 	stopped := errors.Is(err, installer.ErrUpgradeStopped) && !errors.Is(err, installer.ErrUpgradeRunsHeld) && !errors.Is(err, installer.ErrUpgradeHalf)
@@ -215,6 +212,11 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 		printNote(stdout, u.Note)
 	}
 	switch {
+	case stopped && errors.Is(err, installer.ErrRecordUntrusted):
+		// The error says what to do instead of an upgrade.
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member, installer.ActUpgrade))
+		fmt.Fprintf(stdout, "Pairing %s was not upgraded: its program is as it was.\n", name)
+		return 1
 	case stopped:
 		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member, installer.ActUpgrade))
 		fmt.Fprintf(stdout, "Pairing %s was not upgraded: its program is as it was. Once the reason is dealt with, run the upgrade again.\n", name)
@@ -279,9 +281,6 @@ func runRepair(name string, stdout, stderr io.Writer) int {
 	}
 	u, err := installRepair(installer.RepairOptions{Name: name, Program: prog, SendRunners: sendRunnersRestored, CheckMember: installCheck,
 		Say: func(line string) { fmt.Fprintln(stdout, line) }})
-	if u.Recorded {
-		fmt.Fprintln(stdout, "Recorded the run accounts' SIDs, which this install had not.")
-	}
 	if u.Regranted {
 		fmt.Fprintln(stdout, "Gave the service's account back its right \"Replace a process level token\" (SeAssignPrimaryTokenPrivilege), which had been taken off.")
 	}
@@ -303,6 +302,8 @@ func runRepair(name string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "Pairing %s's repair failed part way: the connector's start is disabled and its runs are held. Once the reason is dealt with, run the repair again.\n", name)
 	case errors.Is(err, installer.ErrRepairRunsHeld):
 		fmt.Fprintf(stdout, "Pairing %s's runs stay held. Once the reason is dealt with, run the repair again.\n", name)
+	case errors.Is(err, installer.ErrRepairStopped) && errors.Is(err, installer.ErrRecordUntrusted):
+		fmt.Fprintf(stdout, "Pairing %s was not repaired: no password or file was changed, and its runs are as they were.\n", name)
 	case errors.Is(err, installer.ErrRepairStopped):
 		fmt.Fprintf(stdout, "Pairing %s was not repaired: no password or file was changed, and its runs are as they were. Once the reason is dealt with, run the repair again.\n", name)
 	case errors.Is(err, installer.ErrRepairNoStart):

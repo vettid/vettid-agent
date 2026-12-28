@@ -69,6 +69,10 @@ var (
 	// left its service, its configuration or its program folder (AGENT-PLAN
 	// A5.5: a second install of a name is refused).
 	ErrInstalled = errors.New("a pairing of this name is installed")
+	// ErrRunnerThere: an account has the name of one of this pairing's
+	// run accounts; the installer never takes it over, and its text says
+	// how to deal with it (option b, GC #36358; chosen, not in the spec).
+	ErrRunnerThere = errors.New("an account has a run account's name")
 	// ErrSharedFolder: %ProgramData%\VettID or its agent folder exists
 	// and is not one only an administrator can change; the installer
 	// never takes it over (the lead's call c).
@@ -377,6 +381,9 @@ func RefusalFor(err error, user string, act Action) string {
 	case errors.Is(err, ErrTokenNotBuilt):
 		// AGENT-PLAN §11 (0.1.51)
 		return user + " is a domain account. To check that it is not an administrator here, the connector asks the domain for the account's groups and rights, and Windows refused (" + tokenReason(err) + "). It installs only for an account it has checked. A domain administrator can check that the account is enabled, not locked out or expired, and allowed to access this computer from the network; then run this again. Or make a local standard account for the agent and name it."
+	case errors.Is(err, ErrRunnerThere):
+		// (chosen; not in the spec)
+		return detail(err)
 	case errors.Is(err, ErrInstalled):
 		// (chosen; not in the spec)
 		return "A connector of this name is already installed on this computer (" + detail(err) + "). Choose another name, or remove that one first."
@@ -537,7 +544,7 @@ func detail(err error) string {
 		return "no reason given"
 	}
 	s := err.Error()
-	for _, e := range []error{ErrNotChecked, ErrTokenNotBuilt, ErrPrivileged, ErrServiceInAdministrators, ErrInstalled, ErrSharedFolder, ErrProgramsFolder, ErrProgramsLink, ErrProgramsMissing, ErrProgramsPlace, ErrInstallKept, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
+	for _, e := range []error{ErrNotChecked, ErrTokenNotBuilt, ErrPrivileged, ErrServiceInAdministrators, ErrRunnerThere, ErrInstalled, ErrSharedFolder, ErrProgramsFolder, ErrProgramsLink, ErrProgramsMissing, ErrProgramsPlace, ErrInstallKept, ErrInstallFailed, ErrRunnersNotStored, ErrRunnersUnknown} {
 		s = strings.TrimPrefix(s, e.Error()+": ")
 	}
 	return s

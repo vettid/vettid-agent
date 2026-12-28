@@ -68,9 +68,6 @@ type Upgraded struct {
 	Later []string
 	// Ended counts the run accounts' processes ended.
 	Ended int
-	// Recorded: the record of the run accounts' SIDs was written now (an
-	// install from before it).
-	Recorded bool
 	// Shortcuts are the Start menu shortcuts written again.
 	Shortcuts []string
 	// Regranted: a repair gave the service's account back its one right,
@@ -390,13 +387,10 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	if o.SendRunners == nil {
 		return stop("no way to hand the service the new passwords")
 	}
-	// A record missing (an install from before it) is written once the
-	// hold is there: the checks change nothing.
-	needRecord := false
-	switch err := checkSIDRecord(u.ProgramDir, sids); {
-	case errors.Is(err, errNoRecord):
-		needRecord = true
-	case err != nil:
+	// The record must vouch for both run accounts: one missing,
+	// unreadable or with one of them only is refused, never written from
+	// the names (option b, GC #36358).
+	if err := checkSIDRecord(u.ProgramDir, sids); err != nil {
 		return stop("%w", err)
 	}
 
@@ -431,12 +425,6 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 			keepHold = false
 		}
 		return e
-	}
-	if needRecord {
-		if err := recordWrite(u.ProgramDir, sids); err != nil {
-			return release(stop("writing the record of the run accounts' SIDs: %w", err))
-		}
-		u.Recorded = true
 	}
 
 	// 3. The service not to be started part way, stopped, and the runs'

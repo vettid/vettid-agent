@@ -293,6 +293,12 @@ func installLocked(o Options, in *Installed) error {
 	return handOver(o, in)
 }
 
+// runnerThereText is install's refusal of an account with a run
+// account's name (chosen; not in the spec).
+func runnerThereText(name, sid string) string {
+	return fmt.Sprintf("An account named %s (%s) is on this computer. That is the name of one of this pairing's run accounts, and the connector doesn't take an account over. If it is a run account that an earlier install or uninstall of this pairing left, delete it: net user %s /delete. If it isn't, give it another name. Then run this again.", name, sid, name)
+}
+
 // preflight refuses, before anything is changed, a name that is in use
 // and a shared folder another account could change.
 func preflight(n string, in *Installed) error {
@@ -333,12 +339,12 @@ func preflight(n string, in *Installed) error {
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrInstallFailed, err)
 		}
-		_, exists, err := runnerLocalSID(n, slot)
+		sid, exists, err := runnerLocalSID(n, slot)
 		if err != nil {
 			return fmt.Errorf("%w: looking for the runner account %s: %v", ErrInstallFailed, name, err)
 		}
 		if exists {
-			return fmt.Errorf("%w: the runner account %s exists", ErrInstalled, name)
+			return fmt.Errorf("%w: %s", ErrRunnerThere, runnerThereText(name, sid.String()))
 		}
 	}
 	state := filepath.Join(filepath.Dir(in.Config), strings.TrimSuffix(filepath.Base(in.Config), ".json"))
@@ -821,6 +827,10 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 	// signed on once by a batch logon with its new password (the logon a
 	// run makes), so a right the account holds but a policy of this
 	// computer takes away is found now, not at the first run.
+	// The record of the run accounts' SIDs, for uninstall, upgrade and
+	// repair: written again as each account is made and as each is
+	// removed again.
+	record := filepath.Join(in.ProgramDir, sidRecordName)
 	for slot := 1; slot <= runner.Slots; slot++ {
 		name, err := runner.Name(o.Name, slot)
 		if err != nil {
@@ -848,6 +858,13 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			if err := runnerRemove(o.Name, slot, made); err != nil {
 				return fmt.Errorf("removing the run account %s: %w", name, err)
 			}
+			// Off the record once it is gone; while the record still
+			// names it, an uninstall removes what is left of it by its
+			// SID.
+			delete(madeSIDs, slot)
+			if err := recordWrite(in.ProgramDir, madeSIDs); err != nil {
+				return fmt.Errorf("the run account %s is removed, but the record of the run accounts' SIDs %s could not be written again without it: %w", name, record, err)
+			}
 			return nil
 		}
 		steps = append(steps, step{
@@ -866,6 +883,13 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				}
 				made = acct.SID
 				madeSIDs[slot] = made
+				// Recorded at once, so that an install cut off from here
+				// on leaves an account an uninstall can tell is this
+				// install's (option b, GC #36358).
+				if err := recordWrite(in.ProgramDir, madeSIDs); err != nil {
+					delete(madeSIDs, slot)
+					return withCleanup(fmt.Errorf("it was made, but the record of the run accounts' SIDs %s could not be written: %v", record, err), removeRunner())
+				}
 				// Its logon's token is kept for the deny step's access
 				// check, which closes it.
 				if tok, err = runnerToken(o.Name, slot, pw); err != nil {
@@ -904,13 +928,6 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			},
 		})
 	}
-	// The record of the run accounts' SIDs, for uninstall and upgrade.
-	record := filepath.Join(in.ProgramDir, sidRecordName)
-	steps = append(steps, step{
-		what: "the record of the run accounts' SIDs " + record,
-		do:   func() error { return recordWrite(in.ProgramDir, madeSIDs) },
-		undo: func() error { return removeIfThere(record) },
-	})
 	// The Start menu's shortcuts for pair and forget, to the program put
 	// in place.
 	var cuts madeShortcuts

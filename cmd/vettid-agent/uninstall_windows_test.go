@@ -76,6 +76,22 @@ func TestRunUninstall(t *testing.T) {
 			u:   installer.Uninstalled{Left: []string{"the service vettid-agent-work (access denied)"}, Later: []string{`C:\PF\VettID\work`}},
 			err: installer.ErrUninstallLeft,
 			out: "C:\\PF\\VettID\\work is removed when the computer restarts (it is in use).\nInstalling pairing work again waits until then.", eout: "  the service vettid-agent-work (access denied)"},
+		// Accounts left as they were: named last, with the way out for
+		// each, and an exit code of their own (option b, GC #36358).
+		{name: "accounts untouched", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 3,
+			u: installer.Uninstalled{Removed: []string{"the service vettid-agent-work"}, RecordUnread: `C:\PF\VettID\work\runners.sid can't be read (it is owned by S-1-5-21-9)`,
+				Untouched: []installer.UntouchedAccount{{Name: "vtdr-00e13ed7-1", SID: "S-1-5-21-1-2-3-2001"}, {Name: "vtdr-00e13ed7-2", SID: "S-1-5-21-1-2-3-2002", Now: `PC\old-runner`}}},
+			err: installer.ErrAccountsUntouched,
+			out: "Removed the service vettid-agent-work.\n" +
+				"The record of the run accounts' SIDs C:\\PF\\VettID\\work\\runners.sid can't be read (it is owned by S-1-5-21-9), so it vouches for no account.\n" +
+				"The account vtdr-00e13ed7-1 (S-1-5-21-1-2-3-2001) was not touched: no record of this install says the connector made it. If it is a run account of this pairing, delete it: net user vtdr-00e13ed7-1 /delete. If it isn't, give it another name.\n" +
+				"The run account the connector made as vtdr-00e13ed7-2 (S-1-5-21-1-2-3-2002) is now named PC\\old-runner, and was not touched. If it is no longer in use, delete it: net user \"old-runner\" /delete.\n" +
+				"Pairing work can't be installed again while an account has one of its run accounts' names.\n" +
+				"Uninstalled the connector for pairing work, except for the accounts named above. The vault still lists the agent: remove it in the VettID app.\n"},
+		{name: "left and untouched", args: []string{"--name", "work", "--yes"}, elevated: true, calls: 1, code: 1,
+			u:   installer.Uninstalled{Left: []string{"the service vettid-agent-work (access denied)"}, Untouched: []installer.UntouchedAccount{{Name: "vtdr-00e13ed7-2", SID: "S-1-5-21-1-2-3-2002"}}},
+			err: installer.ErrUninstallLeft,
+			out: "The vault still lists the agent: remove it in the VettID app.\nThe account vtdr-00e13ed7-2 (S-1-5-21-1-2-3-2002) was not touched: no record of this install says the connector made it. If it is a run account of this pairing, delete it: net user vtdr-00e13ed7-2 /delete. If it isn't, give it another name.\nPairing work can't be installed again while an account has one of its run accounts' names.\n", eout: "  the service vettid-agent-work (access denied)"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			calls := fakeUninstallCmd(t, c.elevated, c.answer, c.u, c.err)
@@ -85,6 +101,10 @@ func TestRunUninstall(t *testing.T) {
 			}
 			if *calls != c.calls {
 				t.Errorf("uninstall ran %d times, want %d", *calls, c.calls)
+			}
+			// Accounts left as they were are said last.
+			if len(c.u.Untouched) > 0 && !strings.HasSuffix(out.String(), c.out) {
+				t.Errorf("not said last:\n%s", out.String())
 			}
 			if !strings.Contains(out.String(), c.out) {
 				t.Errorf("out does not say %q:\n%s", c.out, out.String())
