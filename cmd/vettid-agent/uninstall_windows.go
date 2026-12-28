@@ -87,6 +87,11 @@ uninstall instead, and it goes on.
 
 The vault is not told: remove the agent in the VettID app as well.
 
+An account with a run account's name that the install's record does not
+vouch for, and a run account renamed since, are left as they are and
+named last. Exit status: 0, all removed; 3, removed except for what is
+named last; 1, something else was left, or nothing was removed.
+
 `)
 		fs.PrintDefaults()
 	}
@@ -144,6 +149,8 @@ The vault is not told: remove the agent in the VettID app as well.
 		default:
 			fmt.Fprintf(stdout, "This uninstall removed nothing.%s Once the reason is dealt with, run uninstall again. The vault is not told: remove the agent in the VettID app as well.\n", disabled)
 		}
+		// The accounts it found to leave as they are, so far.
+		printUntouched(stdout, *name, u)
 		return 1
 	}
 	if u.NotForgotten != "" {
@@ -180,7 +187,7 @@ The vault is not told: remove the agent in the VettID app as well.
 	}
 	if errors.Is(err, installer.ErrAccountsUntouched) {
 		printUntouched(stdout, *name, u)
-		fmt.Fprintf(stdout, "Uninstalled the connector for pairing %s, except for the accounts named above. The vault still lists the agent: remove it in the VettID app.\n", *name)
+		fmt.Fprintf(stdout, "Uninstalled the connector for pairing %s, except for what is named above. The vault still lists the agent: remove it in the VettID app.\n", *name)
 		return exitAccountsUntouched
 	}
 	if err != nil {
@@ -192,7 +199,8 @@ The vault is not told: remove the agent in the VettID app as well.
 }
 
 // exitAccountsUntouched is uninstall's exit code when it went through but
-// left accounts as they were for an administrator to deal with (chosen;
+// left as it was what an administrator deals with: accounts, a record
+// not trusted, or entries on shared folders it can't attribute (chosen;
 // not in the spec).
 const exitAccountsUntouched = 3
 
@@ -200,21 +208,50 @@ const exitAccountsUntouched = 3
 // what an administrator does with each (option b, GC #36358; the texts
 // are chosen, not in the spec).
 func printUntouched(w io.Writer, n string, u installer.Uninstalled) {
-	if len(u.Untouched) == 0 {
-		return
+	if u.RecordUnread != "" {
+		fmt.Fprintf(w, "The record of the run accounts' SIDs %s, so it vouches for no account.\n", u.RecordUnread)
 	}
 	byName := false
 	for _, a := range u.Untouched {
 		if a.Now == "" {
 			byName = true
-			fmt.Fprintf(w, "The account %s (%s) was not touched: no record of this install says the connector made it. If it is a run account of this pairing, delete it: net user %s /delete. If it isn't, give it another name.\n", a.Name, a.SID, a.Name)
+			why := "no record of this install says the connector made it"
+			if u.RecordUnread != "" {
+				why = "the record of this install's run accounts can't be trusted, so it can't be told from someone else's"
+			}
+			fmt.Fprintf(w, "The account %s (%s) was not touched: %s. If it is a run account of this pairing, delete it: net user %s /delete. If it isn't, give it another name.\n", a.Name, a.SID, why, a.Name)
 			continue
 		}
-		fmt.Fprintf(w, "The run account the connector made as %s (%s) is now named %s, and was not touched. If it is no longer in use, delete it: net user \"%s\" /delete, then run uninstall again, which removes what is left of it; until then pairing %s can't be installed again.\n", a.Name, a.SID, a.Now, accountOnly(a.Now), n)
+		del := fmt.Sprintf("delete it: net user \"%s\" /delete", accountOnly(a.Now))
+		if !plainName(accountOnly(a.Now)) {
+			del = "delete it in Computer Management, under Local Users and Groups (its name holds characters a command line could take for more than a name, so no command is shown)"
+		}
+		fmt.Fprintf(w, "The run account the connector made as %s (%s) is now named %s, and was not touched: it keeps its rights (to sign in as a batch job, and the denials of local, network and Remote Desktop sign-in), its scheduled-task deny entries and its entries on shared folders. If it is no longer in use, %s.\n", a.Name, a.SID, installer.DisplayText(a.Now), del)
+	}
+	if len(u.Unattributed) > 0 {
+		var ds []string
+		for _, d := range u.Unattributed {
+			ds = append(ds, installer.DisplayText(d))
+		}
+		fmt.Fprintf(w, "Entries for an account named above, or for a run account whose SID is not known, may be left on these shared folders: %s. An administrator takes them off by hand, in each folder's Properties, Security.\n", strings.Join(ds, "; "))
 	}
 	if byName {
 		fmt.Fprintf(w, "Pairing %s can't be installed again while an account has one of its run accounts' names.\n", n)
 	}
+}
+
+// plainName: a name of letters, digits, spaces, dots, hyphens and
+// underscores only, safe to show in a command to copy.
+func plainName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == ' ' || r == '.' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // accountOnly is a DOMAIN\name account's name, which net user takes.

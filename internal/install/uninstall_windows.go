@@ -74,6 +74,9 @@ type Uninstalled struct {
 	// record is then kept, and Left says so.
 	Untouched    []UntouchedAccount
 	RecordUnread string
+	// Unattributed are shared folders where entries of a run account's
+	// SID not known, or of an account left as it is, may be left.
+	Unattributed []string
 }
 
 // UntouchedAccount is an account uninstall left as it was: Name, the run
@@ -85,9 +88,11 @@ type UntouchedAccount struct {
 }
 
 // ErrAccountsUntouched: the uninstall went through, and nothing it could
-// remove was left, but one or more accounts were left as they were
-// (Uninstalled.Untouched): an administrator deals with them.
-var ErrAccountsUntouched = errors.New("the connector was uninstalled, but accounts with its run accounts' names or SIDs were left as they were")
+// remove was left, but something was left as it was for an administrator
+// to deal with: accounts (Uninstalled.Untouched), a record of the run
+// accounts that could not be trusted (RecordUnread), or shared folders
+// where entries of an unknown SID may be left (Unattributed).
+var ErrAccountsUntouched = errors.New("the connector was uninstalled, but what an administrator deals with was left as it was")
 
 // ErrUninstallStopped: the uninstall stopped before removing anything,
 // because a step that everything after it relies on did not happen (the
@@ -156,8 +161,11 @@ var (
 //     sweep);
 //  4. the state folder, looked up again, removed without following a link
 //     (overwritten first if the service did not delete the keys);
-//  5. each runner account's scheduled-task deny entries, then the account,
-//     by the SID it has;
+//  5. each runner account the record vouches for, by the SID it has, then
+//     its rights and scheduled-task deny entries by that SID (an account
+//     that stays keeps them); for one gone by its name, what is left of it
+//     by the SID recorded; an account the record does not vouch for, or a
+//     recorded one under another name, is left as it is (Untouched);
 //  6. the service account's rights, then the service, then its event
 //     source;
 //  7. the service's entry on the agent folder, the run configuration, the
@@ -224,7 +232,7 @@ func Uninstall(o UninstallOptions) (Uninstalled, error) {
 	if len(u.Left) > 0 {
 		return u, ErrUninstallLeft
 	}
-	if len(u.Untouched) > 0 {
+	if len(u.Untouched) > 0 || u.RecordUnread != "" || len(u.Unattributed) > 0 {
 		return u, ErrAccountsUntouched
 	}
 	return u, nil
@@ -283,10 +291,16 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	// which names no account now.
 	ours, gone := map[int]*windows.SID{}, map[int]*windows.SID{}
 	// lookupLeft: a recorded SID could not be looked up, so the record is
-	// kept for a later uninstall; renamed: a recorded run account has
-	// another name now, so the record is kept, unsaid as left, for the
-	// uninstall run once it is deleted.
-	lookupLeft, renamed := false, false
+	// kept for a later uninstall.
+	lookupLeft := false
+	// untouchedAt: the accounts left as they are, by slot, for the
+	// shares' report.
+	untouchedAt := map[int][]UntouchedAccount{}
+	defer func() {
+		for slot := 1; slot <= runner.Slots; slot++ {
+			u.Untouched = append(u.Untouched, untouchedAt[slot]...)
+		}
+	}()
 	for slot := 1; slot <= runner.Slots; slot++ {
 		name, _ := runner.Name(n, slot)
 		live, r := sids[slot], rec[slot]
@@ -295,7 +309,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			continue
 		}
 		if live != nil {
-			u.Untouched = append(u.Untouched, UntouchedAccount{Name: name, SID: live.String()})
+			untouchedAt[slot] = append(untouchedAt[slot], UntouchedAccount{Name: name, SID: live.String()})
 		}
 		if r == nil {
 			continue
@@ -306,8 +320,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			u.Left = append(u.Left, fmt.Sprintf("the run account %s (%s), gone by its name: its SID could not be looked up (%v), so what may be left of it (its processes, rights and scheduled-task deny entries) was not touched, and the record of the run accounts' SIDs is kept; once the SID can be looked up, run uninstall again", name, r, err))
 			lookupLeft = true
 		case there:
-			u.Untouched = append(u.Untouched, UntouchedAccount{Name: name, SID: r.String(), Now: now})
-			renamed = true
+			untouchedAt[slot] = append(untouchedAt[slot], UntouchedAccount{Name: name, SID: r.String(), Now: now})
 		default:
 			gone[slot] = r
 		}
@@ -412,6 +425,7 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	// accounts have, or the ones install recorded for an account already
 	// gone.
 	shares := removeShares(n, state, progDir, svcSID, rec, ours)
+	u.Unattributed = shares.Unattributed
 	removeState := func() {
 		overwrite := !u.Forgotten
 		switch err := stateRemove(state, svcSID, overwrite); {
@@ -438,9 +452,10 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		removeState()
 	}
 
-	// 5. Each runner: its deny entries, then the account. An account
-	// whose entries could not all be taken off is kept with them, and the
-	// record of the run accounts' SIDs is kept while any is left.
+	// 5. Each runner: the account, then its deny entries by its SID. An
+	// account that can't be removed is kept with them, and the record of
+	// the run accounts' SIDs is kept while any account, or entry of one
+	// deleted, is left.
 	runnerLeft := lookupLeft
 	deleted := map[int]bool{}
 	for slot := 1; slot <= runner.Slots; slot++ {
@@ -480,9 +495,25 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		}
 		// The account first, then its deny entries by its SID: an
 		// account that stays keeps every deny entry it has.
-		if err := runnerRemove(n, slot, sid); err != nil {
+		switch err := runnerRemove(n, slot, sid); {
+		case errors.Is(err, runner.ErrRightsLeft):
+			// Deleted: its rights are left on its SID, for a rerun.
+			left(fmt.Sprintf("the rights of the run account %s (%s), which is deleted; the record of the run accounts' SIDs is kept, so that uninstall run again removes them", name, sid), err)
+			runnerLeft = true
+		case err != nil:
 			left(fmt.Sprintf("the run account %s (%s), with its scheduled-task deny entries", name, sid), err)
 			runnerLeft = true
+			continue
+		}
+		// The remover also succeeds when the name is gone, as after a
+		// rename meanwhile: deleted only if the SID names no account.
+		switch now, there, err := sidAccount(sid); {
+		case err != nil:
+			left(fmt.Sprintf("the run account %s (%s), with its scheduled-task deny entries: whether it is deleted could not be looked up, so the record of the run accounts' SIDs is kept, and uninstall run again finds out", name, sid), err)
+			runnerLeft = true
+			continue
+		case there:
+			untouchedAt[slot] = append(untouchedAt[slot], UntouchedAccount{Name: name, SID: sid.String(), Now: now})
 			continue
 		}
 		done("the run account " + name)
@@ -505,10 +536,10 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		g := &slots[slot-1]
 		g.Name, _ = runner.Name(n, slot)
 		switch sid := shares.SIDs[slot]; {
+		case len(untouchedAt[slot]) > 0:
+			g.Untouched = untouchedAt[slot]
 		case deleted[slot]:
 			g.Gone = true
-		case sids[slot] != nil && ours[slot] == nil:
-			g.Untouched, g.SID = true, sids[slot].String()
 		case sids[slot] != nil:
 		case sid == nil:
 			g.Gone = true
@@ -523,7 +554,9 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 				g.Gone = true
 			}
 		}
-		if !g.Gone {
+		// One left as it is (by its name, or renamed) keeps nothing: a
+		// rerun can't change it.
+		if !g.Gone && len(g.Untouched) == 0 {
 			accountLeft = true
 		}
 	}
@@ -615,20 +648,13 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 	if err := removeIfThere(agentDir); err != nil && !inUse(err) {
 		left("the folder "+agentDir, err)
 	}
-	// The record of the run accounts' SIDs is kept, and said, for a
-	// share's entries left, or for a run account left; it is kept, unsaid
-	// as left, for a recorded run account that has another name now,
-	// which the accounts named say: the uninstall run once it is deleted
-	// removes what is left of it by its SID.
-	// A record that can't be trusted is kept too, untouched, and said:
-	// it may be the only copy of the SIDs, and a later uninstall that can
-	// read it removes what is left of the accounts it names.
+	// The record of the run accounts' SIDs, and the program folder with
+	// it, are kept only while a rerun can finish something by itself: a
+	// share's entries left with a run account a rerun removes, or a run
+	// account (or its entries) left by a refusal or a lookup. An account
+	// left as it is keeps nothing (the lead's decision 1, GC #36369).
 	sharesOpen := len(shares.Left) > 0 || shares.Unread != ""
-	if why != "" {
-		u.Left = append(u.Left, fmt.Sprintf("the record of the run accounts' SIDs: %s. It is kept as it is, and no run account was touched. Once it can be read, run uninstall again; if it is damaged, an administrator deletes it first, and uninstall then leaves the run accounts as they are and names them", why))
-	}
-	keepRecord := runnerLeft || (accountLeft && sharesOpen)
-	removeProgramFolder(n, u, keepRecord || why != "" || renamed, keepRecord)
+	removeProgramFolder(n, u, runnerLeft || (accountLeft && sharesOpen))
 	// After the program folder: a shortcut left does not keep the
 	// upgrade's hold.
 	uninstallShortcuts(n, u)
@@ -663,7 +689,7 @@ func inUse(err error) bool {
 // program folder, then the folder and %ProgramFiles%\VettID if nothing
 // else is in them. A file in use (the program running this uninstall)
 // and its folder are removed at the next restart.
-func removeProgramFolder(n string, u *Uninstalled, keepRecord, sayKept bool) {
+func removeProgramFolder(n string, u *Uninstalled, keepRecord bool) {
 	pf, err := knownFolder(windows.FOLDERID_ProgramFiles)
 	if err != nil {
 		u.Left = append(u.Left, fmt.Sprintf("the program folder (the Program Files folder: %v)", err))
@@ -686,12 +712,10 @@ func removeProgramFolder(n string, u *Uninstalled, keepRecord, sayKept bool) {
 	// So does a record of the run accounts' SIDs that a stop left half
 	// written: the record itself is whole without it.
 	names := []string{programName, launcherName, sharesLeftName + ".next", sidRecordName + ".next"}
-	switch {
-	case keepRecord && sayKept:
+	if keepRecord {
 		// A later uninstall checks the accounts left against it.
 		u.Left = append(u.Left, fmt.Sprintf("%s (kept while a run account is left)", filepath.Join(dir, sidRecordName)))
-	case keepRecord:
-	default:
+	} else {
 		names = append(names, sidRecordName)
 	}
 	// What an upgrade left: a staged .new, an .old not yet dropped, and

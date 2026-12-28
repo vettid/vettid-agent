@@ -584,6 +584,10 @@ func TestRemoveMade(t *testing.T) {
 	if _, found, err := localUser(name); err != nil || found {
 		t.Errorf("removed: found %v, %v", found, err)
 	}
+	// Its rights go after it, by its SID.
+	if got, err := rights(sid); err != nil || len(got) > 0 {
+		t.Errorf("its rights, after the removal: %v, %v", got, err)
+	}
 	if err := RemoveMade(n, 1, sid); err != nil {
 		t.Errorf("already gone: %v", err)
 	}

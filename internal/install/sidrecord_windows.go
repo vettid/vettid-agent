@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -183,7 +184,7 @@ func adminOrSystem(s *windows.SID) bool {
 // No migration: an install with no record is uninstalled and made again.
 func checkSIDRecord(dir string, now map[int]*windows.SID) error {
 	untrusted := func(what string) error {
-		return fmt.Errorf("%w: the record of this install's run accounts, %s, %s, so they can't be told from someone else's. Nothing was changed. Run uninstall, then install and pair again", ErrRecordUntrusted, filepath.Join(dir, sidRecordName), what)
+		return &recordUntrusted{fmt.Sprintf("the record of this install's run accounts, %s, %s, so they can't be told from someone else's. Nothing was changed. Run uninstall, then install and pair again", filepath.Join(dir, sidRecordName), what)}
 	}
 	rec, err := recordRead(dir)
 	switch {
@@ -206,6 +207,26 @@ func checkSIDRecord(dir string, now map[int]*windows.SID) error {
 	}
 	return nil
 }
+
+// recordUntrusted is ErrRecordUntrusted with its text alone, as it is
+// shown: the sentinel's own words are not added to it.
+type recordUntrusted struct{ text string }
+
+func (e *recordUntrusted) Error() string { return e.text }
+func (e *recordUntrusted) Is(target error) bool {
+	return target == ErrRecordUntrusted || target == ErrNeedsReinstall
+}
+
+// ErrNeedsReinstall: upgrade or repair refused, before any change, with
+// a text that says to uninstall, then install and pair again: running
+// it again would refuse the same way.
+var ErrNeedsReinstall = errors.New("the pairing must be uninstalled and installed again")
+
+// needsReinstall is ErrNeedsReinstall with its text alone.
+type needsReinstall struct{ text string }
+
+func (e *needsReinstall) Error() string        { return e.text }
+func (e *needsReinstall) Is(target error) bool { return target == ErrNeedsReinstall }
 
 // uninstallRecord reads, for uninstall, the record in the program folder
 // dir: the slots it vouches for, and, when it is there but can't be
@@ -230,7 +251,17 @@ func uninstallRecord(dir string) (map[int]*windows.SID, string) {
 			return nil, fmt.Sprintf("%s can't be inspected (%v)", path, err)
 		}
 	}
+	// Another program holding it open (an antivirus scan, a backup) is
+	// waited for a few seconds; then it is not trusted, and uninstall
+	// goes on (the lead's call, GC #36371).
 	rec, err := recordRead(dir)
+	for _, w := range recordRetries {
+		if !busy(err) {
+			break
+		}
+		time.Sleep(w)
+		rec, err = recordRead(dir)
+	}
 	switch {
 	case errors.Is(err, errNoRecord):
 		return nil, ""
@@ -239,6 +270,11 @@ func uninstallRecord(dir string) (map[int]*windows.SID, string) {
 	}
 	return rec, ""
 }
+
+// recordRetries are the waits before each new read of a record another
+// program holds open: about four seconds in all (chosen; not in the
+// spec). A variable for tests.
+var recordRetries = []time.Duration{100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
 
 // withoutPath is err's text without the path it starts with, for a text
 // that names the path itself.

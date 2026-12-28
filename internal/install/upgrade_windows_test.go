@@ -177,6 +177,43 @@ func TestSIDRecordOwner(t *testing.T) {
 // The record as install writes it reads back; one whose list lets
 // Everyone write, or not of its form, is refused; a SID changed since is
 // refused. CI only (owned by Administrators needs an elevated process).
+// A real record held open by another program with no sharing: read
+// again while it is held briefly, and trusted; held throughout, not
+// trusted, with the sharing violation said.
+func TestSIDRecordHeldOpen(t *testing.T) {
+	requireElevatedInstall(t)
+	dir := t.TempDir()
+	sids := map[int]*windows.SID{1: mustSID(t, "S-1-5-21-1-2-3-2001"), 2: mustSID(t, "S-1-5-21-1-2-3-2002")}
+	if err := writeSIDRecord(dir, sids); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, sidRecordName)
+	hold := func() windows.Handle {
+		p, _ := windows.UTF16PtrFromString(path)
+		h, err := windows.CreateFile(p, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	h := hold()
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		windows.CloseHandle(h)
+	}()
+	if rec, why := uninstallRecord(dir); why != "" || !rec[1].Equals(sids[1]) || !rec[2].Equals(sids[2]) {
+		t.Errorf("held briefly: %v, %q", rec, why)
+	}
+	h = hold()
+	defer windows.CloseHandle(h)
+	saved := recordRetries
+	t.Cleanup(func() { recordRetries = saved })
+	recordRetries = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
+	if rec, why := uninstallRecord(dir); rec != nil || !strings.HasPrefix(why, path+" can't be read (") {
+		t.Errorf("held throughout: %v, %q", rec, why)
+	}
+}
+
 func TestSIDRecordReal(t *testing.T) {
 	requireElevatedInstall(t)
 	dir := t.TempDir()
@@ -508,7 +545,7 @@ func TestUpgradeChecks(t *testing.T) {
 		"the member":      {func(f *fakeUpgrade) { f.checkMember = func(Member) error { return ErrAdministrator } }, "no longer passes install's checks"},
 		"not install's":   {func(f *fakeUpgrade) { f.checkErr = errors.New("another program") }, "not as install makes it"},
 		"a run account":   {func(f *fakeUpgrade) { f.problems = []string{"its password expires"} }, "its password expires"},
-		"no run account":  {func(f *fakeUpgrade) { delete(f.sids, 2) }, "is not there"},
+		"no run account":  {func(f *fakeUpgrade) { delete(f.sids, 2) }, "is not there. Nothing was changed. Run uninstall, then install and pair again"},
 		"another SID":     {func(f *fakeUpgrade) { f.record = map[int]*windows.SID{1: f.sids[1], 2: other} }, "not this install's account"},
 		"a bad record":    {func(f *fakeUpgrade) { f.recordErr = errors.New("it lets S-1-1-0 change it") }, "lets S-1-1-0"},
 		"the same folder": {func(f *fakeUpgrade) { f.src = filepath.Join(f.pf, "VettID", "work") }, "is the installed program"},
@@ -658,11 +695,18 @@ func TestUpgradeRecordUntrusted(t *testing.T) {
 			if repair {
 				stopped = ErrRepairStopped
 			}
-			if !errors.Is(err, stopped) || !errors.Is(err, ErrRecordUntrusted) || !strings.Contains(err.Error(), c.want) {
+			// The whole line as shown: the stop's words, then the text
+			// alone.
+			if !errors.Is(err, stopped) || !errors.Is(err, ErrRecordUntrusted) || !strings.HasPrefix(err.Error(), stopped.Error()+": the record of this install's run accounts, ") || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), ErrRecordUntrusted.Error()) {
 				t.Errorf("%s, repair %v: %v", name, repair, err)
 			}
 			if got := strings.Join(f.log, " "); strings.Contains(got, "hold") || strings.Contains(got, "record") || strings.Contains(got, "disable") {
 				t.Errorf("%s, repair %v: steps %s", name, repair, got)
+			}
+			// No member check either: on a domain member it makes and
+			// starts a service.
+			if len(f.tokenChecked) > 0 {
+				t.Errorf("%s, repair %v: the member's token was checked", name, repair)
 			}
 		}
 	}

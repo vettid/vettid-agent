@@ -359,9 +359,6 @@ func removeByName(name string, made *windows.SID) error {
 		if err := setFlags(name, disabledFlags(info.flags)); err != nil {
 			return fmt.Errorf("removing runner %s: disabling it first (nothing else changed): %w", name, err)
 		}
-		if err := removeAllRights(info.sid); err != nil {
-			return fmt.Errorf("removing runner %s's rights (the account remains, disabled, so a retry finds them): %w", name, err)
-		}
 	}
 	if err := unhide(name); err != nil {
 		if found {
@@ -384,11 +381,20 @@ func removeByName(name string, made *windows.SID) error {
 			}
 		}
 		if err := netUserDel(name); err != nil {
-			return fmt.Errorf("%w (the account remains, disabled)", err)
+			return fmt.Errorf("%w (the account remains, disabled, with its rights)", err)
+		}
+		// Its rights after it, by its SID: an account that stays keeps
+		// its denied sign-ins.
+		if err := removeAllRights(info.sid); err != nil {
+			return fmt.Errorf("%w: runner %s is deleted, but its rights could not all be taken off its SID %s: %v", ErrRightsLeft, name, info.sid, err)
 		}
 	}
 	return nil
 }
+
+// ErrRightsLeft: the runner account is deleted, but rights may be left
+// on its SID.
+var ErrRightsLeft = errors.New("rights are left on a deleted runner's SID")
 
 // Report is what Check read about a runner account.
 type Report struct {

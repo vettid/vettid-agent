@@ -212,7 +212,7 @@ func runUpgrade(name string, stdout, stderr io.Writer) int {
 		printNote(stdout, u.Note)
 	}
 	switch {
-	case stopped && errors.Is(err, installer.ErrRecordUntrusted):
+	case stopped && errors.Is(err, installer.ErrNeedsReinstall):
 		// The error says what to do instead of an upgrade.
 		fmt.Fprintf(stderr, "vettid-agent install: %s\n", installer.UpgradeErrorText(err, u.Member, installer.ActUpgrade))
 		fmt.Fprintf(stdout, "Pairing %s was not upgraded: its program is as it was.\n", name)
@@ -302,7 +302,7 @@ func runRepair(name string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "Pairing %s's repair failed part way: the connector's start is disabled and its runs are held. Once the reason is dealt with, run the repair again.\n", name)
 	case errors.Is(err, installer.ErrRepairRunsHeld):
 		fmt.Fprintf(stdout, "Pairing %s's runs stay held. Once the reason is dealt with, run the repair again.\n", name)
-	case errors.Is(err, installer.ErrRepairStopped) && errors.Is(err, installer.ErrRecordUntrusted):
+	case errors.Is(err, installer.ErrRepairStopped) && errors.Is(err, installer.ErrNeedsReinstall):
 		fmt.Fprintf(stdout, "Pairing %s was not repaired: no password or file was changed, and its runs are as they were.\n", name)
 	case errors.Is(err, installer.ErrRepairStopped):
 		fmt.Fprintf(stdout, "Pairing %s was not repaired: no password or file was changed, and its runs are as they were. Once the reason is dealt with, run the repair again.\n", name)

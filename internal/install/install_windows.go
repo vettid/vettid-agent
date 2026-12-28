@@ -841,8 +841,10 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 		// while its name still has that SID.
 		var made *windows.SID
 		// tok is its batch logon's token, from the runner step to the
-		// deny step.
+		// deny step; denyTried, that the deny step began, so the
+		// runner's undo takes its entries off.
 		var tok windows.Token
+		denyTried := false
 		removeRunner := func() error {
 			sid, ok, err := runnerLocalSID(o.Name, slot)
 			switch {
@@ -855,8 +857,22 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			}
 			// By the SID made: the remover checks it again itself, just
 			// before each change.
-			if err := runnerRemove(o.Name, slot, made); err != nil {
-				return fmt.Errorf("removing the run account %s: %w", name, err)
+			rerr := runnerRemove(o.Name, slot, made)
+			if rerr != nil && !errors.Is(rerr, runner.ErrRightsLeft) {
+				return fmt.Errorf("removing the run account %s: %w", name, rerr)
+			}
+			// Its deny entries after it, by its SID, as uninstall does:
+			// an account that stays keeps every one. While any may be
+			// left, the record keeps its SID, so that uninstall takes them
+			// off.
+			if denyTried {
+				if err := taskDenyRemove(made); err != nil {
+					return fmt.Errorf("the run account %s is removed, but its scheduled-task deny entries could not all be taken off (%v); the record of the run accounts' SIDs %s keeps its SID, so that uninstall takes them off", name, err, record)
+				}
+			}
+			// Rights left on its SID keep it in the record too.
+			if rerr != nil {
+				return fmt.Errorf("the run account %s is removed, but its rights could not all be taken off (%v); the record of the run accounts' SIDs %s keeps its SID, so that uninstall takes them off", name, rerr, record)
 			}
 			// Off the record once it is gone; while the record still
 			// names it, an uninstall removes what is left of it by its
@@ -908,7 +924,7 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 			undo: removeRunner,
 		})
 		// Scheduled tasks denied to it (AGENT-PLAN A3.10c, A5.5): undone
-		// before the account is removed, never left on a SID reused.
+		// with the account, after it is removed.
 		steps = append(steps, step{
 			what: "the scheduled-task deny entry for the run account " + name,
 			do: func() error {
@@ -916,6 +932,7 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				// again here, as no undo runs for a step that failed.
 				// What the account could change is judged with its own
 				// logon's token: every group Windows gives a run.
+				denyTried = true
 				err := taskDenyAdd(made, tok)
 				if tok != 0 {
 					tok.Close()
@@ -926,7 +943,9 @@ func realSteps(o Options, in *Installed) ([]step, error) {
 				}
 				return nil
 			},
-			undo: func() error { return taskDenyRemove(made) },
+			// Taken off by the runner's undo, after the account: an
+			// account whose removal fails keeps them.
+			undo: func() error { return nil },
 			left: func() string {
 				folders, _ := taskdeny.Folders()
 				return fmt.Sprintf("the scheduled-task deny entries for the run account %s (%s) on %s and on the task files and folders under them", name, made, strings.Join(folders, " and "))

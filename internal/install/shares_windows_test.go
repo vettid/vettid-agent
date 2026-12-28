@@ -357,12 +357,26 @@ func TestUninstallSharesListSIDs(t *testing.T) {
 		listed(f, d)
 		delete(f.sids, 2)
 		f.sidsThere = map[string]bool{"S-1-5-21-1-2-3-2002": true}
-		u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
-		if got := strings.Join(f.log, " "); strings.Contains(got, "unshare") {
-			t.Errorf("removed: %s", got)
+		// Slot 2's account is under another name now: left as it is,
+		// its entries too; slot 1's are taken off, and the folder is
+		// named. Nothing else is kept.
+		undo := shareUndo
+		shareUndo = func(folder string, a share.Accounts, own []string, until time.Time) (bool, error) {
+			if a.Runners[1] != nil || !a.Runners[0].Equals(f.sids[1]) {
+				t.Errorf("unshared for %v", a.Runners)
+			}
+			return undo(folder, a, own, until)
 		}
-		if l := leftWith(u, d); !strings.Contains(l, "now names another account") {
-			t.Errorf("left: %v", u.Left)
+		u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+		if got := strings.Join(f.log, " "); !strings.Contains(got, "unshare a") || !strings.Contains(got, " delete ") {
+			t.Errorf("steps: %s", got)
+		}
+		if !errors.Is(err, ErrAccountsUntouched) || len(u.Left) > 0 || !slices.Equal(u.Unattributed, []string{d}) || len(u.Untouched) != 1 || u.Untouched[0].Now == "" {
+			t.Errorf("Uninstall: %v, left %v, unattributed %v, untouched %+v", err, u.Left, u.Unattributed, u.Untouched)
+		}
+		notTouched(t, f, mustSID(t, "S-1-5-21-1-2-3-2002"))
+		if _, err := os.Lstat(f.state()); !errors.Is(err, os.ErrNotExist) || f.programThere() {
+			t.Errorf("kept: the state folder %v, the program folder %v", err, f.programThere())
 		}
 	})
 	t.Run("account gone, SID names none", func(t *testing.T) {
@@ -566,8 +580,8 @@ func TestUninstallSharesRecordedSID(t *testing.T) {
 		switch {
 		case !there && (used == nil || !used.Equals(gone)):
 			t.Errorf("names none: slot 2 unshared for %v (left %v)", used, u.Left)
-		case there && (used != nil || !strings.Contains(leftWith(u, ds[0]), "now names another account")):
-			t.Errorf("names another: unshared for %v, left %v", used, u.Left)
+		case there && (used != nil || !slices.Equal(u.Unattributed, ds) || len(u.Left) > 0):
+			t.Errorf("names another: unshared for %v, left %v, unattributed %v", used, u.Left, u.Unattributed)
 		}
 	}
 }
@@ -819,9 +833,10 @@ func TestUninstallSharesListGoneAtEnd(t *testing.T) {
 	}
 }
 
-// A run account gone before whose SID now names another account, or
-// can't be looked up: not said to give nobody access, and what is
-// needed for a rerun is kept, as for an account left.
+// A run account gone before whose SID can't be looked up: not said to
+// give nobody access, and what is needed for a rerun is kept, as for an
+// account left. (One whose SID names another account is left as it is,
+// and keeps nothing: TestUninstallSharesListSIDs.)
 func TestUninstallSharesSIDStillThere(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -830,7 +845,6 @@ func TestUninstallSharesSIDStillThere(t *testing.T) {
 		want  string
 		out   string
 	}{
-		{"names another", true, nil, "now names another account", "an administrator renames it back to vtdr-"},
 		{"not looked up", false, errors.New("the lookup failed"), "could not be looked up", "Once the SID S-1-5-21-1-2-3-2002 of slot 2's run account can be looked up, run uninstall again."},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -979,29 +993,15 @@ func TestUninstallGoneAccountNoShares(t *testing.T) {
 		if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 1 ") || strings.Contains(got, "undeny 2") || strings.Contains(got, "remove 2") || strings.Contains(got, "unright") {
 			t.Errorf("steps: %s", got)
 		}
-		// The record is kept, not said as left, for the uninstall run
-		// once the account is deleted.
-		if !f.programThere() {
-			t.Error("the program folder, with the record, is gone")
+		// Nothing is kept for it (the lead's decision 1, GC #36369):
+		// named once, then it is the administrator's.
+		if f.programThere() {
+			t.Error("the program folder is still there")
 		}
-		// Run again with it still there: named again, never a plain
-		// success.
 		delete(f.sids, 1)
 		f.log = nil
-		if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); !errors.Is(err, ErrAccountsUntouched) || len(u.Untouched) != 1 {
-			t.Errorf("rerun: %v, untouched %+v", err, u.Untouched)
-		}
-		// Deleted: what is left of it goes by its SID, and the record
-		// with the folder.
-		f.sidsThere, f.log = nil, nil
 		if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || len(u.Left) > 0 {
-			t.Errorf("after the delete: %v, left %q", err, u.Left)
-		}
-		if got := strings.Join(f.log, " "); !strings.Contains(got, "undeny 2 unright "+gone.String()+" remove 2") {
-			t.Errorf("after the delete, steps: %s", got)
-		}
-		if f.programThere() {
-			t.Error("after the delete: the program folder is still there")
+			t.Errorf("rerun: %v, left %q", err, u.Left)
 		}
 	})
 	t.Run("not looked up", func(t *testing.T) {
@@ -1029,11 +1029,23 @@ func TestUninstallGoneAccountNoShares(t *testing.T) {
 
 // With only an earlier uninstall's list (no record of the shares, no
 // record of the SIDs), a run account gone by its name whose SID, as the
-// list names it, still names an account or can't be looked up: the
-// list is kept, its folder named with the slot, the SID and the way
-// out, and a rerun keeps it again.
+// list names it, can't be looked up: the list is kept, its folder named
+// with the slot, the SID and the way out, and a rerun keeps it again.
+// One whose SID names an account is left as it is: the other's entries
+// are taken off, the folder is named, and nothing is kept.
 func TestUninstallGoneAccountListOnly(t *testing.T) {
-	for _, there := range []bool{true, false} {
+	t.Run("there=true", func(t *testing.T) {
+		f := newFakeUninstall(t)
+		d := filepath.Join(t.TempDir(), "a")
+		f.left = &sharesLeft{Runners: []string{f.sids[1].String(), f.sids[2].String()}, Member: "S-1-5-21-1-2-3-1001", Folders: []string{d}}
+		gone := slotGoneBefore(t, f, false, true)
+		u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+		if !errors.Is(err, ErrAccountsUntouched) || len(u.Left) > 0 || !slices.Equal(u.Unattributed, []string{d}) || f.left != nil {
+			t.Errorf("Uninstall: %v, left %q, unattributed %v, list %+v", err, u.Left, u.Unattributed, f.left)
+		}
+		notTouched(t, f, gone)
+	})
+	for _, there := range []bool{false} {
 		t.Run(fmt.Sprint("there=", there), func(t *testing.T) {
 			f := newFakeUninstall(t)
 			d := filepath.Join(t.TempDir(), "a")
@@ -1166,5 +1178,100 @@ func TestUninstallSharesCaseKept(t *testing.T) {
 	steps := strings.Join(f.log, " ")
 	if err != nil || !strings.Contains(steps, "unshare proj") || !strings.Contains(steps, "unshare PROJ") {
 		t.Errorf("Uninstall: %v, steps %s, left %q", err, steps, u.Left)
+	}
+}
+
+// An account left as it is never keeps anything else (the lead's
+// decision 1, GC #36369), with a shared folder recorded: for no record, a
+// damaged one, one without slot 2, and slot 2's run account under
+// another name, each with the keys deleted by the service or (forget
+// failed) overwritten with --keys-overwrite, the keys and state, the
+// service, the configuration, the program and the record go; the
+// outcome is its own, and the folder is named.
+func TestUninstallUntouchedKeepsNothing(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		set  func(f *fakeUninstall)
+	}{
+		{"no record", func(f *fakeUninstall) { f.rec = nil }},
+		{"damaged record", func(f *fakeUninstall) {
+			f.recErr = errors.New(filepath.Join(f.pf, "VettID", "work", sidRecordName) + ": it is not of its form")
+		}},
+		{"slot 2 missing", func(f *fakeUninstall) { f.rec = map[int]*windows.SID{1: f.sids[1]} }},
+		{"renamed", func(f *fakeUninstall) {
+			s := f.sids[2]
+			delete(f.sids, 2)
+			f.named = map[string]string{s.String(): `PC\old-runner`}
+			f.sidsThere = map[string]bool{s.String(): true}
+		}},
+	} {
+		for _, overwrite := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, overwrite %v", c.name, overwrite), func(t *testing.T) {
+				f := newFakeUninstall(t)
+				ds := withShares(t, f, "a")
+				c.set(f)
+				if overwrite {
+					f.forgetErr = errors.New("no answer")
+				}
+				u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: overwrite})
+				if !errors.Is(err, ErrAccountsUntouched) || len(u.Left) > 0 || len(u.Untouched) == 0 || !slices.Equal(u.Unattributed, ds) {
+					t.Fatalf("Uninstall: %v, left %q, untouched %+v, unattributed %v", err, u.Left, u.Untouched, u.Unattributed)
+				}
+				got := strings.Join(f.log, " ")
+				state := " state "
+				if overwrite {
+					state = " state-overwrite "
+				}
+				if !strings.Contains(got, state) || !strings.Contains(got, " delete event ") || u.Overwritten != overwrite {
+					t.Errorf("steps: %s (overwritten %v)", got, u.Overwritten)
+				}
+				if _, err := os.Lstat(f.state()); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the state folder: %v", err)
+				}
+				if _, err := os.Lstat(f.cfg); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the configuration: %v", err)
+				}
+				if f.programThere() {
+					t.Error("the program folder, with the record, is still there")
+				}
+				// With no run account's SID known, no folder is touched
+				// (and no list of shares left is written).
+				if (c.name == "no record" || c.name == "damaged record") && strings.Contains(got, "unshare") {
+					t.Errorf("unshared with no SID known: %s", got)
+				}
+			})
+		}
+	}
+	// A share's removal refused as well: named as left, but nothing is
+	// kept for it, since a rerun would change nothing.
+	f := newFakeUninstall(t)
+	ds := withShares(t, f, "a")
+	f.rec = map[int]*windows.SID{1: f.sids[1]}
+	f.shareErr[ds[0]] = windows.ERROR_ACCESS_DENIED
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) || leftWith(u, ds[0]) == "" || leftWith(u, sidRecordName) != "" || f.programThere() {
+		t.Errorf("a refused share too: %v, left %q, program %v", err, u.Left, f.programThere())
+	}
+}
+
+// A shared folder that can't be reached keeps neither the keys nor the
+// service, also with a run account left: it is named, with the SIDs.
+func TestUninstallShareUnreachableKeepsNoKeys(t *testing.T) {
+	f := newFakeUninstall(t)
+	ds := withShares(t, f, "a")
+	f.shareErr[ds[0]] = windows.ERROR_PATH_NOT_FOUND
+	f.removeErr = errors.New("in use")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if got := strings.Join(f.log, " "); !strings.Contains(got, " state ") || !strings.Contains(got, " delete event ") {
+		t.Errorf("steps: %s", got)
+	}
+	if _, err := os.Lstat(f.state()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the state folder: %v", err)
+	}
+	if l := leftWith(u, ds[0]); !strings.Contains(l, "S-1-5-21-1-2-3-2001") || !strings.Contains(l, "S-1-5-21-1-2-3-2002") {
+		t.Errorf("left: %q", l)
 	}
 }

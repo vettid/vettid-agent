@@ -70,6 +70,12 @@ type sharesUndone struct {
 	// slot: the account's now, or the one install recorded for an
 	// account gone, when it names no account.
 	SIDs map[int]*windows.SID
+	// Unknown are the slots whose entries were left as they are (an
+	// account left as it is, or no SID known); Unattributed, the folders
+	// done (or not, with no run account's SID at all) where such entries
+	// may be left.
+	Unknown      []int
+	Unattributed []string
 }
 
 // removeShares removes every recorded share's entries (final, pending or
@@ -190,28 +196,32 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 		slot := i + 1
 		now := live[slot]
 		var was *windows.SID
-		if prior != nil {
+		if prior != nil && prior.Runners[i] != "" {
 			was, _ = windows.StringToSid(prior.Runners[i])
 			if now != nil && !now.Equals(was) {
 				return fail(fmt.Sprintf("the run account of slot %d now has the SID %s, not %s, which an earlier uninstall listed", slot, now, was))
 			}
 		}
 		if now == nil {
-			// Not this computer's account now: the SID listed, or else the
-			// one install recorded, is used only if it names no account at
-			// all.
+			// Not an account this uninstall removes: the SID listed, or
+			// else the one install recorded, is used only if it names no
+			// account at all. Otherwise its entries are left as they are
+			// (an account left as it is, or no SID known): never guessed,
+			// and kept apart from what a rerun can finish.
 			if was == nil {
 				was = recorded[slot]
 			}
-			if was == nil {
-				return fail(fmt.Sprintf("the SID of the run account of slot %d is not known", slot))
+			there := false
+			if was != nil {
+				var err error
+				if there, err = sidThere(was); err != nil {
+					return fail(fmt.Sprintf("the SID %s of slot %d's run account could not be looked up: %v", was, slot, err))
+				}
 			}
-			there, err := sidThere(was)
-			if err != nil {
-				return fail(fmt.Sprintf("the SID %s of slot %d's run account could not be looked up: %v", was, slot, err))
-			}
-			if there {
-				return fail(fmt.Sprintf("the SID %s of slot %d's run account, which is gone, now names another account", was, slot))
+			if was == nil || there {
+				out.Unknown = append(out.Unknown, slot)
+				out.SIDs[slot] = nil
+				continue
 			}
 			now = was
 		}
@@ -235,10 +245,25 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 	}
 	// The three SIDs differ, as the list's read checks: a list naming one
 	// twice would be refused by the next uninstall.
-	if a.Runners[0].Equals(a.Runners[1]) || a.Member.Equals(a.Runners[0]) || a.Member.Equals(a.Runners[1]) {
+	if len(out.Unknown) == runner.Slots {
+		// No run account's entries to take off: each folder is named,
+		// and nothing is kept for it.
+		for _, d := range folders {
+			out.Unattributed = append(out.Unattributed, d)
+		}
+		return out
+	}
+	differ := func(x, y *windows.SID) bool { return x == nil || y == nil || !x.Equals(y) }
+	if !differ(a.Runners[0], a.Runners[1]) || !differ(a.Member, a.Runners[0]) || !differ(a.Member, a.Runners[1]) {
 		return fail(fmt.Sprintf("the run accounts' SIDs %s and %s and the member's %s are not three different SIDs", a.Runners[0], a.Runners[1], a.Member))
 	}
-	list := &sharesLeft{Runners: []string{a.Runners[0].String(), a.Runners[1].String()}, Member: a.Member.String(), Folders: folders}
+	sidText := func(s *windows.SID) string {
+		if s == nil {
+			return ""
+		}
+		return s.String()
+	}
+	list := &sharesLeft{Runners: []string{sidText(a.Runners[0]), sidText(a.Runners[1])}, Member: a.Member.String(), Folders: folders}
 	if err := sharesLeftWrite(progDir, list); err != nil {
 		return fail(fmt.Sprintf("the list of shares left could not be written in the program folder, so no share's entries were removed: %v", err))
 	}
@@ -266,6 +291,10 @@ func removeShares(n, state, progDir string, owner *windows.SID, recorded, live m
 			continue
 		}
 		out.Removed = append(out.Removed, d)
+		// Entries of a SID not known may be left there: named.
+		if len(out.Unknown) > 0 {
+			out.Unattributed = append(out.Unattributed, d)
+		}
 		// Not said after an earlier uninstall's list: that one may have
 		// cleared the folder already.
 		if !had && prior == nil && final(d) {
@@ -452,9 +481,15 @@ func reportShares(u *Uninstalled, s sharesUndone, slots []slotGone, kept bool) {
 			} else {
 				each = append(each, fmt.Sprintf("Once the SID %s of slot %d's run account can be looked up, run uninstall again.", sid, slot))
 			}
-		case g.Untouched:
+		case len(g.Untouched) > 0:
 			left = true
-			each = append(each, fmt.Sprintf("The account %s (%s) has the name of slot %d's run account, and no record of this install vouches for it, so it was left as it is and entries for it may give it access: an administrator takes them off by hand, in the folder's Properties, Security.", g.Name, g.SID, slot))
+			for _, a := range g.Untouched {
+				if a.Now == "" {
+					each = append(each, fmt.Sprintf("The account %s (%s) has the name of slot %d's run account, and no record of this install vouches for it, so it was left as it is and entries for it may give it access: an administrator takes them off by hand, in the folder's Properties, Security.", a.Name, a.SID, slot))
+				} else {
+					each = append(each, fmt.Sprintf("Slot %d's run account (%s) is now named %s and was left as it is, so its entries still give it access: an administrator takes them off by hand, in the folder's Properties, Security.", slot, a.SID, displayText(a.Now)))
+				}
+			}
 		case g.Gone && s.SIDs[slot] == nil:
 			each = append(each, fmt.Sprintf("The run account of slot %d is deleted; its SID is not known, so whether its entries give an account access can't be told.", slot))
 		case g.Gone:
@@ -501,10 +536,10 @@ type slotGone struct {
 	// the run account's name.
 	Named bool
 	Name  string
-	// Untouched: an account under the run account's name that no record
-	// vouches for, left as it is; SID is its SID.
-	Untouched bool
-	SID       string
+	// Untouched are the accounts of the slot left as they are: one under
+	// the run account's name that no record vouches for, or the run
+	// account under another name now.
+	Untouched []UntouchedAccount
 }
 
 // asideAdvice is what is said of a list of shares left moved aside.
@@ -530,3 +565,7 @@ func displayText(s string) string {
 // displayPath is p as display text (share.Display), so a folder's name
 // can't change how the rest of the text reads.
 func displayPath(p string) string { return share.Display(p) }
+
+// DisplayText is s as uninstall shows a name or a path it did not choose:
+// as displayText.
+func DisplayText(s string) string { return displayText(s) }

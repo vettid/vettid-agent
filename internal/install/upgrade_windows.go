@@ -343,17 +343,6 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	if err := adminOnlyFolders(u.ProgramDir); err != nil {
 		return stop("the program folder: %w", err)
 	}
-	// A domain member's own token, checked by the installed program, in
-	// the folder just checked: here for a repair, which runs from that
-	// program; for an upgrade, by the new program once it is in place
-	// (step 4), with the old files put back if it refuses.
-	if o.repair {
-		note, err := checkMemberToken(m, filepath.Join(u.ProgramDir, programName))
-		u.Note = joinNote(u.Note, note)
-		if err != nil {
-			return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, &memberRefused{err})
-		}
-	}
 	sids := map[int]*windows.SID{}
 	for slot := 1; slot <= runner.Slots; slot++ {
 		name, err := runner.Name(n, slot)
@@ -365,7 +354,7 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 		case err != nil:
 			return stop("the run account %s could not be looked up: %w", name, err)
 		case !ok:
-			return stop("the run account %s is not there", name)
+			return stop("%w", &needsReinstall{fmt.Sprintf("the run account %s is not there. Nothing was changed. Run uninstall, then install and pair again", name)})
 		}
 		sids[slot] = sid
 		p, err := runnerProblems(name)
@@ -392,6 +381,18 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	// the names (option b, GC #36358).
 	if err := checkSIDRecord(u.ProgramDir, sids); err != nil {
 		return stop("%w", err)
+	}
+	// A domain member's own token, checked by the installed program, in
+	// the folder checked above: here for a repair, which runs from that
+	// program; for an upgrade, by the new program once it is in place
+	// (step 4), with the old files put back if it refuses. After the
+	// record's check: this one makes and starts a service of its own.
+	if o.repair {
+		note, err := checkMemberToken(m, filepath.Join(u.ProgramDir, programName))
+		u.Note = joinNote(u.Note, note)
+		if err != nil {
+			return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, &memberRefused{err})
+		}
 	}
 
 	// The start as found, before anything changes it: kept in the hold
