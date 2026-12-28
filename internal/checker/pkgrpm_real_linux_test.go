@@ -257,3 +257,104 @@ func tamperRpm(t *testing.T, plain []string, check func(string) PkgFile) []strin
 	}
 	return done
 }
+
+// TestRpmRealOddNames builds a package whose files have a space, a quote, a
+// backslash, UTF-8, a dollar sign and a semicolon in their names (rpmbuild
+// refuses a control character in a name), a link and a %ghost, installs it,
+// and checks each as the real rpm prints it. It needs rpmbuild, and runs only
+// with VETTID_TEST_RPM_REAL_BUILD=1.
+func TestRpmRealOddNames(t *testing.T) {
+	if os.Getenv("VETTID_TEST_RPM_REAL") != "1" || os.Getenv("VETTID_TEST_RPM_REAL_BUILD") != "1" {
+		t.Skip("VETTID_TEST_RPM_REAL=1 and VETTID_TEST_RPM_REAL_BUILD=1, as root, on a throwaway Fedora with rpm-build")
+	}
+	if os.Geteuid() != 0 {
+		t.Fatal("run as root on a throwaway system")
+	}
+	names := []string{"with space", `q"uote`, `back\slash`, "utf8-é", "dollar$x", "semi;colon", "plain", "comma,name", "brace{x}", "star*", "-dash", "[bracket]"}
+	top := t.TempDir()
+	var list, spec strings.Builder
+	for _, n := range names {
+		list.WriteString("/opt/vt/" + n + "\n")
+		spec.WriteString(`"/opt/vt/` + strings.ReplaceAll(n, `"`, `\"`) + "\"\n")
+	}
+	for _, d := range []string{"SOURCES", "SPECS", "BUILD", "RPMS", "SRPMS"} {
+		if err := os.MkdirAll(filepath.Join(top, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for n, c := range map[string]string{"SOURCES/filelist.txt": list.String(), "SOURCES/files.spec": spec.String(),
+		"SPECS/t.spec": `Name: vttest
+Version: 1.0~rc1
+Release: 1
+Epoch: 2
+Summary: t
+License: MIT
+BuildArch: noarch
+%description
+t
+%install
+mkdir -p %{buildroot}/opt/vt
+while IFS= read -r f; do printf "%%s" "content of $f" > "%{buildroot}$f"; done < %{_sourcedir}/filelist.txt
+ln -s "with space" "%{buildroot}/opt/vt/lnk"
+%files -f %{_sourcedir}/files.spec
+/opt/vt/lnk
+%ghost /opt/vt/ghostfile
+`} {
+		if err := os.WriteFile(filepath.Join(top, n), []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"/usr/bin/rpmbuild", "--define", "_topdir " + top, "-bb", filepath.Join(top, "SPECS/t.spec")}} {
+		cmd := exec.Command(args[0], args[1:]...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("rpmbuild: %v\n%s", err, out)
+		}
+	}
+	pk, _ := filepath.Glob(filepath.Join(top, "RPMS/noarch/vttest-*.rpm"))
+	if len(pk) != 1 {
+		t.Fatalf("built %v", pk)
+	}
+	if out, err := exec.Command("/usr/bin/rpm", "-i", "--nodeps", "--noscripts", pk[0]).CombinedOutput(); err != nil {
+		t.Fatalf("rpm -i: %v\n%s", err, out)
+	}
+	defer exec.Command("/usr/bin/rpm", "-e", "--nodeps", "--noscripts", "vttest").Run()
+	rp := NewRpm()
+	c := &PkgChecker{Backends: []PkgBackend{rp}, Polkitd: []string{"/usr/bin/rpm"}}
+	var inputs []PkgInput
+	for _, n := range names {
+		inputs = append(inputs, PkgInput{Path: "/opt/vt/" + n, Kind: PkgHelper})
+	}
+	inputs = append(inputs, PkgInput{Path: "/opt/vt/lnk", Kind: PkgHelper})
+	_, fs, err := c.Check(context.Background(), inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range fs {
+		if f.Status != PkgOK {
+			t.Errorf("%q: %s", f.Path, f.Status)
+		}
+	}
+	// a changed file, the same size
+	if err := os.WriteFile("/opt/vt/with space", []byte("Content of /opt/vt/with space"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, fs, err = c.Check(context.Background(), inputs[:1])
+	if err != nil || fs[0].Status != PkgChanged {
+		t.Errorf("changed: %v %+v", err, fs)
+	}
+	// the ghost is not there; make it, and it is not checked
+	if err := os.WriteFile("/opt/vt/ghostfile", []byte("g"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, fs, err = c.Check(context.Background(), []PkgInput{{Path: "/opt/vt/ghostfile", Kind: PkgHelper}})
+	if err != nil || fs[0].Status != PkgNoDigest {
+		t.Errorf("ghost: %v %+v", err, fs)
+	}
+	m, err := rp.Lookup([]string{"/opt/vt/plain"})
+	if err != nil || len(m["/opt/vt/plain"].Owners) != 1 || m["/opt/vt/plain"].Owners[0] != "vttest-2:1.0~rc1-1.noarch" {
+		t.Errorf("owner: %v %+v", err, m)
+	}
+	if !t.Failed() {
+		fmt.Printf("PASS rpm-real-names: names=%d\n", len(names))
+	}
+}
