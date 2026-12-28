@@ -28,6 +28,7 @@ type fakeRpmSys struct {
 	pkgs []*fakeRpmPkg
 	log  []string // every program run, as "<base> <args>"
 	// what the fakes say instead of the truth
+	evalErr string // rpm -E: standard error
 	evalOut *string                 // rpm -E
 	rawQf   map[string]qoAnswer     // a path: what -qf says instead
 	rawQ    map[string]qoAnswer     // a package argument: what -q says instead
@@ -174,6 +175,9 @@ func (a *fakeRpmSys) run(_ context.Context, prog string, args ...string) ([]byte
 		return nil, nil, 127, fmt.Errorf("unexpected program %s", prog)
 	}
 	if len(args) == 2 && args[0] == "-E" {
+		if a.evalErr != "" {
+			return []byte("/var/lib/rpm\n/var/lib/rpm/.rpm.lock\n"), []byte(a.evalErr), 0, nil
+		}
 		if a.evalOut != nil {
 			return []byte(*a.evalOut), nil, 0, nil
 		}
@@ -645,6 +649,15 @@ func TestRpmStderrAndFailuresAreNeverAPass(t *testing.T) {
 		if _, _, err := a.checker().Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}}); err == nil || errors.Is(err, ErrPkgNone) {
 			t.Errorf("rpm -E, %s: %v", name, err)
 		}
+	}
+}
+
+func TestRpmEvalOnStderrIsNeverAPass(t *testing.T) {
+	a := newFakeRpmSys(t)
+	a.install("gnome", "/usr/lib/h", "AAAA")
+	a.evalErr = "warning: a macro file\n"
+	if _, _, err := a.checker().Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}}); err == nil || errors.Is(err, ErrPkgNone) {
+		t.Fatalf("%v", err)
 	}
 }
 
