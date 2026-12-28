@@ -240,7 +240,7 @@ jobs:
                    TestSettleOldInUse TestUpgradeOrder TestUpgradeInheritedHold TestUpgradePublishHalf TestUpgradeHoldNotRemoved TestUninstallRecordAncestor TestUninstallSecondLookupErr TestUninstallSIDSnapshot TestUninstallRecordDiffers \
                    TestDropOldInUse TestUninstallUpgradeLeftovers TestUpgradeAnswered TestRepair \
                    TestLinkRoundTrip TestLinkShellReads TestParseLinkMalformed TestUpgradeShortcuts TestUninstallShortcuts TestRealStepsSource \
-                   TestShortcutChecksRefuse TestUninstallShortcutsFolderRefused TestRemoveShortcutsMadeFolder TestMakeShortcutsKeepsExisting TestShortcutsParentReal TestRefreshShortcutsCheckFails \
+                   TestShortcutChecksRefuse TestUninstallShortcutsFolderRefused TestRemoveShortcutsMadeFolder TestMakeShortcutsKeepsExisting TestShortcutsParentReal TestRefreshShortcutsCheckFails TestProgramsRefusalTexts TestShortcutsParentPlace TestShortcutsFolderMissing \
                    TestRepairChecks TestStartAsFound TestStartNotSetBackKeepsHold TestHoldState TestRepairRefusedAfterMixedRetry \
                    TestStartDisabledAcrossAttempts TestSettleLeftoversNotScheduled TestRepairRefusedOnBadHold TestHoldUpdateFails \
                    TestStartDefaultedHold TestHoldFilesReal TestRepairRegrants TestShareLock TestReadSharesNone TestSharesLeftFile; do

@@ -335,6 +335,9 @@ func preflight(n string, in *Installed) error {
 	}
 	state := filepath.Join(filepath.Dir(in.Config), strings.TrimSuffix(filepath.Base(in.Config), ".json"))
 	folder, err := shortcutsFolder()
+	if errors.Is(err, ErrProgramsMissing) {
+		return err
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInstallFailed, err)
 	}
@@ -350,7 +353,7 @@ func preflight(n string, in *Installed) error {
 	// there is one only an administrator can change; refused before any
 	// account is made.
 	if err := checkShortcutsParent(filepath.Dir(folder)); err != nil {
-		if errors.Is(err, ErrProgramsFolder) || errors.Is(err, ErrProgramsLink) {
+		if programsRefusal(err) {
 			return err
 		}
 		return fmt.Errorf("%w: %v", ErrInstallFailed, err)
@@ -358,7 +361,7 @@ func preflight(n string, in *Installed) error {
 	if _, err := os.Lstat(folder); err == nil {
 		h, err := holdShortcuts(folder)
 		if err != nil {
-			if errors.Is(err, ErrSharedFolder) || errors.Is(err, ErrProgramsFolder) || errors.Is(err, ErrProgramsLink) {
+			if errors.Is(err, ErrSharedFolder) || programsRefusal(err) {
 				return err
 			}
 			return fmt.Errorf("%w: %v", ErrInstallFailed, err)

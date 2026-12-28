@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -294,6 +295,29 @@ func TestInstallPreflight(t *testing.T) {
 		setup(t)
 		try(t, "COM1", ErrInstallFailed, "not a pairing's name")
 	})
+	// The Start menu's shared programs folder: missing, or refused by
+	// the program folder's rule above it, is its own refusal, not a
+	// failure to run again.
+	t.Run("Start menu folder missing", func(t *testing.T) {
+		pf, _ := setup(t)
+		knownFolder = func(id *windows.KNOWNFOLDERID) (string, error) {
+			if id == windows.FOLDERID_CommonPrograms {
+				return "", syscall.Errno(0x80070002)
+			}
+			return pf, nil
+		}
+		try(t, "work", ErrProgramsMissing, "Windows can't find it")
+	})
+	for _, e := range []error{ErrProgramsMissing, ErrProgramsPlace, ErrProgramsLink, ErrProgramsFolder} {
+		t.Run("Start menu folder refused: "+e.Error(), func(t *testing.T) {
+			setup(t)
+			checkShortcutsParent = func(string) error { return fmt.Errorf("%w: x", e) }
+			_, err := Install(Options{Name: "work", Member: m})
+			if !errors.Is(err, e) || errors.Is(err, ErrInstallFailed) || ran {
+				t.Errorf("%v (steps ran %v)", err, ran)
+			}
+		})
+	}
 	t.Run("service", func(t *testing.T) {
 		setup(t)
 		serviceExists = func(name string) (bool, error) { return name == "vettid-agent-work", nil }

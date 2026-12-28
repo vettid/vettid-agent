@@ -12,12 +12,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/windows"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/share"
 )
@@ -1160,12 +1163,12 @@ func TestShortcutChecksRefuse(t *testing.T) {
 	if r := Refusal(err, "agent"); !strings.Contains(r, "don't remove the Start menu folder") || !strings.Contains(r, "compare the permissions of the folder named") || !strings.Contains(r, dir) {
 		t.Errorf("its text: %s", r)
 	}
-	if r := Refusal(fmt.Errorf("%w: C:\\x is a link or junction", ErrProgramsLink), "agent"); !strings.Contains(r, "is a link or junction, or not a folder (C:\\x is a link or junction)") || !strings.Contains(r, "find out why the folder named is one") {
+	if r := Refusal(fmt.Errorf("%w: C:\\x is a link or junction", ErrProgramsLink), "agent"); !strings.Contains(r, "is a link or junction (C:\\x is a link or junction)") || !strings.Contains(r, "find out why the folder named is one") {
 		t.Errorf("a link's text: %s", r)
 	}
-	// One that can't be read: a failure to retry, neither text.
+	// One not there: its own refusal, not a failure to run again.
 	missing := filepath.Join(dir, "missing")
-	if err := checkShortcutsParent(missing); !errors.Is(err, errFolderUnchecked) || errors.Is(err, ErrProgramsFolder) || errors.Is(err, ErrProgramsLink) || !strings.Contains(err.Error(), missing) {
+	if err := checkShortcutsParent(missing); !errors.Is(err, ErrProgramsMissing) || errors.Is(err, errFolderUnchecked) || !strings.Contains(err.Error(), missing+" is not there") {
 		t.Errorf("a folder not there: %v", err)
 	}
 	if r := Refusal(fmt.Errorf("%w: x", ErrSharedFolder), "agent"); !strings.Contains(r, "remove it") {
@@ -1175,8 +1178,10 @@ func TestShortcutChecksRefuse(t *testing.T) {
 	if err := os.WriteFile(f, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkShortcutsParent(f); !errors.Is(err, ErrProgramsLink) || !strings.Contains(err.Error(), f+" is not a folder") {
+	if err := checkShortcutsParent(f); !errors.Is(err, ErrProgramsLink) || !errors.Is(err, errProgramsNotFolder) || !strings.Contains(err.Error(), f+" is not a folder") {
 		t.Errorf("the folder above, a file: %v", err)
+	} else if r := Refusal(err, "agent"); !strings.HasPrefix(r, "Windows' Start menu folder shared by every user, or a folder above it, is a file, not a folder ("+f+" is not a folder).") {
+		t.Errorf("a file's text: %s", r)
 	}
 
 	// The VettID folder, the folders above it taken as checked.
@@ -1573,5 +1578,78 @@ func TestUninstallRecordDiffers(t *testing.T) {
 	}
 	if !f.programThere() {
 		t.Error("the program folder went")
+	}
+}
+
+// The refusals of the Start menu's shared programs folder, word for word:
+// each says which folder, what is wrong, what an administrator does, and
+// never to remove the Start menu folder; none says only to run it again.
+func TestProgramsRefusalTexts(t *testing.T) {
+	const keep = "don't remove the Start menu folder, which holds every program's shortcuts."
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("%w: C:\\x %w", ErrProgramsLink, errProgramsNotFolder),
+			"Windows' Start menu folder shared by every user, or a folder above it, is a file, not a folder (C:\\x is not a folder). On Windows as installed, none of them is. An administrator should find out what the file is and why it is there; " + keep},
+		{fmt.Errorf("%w: C:\\x is a link or junction", ErrProgramsLink),
+			"Windows' Start menu folder shared by every user, or a folder above it, is a link or junction (C:\\x is a link or junction), so the connector's shortcuts could end up somewhere else. On Windows as installed, none of them is. An administrator should find out why the folder named is one; " + keep},
+		{fmt.Errorf("%w: C:\\x is not there", ErrProgramsMissing),
+			"Windows' Start menu folder shared by every user, or a folder above it, is missing (C:\\x is not there). Windows makes it, and the connector doesn't make one in its place. An administrator should find out why it is missing, and restore it (from a backup, or by repairing Windows)."},
+		{fmt.Errorf("%w: above C:\\x, its folder D:\\ is not on a fixed local drive; use a folder on a local disk", ErrProgramsPlace),
+			"Windows' Start menu folder shared by every user is in a place the connector can't trust (above C:\\x, its folder D:\\ is not on a fixed local drive; use a folder on a local disk), so its shortcuts could be changed by someone who isn't an administrator. On Windows as installed, it isn't. An administrator should change what the reason in parentheses names; " + keep},
+		{fmt.Errorf("%w: C:\\x lets someone other than an administrator replace it (y)", ErrProgramsFolder),
+			"Windows' Start menu folder shared by every user, or a folder above it, can be changed by an account that is not an administrator (C:\\x lets someone other than an administrator replace it (y)). An administrator should compare the permissions of the folder named with Windows' own, and set them back if they were changed; " + keep},
+	} {
+		if got := Refusal(c.err, "agent"); got != c.want+" Then run this again." {
+			t.Errorf("%v:\n got %s\nwant %s Then run this again.", c.err, got, c.want)
+		}
+		if !programsRefusal(c.err) || programsGuidance(c.err) != c.want {
+			t.Errorf("%v: guidance %q", c.err, programsGuidance(c.err))
+		}
+	}
+}
+
+// Above the Start menu folder, the program folder's rule: a refusal is
+// ErrProgramsPlace, which says what to change; a folder it could not read
+// stays a failure to run again.
+func TestShortcutsParentPlace(t *testing.T) {
+	parent, err := windows.KnownFolderPath(windows.FOLDERID_CommonPrograms, 0)
+	if err != nil {
+		t.Skipf("no shared programs folder here: %v", err)
+	}
+	if err := checkShortcutsParent(parent); err != nil {
+		t.Skipf("this computer's own Start menu folder is refused: %v", err)
+	}
+	old := adminOnlyAncestors
+	t.Cleanup(func() { adminOnlyAncestors = old })
+	adminOnlyAncestors = func(string) error {
+		return errors.New(`its folder D:\ is not on a fixed local drive; use a folder on a local disk`)
+	}
+	err = checkShortcutsParent(parent)
+	if !errors.Is(err, ErrProgramsPlace) || errors.Is(err, errFolderUnchecked) || !strings.Contains(err.Error(), "above "+parent+", its folder D:\\ is not on a fixed local drive") {
+		t.Errorf("refused: %v", err)
+	}
+	for _, unread := range []error{run.ErrUnchecked, admincheck.ErrUnreadable} {
+		adminOnlyAncestors = func(string) error { return fmt.Errorf("its folder C:\\ can't be checked: %w", unread) }
+		if err := checkShortcutsParent(parent); !errors.Is(err, errFolderUnchecked) || programsRefusal(err) {
+			t.Errorf("not read (%v): %v", unread, err)
+		}
+	}
+}
+
+// Windows can't find the shared programs folder: ErrProgramsMissing.
+func TestShortcutsFolderMissing(t *testing.T) {
+	old := knownFolder
+	t.Cleanup(func() { knownFolder = old })
+	for _, e := range []error{syscall.Errno(0x80070002), syscall.Errno(0x80070003), windows.ERROR_FILE_NOT_FOUND} {
+		knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return "", e }
+		if _, err := shortcutsFolder(); !errors.Is(err, ErrProgramsMissing) {
+			t.Errorf("%v: %v", e, err)
+		}
+	}
+	knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return "", windows.ERROR_ACCESS_DENIED }
+	if _, err := shortcutsFolder(); errors.Is(err, ErrProgramsMissing) || err == nil {
+		t.Errorf("access denied: %v", err)
 	}
 }
