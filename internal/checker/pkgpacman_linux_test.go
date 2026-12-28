@@ -826,7 +826,7 @@ func TestPacmanManagerChoice(t *testing.T) {
 	a.install("polkit", polkitdPath, "polkitd")
 	dpkg := &Dpkg{Root: a.fs.root, Owner: uint32(os.Getuid()), LockWait: time.Second, Poll: 20 * time.Millisecond, Now: Boottime, Sleep: sleepCtx}
 	c := &PkgChecker{Root: a.fs.root, Backends: []PkgBackend{dpkg, a.pacman()}, Polkitd: []string{polkitdPath}}
-	b, err := c.Manager()
+	b, err := c.Manager(context.Background())
 	if err != nil || b.Name() != "pacman" {
 		t.Fatalf("%v %v", b, err)
 	}
@@ -836,14 +836,14 @@ func TestPacmanManagerChoice(t *testing.T) {
 	a2 := newFakeArchOn(t, d) // the same root for both
 	a2.install("polkit", polkitdPath, "polkitd")
 	c = &PkgChecker{Root: d.root, Backends: []PkgBackend{d.dpkg(), a2.pacman()}, Polkitd: []string{polkitdPath}}
-	if _, err := c.Manager(); !errors.Is(err, ErrPkgManyManager) {
+	if _, err := c.Manager(context.Background()); !errors.Is(err, ErrPkgManyManager) {
 		t.Fatalf("%v", err)
 	}
 	// a dpkg system with pacman's program missing
 	e := newFakeSys(t)
 	c = e.checker()
 	c.Backends = append(c.Backends, &Pacman{Root: e.root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx})
-	b, err = c.Manager()
+	b, err = c.Manager(context.Background())
 	if err != nil || b.Name() != "dpkg" {
 		t.Fatalf("%v %v", b, err)
 	}

@@ -447,10 +447,12 @@ func (r *Rpm) ownersOf(file string) ([]rpmNEVRA, error) {
 	if !ok || s == "" {
 		return nil, fmt.Errorf("%w: rpm -qf wrote no owner", errUnread)
 	}
-	lines := strings.Split(s, "\n")
-	if len(lines) > maxRpmOwners {
+	// the lines are counted before they are split, so that what is allocated
+	// is bounded by the limit and not by what rpm wrote
+	if strings.Count(s, "\n") >= maxRpmOwners {
 		return nil, fmt.Errorf("%w: rpm -qf wrote too many owners", errUnread)
 	}
+	lines := strings.Split(s, "\n")
 	var owners []rpmNEVRA
 	for _, l := range lines {
 		n, ok := parseNEVRA(strings.Split(l, rpmSepElement))
@@ -543,12 +545,20 @@ func rpmUint(s string, bits int) (uint64, bool) {
 // with each name as canon spells it; a path listed twice (also by two
 // spellings) has count 2.
 func parseRpmRecord(out []byte, asked rpmNEVRA, want map[string]bool, canon func(string) string) (rpmPkg, error) {
+	// the separators are counted before the split, at every level: what is
+	// allocated is bounded by what the format says, not by what rpm wrote
+	if strings.Count(string(out), rpmSepSection) != rpmSections+2 {
+		return nil, errRpmRecord
+	}
 	parts := strings.Split(string(out), rpmSepSection)
 	if len(parts) != rpmSections+3 || parts[rpmSections+2] != "\n" {
 		return nil, errRpmRecord
 	}
+	if strings.Count(parts[0], rpmSepElement) != 5 {
+		return nil, errRpmRecord
+	}
 	h := strings.Split(parts[0], rpmSepElement)
-	got, ok := parseNEVRA(h[:min(len(h), 5)])
+	got, ok := parseNEVRA(h[:5])
 	if !ok || len(h) != 6 || got != asked {
 		return nil, errRpmRecord
 	}

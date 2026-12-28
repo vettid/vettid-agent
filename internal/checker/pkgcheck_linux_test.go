@@ -563,13 +563,13 @@ func TestPkgNoManagerOrMany(t *testing.T) {
 		"unreadable one":     {[]PkgBackend{&fakeBackend{name: "a", entries: owned}, &fakeBackend{name: "b", err: errUnread}}, errUnread},
 	} {
 		c := &PkgChecker{Root: f.root, Backends: tc.bs, Polkitd: []string{polkitdPath}}
-		if _, err := c.Manager(); !errors.Is(err, tc.want) {
+		if _, err := c.Manager(context.Background()); !errors.Is(err, tc.want) {
 			t.Errorf("%s: %v, want %v", name, err, tc.want)
 		}
 	}
 	// No polkitd program at all.
 	c := &PkgChecker{Root: f.root, Backends: []PkgBackend{&fakeBackend{name: "a", entries: owned}}, Polkitd: []string{"/nowhere"}}
-	if _, err := c.Manager(); !errors.Is(err, ErrPkgNoManager) {
+	if _, err := c.Manager(context.Background()); !errors.Is(err, ErrPkgNoManager) {
 		t.Errorf("%v", err)
 	}
 }

@@ -10,8 +10,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -197,8 +199,8 @@ func (a *fakeRpmSys) run(_ context.Context, prog string, args ...string) ([]byte
 		var out strings.Builder
 		for _, p := range a.pkgs {
 			for _, f := range p.files {
-				if f.state == 2 {
-					continue // rpm -qf does not find a file "not installed" (measured, rpm 4.19 and 6.0)
+				if f.state == 1 || f.state == 2 {
+					continue // rpm -qf does not find a file replaced (1) or not installed (2) (measured, rpm 4.19 and 6.0)
 				}
 				if f.name == arg || strings.HasPrefix(f.name, "/lib/") && "/usr"+f.name == arg {
 					out.WriteString(strings.Join(p.n.fields(), "\x1f") + "\n")
@@ -592,23 +594,25 @@ func TestRpmEveryFileStateButNormalIsNotChecked(t *testing.T) {
 	if got := a.one("/usr/lib/h"); got.Status != PkgOK {
 		t.Fatalf("normal: %+v", got)
 	}
-	for _, st := range []int{1, 3, 4, 5, 255} { // replaced, net shared, wrong color, missing, and an unknown
+	for _, st := range []int{3, 4, 5, 255} { // net shared, wrong color, missing, and an unknown
 		a.last("gnome").state = st
 		if got := a.one("/usr/lib/h"); !rpmNotChecked(got.Status) {
 			t.Fatalf("state %d: %+v", st, got)
 		}
 	}
-	// "not installed" (state 2, what --excludedocs leaves): rpm -qf does not
-	// find the file at all (measured on rpm 4.19.1 and 6.0.2), so it is
-	// unowned here, which is as much a refusal
-	a.last("gnome").state = 2
-	if got := a.one("/usr/lib/h"); got.Status != PkgUnowned {
-		t.Fatalf("state 2: %+v", got)
+	// "replaced" (state 1) and "not installed" (state 2, what --excludedocs
+	// leaves): rpm -qf does not find the file at all (measured on rpm 4.19.1
+	// and 6.0.2), so it is unowned here, which is as much a refusal
+	for _, st := range []int{1, 2} {
+		a.last("gnome").state = st
+		if got := a.one("/usr/lib/h"); got.Status != PkgUnowned {
+			t.Fatalf("state %d: %+v", st, got)
+		}
 	}
 	a.last("gnome").state = 0
 	// the state of a link and of a ghost is read too
 	a.link("gnome", "/usr/lib/l", "h")
-	a.last("gnome").state = 1
+	a.last("gnome").state = 3
 	if got := a.one("/usr/lib/l"); !rpmNotChecked(got.Status) {
 		t.Fatalf("link state: %+v", got)
 	}
@@ -1637,7 +1641,7 @@ func TestRpmManagerChoice(t *testing.T) {
 	a.install("polkit", polkitdPath, "polkitd")
 	rp := a.rpm()
 	c := &PkgChecker{Root: a.fs.root, Backends: []PkgBackend{rp}, Polkitd: []string{polkitdPath}}
-	b, err := c.Manager()
+	b, err := c.Manager(context.Background())
 	if err != nil || b.Name() != "rpm" {
 		t.Fatalf("%v %v", b, err)
 	}
@@ -1647,14 +1651,14 @@ func TestRpmManagerChoice(t *testing.T) {
 	a.fs.flush()
 	d := a.fs.dpkg()
 	c = &PkgChecker{Root: a.fs.root, Backends: []PkgBackend{d, rp}, Polkitd: []string{polkitdPath}}
-	if _, err := c.Manager(); !errors.Is(err, ErrPkgManyManager) {
+	if _, err := c.Manager(context.Background()); !errors.Is(err, ErrPkgManyManager) {
 		t.Fatalf("%v", err)
 	}
 	// rpm that owns nothing is no manager
 	e := newFakeRpmSys(t)
 	e.fs.write(polkitdPath, "polkitd")
 	c = &PkgChecker{Root: e.fs.root, Backends: []PkgBackend{e.rpm()}, Polkitd: []string{polkitdPath}}
-	if _, err := c.Manager(); !errors.Is(err, ErrPkgNoManager) {
+	if _, err := c.Manager(context.Background()); !errors.Is(err, ErrPkgNoManager) {
 		t.Fatalf("%v", err)
 	}
 }
@@ -1724,5 +1728,175 @@ func TestParseRpmRecordSections(t *testing.T) {
 	}
 	if _, err := parseRpmRecord([]byte(p.render()), p.n, map[string]bool{"/y": true}, func(s string) string { return s }); err == nil {
 		t.Fatal("a wanted file with a digest that is not hexadecimal")
+	}
+}
+
+// allocated is the bytes f allocates.
+func allocated(f func()) uint64 {
+	var a, b runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&a)
+	f()
+	runtime.ReadMemStats(&b)
+	return b.TotalAlloc - a.TotalAlloc
+}
+
+// Separators are counted before anything is split, at every level: a record
+// with millions of sections or fields, and an owner answer with millions of
+// lines, are refused and the split's slice (16 bytes a piece) is never made.
+func TestRpmSeparatorsAreCountedBeforeTheSplit(t *testing.T) {
+	const n = 2 << 20 // a split would allocate 32 MB; the input is 2 MB
+	const limit = 10 << 20
+	asked := rpmNEVRA{name: "a", version: "1", release: "2", arch: "noarch"}
+	canon := func(s string) string { return s }
+	p := &fakeRpmPkg{n: asked, algo: "8"}
+	p.files = []fakeRpmFile{{name: "/x", digest: sha("x"), mode: rpmRegular, size: 1, vflags: rpmAllVer}}
+	good := p.render()
+	if _, err := parseRpmRecord([]byte(good), asked, map[string]bool{"/x": true}, canon); err != nil {
+		t.Fatal(err)
+	}
+	// the record into sections
+	sections := []byte(strings.Repeat(rpmSepSection, n))
+	// the header into fields (the sections are right)
+	secs := strings.SplitN(good, rpmSepSection, 2)
+	header := []byte(strings.Repeat(rpmSepElement, n) + rpmSepSection + secs[1])
+	for name, in := range map[string][]byte{"sections": sections, "fields": header} {
+		var err error
+		if got := allocated(func() { _, err = parseRpmRecord(in, asked, map[string]bool{"/x": true}, canon) }); err == nil || got > limit {
+			t.Errorf("%s: %v, %d bytes allocated", name, err, got)
+		}
+	}
+	// the owner answer into lines
+	a := newFakeRpmSys(t)
+	a.rawQf["/x"] = qoAnswer{out: strings.Repeat("\n", n)}
+	rp := a.rpm()
+	if err := rp.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	if got := allocated(func() { _, err = rp.ownersOf("/x") }); err == nil || got > limit {
+		t.Errorf("lines: %v, %d bytes allocated", err, got)
+	}
+	// the limit itself: 64 owners are read, 65 are not
+	line := strings.Join(asked.fields(), rpmSepElement) + "\n"
+	a.rawQf["/x"] = qoAnswer{out: strings.Repeat(line, maxRpmOwners)}
+	if o, err := rp.ownersOf("/x"); err != nil || len(o) != maxRpmOwners {
+		t.Errorf("%d owners: %v", len(o), err)
+	}
+	a.rawQf["/x"] = qoAnswer{out: strings.Repeat(line, maxRpmOwners+1)}
+	if _, err := rp.ownersOf("/x"); err == nil {
+		t.Error("one owner too many")
+	}
+}
+
+// The files of the database are the owner's: a file of another owner is not
+// read, whichever of them it is.
+func TestRpmDatabaseFilesOfAnotherOwnerAreRefused(t *testing.T) {
+	a := newFakeRpmSys(t)
+	dir := filepath.Join(a.fs.root, "var/lib/rpm")
+	wal := filepath.Join(dir, "rpmdb.sqlite-wal")
+	if err := os.WriteFile(wal, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dfd)
+	rp := a.rpm()
+	if _, err := rp.fingerprint(dfd); err != nil {
+		t.Fatalf("the owner's files: %v", err)
+	}
+	rp.Owner = uint32(os.Getuid()) + 1
+	if _, err := rp.fingerprint(dfd); !errors.Is(err, errUnread) {
+		t.Fatalf("another owner's files: %v", err)
+	}
+	// the log alone, the main file being the owner's: the log's own check
+	st, err := os.Stat(filepath.Join(dir, "rpmdb.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		rp.Owner = uint32(st.Sys().(*syscall.Stat_t).Uid)
+		if err := os.Chown(wal, 1234, 1234); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rp.fingerprint(dfd); !errors.Is(err, errUnread) {
+			t.Fatalf("the log of another owner: %v", err)
+		}
+	}
+}
+
+// The sizes are asked as LONGFILESIZES (FILESIZES is "(none)" over 4 GB).
+func TestRpmQueryFormatAsksLongFileSizes(t *testing.T) {
+	if !strings.Contains(rpmQueryFormat, "%{LONGFILESIZES}") || !strings.Contains(rpmQueryFormat, "%{LONGFILESIZES:arraysize}") ||
+		strings.Contains(rpmQueryFormat, "%{FILESIZES") {
+		t.Errorf("the format: %q", rpmQueryFormat)
+	}
+}
+
+// The wait of Manager's first look is the caller's: it ends with the caller's
+// context, and with the lock's own wait.
+func TestRpmManagerWaitErrors(t *testing.T) {
+	setup := func() (*PkgChecker, *Rpm, func()) {
+		a := newFakeRpmSys(t)
+		a.install("polkit", polkitdPath, "polkitd")
+		rp := a.rpm()
+		c := &PkgChecker{Root: a.fs.root, Backends: []PkgBackend{rp}, Polkitd: []string{polkitdPath}}
+		db := filepath.Join(a.fs.root, "var/lib/rpm/rpmdb.sqlite")
+		var release func()
+		a.onRun = func(int) {
+			a.mu.Lock()
+			l := a.log[len(a.log)-1]
+			a.mu.Unlock()
+			if release == nil && strings.HasSuffix(l, " -- polkit-1.0-1.fc44.x86_64") {
+				os.WriteFile(db, []byte("changed"), 0o644)
+				release = holdRpmLock(t, filepath.Join(a.fs.root, "var/lib/rpm/.rpm.lock"))
+			}
+		}
+		return c, rp, func() {
+			if release != nil {
+				release()
+			}
+		}
+	}
+	// the caller's context ends the wait
+	c, rp, done := setup()
+	rp.LockWait = time.Minute
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	start := time.Now()
+	_, err := c.Manager(ctx)
+	done()
+	if !errors.Is(err, context.Canceled) || time.Since(start) > 10*time.Second {
+		t.Errorf("cancelled: %v after %v", err, time.Since(start))
+	}
+	// the lock held for the whole wait is pkg_locked
+	c, rp, done = setup()
+	rp.LockWait = 200 * time.Millisecond
+	_, err = c.Manager(context.Background())
+	done()
+	if !errors.Is(err, ErrPkgLocked) {
+		t.Errorf("held: %v", err)
+	}
+}
+
+// rpm writing anything on standard error while it says no package owns the
+// file is not "unowned": the file is not checked.
+func TestRpmUnownedWithStderrIsNotUnowned(t *testing.T) {
+	a := newFakeRpmSys(t)
+	a.install("gnome", "/usr/lib/h", "AAAA")
+	a.rawQf["/usr/lib/h"] = qoAnswer{out: "file /usr/lib/h is not owned by any package\n", err: "warning: x\n", code: 1}
+	_, files, err := a.checker().Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}})
+	if err == nil && (files[0].Status == PkgUnowned || !rpmNotChecked(files[0].Status)) {
+		t.Fatalf("%+v", files[0])
+	}
+	// and directly: the owner question is an error, not "no owner"
+	rp := a.rpm()
+	if err := rp.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := rp.ownersOf("/usr/lib/h"); err == nil || o != nil {
+		t.Fatalf("%v %v", o, err)
 	}
 }
