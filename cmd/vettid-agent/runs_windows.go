@@ -139,11 +139,12 @@ type runOutcome struct {
 	OwnStop      bool
 	Processes    int
 	EndConfirmed bool
-	// RefusalPending: for a refusal after Start (Err a *runstart.Error),
-	// its cleanup was still pending when Done returned, as Done read it
-	// under the slots' lock. The refusal's own Pending is not read after
-	// Done: Tidy's Finish may clear it meanwhile.
-	RefusalPending bool
+	// RefusalSettled: for a refusal after Start (Err a *runstart.Error),
+	// its cleanup was finished when Done returned, as Done read it under
+	// the slots' lock; false when Done did not say so (pending, the safe
+	// answer). The refusal's own Pending is not read after Done: Tidy's
+	// Finish may clear it meanwhile.
+	RefusalSettled bool
 	// LinkRead says the held working folder has been read after the job
 	// ended (Done's runstart.EndResult): until then BecameLink, Tag and
 	// LinkErr say nothing, and the folder is not known clean (a refusal
@@ -370,7 +371,7 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 			// From Done, which may have finished the refusal's cleanup,
 			// read under the slots' lock.
 			o.Processes, o.EndConfirmed = res.Processes, res.JobEnded
-			o.RefusalPending = res.RefusalPending
+			o.RefusalSettled = res.RefusalSettled
 		}
 		if reading.Load() {
 			// The starter closed the outputs it gave: the readers end, and

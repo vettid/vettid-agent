@@ -507,7 +507,7 @@ func (l *Lease) done(run *runstart.Run, startErr, unusable error) (runstart.EndR
 		}
 		// Read here, under the lock: a later Tidy may finish the cleanup
 		// and clear it.
-		res.RefusalPending = re.Pending
+		res.RefusalSettled = !re.Pending
 	}
 	if sl.state == Free {
 		return res, nil

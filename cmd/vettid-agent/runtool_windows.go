@@ -1056,8 +1056,10 @@ func (t *toolRuns) answer(o runOutcome) (*mcp.RunOutcome, error) {
 		var se *runstart.Error
 		if errors.As(o.Err, &se) {
 			// Done's copy of Pending, not the refusal's own: the slots'
-			// Tidy may clear that one meanwhile.
-			if text, ok := se.TextAt(o.RefusalPending); ok {
+			// Tidy may clear that one meanwhile. Without Done's word the
+			// cleanup counts as pending: the program is never said to be
+			// stopped on a guess.
+			if text, ok := se.TextAt(!o.RefusalSettled); ok {
 				t.log.Warn("a run was refused after it started", "slot", o.Slot, "err", o.Err)
 				return nil, &request.Error{Code: runs.CodeRunFailed, Text: text}
 			}

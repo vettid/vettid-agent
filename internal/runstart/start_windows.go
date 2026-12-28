@@ -335,10 +335,11 @@ type EndResult struct {
 	// empty after (endJob). False while it is not (the End's error is
 	// then Pending).
 	JobEnded bool
-	// RefusalPending is the run slots' (Done, for a refused start): the
-	// refusal's cleanup was still pending when Done returned (its
-	// Error.Pending, read under the slots' lock).
-	RefusalPending bool
+	// RefusalSettled is the run slots' (Done, for a refused start): the
+	// refusal's cleanup was finished when Done returned (its Error.Pending
+	// read false, under the slots' lock). False when Done did not read it:
+	// a zero result counts as pending, the safe answer.
+	RefusalSettled bool
 }
 
 // ErrNotExited: Wait's time passed with the program still running.

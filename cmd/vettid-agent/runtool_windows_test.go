@@ -1353,10 +1353,11 @@ func TestToolRunServiceStopNotLoggedAsAdmin(t *testing.T) {
 }
 
 // A refusal after the start is answered by Done's copy of its Pending
-// (runOutcome.RefusalPending), not by the refusal's own field, which the
+// (runOutcome.RefusalSettled), not by the refusal's own field, which the
 // slots' Tidy may clear meanwhile: a cleanup pending at Done says the
 // safe-start text even if it has finished since, and one finished at
-// Done says the step's own text.
+// Done says the step's own text. An outcome without Done's word (a zero
+// EndResult, as Done's early returns give) counts as pending.
 func TestToolRunAnswerUsesDonesPending(t *testing.T) {
 	for _, c := range []struct {
 		name                  string
@@ -1369,7 +1370,7 @@ func TestToolRunAnswerUsesDonesPending(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			re := &runstart.Error{Step: runstart.StepCwdAfterResume, Started: true, Pending: c.pendingNow, Err: errors.New("refused")}
 			f := &fakeSlotOps{reserveOK: true, armOK: true,
-				launched: runOutcome{Slot: 1, Started: true, Err: re, RefusalPending: c.pendingAt, EndConfirmed: true, LinkRead: true}}
+				launched: runOutcome{Slot: 1, Started: true, Err: re, RefusalSettled: !c.pendingAt, EndConfirmed: true, LinkRead: true}}
 			a := &fakeAsker{}
 			a.answer = valueAnswer(a, "S3cret")
 			_, err := newTestToolRuns(f, a).Run(memberCtx(), call("env", "TOKEN"))

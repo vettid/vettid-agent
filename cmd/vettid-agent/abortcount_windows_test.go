@@ -3,11 +3,17 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/launcher"
+	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/runslots"
 	"github.com/vettid/vettid-agent/internal/runstart"
 )
@@ -184,9 +190,38 @@ func TestRunOwnStopDuringStdinWrite(t *testing.T) {
 			}
 			// Done's copy of the refusal's Pending (a cleanup with nothing
 			// to retry stays pending as Start left it).
-			if o.RefusalPending != !c.jobEnded {
-				t.Errorf("refusal pending %v, want %v", o.RefusalPending, !c.jobEnded)
+			if o.RefusalSettled != c.jobEnded {
+				t.Errorf("refusal settled %v, want %v", o.RefusalSettled, c.jobEnded)
 			}
 		})
+	}
+}
+
+// A refusal after the start for which Done gave no result (its early
+// returns give a zero EndResult) is not settled, even if the refusal's
+// own cleanup has finished: answer then says the safe-start text, never
+// that the program was stopped.
+func TestRunRefusalWithoutDonesWord(t *testing.T) {
+	f := newRunFixture(t)
+	startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+		clear(s.Password)
+		s.AfterLogon(0, nil)
+		return nil, &runstart.Error{Step: runstart.StepCwdAfterResume, Started: true, JobEnded: true, Err: errors.New("refused")}
+	}
+	orig := leaseDone
+	t.Cleanup(func() { leaseDone = orig })
+	leaseDone = func(l *runslots.Lease, r *runstart.Run, startErr, why error) (runstart.EndResult, error) {
+		_, _ = orig(l, r, startErr, why)
+		return runstart.EndResult{}, errors.New("runslots: the lease is already done")
+	}
+	o := f.ss.startRun(context.Background(), f.h, f.prog, nil, time.Minute)
+	if !o.Started || o.RefusalSettled || o.EndConfirmed {
+		t.Fatalf("started %v, settled %v, confirmed %v", o.Started, o.RefusalSettled, o.EndConfirmed)
+	}
+	tr := &toolRuns{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	_, err := tr.answer(o)
+	var re *request.Error
+	if !errors.As(err, &re) || re.Text != fmt.Sprintf(launcher.TextStartedSafely, runstart.ClassResume) {
+		t.Fatalf("answer: %v", err)
 	}
 }

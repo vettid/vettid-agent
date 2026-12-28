@@ -49,7 +49,7 @@ func TestDonePendingRefusal(t *testing.T) {
 		t.Fatal("Done with a pending cleanup freed the slot")
 	}
 	// Done's copy of Pending, read under the lock.
-	if !res.RefusalPending {
+	if res.RefusalSettled {
 		t.Error("Done did not say the cleanup is pending")
 	}
 	wantState(t, s, 1, OutOfUse)
@@ -142,8 +142,8 @@ func TestDoneRefusalProcesses(t *testing.T) {
 		if res.Processes != want.Processes || res.JobEnded != want.JobEnded || (err == nil) != finishInDone {
 			t.Fatalf("finished in Done %v: Done gave %d processes, confirmed %v, %v", finishInDone, res.Processes, res.JobEnded, err)
 		}
-		if res.RefusalPending == finishInDone {
-			t.Fatalf("finished in Done %v: Done said pending %v", finishInDone, res.RefusalPending)
+		if res.RefusalSettled != finishInDone {
+			t.Fatalf("finished in Done %v: Done said settled %v", finishInDone, res.RefusalSettled)
 		}
 		if !finishInDone {
 			ok = true
