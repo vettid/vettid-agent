@@ -53,7 +53,11 @@ const UpgradeHoldName = "upgrading"
 // (adminOnly), judged by its own security descriptor, whoever reads it:
 // the member, or an elevated administrator running pair or forget. A
 // missing file, a file that fails the check, and a name that isn't n's
-// are ErrNoService: the stub answers as when the service doesn't run.
+// are ErrNoService: the stub answers as when the service doesn't run. A
+// file this account may not open is ErrAccessDenied: install lets only
+// the pairing's member, the service and elevated administrators read it,
+// so this account isn't one that may use the pairing, and the service's
+// state says nothing (chosen; not in the spec).
 //
 // Only the file is checked, not the folders above it. A member who made
 // %ProgramData%\VettID before the install, or a junction there, could
@@ -72,6 +76,9 @@ func ReadPipe(n string) (string, error) {
 
 func readPipeAt(path, n string) (string, error) {
 	c, err := readConfigAt(path, n)
+	if errors.Is(err, errFileDenied) {
+		return "", fmt.Errorf("%w: %s %v", ErrAccessDenied, path, errFileDenied)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -136,7 +143,7 @@ func readConfigAt(path, n string) (ServiceConfig, error) {
 	var c ServiceConfig
 	b, err := readAdminFile(path, maxConfig, nil)
 	if err != nil {
-		return c, fmt.Errorf("%w: %s %v", ErrNoService, path, err)
+		return c, fmt.Errorf("%w: %s %w", ErrNoService, path, err)
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
 		return c, fmt.Errorf("%w: %s is not valid JSON", ErrNoService, path)
@@ -150,11 +157,16 @@ func readConfigAt(path, n string) (ServiceConfig, error) {
 // errFileMissing: readAdminFile's file is not there.
 var errFileMissing = errors.New("does not exist")
 
+// errFileDenied: readAdminFile's file is there, but its access list does
+// not let this account read it.
+var errFileDenied = errors.New("can't be opened by this account: Access is denied")
+
 // readAdminFile reads the file at path, at most max bytes, through a
 // handle that does not follow a link: a link or a folder is refused, and
 // so is a file that anyone but an administrator can change (adminOnly),
 // or that extra (when not nil) refuses, given the file's descriptor. Its
-// errors say why, to follow the path; a missing file is errFileMissing.
+// errors say why, to follow the path; a missing file is errFileMissing,
+// and one this account may not open errFileDenied.
 func readAdminFile(path string, max int, extra func(*windows.SECURITY_DESCRIPTOR) error) ([]byte, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
@@ -165,6 +177,9 @@ func readAdminFile(path string, max int, extra func(*windows.SECURITY_DESCRIPTOR
 	if err != nil {
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 			return nil, errFileMissing
+		}
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return nil, errFileDenied
 		}
 		return nil, fmt.Errorf("can't be opened: %v", err)
 	}
