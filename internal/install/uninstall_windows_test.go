@@ -95,6 +95,8 @@ type fakeUninstall struct {
 	// unhidden: the removal took the name off the hidden list before it
 	// met the replacement (RemoveMade's second check).
 	unhidden bool
+	// hiddenErr: the hidden list can't be read.
+	hiddenErr error
 	// replacedThenFree: the replacement is gone again right after.
 	replacedThenFree bool
 }
@@ -247,7 +249,7 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	}
 	// The name is on the hidden list, unless the removal took it off
 	// before it met the replacement (unhidden).
-	runnerHidden = func(string) (bool, error) { return !f.unhidden, nil }
+	runnerHidden = func(string) (bool, error) { return !f.unhidden, f.hiddenErr }
 	runnerRemove = func(_ string, slot int, sid *windows.SID) error {
 		logf("remove %d", slot)
 		// By its SID; one gone by its name, by the SID recorded.
@@ -2227,6 +2229,13 @@ func TestUninstallReplacedAtRemoval(t *testing.T) {
 	if u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); slices.Contains(u.Notes, note) {
 		t.Errorf("met at the second check: notes %q", u.Notes)
 	}
+	// The list can't be read: said, with why.
+	f = newFakeUninstall(t)
+	f.replaceOnRemove, f.hiddenErr = mustSID(t, "S-1-5-21-1-2-3-2777"), errors.New("access denied")
+	maybe := "The name " + name + " may still be on the sign-in screen's list of hidden accounts, which could not be read (access denied): an account has that name now, and was left as it is."
+	if u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); !slices.Contains(u.Notes, maybe) || slices.Contains(u.Notes, note) {
+		t.Errorf("the list not read: notes %q", u.Notes)
+	}
 }
 
 // Another account had a run account's name at its removal, and the name
@@ -2238,7 +2247,7 @@ func TestUninstallReplacedThenFree(t *testing.T) {
 	ours := f.sids[1]
 	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
 	name := runnerName(t, 1)
-	want := "the rights and scheduled-task deny entries of the run account " + name + " (" + ours.String() + "): when it was to be deleted, another account had its name, and then the name was free again or could not be looked up, so nothing was taken off this SID and the record of the run accounts' SIDs is kept; run uninstall again"
+	want := "the rights and scheduled-task deny entries of the run account " + name + " (" + ours.String() + "): when it was to be deleted, another account had its name, and then the name was free again or the run accounts could not be looked up again, so neither was taken off, and the record of the run accounts' SIDs is kept; run uninstall again"
 	if !errors.Is(err, ErrUninstallLeft) || leftWith(u, want) == "" || len(u.Untouched) != 0 {
 		t.Fatalf("Uninstall: %v, left %q, untouched %+v", err, u.Left, u.Untouched)
 	}

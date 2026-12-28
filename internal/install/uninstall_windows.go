@@ -535,14 +535,16 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 				// it is and named, and the recorded SID is settled.
 				now, lerr := runnerSIDs(n)
 				if lerr != nil || now[slot] == nil {
-					// Free again, or not known: nothing is taken off the
-					// recorded SID now; the record stays, and a rerun
-					// settles it.
+					// Free again, or the run accounts not looked up again
+					// (either slot's lookup failing): its rights and deny
+					// entries are not taken off now (its entries on shared
+					// folders may already be); the record stays, and a
+					// rerun settles it.
 					why := err
 					if lerr != nil {
 						why = lerr
 					}
-					left(fmt.Sprintf("the rights and scheduled-task deny entries of the run account %s (%s): when it was to be deleted, another account had its name, and then the name was free again or could not be looked up, so nothing was taken off this SID and the record of the run accounts' SIDs is kept; run uninstall again", name, sid), why)
+					left(fmt.Sprintf("the rights and scheduled-task deny entries of the run account %s (%s): when it was to be deleted, another account had its name, and then the name was free again or the run accounts could not be looked up again, so neither was taken off, and the record of the run accounts' SIDs is kept; run uninstall again", name, sid), why)
 					runnerLeft = true
 					continue
 				}
@@ -597,7 +599,11 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 		// only when it does: a replacement seen at the removal's second
 		// check came after the name was taken off.
 		if sids[slot] != nil {
-			if h, err := runnerHidden(name); err == nil && h {
+			// Silent only when the name is known not to be on it.
+			switch h, err := runnerHidden(name); {
+			case err != nil:
+				u.Notes = append(u.Notes, fmt.Sprintf("The name %s may still be on the sign-in screen's list of hidden accounts, which could not be read (%s): an account has that name now, and was left as it is.", name, displayText(err.Error())))
+			case h:
 				u.Notes = append(u.Notes, fmt.Sprintf("The name %s stays on the sign-in screen's list of hidden accounts: an account has that name now, and was left as it is.", name))
 			}
 		} else if err := runnerRemove(n, slot, sid); err != nil {

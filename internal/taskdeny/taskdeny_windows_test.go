@@ -302,8 +302,16 @@ func TestAddToRoots(t *testing.T) {
 	if err := checkTreeIn(guest, []string{root}); !errors.Is(err, ErrMissing) {
 		t.Errorf("checkTreeIn before: %v", err)
 	}
+	if n, err := countIn(guest, []string{root}); err != nil || n != 0 {
+		t.Errorf("countIn before: %d, %v", n, err)
+	}
 	if err := addTo(guest, 0, []string{root}, false); err != nil {
 		t.Fatalf("addTo: %v", err)
+	}
+	// The root, and each file and folder under it its list lets the
+	// account change.
+	if n, err := countIn(guest, []string{root}); err != nil || n < 2 {
+		t.Errorf("countIn after: %d, %v", n, err)
 	}
 	if err := checkTreeIn(guest, []string{root}); err != nil {
 		t.Errorf("checkTreeIn after: %v", err)
@@ -313,6 +321,9 @@ func TestAddToRoots(t *testing.T) {
 	}
 	if err := removeFrom(guest, []string{root}); err != nil {
 		t.Errorf("removeFrom: %v", err)
+	}
+	if n, err := countIn(guest, []string{root}); err != nil || n != 0 {
+		t.Errorf("countIn after removeFrom: %d, %v", n, err)
 	}
 	unchanged(lists)
 

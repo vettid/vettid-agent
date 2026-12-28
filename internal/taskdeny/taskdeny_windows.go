@@ -353,6 +353,45 @@ func checkTreeIn(sid *windows.SID, folders []string) error {
 	})
 }
 
+// Count is the number of explicit deny entries for sid on both task
+// folders and every task file and folder under them: 0 once Remove took
+// them all off. An item whose list is NULL holds none.
+func Count(sid *windows.SID) (int, error) {
+	folders, err := Folders()
+	if err != nil {
+		return 0, err
+	}
+	return countIn(sid, folders)
+}
+
+// countIn is Count for the task folders given.
+func countIn(sid *windows.SID, folders []string) (int, error) {
+	n := 0
+	err := withBackup(func() error {
+		for _, f := range folders {
+			if err := walkHeld(f, false, func(it item) error {
+				sd, err := readHandle(it.h)
+				if err != nil {
+					return fmt.Errorf("%s: %w", it.path, err)
+				}
+				if acl, _, _ := sd.DACL(); acl == nil {
+					return nil
+				}
+				c, err := countEntries(sd, sid, true)
+				if err != nil {
+					return fmt.Errorf("%s: %w", it.path, err)
+				}
+				n += c
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return n, err
+}
+
 // walk lists every file and folder under root, root excluded, as the
 // held walk sees them (a link listed as itself, never entered).
 func walk(root string) ([]target, error) {
