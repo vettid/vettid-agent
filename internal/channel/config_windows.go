@@ -161,6 +161,16 @@ var errFileMissing = errors.New("does not exist")
 // not let this account read it.
 var errFileDenied = errors.New("can't be opened by this account: Access is denied")
 
+// plainFileAt reports whether p names a file that is neither a folder nor
+// a link, by its attributes, which the folder above lets any user read.
+// CreateFile answers "access denied" for a folder too, and for a file
+// being deleted, whose attributes can't be read: those are not this
+// account's refusal.
+func plainFileAt(p *uint16) bool {
+	a, err := windows.GetFileAttributes(p)
+	return err == nil && a&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) == 0
+}
+
 // readAdminFile reads the file at path, at most max bytes, through a
 // handle that does not follow a link: a link or a folder is refused, and
 // so is a file that anyone but an administrator can change (adminOnly),
@@ -178,7 +188,7 @@ func readAdminFile(path string, max int, extra func(*windows.SECURITY_DESCRIPTOR
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 			return nil, errFileMissing
 		}
-		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) && plainFileAt(p) {
 			return nil, errFileDenied
 		}
 		return nil, fmt.Errorf("can't be opened: %v", err)
