@@ -430,15 +430,17 @@ const maxAnswerOutput = 64 << 10
 // most maxRunOutput; complete says it is all the program wrote). Each
 // position is a position in raw:
 //  1. the whole occurrences of set's forms in raw as read, and in raw
-//     as UTF-8 (each invalid byte replaced with U+FFFD, which can
-//     complete a value that holds U+FFFD), each widened to whole
-//     characters of raw, and those that overlap joined: each is one
-//     mark, counted once;
+//     as UTF-8 two ways: each invalid byte replaced with U+FFFD (Go's
+//     rule), and each maximal ill-formed subpart replaced with one
+//     (Unicode §3.9, as .NET, Python, Rust and browsers do), either of
+//     which can complete a value that holds U+FFFD; each widened to
+//     whole characters of raw (a subpart's every byte), and those that
+//     overlap joined: each is one mark, counted once;
 //  2. when not complete, the start of what is unresolved at the end:
 //     the earliest of a UTF-8 sequence raw ends before finishing, and the
 //     longest end that could begin an occurrence (redact.Set.PartialTail)
-//     of raw, or of the converted text before that sequence, moved back
-//     to a character's start. Plain bytes
+//     of raw, or of either converted text before that sequence, moved
+//     back to a character's start. Plain bytes
 //     from it on are withheld; marks are kept wherever they are;
 //  3. the plain bytes between marks as UTF-8, the marks as redact.Mark,
 //     and the whole cut at a character's end to at most maxAnswerOutput
@@ -475,6 +477,21 @@ func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool)
 			}
 		}
 	}
+	// By maximal subparts: another text only where a subpart is longer
+	// than a byte.
+	sm := newSubpartMap(raw, rm)
+	defer sm.clear()
+	var conv2 []byte
+	if sm.longer {
+		conv2 = sm.convert(raw)
+		defer clear(conv2)
+		convSpans, _ := set.Spans(conv2, len(conv2))
+		for _, sp := range convSpans {
+			if sp.Mark {
+				marks = append(marks, redact.Span{Start: sm.source(sp.Start), End: sm.sourceEnd(sp.End), Mark: true})
+			}
+		}
+	}
 	marks = joinMarks(marks)
 
 	hold := len(raw)
@@ -489,6 +506,14 @@ func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool)
 			cu := u + 2*rm.invalidBefore(u)
 			if l := set.PartialTail(conv[:cu]); l > 0 {
 				hold = min(hold, rm.source(cu-l))
+			}
+		}
+		// The same by maximal subparts: one ends at or before u, whose
+		// lead byte continues none.
+		if sm.longer {
+			cu := sm.convPos(u)
+			if l := set.PartialTail(conv2[:cu]); l > 0 {
+				hold = min(hold, sm.source(cu-l))
 			}
 		}
 		hold = rm.startAtOrBefore(hold)
@@ -647,6 +672,104 @@ func (rm runeMap) appendConv(dst, b []byte, from, to int) []byte {
 		i += w
 	}
 	return dst
+}
+
+// subpartMap relates positions in b to b as UTF-8 where each maximal
+// ill-formed subpart (Unicode §3.9) is one U+FFFD: its every byte is an
+// invalid byte of rm, a character of its own there.
+type subpartMap struct {
+	rm     runeMap
+	n      int
+	start  []int // each subpart's start in b, ascending
+	end    []int // and its end
+	shift  []int // len(start)+1: how much longer the text is than b before each subpart (and after the last)
+	longer bool  // a subpart is longer than one byte
+}
+
+func newSubpartMap(b []byte, rm runeMap) subpartMap {
+	sm := subpartMap{rm: rm, n: len(b)}
+	// Only a subpart longer than a byte makes another text: none, and
+	// nothing is built.
+	count := 0
+	for k := 0; k < len(rm.invalid); count++ {
+		i := rm.invalid[k]
+		n := redact.IllFormedSubpart(b[i:])
+		sm.longer = sm.longer || n > 1
+		for k < len(rm.invalid) && rm.invalid[k] < i+n {
+			k++
+		}
+	}
+	if !sm.longer {
+		return sm
+	}
+	sm.start, sm.end, sm.shift = make([]int, 0, count), make([]int, 0, count), make([]int, 1, count+1)
+	for k := 0; k < len(rm.invalid); {
+		i := rm.invalid[k]
+		n := redact.IllFormedSubpart(b[i:])
+		sm.start = append(sm.start, i)
+		sm.end = append(sm.end, i+n)
+		sm.shift = append(sm.shift, sm.shift[len(sm.shift)-1]+utf8.RuneLen(utf8.RuneError)-n)
+		for k < len(rm.invalid) && rm.invalid[k] < i+n {
+			k++
+		}
+	}
+	return sm
+}
+
+// clear clears where b's subparts are.
+func (sm subpartMap) clear() {
+	clear(sm.start)
+	clear(sm.end)
+	clear(sm.shift)
+}
+
+// convPos is the position in the text of position i of b, a
+// character's start outside any subpart, or a subpart's start.
+func (sm subpartMap) convPos(i int) int {
+	k, _ := slices.BinarySearch(sm.start, i)
+	return i + sm.shift[k]
+}
+
+// unitAt is the subpart whose U+FFFD holds the text's byte c, or -1, and
+// the number of subparts that start before c.
+func (sm subpartMap) unitAt(c int) (int, int) {
+	k := sort.Search(len(sm.start), func(k int) bool { return sm.start[k]+sm.shift[k] > c })
+	if k > 0 && c < sm.start[k-1]+sm.shift[k-1]+utf8.RuneLen(utf8.RuneError) {
+		return k - 1, k
+	}
+	return -1, k
+}
+
+// source is the start of the character or subpart of b that the text's
+// byte c comes from.
+func (sm subpartMap) source(c int) int {
+	u, k := sm.unitAt(c)
+	if u >= 0 {
+		return sm.start[u]
+	}
+	return sm.rm.startAtOrBefore(c - sm.shift[k])
+}
+
+// sourceEnd is the end of the character or subpart of b that the text's
+// byte before e (> 0) comes from.
+func (sm subpartMap) sourceEnd(e int) int {
+	u, k := sm.unitAt(e - 1)
+	if u >= 0 {
+		return sm.end[u]
+	}
+	return sm.rm.startAtOrAfter(e - sm.shift[k])
+}
+
+// convert is the text, in a buffer of exactly its size.
+func (sm subpartMap) convert(b []byte) []byte {
+	out := make([]byte, 0, len(b)+sm.shift[len(sm.shift)-1])
+	pos := 0
+	for k, s := range sm.start {
+		out = append(out, b[pos:s]...)
+		out = utf8.AppendRune(out, utf8.RuneError)
+		pos = sm.end[k]
+	}
+	return append(out, b[pos:]...)
 }
 
 // unfinishedRune is where a UTF-8 sequence that b ends before finishing

@@ -470,3 +470,37 @@ func TestRedactorTexts(t *testing.T) {
 		t.Error("clear left forms")
 	}
 }
+
+// A harmless body fed in pieces of any size costs redaction a few units
+// of work a byte (redact.Work), not a scan of the longest form per piece,
+// for a short value and a long one.
+func TestStreamWorkInPieces(t *testing.T) {
+	line := []byte("data: {\"id\":\"x\",\"delta\":{\"content\":\" hello world\"}}\n\n")
+	body := bytes.Repeat(line, (32<<10)/len(line))
+	for _, value := range [][]byte{
+		[]byte("sk-proj-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z0123456789"),
+		bytes.Repeat([]byte("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVC/+"), 444),
+	} {
+		r := newRedactor([]byte("Bearer "), value)
+		for _, piece := range []int{1, 64, 32 << 10} {
+			s := newStream(r, 32<<10)
+			before := redact.Work()
+			var got []byte
+			for off := 0; off < len(body); off += piece {
+				out, err := s.feed(body[off:min(off+piece, len(body))])
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, out...)
+			}
+			got = append(got, ended(t, s)...)
+			if !bytes.Equal(got, body) {
+				t.Fatalf("pieces of %d: the body changed", piece)
+			}
+			if w := redact.Work() - before; w > 8*int64(len(body)) {
+				t.Errorf("value of %d bytes, pieces of %d: %d units of work for %d bytes", len(value), piece, w, len(body))
+			}
+		}
+		r.clear()
+	}
+}
