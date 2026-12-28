@@ -1,12 +1,21 @@
 package redact
 
-// The matcher finds, for each position of data, the longest form that
-// occurs there (as form.match finds it), in time linear in len(data)
-// for a given set: each form is searched for with Knuth-Morris-Pratt, so
-// no position is compared again for a form, whatever the value and the
-// data are. The bytes of a form that match in either case (an escape's
-// hex digits) are handled by searching a copy of data in which the same
-// places are lowered, computed from the bytes before each place:
+import "sync/atomic"
+
+// A finder gives, for each position of data, the longest form that
+// occurs there (as form.match finds it). It compares the forms directly
+// at each position, as redaction always did, which is fast for most data,
+// until the bytes it has compared pass a budget of twice the number of
+// forms per byte of data (and a little more); then the matcher takes
+// over from the next position. So a call costs at most what the direct
+// compare alone would, plus about as much again, and is linear in
+// len(data) for a given set, whatever the value and the data are.
+//
+// The matcher searches for each form with Knuth-Morris-Pratt, so no
+// position is compared again for a form. The bytes of a form that match
+// in either case (an escape's hex digits) are handled by searching data
+// as if lowered at the same places, each byte lowered as it is read,
+// from the bytes before it:
 //
 //   - a percent form (and the form encoding) has its folded digits
 //     exactly at the two places after each '%', and every '%' in it starts
@@ -184,6 +193,7 @@ type scanner struct {
 	best []int32 // ring: the longest form found at each start
 	run  []int32 // ring: the run of backslashes ending at each place
 	k    []int32 // each form's matched length
+	work int64   // forms stepped, a byte each
 }
 
 func (m *matcher) scan(data []byte) *scanner {
@@ -213,6 +223,22 @@ func (sc *scanner) at(q int) int {
 
 func (sc *scanner) runAt(i int) int { return int(sc.run[i%sc.size]) }
 
+// scanFrom is scan for positions from base on. Nothing before base is
+// read: an occurrence asked for starts at s >= base, the bytes it
+// compares directly lie from s on (a run of backslashes it starts with
+// is counted from s, which is enough), and each place lowered in the
+// part it searches for is decided by a run of backslashes that starts
+// after a byte at s or later that is not one (match.go's argument). What
+// is read before base only touches occurrences starting before it, which
+// are not asked for.
+func (m *matcher) scanFrom(data []byte, base int) *scanner {
+	sc := m.scan(data)
+	if sc.size > 0 {
+		sc.fed = base
+	}
+	return sc
+}
+
 // feed reads data[t]: every occurrence that ends there is found.
 func (sc *scanner) feed(t int) {
 	d := sc.data
@@ -226,6 +252,7 @@ func (sc *scanner) feed(t int) {
 	}
 	sc.run[t%sc.size] = n
 	sc.best[t%sc.size] = 0
+	sc.work += int64(len(sc.m.pats))
 	var stream [famOther + 1]byte
 	stream[famExact] = c
 	if sc.m.which[famPercent] {
@@ -293,4 +320,87 @@ func (sc *scanner) found(s, m int) {
 	if b := &sc.best[s%sc.size]; int32(m) > *b {
 		*b = int32(m)
 	}
+}
+
+// work counts the bytes the finders have compared and the forms the
+// matcher has stepped, for tests that bound them.
+var work atomic.Int64
+
+// Work is how much redaction has done in this process: bytes compared
+// directly, and a form stepped over a byte, each one. For tests that
+// bound the cost of a way of using it.
+func Work() int64 { return work.Load() }
+
+// matchCount is form.match, saying how many bytes it compared.
+func (f form) matchCount(data []byte) (bool, int) {
+	if len(data) < len(f.b) {
+		return false, 1
+	}
+	for k, c := range f.b {
+		if d := data[k]; d != c && (!f.fold[k] || lower(d) != lower(c)) {
+			return false, k + 1
+		}
+	}
+	return true, len(f.b)
+}
+
+// budget is what the direct compare may spend on n bytes with nforms
+// forms before the matcher takes over (a variable for tests, which make
+// it take over anywhere).
+var budget = func(nforms, n int) int { return 4096 + 2*nforms*n }
+
+// finder gives the longest form at each position of data, positions
+// asked for in order: directly, then by the matcher once the budget is
+// spent.
+type finder struct {
+	list  []form
+	m     *matcher
+	data  []byte
+	first [256]bool
+	left  int // what the direct compare may still spend
+	work  int64
+	sc    *scanner
+}
+
+func newFinder(list []form, m *matcher, data []byte) *finder {
+	fd := &finder{list: list, m: m, data: data, left: budget(len(list), len(data))}
+	for _, f := range list {
+		fd.first[f.b[0]] = true // a form never starts with an escape's digit
+	}
+	return fd
+}
+
+// at is the length of the longest form at data[i:], 0 for none; i is
+// never less than an earlier call's.
+func (fd *finder) at(i int) int {
+	if fd.sc != nil {
+		return fd.sc.at(i)
+	}
+	fd.work++
+	fd.left--
+	n := 0
+	if fd.first[fd.data[i]] {
+		for _, f := range fd.list { // longest first
+			ok, c := f.matchCount(fd.data[i:])
+			fd.work += int64(c)
+			fd.left -= c
+			if ok {
+				n = len(f.b)
+				break
+			}
+		}
+	}
+	if fd.left < 0 && fd.m != nil {
+		fd.sc = fd.m.scanFrom(fd.data, i+1)
+	}
+	return n
+}
+
+// done adds what the finder did to work.
+func (fd *finder) done() {
+	w := fd.work
+	if fd.sc != nil {
+		w += fd.sc.work
+	}
+	work.Add(w)
 }

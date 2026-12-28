@@ -454,3 +454,22 @@ func TestAnswerOutputReplacementWrittenAsASubpart(t *testing.T) {
 		set.Clear()
 	}
 }
+
+// A capture whose invalid bytes are each a subpart of their own builds
+// nothing for the second text; one with a longer subpart builds an entry
+// per subpart.
+func TestSubpartMapOnlyWhenLonger(t *testing.T) {
+	b := bytes.Repeat([]byte("\xffa\x80"), 1000)
+	rm := newRuneMap(b)
+	defer rm.clear()
+	if sm := newSubpartMap(b, rm); sm.longer || sm.start != nil || sm.end != nil || sm.shift != nil {
+		t.Errorf("built for no longer subpart: %v, %d", sm.longer, len(sm.start))
+	}
+	b = append(b, "\xe2\x82"...)
+	rm2 := newRuneMap(b)
+	defer rm2.clear()
+	sm := newSubpartMap(b, rm2)
+	if !sm.longer || len(sm.start) != 2001 || cap(sm.start) != 2001 || len(sm.shift) != 2002 || cap(sm.shift) != 2002 {
+		t.Errorf("longer %v, %d subparts (cap %d), %d shifts (cap %d)", sm.longer, len(sm.start), cap(sm.start), len(sm.shift), cap(sm.shift))
+	}
+}

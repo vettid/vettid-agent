@@ -16,9 +16,11 @@
 // case, digit by digit. It does not find other encodings: compressed or
 // encrypted bytes, base64 of a longer text holding the value at another
 // offset, or part of the value. A short value is still redacted, and may
-// also replace unrelated text. Its cost is about the data's length times
-// the number of forms at each byte where one starts, up to each form's
-// length: the caller bounds the value's length.
+// also replace unrelated text. Its cost is linear in the data's length
+// for a given value, and grows with the number of the value's forms (see
+// match.go); building a set grows with the value's length, which the
+// caller bounds. A Set may be read by several goroutines at once; Clear,
+// and Merge of it, only when no reader is left.
 package redact
 
 import (
@@ -489,10 +491,12 @@ var ErrTooLong = errors.New("the redacted bytes pass the limit")
 // found, so a short value repeated cannot grow the output past it.
 // Overlapping occurrences are replaced together, adjacent ones each. One
 // pass, keeping no list of matches: its memory is the output's.
-func redactMax(data []byte, m *matcher, limit int) ([]byte, int, error) {
+func redactMax(data []byte, list []form, m *matcher, limit int) ([]byte, int, error) {
 	// longest is the length of the longest form at data[i:], 0 for none,
 	// asked for each i in order.
-	longest := m.scan(data).at
+	fd := newFinder(list, m, data)
+	defer fd.done()
+	longest := fd.at
 	var out bytes.Buffer
 	count := 0
 	pos := 0
@@ -592,7 +596,7 @@ func (s Set) matcher() *matcher {
 // Redact returns data with every occurrence of the value's forms
 // replaced with Mark, and whether any was found.
 func (s Set) Redact(data []byte) ([]byte, bool) {
-	out, n, _ := redactMax(data, s.matcher(), -1)
+	out, n, _ := redactMax(data, s.list(), s.matcher(), -1)
 	return out, n > 0
 }
 
@@ -600,7 +604,7 @@ func (s Set) Redact(data []byte) ([]byte, bool) {
 // answer's `redacted`, AGENT-PLAN §4.9 "The output"). Occurrences that
 // overlap are one replacement.
 func (s Set) RedactCount(data []byte) ([]byte, int) {
-	out, n, _ := redactMax(data, s.matcher(), -1)
+	out, n, _ := redactMax(data, s.list(), s.matcher(), -1)
 	return out, n
 }
 
@@ -608,12 +612,13 @@ func (s Set) RedactCount(data []byte) ([]byte, int) {
 // would pass limit (a negative limit: none); the limit applies whether or
 // not anything is found, and to a zero or cleared Set too.
 func (s Set) RedactMax(data []byte, limit int) ([]byte, bool, error) {
-	out, n, err := redactMax(data, s.matcher(), limit)
+	out, n, err := redactMax(data, s.list(), s.matcher(), limit)
 	return out, n > 0, err
 }
 
 // Clear overwrites the set's forms (their bytes and fold flags) and
-// empties it. It reaches the heap buffers the forms were built in; a
+// empties it, once no call that reads the set is still running (one
+// running may then fail). It reaches the heap buffers the forms were built in; a
 // copy the compiler kept on a stack while building them is not reached.
 func (s Set) Clear() {
 	if s.f == nil {
@@ -700,7 +705,9 @@ type Span struct {
 // hide a match.
 func (s Set) Spans(data []byte, end int) ([]Span, int) {
 	end = min(max(end, 0), len(data))
-	longest := s.matcher().scan(data).at // each i in order
+	fd := newFinder(s.list(), s.matcher(), data)
+	defer fd.done()
+	longest := fd.at // each i in order
 	var spans []Span
 	count, pos := 0, 0
 	for i := 0; i < end; {
@@ -740,7 +747,8 @@ func (s Set) LongestAt(data []byte, i int) int {
 // Merge is one Set holding the forms of every set given, each once,
 // longest first, so one pass finds an occurrence of any of them
 // (overlapping ones together, as Redact does). The forms move: the sets
-// given are left empty, and the merged Set's Clear clears them all.
+// given are left empty, and the merged Set's Clear clears them all. Like
+// Clear, it is called once nothing still reads the sets given.
 func Merge(sets ...Set) Set {
 	var all []form
 	for _, s := range sets {

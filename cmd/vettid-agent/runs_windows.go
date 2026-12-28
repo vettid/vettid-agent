@@ -687,14 +687,28 @@ type subpartMap struct {
 }
 
 func newSubpartMap(b []byte, rm runeMap) subpartMap {
-	sm := subpartMap{rm: rm, n: len(b), shift: []int{0}}
+	sm := subpartMap{rm: rm, n: len(b)}
+	// Only a subpart longer than a byte makes another text: none, and
+	// nothing is built.
+	count := 0
+	for k := 0; k < len(rm.invalid); count++ {
+		i := rm.invalid[k]
+		n := redact.IllFormedSubpart(b[i:])
+		sm.longer = sm.longer || n > 1
+		for k < len(rm.invalid) && rm.invalid[k] < i+n {
+			k++
+		}
+	}
+	if !sm.longer {
+		return sm
+	}
+	sm.start, sm.end, sm.shift = make([]int, 0, count), make([]int, 0, count), make([]int, 1, count+1)
 	for k := 0; k < len(rm.invalid); {
 		i := rm.invalid[k]
 		n := redact.IllFormedSubpart(b[i:])
 		sm.start = append(sm.start, i)
 		sm.end = append(sm.end, i+n)
 		sm.shift = append(sm.shift, sm.shift[len(sm.shift)-1]+utf8.RuneLen(utf8.RuneError)-n)
-		sm.longer = sm.longer || n > 1
 		for k < len(rm.invalid) && rm.invalid[k] < i+n {
 			k++
 		}
