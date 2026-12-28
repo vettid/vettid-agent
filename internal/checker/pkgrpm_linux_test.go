@@ -528,6 +528,21 @@ func TestRpmUnreadableRecords(t *testing.T) {
 	}
 }
 
+// A name that is not valid UTF-8 must not be read as the name with the
+// replacement character in its place.
+func TestRpmInvalidUTF8NameIsNotTheReplacementCharacter(t *testing.T) {
+	a := newFakeRpmSys(t)
+	a.install("gnome", "/usr/lib/h\ufffd", "AAAA")
+	if got := a.one("/usr/lib/h\ufffd"); got.Status != PkgOK && !rpmNotChecked(got.Status) {
+		t.Fatalf("%+v", got)
+	}
+	a.mangle = func(r string) string { return strings.Replace(r, "\"/usr/lib/h\ufffd\"", "\"/usr/lib/h\xff\"", 1) }
+	got := a.one("/usr/lib/h\ufffd")
+	if got.Status == PkgOK || got.Status == PkgChanged || !rpmNotChecked(got.Status) {
+		t.Fatalf("%+v", got)
+	}
+}
+
 func TestRpmCountMismatchBetweenTheArrays(t *testing.T) {
 	// each array in turn has one element too few, or one too many
 	for i := 0; i < 8; i++ {

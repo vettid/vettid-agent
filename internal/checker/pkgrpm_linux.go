@@ -587,13 +587,13 @@ func parseRpmRecord(out []byte, asked rpmNEVRA, want map[string]bool, canon func
 
 // entryOf makes the PkgEntry's part for one owner's record: its kind, digest,
 // size and target. ok false is a record that can't be used (not checked).
-func (rec *rpmRec) entryOf() (e PkgEntry, link bool, ok bool) {
+func (rec *rpmRec) entryOf() (e PkgEntry, ok bool) {
 	e.Size = -1
 	if rec.count != 1 || rec.state != rpmStateNormal {
 		// listed twice, or a file replaced by another package's, not
 		// installed, or of the wrong color: the package's digest does not
 		// cover what is there
-		return e, false, false
+		return e, false
 	}
 	typ := rec.mode & unix.S_IFMT
 	if rec.flags&rpmfileGhost != 0 {
@@ -603,21 +603,21 @@ func (rec *rpmRec) entryOf() (e PkgEntry, link bool, ok bool) {
 		if typ == unix.S_IFLNK && rec.link != "" {
 			t := rec.link
 			e.Target = &t
-			return e, true, true
+			return e, true
 		}
-		return e, false, true
+		return e, true
 	}
 	switch typ {
 	case unix.S_IFLNK:
 		if rec.link == "" {
-			return e, false, false
+			return e, false
 		}
 		t := rec.link
 		e.Target = &t
-		return e, true, true
+		return e, true
 	case unix.S_IFDIR:
 		e.Folder = true
-		return e, false, true
+		return e, true
 	case unix.S_IFREG:
 		e.Regular = true
 		// %verify(not filedigest) says the digest is not to be looked at
@@ -627,9 +627,9 @@ func (rec *rpmRec) entryOf() (e PkgEntry, link bool, ok bool) {
 				e.Size = rec.size
 			}
 		}
-		return e, false, true
+		return e, true
 	}
-	return e, false, false
+	return e, false
 }
 
 // Lookup asks `rpm -qf` for each path's owners and each owner's records
@@ -755,27 +755,23 @@ func combineRpm(own []rpmNEVRA, f string, recs map[rpmNEVRA]rpmPkg) PkgEntry {
 	sort.Strings(names)
 	doubt := PkgEntry{Owners: names, Size: -1, State: StateDatabase}
 	var entries []PkgEntry
-	var links []bool
 	for _, o := range own {
 		m := recs[o]
 		rec := m[f]
 		if o == (rpmNEVRA{}) || m == nil || rec == nil {
 			return doubt // a package not read, or one that does not list the path as rpm -qf said
 		}
-		e, link, ok := rec.entryOf()
+		e, ok := rec.entryOf()
 		if !ok {
 			return doubt
 		}
 		entries = append(entries, e)
-		links = append(links, link)
 	}
 	e := entries[0]
 	e.Owners = names
 	for i := 1; i < len(entries); i++ {
 		o := entries[i]
-		if links[i] != links[0] {
-			return doubt // a link in one package, something else in another
-		}
+		// a link in one package, something else in another, or two targets
 		if (e.Target == nil) != (o.Target == nil) || e.Target != nil && *e.Target != *o.Target {
 			return doubt
 		}
