@@ -59,6 +59,37 @@ func TestReadPipeRefusals(t *testing.T) {
 		!(strings.Contains(err.Error(), "not owned by Administrators or SYSTEM") || strings.Contains(err.Error(), "can be changed by ")) {
 		t.Fatalf("a file this user can change: %v", err)
 	}
+	// A file whose access list doesn't let this user read it: refused as
+	// this account's, not as a service that isn't running.
+	denied := filepath.Join(dir, "denied.json")
+	if err := os.WriteFile(denied, []byte(pipeConfig("work")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(denied, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, d, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err = readPipeAt(denied, "work")
+	if !errors.Is(err, ErrAccessDenied) || errors.Is(err, ErrNoService) || !strings.Contains(err.Error(), "Access is denied") {
+		t.Fatalf("a file this user may not read: %v", err)
+	}
+	// A folder in the file's place, which CreateFile also answers with
+	// access denied: still "No service".
+	folder := filepath.Join(dir, "folder.json")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readPipeAt(folder, "work"); !errors.Is(err, ErrNoService) || errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("a folder: %v", err)
+	}
 }
 
 // adminFile writes content to a file owned by Administrators, with the
@@ -101,6 +132,14 @@ func TestReadPipeAdminOnly(t *testing.T) {
 	}
 	if _, err := read(ok, "other"); !errors.Is(err, ErrNoService) {
 		t.Fatalf("another pairing's pipe: %v", err)
+	}
+	// Another user of the computer, whom the access list doesn't name:
+	// this account may not use the pairing, whatever the service does.
+	other := newTestUser(t)
+	var oerr error
+	other.as(t, func() { _, oerr = readPipeAt(ok, "work") })
+	if !errors.Is(oerr, ErrAccessDenied) || errors.Is(oerr, ErrNoService) {
+		t.Fatalf("read by another user: %v", oerr)
 	}
 	for _, ace := range []string{"(A;;FW;;;" + m + ")", "(A;;0x10000;;;" + m + ")", "(A;;FW;;;BU)", "(A;;WD;;;WD)"} {
 		p := adminFile(t, pipeConfig("work"), "(A;;FA;;;BA)(A;;FR;;;"+m+")"+ace)

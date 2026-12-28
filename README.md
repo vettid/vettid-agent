@@ -199,7 +199,10 @@ being built. Its parts in this version:
   belongs to the service before it sends anything. Without the service
   it still answers the MCP client, with every tool saying that the
   connector service is not running (`service_not_running`), or that the
-  service is another version (`versions_differ`).
+  service is another version (`versions_differ`). To an account that
+  may not use the pairing it answers `not_allowed`: "This account can't
+  open this pairing's connector service: only the member it belongs to
+  can, and an administrator running as administrator."
 - `vettid-agent pair --name NAME`, `status --name NAME` and
   `forget --name NAME` send their request to that service and show its
   answer. `pair` and `forget` need an administrator; `status` does not.
