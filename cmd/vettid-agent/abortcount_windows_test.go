@@ -53,12 +53,18 @@ func TestRunOwnStopCountsProcesses(t *testing.T) {
 	for _, c := range []struct {
 		name        string
 		memberAbort bool
-		end         runstart.EndResult
+		// thenStop: the service's stop begins after the abort, while the
+		// run is being ended; stopFirst: before it.
+		thenStop, stopFirst bool
+		wantOwnStop         bool
+		end                 runstart.EndResult
 	}{
-		{"member abort", true, runstart.EndResult{Processes: 3, JobEnded: true}},
-		{"service stop", false, runstart.EndResult{Processes: 3, JobEnded: true}},
-		{"count not read", true, runstart.EndResult{Processes: -1, JobEnded: true}},
-		{"end not confirmed", true, runstart.EndResult{Processes: 2, JobEnded: false}},
+		{"member abort", true, false, false, true, runstart.EndResult{Processes: 3, JobEnded: true}},
+		{"service stop", false, false, false, false, runstart.EndResult{Processes: 3, JobEnded: true}},
+		{"abort, then the stop", true, true, false, true, runstart.EndResult{Processes: 3, JobEnded: true}},
+		{"the stop, then an abort", true, false, true, false, runstart.EndResult{Processes: 3, JobEnded: true}},
+		{"count not read", true, false, false, true, runstart.EndResult{Processes: -1, JobEnded: true}},
+		{"end not confirmed", true, false, false, true, runstart.EndResult{Processes: 2, JobEnded: false}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newRunFixture(t)
@@ -67,14 +73,20 @@ func TestRunOwnStopCountsProcesses(t *testing.T) {
 			// runs get it.
 			ctx := f.ss.memberRunCtx()
 			fakeRunning(t, func() {
+				if c.stopFirst {
+					f.ss.runCancel()
+				}
 				if c.memberAbort {
 					f.ss.abortMemberRuns()
 				} else {
 					f.ss.runCancel()
 				}
+				if c.thenStop {
+					f.ss.runCancel()
+				}
 			})
 			o := f.ss.startRun(ctx, f.h, f.prog, nil, time.Minute)
-			if !o.Started || !o.Stopped || o.OwnStop != c.memberAbort || o.Processes != c.end.Processes || o.EndConfirmed != c.end.JobEnded {
+			if !o.Started || !o.Stopped || o.OwnStop != c.wantOwnStop || o.Processes != c.end.Processes || o.EndConfirmed != c.end.JobEnded {
 				t.Errorf("started %v, stopped %v, own stop %v, processes %d, confirmed %v",
 					o.Started, o.Stopped, o.OwnStop, o.Processes, o.EndConfirmed)
 			}
@@ -113,6 +125,8 @@ func TestRunOwnStopDuringStdinWrite(t *testing.T) {
 		name         string
 		abort        bool // the member's abort, before Start returns
 		abortInDone  bool // the member's abort, during Done
+		thenStop     bool // the service's stop, after the abort and before Start returns
+		stopFirst    bool // the service's stop, before the abort
 		stopCut      bool
 		started      bool
 		wantOwnStop  bool
@@ -122,6 +136,8 @@ func TestRunOwnStopDuringStdinWrite(t *testing.T) {
 	}{
 		{name: "cut by the abort", abort: true, stopCut: true, started: true, wantOwnStop: true, processes: 2, jobEnded: true},
 		{name: "cut, end not confirmed", abort: true, stopCut: true, started: true, wantOwnStop: true, processes: 1},
+		{name: "cut by the abort, then the stop", abort: true, thenStop: true, stopCut: true, started: true, wantOwnStop: true, processes: 2, jobEnded: true},
+		{name: "the stop, then the abort", abort: true, stopFirst: true, stopCut: true, started: true, processes: 2, jobEnded: true},
 		{name: "refused, no abort", started: true, processes: 1, jobEnded: true},
 		{name: "refused, abort during the cleanup", abortInDone: true, started: true, processes: 1, jobEnded: true},
 		{name: "refused, abort before it returned", abort: true, started: true, processes: 1, jobEnded: true},
@@ -134,8 +150,14 @@ func TestRunOwnStopDuringStdinWrite(t *testing.T) {
 			startProgram = func(s runstart.Spec) (*runstart.Run, error) {
 				clear(s.Password)
 				s.AfterLogon(0, nil)
+				if c.stopFirst {
+					f.ss.runCancel()
+				}
 				if c.abort {
 					f.ss.abortMemberRuns()
+				}
+				if c.thenStop {
+					f.ss.runCancel()
 				}
 				return nil, &runstart.Error{Step: runstart.StepSecretWrite, Started: c.started, Pending: !c.jobEnded,
 					Processes: c.processes, JobEnded: c.jobEnded, StopCut: c.stopCut, Err: errors.New("the write was cut")}
@@ -159,6 +181,11 @@ func TestRunOwnStopDuringStdinWrite(t *testing.T) {
 			o := f.ss.startRun(ctx, f.h, f.prog, nil, time.Minute)
 			if o.Started != c.started || o.OwnStop != c.wantOwnStop || o.Processes != c.processes || o.EndConfirmed != c.jobEnded {
 				t.Errorf("started %v, own stop %v, processes %d, confirmed %v", o.Started, o.OwnStop, o.Processes, o.EndConfirmed)
+			}
+			// Done's copy of the refusal's Pending (a cleanup with nothing
+			// to retry stays pending as Start left it).
+			if o.RefusalPending != !c.jobEnded {
+				t.Errorf("refusal pending %v, want %v", o.RefusalPending, !c.jobEnded)
 			}
 		})
 	}

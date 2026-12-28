@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-agent/internal/launcher"
 	"github.com/vettid/vettid-agent/internal/leash/request"
 	"github.com/vettid/vettid-agent/internal/mcp"
 	runs "github.com/vettid/vettid-agent/internal/run"
@@ -1351,6 +1352,34 @@ func TestToolRunServiceStopNotLoggedAsAdmin(t *testing.T) {
 	}
 }
 
+// A refusal after the start is answered by Done's copy of its Pending
+// (runOutcome.RefusalPending), not by the refusal's own field, which the
+// slots' Tidy may clear meanwhile: a cleanup pending at Done says the
+// safe-start text even if it has finished since, and one finished at
+// Done says the step's own text.
+func TestToolRunAnswerUsesDonesPending(t *testing.T) {
+	for _, c := range []struct {
+		name                  string
+		pendingNow, pendingAt bool
+		want                  string
+	}{
+		{"pending at Done, finished since", false, true, fmt.Sprintf(launcher.TextStartedSafely, runstart.ClassResume)},
+		{"finished at Done", true, false, runstart.TextStopped},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			re := &runstart.Error{Step: runstart.StepCwdAfterResume, Started: true, Pending: c.pendingNow, Err: errors.New("refused")}
+			f := &fakeSlotOps{reserveOK: true, armOK: true,
+				launched: runOutcome{Slot: 1, Started: true, Err: re, RefusalPending: c.pendingAt, EndConfirmed: true, LinkRead: true}}
+			a := &fakeAsker{}
+			a.answer = valueAnswer(a, "S3cret")
+			_, err := newTestToolRuns(f, a).Run(memberCtx(), call("env", "TOKEN"))
+			if code, text := codeOf(err); code != runs.CodeRunFailed || text != c.want {
+				t.Fatalf("answer %q %q (%v)", code, text, err)
+			}
+		})
+	}
+}
+
 // A run the member's abort stops writes its line only once the member's
 // link is closed (bgClosed): before, nothing is logged.
 func TestToolRunAdminLineAfterLinkClosed(t *testing.T) {
@@ -1365,12 +1394,20 @@ func TestToolRunAdminLineAfterLinkClosed(t *testing.T) {
 	tr.bg, tr.bgClosed = bg, closed
 	var logged lockedBuffer
 	tr.log = slog.New(&eventLogHandler{sink: &lockedSink{w: &logged}, name: "work"})
+	wiped := make(chan struct{})
+	tr.afterWipe = func() { close(wiped) }
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		_, _ = tr.Run(memberCtx(), call("env", "TOKEN"))
 	}()
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-wiped:
+	case <-done:
+		t.Fatal("the run returned before its line waited for the link's close")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the value was never wiped")
+	}
 	if strings.Contains(logged.String(), "administrator") {
 		t.Fatalf("logged before the link closed: %q", logged.String())
 	}

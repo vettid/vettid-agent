@@ -99,6 +99,10 @@ type toolRuns struct {
 	// beforeClaim, if set, is called just before a run claims its
 	// reservation; a seam for tests.
 	beforeClaim func()
+	// afterWipe, if set, is called once a run the member's abort stopped
+	// has wiped its value, before its line waits for the link's close; a
+	// seam for tests.
+	afterWipe func()
 	// files is the service's file store, and reserveGit
 	// serviceSlots.reserveGit: a git transfer's (gitkept_windows.go).
 	files      *filexfer.Store
@@ -674,6 +678,9 @@ func (r *referred) start(ctx context.Context, res *request.Result) (a *mcp.RunOu
 		// defers).
 		res.Wipe()
 		set.Clear()
+		if r.t.afterWipe != nil {
+			r.t.afterWipe()
+		}
 		if r.t.bgClosed != nil {
 			<-r.t.bgClosed
 		}
@@ -1048,7 +1055,9 @@ func (t *toolRuns) answer(o runOutcome) (*mcp.RunOutcome, error) {
 	case o.Err != nil:
 		var se *runstart.Error
 		if errors.As(o.Err, &se) {
-			if text, ok := se.Text(); ok {
+			// Done's copy of Pending, not the refusal's own: the slots'
+			// Tidy may clear that one meanwhile.
+			if text, ok := se.TextAt(o.RefusalPending); ok {
 				t.log.Warn("a run was refused after it started", "slot", o.Slot, "err", o.Err)
 				return nil, &request.Error{Code: runs.CodeRunFailed, Text: text}
 			}

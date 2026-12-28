@@ -505,6 +505,9 @@ func (l *Lease) done(run *runstart.Run, startErr, unusable error) (runstart.EndR
 		if link != nil {
 			res.Processes, res.JobEnded = link.Processes, link.JobEnded
 		}
+		// Read here, under the lock: a later Tidy may finish the cleanup
+		// and clear it.
+		res.RefusalPending = re.Pending
 	}
 	if sl.state == Free {
 		return res, nil

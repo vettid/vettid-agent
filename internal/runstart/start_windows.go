@@ -239,10 +239,17 @@ func (e *Error) Unwrap() error { return e.Err }
 // started and whose end is not confirmed (Pending) is never said to be
 // stopped: the safe-start text with "the resume" is shown instead.
 func (e *Error) Text() (string, bool) {
+	return e.TextAt(e.Pending)
+}
+
+// TextAt is Text with pending in Pending's place: for a caller that may
+// not read Pending (once the run slots own the refusal, their Tidy's
+// Finish may clear it), with a copy read where it could be.
+func (e *Error) TextAt(pending bool) (string, bool) {
 	if e.Step == stepEnd {
 		return "", false // the run's end, not a refusal: no member text
 	}
-	if e.Started && e.Pending {
+	if e.Started && pending {
 		return fmt.Sprintf(launcher.TextStartedSafely, ClassResume), true
 	}
 	return MemberText(e.Step, e.Code)
@@ -328,6 +335,10 @@ type EndResult struct {
 	// empty after (endJob). False while it is not (the End's error is
 	// then Pending).
 	JobEnded bool
+	// RefusalPending is the run slots' (Done, for a refused start): the
+	// refusal's cleanup was still pending when Done returned (its
+	// Error.Pending, read under the slots' lock).
+	RefusalPending bool
 }
 
 // ErrNotExited: Wait's time passed with the program still running.

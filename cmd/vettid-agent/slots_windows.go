@@ -64,7 +64,7 @@ type serviceSlots struct {
 	// what it kept cleared (memberRun).
 	memberMu     sync.Mutex
 	memberCtx    context.Context
-	memberCancel context.CancelFunc
+	memberCancel context.CancelCauseFunc
 	memberClosed chan struct{}
 	// held is the task hold this start latched (holdTasks), set before
 	// it is written to the store: a write that fails still holds runs.
@@ -407,7 +407,7 @@ func (ss *serviceSlots) memberRun() (context.Context, <-chan struct{}) {
 		if parent == nil {
 			parent = context.Background()
 		}
-		ss.memberCtx, ss.memberCancel = context.WithCancel(parent)
+		ss.memberCtx, ss.memberCancel = context.WithCancelCause(parent)
 		ss.memberClosed = make(chan struct{})
 	}
 	return ss.memberCtx, ss.memberClosed
@@ -427,13 +427,28 @@ func (ss *serviceSlots) abortMemberRuns() (linkClosed func()) {
 	ss.memberCtx, ss.memberCancel, ss.memberClosed = nil, nil, nil
 	ss.memberMu.Unlock()
 	if cancel != nil {
-		cancel()
+		cancel(errMemberRunsAborted)
 	}
 	return sync.OnceFunc(func() {
 		if closed != nil {
 			close(closed)
 		}
 	})
+}
+
+// errMemberRunsAborted is the cause abortMemberRuns ends the member's
+// run context with. A context keeps its first cause: if the service's
+// stop ended it first, the cause is the stop's, and an abort after that
+// changes nothing.
+var errMemberRunsAborted = errors.New("the member's runs were aborted")
+
+// ownStop says a run under ctx was stopped by ctx's own end: ctx has
+// ended, and either the member's abort ended it first, or the service's
+// run context still runs. So a service stop that begins after the
+// abort, while the run is being ended, keeps the run the abort's; one
+// that came first does not become it (chosen; not in the spec).
+func (ss *serviceSlots) ownStop(ctx context.Context) bool {
+	return ctx.Err() != nil && (errors.Is(context.Cause(ctx), errMemberRunsAborted) || ss.runCtx.Err() == nil)
 }
 
 // stopRuns ends every run in flight (their jobs are ended by Done) and

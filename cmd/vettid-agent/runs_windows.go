@@ -139,6 +139,11 @@ type runOutcome struct {
 	OwnStop      bool
 	Processes    int
 	EndConfirmed bool
+	// RefusalPending: for a refusal after Start (Err a *runstart.Error),
+	// its cleanup was still pending when Done returned, as Done read it
+	// under the slots' lock. The refusal's own Pending is not read after
+	// Done: Tidy's Finish may clear it meanwhile.
+	RefusalPending bool
 	// LinkRead says the held working folder has been read after the job
 	// ended (Done's runstart.EndResult): until then BecameLink, Tag and
 	// LinkErr say nothing, and the folder is not known clean (a refusal
@@ -309,7 +314,7 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		unusable = ss.endChecked(pr.gen, slot, "")
 		_, derr := ss.done(pr.lease, nil, nil, unusable)
 		o.Stopped, o.Err = true, errors.Join(errors.New("the service is stopping"), derr)
-		o.OwnStop = ctx.Err() != nil && ss.runCtx.Err() == nil
+		o.OwnStop = ss.ownStop(ctx)
 		o.EndConfirmed = true // nothing was launched
 		return o
 	}
@@ -346,12 +351,12 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		// input was written (Spec.Stop) by its own context's end is
 		// stopped as a running one is. A refusal of its own is not, even
 		// if that context ends during the cleanup.
-		o.OwnStop = re != nil && re.Started && re.StopCut && ctx.Err() != nil && ss.runCtx.Err() == nil
+		o.OwnStop = re != nil && re.Started && re.StopCut && ss.ownStop(ctx)
 		if errors.Is(err, runstart.ErrStoppedBeforeResume) {
 			// A stop during the set-up, as one just before the launch:
 			// nothing of the program ran.
 			o.Stopped = true
-			o.OwnStop = ctx.Err() != nil && ss.runCtx.Err() == nil
+			o.OwnStop = ss.ownStop(ctx)
 		}
 		unusable = errors.Join(unusable, ss.taskHoldOf(err, slot))
 		// The held folder's read comes through Done: made in Start, or
@@ -365,6 +370,7 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 			// From Done, which may have finished the refusal's cleanup,
 			// read under the slots' lock.
 			o.Processes, o.EndConfirmed = res.Processes, res.JobEnded
+			o.RefusalPending = res.RefusalPending
 		}
 		if reading.Load() {
 			// The starter closed the outputs it gave: the readers end, and
@@ -392,7 +398,7 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		go func() { readErr <- readOutput(r.Stderr) }()
 	}
 	o.apply(waitRun(ctx, ss.runCtx, runWait(r), waitStep, r.Deadline))
-	o.OwnStop = o.Stopped && ctx.Err() != nil && ss.runCtx.Err() == nil
+	o.OwnStop = o.Stopped && ss.ownStop(ctx)
 	res, derr := ss.done(pr.lease, r, nil, unusable)
 	o.Processes, o.EndConfirmed = res.Processes, res.JobEnded
 	if !o.Exited && res.Exited {
