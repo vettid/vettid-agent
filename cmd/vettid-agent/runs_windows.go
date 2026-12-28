@@ -128,10 +128,11 @@ type runOutcome struct {
 	Stopped  bool
 	WaitErr  error
 	// OwnStop: the run was stopped by the end of the context it was
-	// started under (launch's ctx) while the service's run context still
-	// ran: before its launch, while it ran, or while its standard input
-	// was written. Which context that is, and so why it ended, is the
-	// caller's to say. Processes is how many processes the run's job held
+	// started under (launch's ctx), before its launch, while it ran, or
+	// while its standard input was written: that context ended while the
+	// service's run context still ran, or the member's abort ended it
+	// first, even if the service's stop began after (serviceSlots.ownStop).
+	// Which context that is, and so why it ended, is the caller's to say. Processes is how many processes the run's job held
 	// when its end began (runstart.EndResult.Processes, or Error's for a
 	// refusal after the resume; -1 not known, 0 for a run not launched),
 	// and EndConfirmed says the job's end is confirmed (or nothing was

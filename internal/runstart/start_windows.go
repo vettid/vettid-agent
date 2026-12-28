@@ -239,7 +239,9 @@ func (e *Error) Unwrap() error { return e.Err }
 // started and whose end is not confirmed (Pending) is never said to be
 // stopped: the safe-start text with "the resume" is shown instead.
 func (e *Error) Text() (string, bool) {
-	return e.TextAt(e.Pending)
+	// Pending is read only for a started program: a refusal before the
+	// resume has the same text either way, and its Pending is not read.
+	return e.TextAt(e.Started && e.Pending)
 }
 
 // TextAt is Text with pending in Pending's place: for a caller that may

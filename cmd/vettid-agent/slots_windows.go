@@ -446,7 +446,10 @@ var errMemberRunsAborted = errors.New("the member's runs were aborted")
 // ended, and either the member's abort ended it first, or the service's
 // run context still runs. So a service stop that begins after the
 // abort, while the run is being ended, keeps the run the abort's; one
-// that came first does not become it (chosen; not in the spec).
+// that came first does not become it (chosen; not in the spec). The
+// abort's line can still be lost then: nothing waits for the run's
+// goroutine before the service's Event Log closes, and no wait is added
+// that the stop could not bound.
 func (ss *serviceSlots) ownStop(ctx context.Context) bool {
 	return ctx.Err() != nil && (errors.Is(context.Cause(ctx), errMemberRunsAborted) || ss.runCtx.Err() == nil)
 }

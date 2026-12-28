@@ -101,23 +101,79 @@ func TestRunOwnStopCountsProcesses(t *testing.T) {
 }
 
 // A member's abort between the arming and the launch starts nothing:
-// OwnStop, no process, and nothing left to end.
+// OwnStop, no process, and nothing left to end. A service stop that
+// begins after the abort keeps it so; one before it does not.
 func TestRunOwnStopBeforeLaunch(t *testing.T) {
-	f := newRunFixture(t)
-	started := false
-	startProgram = func(s runstart.Spec) (*runstart.Run, error) {
-		started = true
-		clear(s.Password)
-		return nil, &runstart.Error{Step: runstart.StepJob}
+	for _, c := range []struct {
+		name                string
+		thenStop, stopFirst bool
+		wantOwnStop         bool
+	}{
+		{"abort", false, false, true},
+		{"abort, then the stop", true, false, true},
+		{"the stop, then the abort", false, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newRunFixture(t)
+			started := false
+			startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+				started = true
+				clear(s.Password)
+				return nil, &runstart.Error{Step: runstart.StepJob}
+			}
+			ctx := f.ss.memberRunCtx()
+			origBefore := beforeLaunch
+			t.Cleanup(func() { beforeLaunch = origBefore })
+			beforeLaunch = func(ss *serviceSlots) {
+				if c.stopFirst {
+					ss.runCancel()
+				}
+				ss.abortMemberRuns()
+				if c.thenStop {
+					ss.runCancel()
+				}
+			}
+			o := f.ss.startRun(ctx, f.h, f.prog, nil, time.Minute)
+			if started || o.Started || !o.Stopped || o.OwnStop != c.wantOwnStop || o.Processes != 0 || !o.EndConfirmed {
+				t.Errorf("launched %v; started %v, stopped %v, own stop %v, processes %d, confirmed %v",
+					started, o.Started, o.Stopped, o.OwnStop, o.Processes, o.EndConfirmed)
+			}
+		})
 	}
-	ctx := f.ss.memberRunCtx()
-	origBefore := beforeLaunch
-	t.Cleanup(func() { beforeLaunch = origBefore })
-	beforeLaunch = func(ss *serviceSlots) { ss.abortMemberRuns() }
-	o := f.ss.startRun(ctx, f.h, f.prog, nil, time.Minute)
-	if started || o.Started || !o.Stopped || !o.OwnStop || o.Processes != 0 || !o.EndConfirmed {
-		t.Errorf("launched %v; started %v, stopped %v, own stop %v, processes %d, confirmed %v",
-			started, o.Started, o.Stopped, o.OwnStop, o.Processes, o.EndConfirmed)
+}
+
+// A member's abort during the set-up (runstart.ErrStoppedBeforeResume)
+// is OwnStop with nothing of the program run; a service stop after the
+// abort keeps it so, one before it does not.
+func TestRunOwnStopBeforeResume(t *testing.T) {
+	for _, c := range []struct {
+		name                string
+		thenStop, stopFirst bool
+		wantOwnStop         bool
+	}{
+		{"abort", false, false, true},
+		{"abort, then the stop", true, false, true},
+		{"the stop, then the abort", false, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newRunFixture(t)
+			ctx := f.ss.memberRunCtx()
+			startProgram = func(s runstart.Spec) (*runstart.Run, error) {
+				clear(s.Password)
+				if c.stopFirst {
+					f.ss.runCancel()
+				}
+				f.ss.abortMemberRuns()
+				if c.thenStop {
+					f.ss.runCancel()
+				}
+				return nil, &runstart.Error{Step: runstart.StepProgramResume, StopCut: true, Err: runstart.ErrStoppedBeforeResume}
+			}
+			o := f.ss.startRun(ctx, f.h, f.prog, nil, time.Minute)
+			if o.Started || !o.Stopped || o.OwnStop != c.wantOwnStop {
+				t.Errorf("started %v, stopped %v, own stop %v", o.Started, o.Stopped, o.OwnStop)
+			}
+		})
 	}
 }
 
