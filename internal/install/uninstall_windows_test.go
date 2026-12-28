@@ -92,6 +92,11 @@ type fakeUninstall struct {
 	// replaceOnRemove: slot 1's account is deleted and another, with
 	// this SID, takes its name just before the remover opens it.
 	replaceOnRemove *windows.SID
+	// unhidden: the removal took the name off the hidden list before it
+	// met the replacement (RemoveMade's second check).
+	unhidden bool
+	// replacedThenFree: the replacement is gone again right after.
+	replacedThenFree bool
 }
 
 func (f *fakeUninstall) state() string { return filepath.Join(filepath.Dir(f.cfg), "work") }
@@ -140,6 +145,8 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		save(func() {
 			runnerLocalSID, runnerRemove, taskDenyRemove, serviceDisable, serviceDelete = a, b, c, d, e
 		})
+		h := runnerHidden
+		save(func() { runnerHidden = h })
 	}
 	{
 		a, b, c, d := serviceCheck, serviceEnable, serviceStopConfirm, serviceRightsBack
@@ -238,6 +245,9 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		}
 		return nil
 	}
+	// The name is on the hidden list, unless the removal took it off
+	// before it met the replacement (unhidden).
+	runnerHidden = func(string) (bool, error) { return !f.unhidden, nil }
 	runnerRemove = func(_ string, slot int, sid *windows.SID) error {
 		logf("remove %d", slot)
 		// By its SID; one gone by its name, by the SID recorded.
@@ -258,6 +268,9 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 				}
 				f.removed[sid.String()] = true
 				f.sids[1] = f.replaceOnRemove
+				if f.replacedThenFree {
+					delete(f.sids, 1)
+				}
 				return fmt.Errorf("%w: another SID", runner.ErrNotMade)
 			}
 			if f.removed == nil {
@@ -2201,6 +2214,40 @@ func TestUninstallReplacedAtRemoval(t *testing.T) {
 	}
 	if f.programThere() {
 		t.Error("the program folder is still there")
+	}
+	notTouched(t, f, f.replaceOnRemove)
+	// The name stays hidden only if it is still on the list: met at the
+	// first check, it is; at the second, the removal had taken it off.
+	note := "The name " + name + " stays on the sign-in screen's list of hidden accounts: an account has that name now, and was left as it is."
+	if !slices.Contains(u.Notes, note) {
+		t.Errorf("met at the first check: notes %q", u.Notes)
+	}
+	f = newFakeUninstall(t)
+	f.replaceOnRemove, f.unhidden = mustSID(t, "S-1-5-21-1-2-3-2777"), true
+	if u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); slices.Contains(u.Notes, note) {
+		t.Errorf("met at the second check: notes %q", u.Notes)
+	}
+}
+
+// Another account had a run account's name at its removal, and the name
+// is free again right after: nothing is taken off the recorded SID, the
+// record is kept, and the text says so; a rerun settles it.
+func TestUninstallReplacedThenFree(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.replaceOnRemove, f.replacedThenFree = mustSID(t, "S-1-5-21-1-2-3-2777"), true
+	ours := f.sids[1]
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	name := runnerName(t, 1)
+	want := "the rights and scheduled-task deny entries of the run account " + name + " (" + ours.String() + "): when it was to be deleted, another account had its name, and then the name was free again or could not be looked up, so nothing was taken off this SID and the record of the run accounts' SIDs is kept; run uninstall again"
+	if !errors.Is(err, ErrUninstallLeft) || leftWith(u, want) == "" || len(u.Untouched) != 0 {
+		t.Fatalf("Uninstall: %v, left %q, untouched %+v", err, u.Left, u.Untouched)
+	}
+	if leftWith(u, sidRecordName) == "" {
+		t.Errorf("the record is not kept: left %q", u.Left)
+	}
+	// Its processes were ended by the sweep, before; nothing else of it.
+	if got := strings.Join(f.log, " "); strings.Contains(got, "undeny 1") || strings.Contains(got, "unright "+ours.String()) {
+		t.Errorf("steps: %s", got)
 	}
 	notTouched(t, f, f.replaceOnRemove)
 }

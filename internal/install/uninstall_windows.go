@@ -535,7 +535,14 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 				// it is and named, and the recorded SID is settled.
 				now, lerr := runnerSIDs(n)
 				if lerr != nil || now[slot] == nil {
-					left(fmt.Sprintf("the run account %s (%s), with its rights and scheduled-task deny entries", name, sid), err)
+					// Free again, or not known: nothing is taken off the
+					// recorded SID now; the record stays, and a rerun
+					// settles it.
+					why := err
+					if lerr != nil {
+						why = lerr
+					}
+					left(fmt.Sprintf("the rights and scheduled-task deny entries of the run account %s (%s): when it was to be deleted, another account had its name, and then the name was free again or could not be looked up, so nothing was taken off this SID and the record of the run accounts' SIDs is kept; run uninstall again", name, sid), why)
 					runnerLeft = true
 					continue
 				}
@@ -586,9 +593,13 @@ func uninstallLocked(o UninstallOptions, cfg string, u *Uninstalled) error {
 			continue
 		}
 		// Its name off the hidden list, unless an account has the name
-		// now: that one is left as it is.
+		// now: that one is left as it is. The name is said to stay there
+		// only when it does: a replacement seen at the removal's second
+		// check came after the name was taken off.
 		if sids[slot] != nil {
-			u.Notes = append(u.Notes, fmt.Sprintf("The name %s stays on the sign-in screen's list of hidden accounts: an account has that name now, and was left as it is.", name))
+			if h, err := runnerHidden(name); err == nil && h {
+				u.Notes = append(u.Notes, fmt.Sprintf("The name %s stays on the sign-in screen's list of hidden accounts: an account has that name now, and was left as it is.", name))
+			}
 		} else if err := runnerRemove(n, slot, sid); err != nil {
 			left(fmt.Sprintf("what is left of the run account %s (%s), already gone", name, sid), err)
 			runnerLeft = true

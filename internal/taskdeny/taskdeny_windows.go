@@ -150,6 +150,11 @@ func addTo(sid *windows.SID, tok windows.Token, folders []string, keep bool) err
 		done := map[string]bool{}
 		fail := func(err error) error {
 			if keep {
+				// Said only when one was made: before the first, there is
+				// nothing for the undo.
+				if len(done) == 0 {
+					return err
+				}
 				return fmt.Errorf("%w (the entries already made stay, for the undo)", err)
 			}
 			var errs []error

@@ -331,6 +331,11 @@ func TestAddToRoots(t *testing.T) {
 	if n, err := entries(root, guest); err != nil || n == 0 {
 		t.Errorf("the root after a refused add, keeping: %d entries for the account, %v", n, err)
 	}
+	// Again: the top entry is there already, so it is refused before
+	// making one, and says nothing of entries made.
+	if err := addTo(guest, 0, []string{root}, true); err == nil || !strings.Contains(err.Error(), "could still change the task folder") || strings.Contains(err.Error(), "already made") {
+		t.Errorf("addTo keeping, refused before any entry: %v", err)
+	}
 	if err := removeFrom(guest, []string{root}); err != nil {
 		t.Errorf("removeFrom: %v", err)
 	}
