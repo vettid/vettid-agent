@@ -103,6 +103,9 @@ jobs:
             elseif (-not (Select-String -Path $out -Pattern '--- PASS: TestAccessCheckIsReal' -Quiet)) {
               $failed = "TestAccessCheckIsReal did not pass"
             }
+            elseif (-not (Select-String -Path $out -Pattern '--- PASS: TestAdminOnlyLevelUnchecked' -Quiet)) {
+              $failed = "TestAdminOnlyLevelUnchecked did not pass"
+            }
           } finally {
             try { Remove-LocalUser -Name $name } catch { Write-Warning "removing ${name}: $_" }
             try { Remove-Item -Recurse -Force $base } catch { Write-Warning "removing ${base}: $_" }
@@ -241,6 +244,7 @@ jobs:
                    TestDropOldInUse TestUninstallUpgradeLeftovers TestUpgradeAnswered TestRepair \
                    TestLinkRoundTrip TestLinkShellReads TestParseLinkMalformed TestUpgradeShortcuts TestUninstallShortcuts TestRealStepsSource \
                    TestShortcutChecksRefuse TestUninstallShortcutsFolderRefused TestRemoveShortcutsMadeFolder TestMakeShortcutsKeepsExisting TestShortcutsParentReal TestRefreshShortcutsCheckFails TestProgramsRefusalTexts TestShortcutsParentPlace TestShortcutsFolderMissing \
+                   TestInstallPreflight TestShortcutsParentNamesHighest TestMissingFolderHRESULT \
                    TestRepairChecks TestStartAsFound TestStartNotSetBackKeepsHold TestHoldState TestRepairRefusedAfterMixedRetry \
                    TestStartDisabledAcrossAttempts TestSettleLeftoversNotScheduled TestRepairRefusedOnBadHold TestHoldUpdateFails \
                    TestStartDefaultedHold TestHoldFilesReal TestRepairRegrants TestShareLock TestReadSharesNone TestSharesLeftFile; do

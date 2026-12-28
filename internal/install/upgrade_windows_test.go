@@ -988,7 +988,7 @@ func TestUpgradeShortcuts(t *testing.T) {
 	// repair that writes them again.
 	f.cutsErr = fmt.Errorf("%w: C:\\PD is a link or junction", ErrProgramsLink)
 	u, err = f.upgrade()
-	if want := "The Start menu shortcuts were not written again. Windows' Start menu folder shared by every user, or a folder above it, is a link or junction (C:\\PD is a link or junction), so the connector's shortcuts could end up somewhere else. On Windows as installed, none of them is. An administrator should find out why the folder named is one; don't remove the Start menu folder, which holds every program's shortcuts. Then write them again with vettid-agent install --repair --name work."; err != nil || u.Note != want {
+	if want := "The Start menu shortcuts were not written again. Windows' Start menu folder shared by every user, or a folder above it, is a link or junction (C:\\PD is a link or junction), so the connector's shortcuts could end up somewhere else. On Windows as installed, none of them is. An administrator should find out why the folder named is one; don't remove the Start menu folder, which holds every program's shortcuts. Then write them again from the installed program, " + filepath.Join(f.pf, "VettID", "work", "vettid-agent.exe") + ", with vettid-agent install --repair --name work. A repair gives the run accounts new passwords and ends runs in progress."; err != nil || u.Note != want {
 		t.Fatalf("upgrade, the folder refused: %v, note\n got %s\nwant %s", err, u.Note, want)
 	}
 	f.refreshed = 2

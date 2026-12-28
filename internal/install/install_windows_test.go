@@ -306,7 +306,7 @@ func TestInstallPreflight(t *testing.T) {
 			}
 			return pf, nil
 		}
-		try(t, "work", ErrProgramsMissing, "Windows can't find it")
+		try(t, "work", ErrProgramsMissing, "Windows has no path for it")
 	})
 	for _, e := range []error{ErrProgramsMissing, ErrProgramsPlace, ErrProgramsLink, ErrProgramsFolder} {
 		t.Run("Start menu folder refused: "+e.Error(), func(t *testing.T) {

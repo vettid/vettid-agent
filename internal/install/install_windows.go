@@ -146,7 +146,15 @@ func serviceSDDL(member string) string {
 var (
 	// knownFolder is Windows' path of a known folder, never one taken from
 	// an environment variable.
-	knownFolder = func(id *windows.KNOWNFOLDERID) (string, error) { return windows.KnownFolderPath(id, 0) }
+	// The shared programs folder is not verified, so that one missing is
+	// found by checkShortcutsParent's walk, which names the folder.
+	knownFolder = func(id *windows.KNOWNFOLDERID) (string, error) {
+		flags := uint32(0)
+		if id == windows.FOLDERID_CommonPrograms {
+			flags = windows.KF_FLAG_DONT_VERIFY
+		}
+		return windows.KnownFolderPath(id, flags)
+	}
 	// configPath is pairing n's configuration file.
 	configPath = channel.ConfigPath
 	// serviceExists reports whether a service of that name exists.

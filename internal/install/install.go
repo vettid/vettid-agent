@@ -526,7 +526,7 @@ func programsGuidance(err error) string {
 	case errors.Is(err, ErrProgramsMissing):
 		return "Windows' Start menu folder shared by every user, or a folder above it, is missing (" + detail(err) + "). Windows makes it, and the connector doesn't make one in its place. An administrator should find out why it is missing, and restore it (from a backup, or by repairing Windows)."
 	case errors.Is(err, ErrProgramsPlace):
-		return "Windows' Start menu folder shared by every user is in a place the connector can't trust (" + detail(err) + "), so its shortcuts could be changed by someone who isn't an administrator. On Windows as installed, it isn't. An administrator should change what the reason in parentheses names; " + keep
+		return "Windows' Start menu folder shared by every user is in a place the connector can't trust (" + detail(err) + "), so it can't be sure that only an administrator can change its shortcuts. On Windows as installed, it isn't. An administrator should find out why Windows has this folder there, and set its place back to Windows' own (%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs, on this computer's own disk); " + keep
 	}
 	return "Windows' Start menu folder shared by every user, or a folder above it, can be changed by an account that is not an administrator (" + detail(err) + "). An administrator should compare the permissions of the folder named with Windows' own, and set them back if they were changed; " + keep
 }

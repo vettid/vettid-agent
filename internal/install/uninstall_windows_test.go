@@ -1597,7 +1597,7 @@ func TestProgramsRefusalTexts(t *testing.T) {
 		{fmt.Errorf("%w: C:\\x is not there", ErrProgramsMissing),
 			"Windows' Start menu folder shared by every user, or a folder above it, is missing (C:\\x is not there). Windows makes it, and the connector doesn't make one in its place. An administrator should find out why it is missing, and restore it (from a backup, or by repairing Windows)."},
 		{fmt.Errorf("%w: above C:\\x, its folder D:\\ is not on a fixed local drive; use a folder on a local disk", ErrProgramsPlace),
-			"Windows' Start menu folder shared by every user is in a place the connector can't trust (above C:\\x, its folder D:\\ is not on a fixed local drive; use a folder on a local disk), so its shortcuts could be changed by someone who isn't an administrator. On Windows as installed, it isn't. An administrator should change what the reason in parentheses names; " + keep},
+			"Windows' Start menu folder shared by every user is in a place the connector can't trust (above C:\\x, its folder D:\\ is not on a fixed local drive; use a folder on a local disk), so it can't be sure that only an administrator can change its shortcuts. On Windows as installed, it isn't. An administrator should find out why Windows has this folder there, and set its place back to Windows' own (%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs, on this computer's own disk); " + keep},
 		{fmt.Errorf("%w: C:\\x lets someone other than an administrator replace it (y)", ErrProgramsFolder),
 			"Windows' Start menu folder shared by every user, or a folder above it, can be changed by an account that is not an administrator (C:\\x lets someone other than an administrator replace it (y)). An administrator should compare the permissions of the folder named with Windows' own, and set them back if they were changed; " + keep},
 	} {
@@ -1630,6 +1630,11 @@ func TestShortcutsParentPlace(t *testing.T) {
 	if !errors.Is(err, ErrProgramsPlace) || errors.Is(err, errFolderUnchecked) || !strings.Contains(err.Error(), "above "+parent+", its folder D:\\ is not on a fixed local drive") {
 		t.Errorf("refused: %v", err)
 	}
+	// Its text with the real reason, to its end.
+	want := "Windows' Start menu folder shared by every user is in a place the connector can't trust (above " + parent + ", its folder D:\\ is not on a fixed local drive; use a folder on a local disk), so it can't be sure that only an administrator can change its shortcuts. On Windows as installed, it isn't. An administrator should find out why Windows has this folder there, and set its place back to Windows' own (%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs, on this computer's own disk); don't remove the Start menu folder, which holds every program's shortcuts. Then run this again."
+	if got := Refusal(err, "agent"); got != want {
+		t.Errorf("its text:\n got %s\nwant %s", got, want)
+	}
 	for _, unread := range []error{run.ErrUnchecked, admincheck.ErrUnreadable} {
 		adminOnlyAncestors = func(string) error { return fmt.Errorf("its folder C:\\ can't be checked: %w", unread) }
 		if err := checkShortcutsParent(parent); !errors.Is(err, errFolderUnchecked) || programsRefusal(err) {
@@ -1651,5 +1656,55 @@ func TestShortcutsFolderMissing(t *testing.T) {
 	knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return "", windows.ERROR_ACCESS_DENIED }
 	if _, err := shortcutsFolder(); errors.Is(err, ErrProgramsMissing) || err == nil {
 		t.Errorf("access denied: %v", err)
+	}
+}
+
+// Something not there, or not a folder, above the shared programs folder
+// is named as itself: the highest that is missing, a file or a link, not
+// the programs folder.
+func TestShortcutsParentNamesHighest(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	menu := filepath.Join(dir, "Start Menu")
+	parent := filepath.Join(menu, "Programs")
+
+	// Start Menu missing: named, not Programs.
+	err = checkShortcutsParent(parent)
+	if !errors.Is(err, ErrProgramsMissing) || !strings.HasSuffix(err.Error(), ": "+menu+" is not there") {
+		t.Errorf("Start Menu missing: %v", err)
+	}
+	// A file at Start Menu: a file, not a missing folder.
+	if err := os.WriteFile(menu, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = checkShortcutsParent(parent)
+	if !errors.Is(err, errProgramsNotFolder) || errors.Is(err, ErrProgramsMissing) || !strings.Contains(err.Error(), menu+" is not a folder") {
+		t.Errorf("a file at Start Menu: %v", err)
+	}
+	if err := os.Remove(menu); err != nil {
+		t.Fatal(err)
+	}
+	// A junction to nothing: a link.
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", menu, filepath.Join(dir, "gone")).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	t.Cleanup(func() { os.Remove(menu) })
+	err = checkShortcutsParent(parent)
+	if !errors.Is(err, ErrProgramsLink) || errors.Is(err, errProgramsNotFolder) || errors.Is(err, ErrProgramsMissing) || !strings.Contains(err.Error(), menu+" is a link or junction") {
+		t.Errorf("a dangling junction: %v", err)
+	}
+}
+
+// An HRESULT is compared in its low 32 bits, whatever is above them.
+func TestMissingFolderHRESULT(t *testing.T) {
+	for _, e := range []uint64{0x80070002, 0x80070003, 0xFFFFFFFF80070002} {
+		if !missingFolder(syscall.Errno(uintptr(e))) {
+			t.Errorf("%#x: not missing", e)
+		}
+	}
+	if missingFolder(syscall.Errno(0x80070005)) {
+		t.Error("access denied taken as missing")
 	}
 }
