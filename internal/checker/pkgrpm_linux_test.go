@@ -950,6 +950,19 @@ func TestRpmControlCharactersInANameOrTargetAreNotRead(t *testing.T) {
 			}
 		}
 	}
+	// a file with no name at all in the record is a record not read
+	e := newFakeRpmSys(t)
+	e.install("p", "/usr/lib/h", "AAAA")
+	e.link("p", "/usr/lib/l", "h")
+	e.mangle = func(r string) string {
+		if !strings.HasPrefix(r, "p\x1f") {
+			return r
+		}
+		return mangleElem(r, 0, 1, "")
+	}
+	if got := e.one("/usr/lib/h"); !rpmNotChecked(got.Status) {
+		t.Errorf("an empty name: %+v", got)
+	}
 	// text that is valid UTF-8 is read, U+FFFD and other non-ASCII included
 	// (raw bytes need no replacement rule)
 	u := newFakeRpmSys(t)
