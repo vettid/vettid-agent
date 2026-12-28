@@ -763,6 +763,10 @@ func unhide(name string) error {
 	return nil
 }
 
+// Hidden reports whether name is on the sign-in screen's list of hidden
+// accounts.
+func Hidden(name string) (bool, error) { return hidden(name) }
+
 func hidden(name string) (bool, error) {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, userListKey, registry.QUERY_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {

@@ -183,6 +183,7 @@ var (
 	runnerLocalSID = runner.LocalSID
 	runnerCreate   = runner.Create
 	runnerRemove   = runner.RemoveMade
+	runnerHidden   = runner.Hidden
 	taskDenyAdd    = taskdeny.AddFor
 	taskDenyRemove = taskdeny.Remove
 	runnerToken    = runner.BatchToken
