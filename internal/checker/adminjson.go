@@ -98,6 +98,7 @@ const (
 	RulesReasonUnrecordable = "external:policy_unrecordable"
 	RulesReasonNoDigest     = "external:rules_no_digest"
 	RulesReasonUnset        = "external:rules_not_read"
+	RulesReasonCanceled     = "external:rules_canceled" // the pass's context ended (its deadline, or a cancel)
 )
 
 var reasonRE = regexp.MustCompile(`^(polkitscan|external):[a-z0-9_]{1,40}$`)

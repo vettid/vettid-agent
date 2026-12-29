@@ -120,7 +120,7 @@ func TestRootPkgMergedUsrAliasesPassOnTheRealDatabase(t *testing.T) {
 			continue // not a link here
 		}
 		n++
-		m, err := c.Backends[0].Lookup([]string{a})
+		m, err := c.Backends[0].Lookup(context.Background(), []string{a})
 		if err != nil {
 			t.Fatal(err)
 		}
