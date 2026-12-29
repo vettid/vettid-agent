@@ -33,8 +33,12 @@ package runhelper
 //   - the contents are copied as they are, up to the limit; nothing is
 //     interpreted;
 //   - each write is to a temporary name of its own, made new (O_EXCL), mode
-//     0644 (the unit's UMask is 0077), then a rename, so two starts at once,
-//     or two pairings, never share a half-written file;
+//     0600 until it is written completely, then 0644 (the unit's UMask is
+//     0077) just before the rename, so two starts at once, or two pairings,
+//     never share a half-written file and a run never reads one; names left
+//     by a helper that was killed are removed when the helper starts;
+//   - a source file must be one that others can read (o+r) and have one link;
+//     otherwise it is skipped, logged, and its old copy removed;
 //   - a file that is not there has its copy removed, and one that appears
 //     later is copied at the next start; a copy that fails (disk full,
 //     unreadable, unsafe) removes the old copy, is logged, and the run goes on.
@@ -42,8 +46,10 @@ package runhelper
 // The resolver's Varlink sockets that install kept are bound by the unit onto
 // the copy folder, each by itself: systemd makes the mount point (an empty
 // file) in the copy folder, and the folder's other files are renamed beside it
-// without touching it. Before a run starts each must be a socket where it is
-// there (a link to another kind is refused): a socket that resolved made
+// without touching it. Before a run starts (after the copy, which a refusal
+// does not skip) each must be a socket where it is there, and its name in the
+// view must be a socket too, not a link to another one (the bind follows a
+// link, so only the view shows it): a socket that resolved made
 // again, after the unit's start, is not the one bound, and the bound one is
 // dead, so glibc then uses the stub; that is a limit, not a thing the helper
 // can mend (chosen; not in the spec).
@@ -52,8 +58,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"os"
 	"os/user"
+	"path"
 	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -76,9 +85,18 @@ type ResolverCopy struct {
 	DirUID uint32
 	// Log tells the administrator what was found.
 	Log func(msg string, args ...any)
+	// ResolvConf is this computer's /etc/resolv.conf: if it leads into
+	// resolved's folder and the view has none, that is logged once.
+	ResolvConf string
 
 	// failWrite makes the write of a copy fail (a test: a full disk).
 	failWrite error
+	// afterFstat is called after a source file was judged and before it is
+	// read (a test: the file grows); afterWrite after the temporary file is
+	// written and before it is made readable (a test: its mode then; its
+	// error fails the copy).
+	afterFstat func()
+	afterWrite func(tmp string) error
 
 	mu     sync.Mutex
 	dirfd  int
@@ -88,7 +106,7 @@ type ResolverCopy struct {
 
 // NewResolverCopy is the production copier of pairing name.
 func NewResolverCopy(name string, kept []string, log func(string, ...any)) *ResolverCopy {
-	return &ResolverCopy{View: ViewResolve(name), Dir: CopyDir(name), Kept: kept, Owner: resolverOwner, Log: log, dirfd: -1}
+	return &ResolverCopy{View: ViewResolve(name), Dir: CopyDir(name), Kept: kept, Owner: resolverOwner, Log: log, ResolvConf: "/etc/resolv.conf", dirfd: -1}
 }
 
 // resolverOwner is the uid of the account resolved runs as, found by name:
@@ -146,15 +164,78 @@ func (r *ResolverCopy) Prepare() {
 		unix.Close(r.dirfd)
 	}
 	r.dirfd, r.ready = fd, true
+	// Temporary names left by a helper that was killed in the middle of a
+	// copy: none can be in use, since no copy runs before this.
+	if des, err := os.ReadDir(r.Dir); err == nil {
+		for _, de := range des {
+			if n := de.Name(); strings.HasPrefix(n, ".") && strings.HasSuffix(n, ".tmp") {
+				_ = unix.Unlinkat(fd, n, 0)
+			}
+		}
+	}
 }
 
-// Refresh is called before each run start: the kept sockets are looked at,
-// and the files are copied. It returns CodeKeptSocket if a kept socket is
-// there and is not a socket (the run is refused), "" otherwise: a copy that
-// fails never refuses a run.
+// Refresh is called before each run start and before an administrator check:
+// the files are copied first, and then the kept sockets are looked at. It
+// returns CodeKeptSocket if a kept socket is there and is not a socket, or
+// its name in the view is a link (the run is refused, and the files are
+// copied all the same, for the programs of the administrator check), "" otherwise:
+// a copy that fails never refuses a run.
 func (r *ResolverCopy) Refresh() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.copyAll()
+	return r.lookKept()
+}
+
+// copyAll copies the two files; the caller holds the lock.
+func (r *ResolverCopy) copyAll() {
+	if !r.ready {
+		return
+	}
+	owner, ok := r.Owner()
+	if !ok {
+		owner = 0
+	}
+	missing := 0
+	for _, name := range ResolverFileNames {
+		if err := r.copyOne(name, owner); errors.Is(err, errReplaced) {
+			continue
+		} else if err != nil {
+			r.removeCopy(name)
+			if errors.Is(err, unix.ENOENT) {
+				missing++
+			} else {
+				r.logOnce("copy:"+name, "a resolver file is not copied for runs: "+name+": "+err.Error())
+			}
+		} else {
+			delete(r.logged, "copy:"+name)
+		}
+	}
+	if missing == len(ResolverFileNames) {
+		var st unix.Stat_t
+		if unix.Lstat(r.View, &st) != nil && r.resolvConfLeadsToResolved() {
+			r.logOnce("nofolder", "resolved's folder is not there, though this computer's resolv.conf leads into it (resolved was not running when the run helper started): runs have no resolver files")
+		}
+	}
+	if missing < len(ResolverFileNames) {
+		delete(r.logged, "nofolder")
+	}
+}
+
+func (r *ResolverCopy) resolvConfLeadsToResolved() bool {
+	if r.ResolvConf == "" {
+		return false
+	}
+	l, err := os.Readlink(r.ResolvConf)
+	return err == nil && strings.Contains(l, "systemd/resolve")
+}
+
+// lookKept refuses a kept socket that is not one. A kept name that is a link
+// to another socket is found in the view, which shows the folder as it is:
+// there the name is the link itself (the bind in the unit follows it, so the
+// path in the copy folder looks like a socket); the caller holds the lock.
+func (r *ResolverCopy) lookKept() string {
 	for _, k := range r.Kept {
 		var st unix.Stat_t
 		err := unix.Lstat(k, &st)
@@ -170,22 +251,17 @@ func (r *ResolverCopy) Refresh() string {
 			r.logOnce("kept:"+k, "a socket the unit keeps for runs can't be looked at, so no run is made: "+k+": "+err.Error())
 			return CodeKeptSocket
 		}
-	}
-	if !r.ready {
-		return ""
-	}
-	owner, ok := r.Owner()
-	if !ok {
-		owner = 0
-	}
-	for _, name := range ResolverFileNames {
-		if err := r.copyOne(name, owner); err != nil {
-			r.removeCopy(name)
-			if !errors.Is(err, unix.ENOENT) {
-				r.logOnce("copy:"+name, "a resolver file is not copied for runs: "+name+": "+err.Error())
-			}
-		} else {
-			delete(r.logged, "copy:"+name)
+		v := r.View + "/" + path.Base(k)
+		err = unix.Lstat(v, &st)
+		switch {
+		case err == nil && st.Mode&unix.S_IFMT == unix.S_IFSOCK:
+		case err == nil:
+			r.logOnce("keptview:"+k, "a socket the unit keeps for runs is a link or another kind of file in resolved's folder, so no run is made: "+k)
+			return CodeKeptSocket
+		case errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR):
+		default:
+			r.logOnce("keptview:"+k, "a socket the unit keeps for runs can't be looked at in resolved's folder, so no run is made: "+k+": "+err.Error())
+			return CodeKeptSocket
 		}
 	}
 	return ""
@@ -198,7 +274,11 @@ func (r *ResolverCopy) removeCopy(name string) {
 	}
 }
 
-var errUnsafeFile = errors.New("not a regular file of the resolver's account that others can't write, or too large")
+var errUnsafeFile = errors.New("too large")
+
+// errReplaced: the file was replaced again and again while it was opened; the
+// copy that is there is kept and the next start copies.
+var errReplaced = errors.New("replaced while it was read")
 
 // copyOne copies one file; ENOENT means it is not there.
 func (r *ResolverCopy) copyOne(name string, owner uint32) error {
@@ -221,17 +301,44 @@ func (r *ResolverCopy) copyOne(name string, owner uint32) error {
 	}
 	// O_NONBLOCK: a FIFO put there is not waited for; the type is judged on the
 	// descriptor.
-	fd, err := unix.Open(r.View+"/"+src, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
+	// A file that resolved replaces by a rename between the open and the
+	// fstat has no link left (st_nlink 0): it is opened again, a few times.
+	var fd int
+	var st unix.Stat_t
+	var err error
+	for try := 0; ; try++ {
+		fd, err = unix.Open(r.View+"/"+src, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		if err = unix.Fstat(fd, &st); err != nil {
+			unix.Close(fd)
+			return err
+		}
+		if st.Nlink != 0 || try >= 4 {
+			break
+		}
+		unix.Close(fd)
 	}
 	defer unix.Close(fd)
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != owner || st.Mode&0o022 != 0 || st.Size > ResolverFileMax {
+	switch {
+	case st.Nlink == 0:
+		return errReplaced
+	case st.Mode&unix.S_IFMT != unix.S_IFREG:
+		return errors.New("not a regular file")
+	case st.Uid != owner:
+		return errors.New("not the resolver account's")
+	case st.Mode&0o022 != 0:
+		return errors.New("writable by group or others")
+	case st.Mode&0o004 == 0:
+		return errors.New("not readable by others")
+	case st.Nlink != 1:
+		return errors.New("more than one link")
+	case st.Size > ResolverFileMax:
 		return errUnsafeFile
+	}
+	if r.afterFstat != nil {
+		r.afterFstat()
 	}
 	data := make([]byte, 0, st.Size)
 	buf := make([]byte, 4096)
@@ -259,14 +366,11 @@ func (r *ResolverCopy) copyOne(name string, owner uint32) error {
 		return err
 	}
 	tmp := "." + name + "." + hex.EncodeToString(rnd[:]) + ".tmp"
-	wfd, err := unix.Openat(r.dirfd, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
+	wfd, err := unix.Openat(r.dirfd, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return err
 	}
 	werr := error(nil)
-	if err := unix.Fchmod(wfd, 0o644); err != nil {
-		werr = err
-	}
 	for off := 0; werr == nil && off < len(data); {
 		n, err := unix.Write(wfd, data[off:])
 		if err != nil {
@@ -277,6 +381,13 @@ func (r *ResolverCopy) copyOne(name string, owner uint32) error {
 			break
 		}
 		off += n
+	}
+	if werr == nil && r.afterWrite != nil {
+		werr = r.afterWrite(tmp)
+	}
+	// 0600 until the file is whole: a run never reads half a file.
+	if werr == nil {
+		werr = unix.Fchmod(wfd, 0o644)
 	}
 	if cerr := unix.Close(wfd); werr == nil {
 		werr = cerr

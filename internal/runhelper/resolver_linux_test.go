@@ -128,7 +128,7 @@ func TestResolverCopyCopiesBothAsTheyAre(t *testing.T) {
 	f := newCopyFx(t)
 	stub, res := "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch ~.\n", "nameserver 192.168.5.2\n# a comment \x01 and odd bytes \xff\n"
 	f.put(t, "stub-resolv.conf", stub, 0o644)
-	f.put(t, "resolv.conf", res, 0o640)
+	f.put(t, "resolv.conf", res, 0o644)
 	f.r.Prepare()
 	if code := f.r.Refresh(); code != "" {
 		t.Fatal(code)
@@ -228,7 +228,10 @@ func TestResolverCopyJudgesTheDescriptor(t *testing.T) {
 	try("good", func() {}, true)
 	try("group writable", func() { os.Chmod(p, 0o664) }, false)
 	try("others writable", func() { os.Chmod(p, 0o646) }, false)
-	try("0600 is fine", func() { os.Chmod(p, 0o600) }, true)
+	try("others can't read", func() { os.Chmod(p, 0o640) }, false)
+	try("0604 is fine", func() { os.Chmod(p, 0o604) }, true)
+	try("two links", func() { os.Link(p, filepath.Join(f.view, "other-name")) }, false)
+	os.Remove(filepath.Join(f.view, "other-name"))
 	try("another owner", func() { f.r.Owner = func() (uint32, bool) { return uint32(os.Getuid()) + 1, true } }, false)
 	f.r.Owner = func() (uint32, bool) { return uint32(os.Getuid()), true }
 	if os.Getuid() == 0 {
@@ -397,8 +400,8 @@ func TestStartCopiesTheFilesAndRefusesAKeptThatIsNotASocket(t *testing.T) {
 	if len(seen) != 2 || seen[0].Type != TypeError || seen[0].ErrorCode() != CodeKeptSocket || seen[0].Run != id || seen[1].Clean == nil || !*seen[1].Clean {
 		t.Fatalf("%+v", seen)
 	}
-	if _, ok := f.got("resolv.conf"); ok {
-		t.Error("files were copied for a start that is refused")
+	if c, ok := f.got("resolv.conf"); !ok || c != "nameserver 4.4.4.4\n" {
+		t.Errorf("the files are copied for a start that is refused too (the programs of an administrator check need them): %q %v", c, ok)
 	}
 	f.mu.Lock()
 	named := len(f.logs) == 1 && strings.Contains(f.logs[0], reg)
@@ -494,5 +497,186 @@ func TestKeptSocketRefusalDoesNotEndAGoingID(t *testing.T) {
 	if e1 != nil || e2 != nil || m1.Type != TypeError || m1.ErrorCode() != CodeKeptSocket || m1.Run != fresh ||
 		m2.Type != TypeEnded || m2.Run != fresh || m2.Clean == nil || !*m2.Clean {
 		t.Fatalf("a new id: %+v %v / %+v %v", m1, e1, m2, e2)
+	}
+}
+
+// A refusal for a kept socket does not skip the copy.
+func TestResolverCopyKeptRefusalDoesNotSkipTheCopy(t *testing.T) {
+	f := newCopyFx(t)
+	f.put(t, "resolv.conf", "nameserver 5.5.5.5\n", 0o644)
+	f.r.Prepare()
+	reg := filepath.Join(t.TempDir(), "kept")
+	os.WriteFile(reg, nil, 0o600)
+	f.r.Kept = []string{reg}
+	if code := f.r.Refresh(); code != CodeKeptSocket {
+		t.Fatalf("%q", code)
+	}
+	if c, ok := f.got("resolv.conf"); !ok || c != "nameserver 5.5.5.5\n" {
+		t.Errorf("%q %v", c, ok)
+	}
+}
+
+// A kept name that is a link to another socket is a link in the view, which
+// shows the folder as it is, though the bind in the unit follows it.
+func TestResolverCopyKeptLinkInTheViewRefuses(t *testing.T) {
+	f := newCopyFx(t)
+	f.r.Prepare()
+	other := filepath.Join(t.TempDir(), "other")
+	l, err := net.Listen("unix", other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	kept := filepath.Join(t.TempDir(), "io.systemd.Resolve")
+	k, err := net.Listen("unix", kept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Close()
+	f.r.Kept = []string{kept}
+	if code := f.r.Refresh(); code != "" { // no name in the view: absent
+		t.Fatalf("absent in the view: %q", code)
+	}
+	v := filepath.Join(f.view, "io.systemd.Resolve")
+	if err := os.Symlink(other, v); err != nil {
+		t.Fatal(err)
+	}
+	if code := f.r.Refresh(); code != CodeKeptSocket {
+		t.Errorf("a link in the view: %q", code)
+	}
+	os.Remove(v)
+	if err := unix.Mknod(v, unix.S_IFSOCK|0o644, 0); err != nil {
+		t.Fatal(err)
+	}
+	if code := f.r.Refresh(); code != "" {
+		t.Errorf("a socket in the view: %q", code)
+	}
+}
+
+// The temporary file is 0600 until it is written completely, 0644 after; no
+// name of it is left, not after a copy that fails either; and a name left by a
+// helper that was killed is removed when the helper starts.
+func TestResolverCopyTemporaryFileModeAndNoneLeft(t *testing.T) {
+	f := newCopyFx(t)
+	f.put(t, "resolv.conf", "nameserver 6.6.6.6\n", 0o644)
+	left := filepath.Join(f.dir, ".resolv.conf.00ff00ff00ff00ff.tmp")
+	if err := os.WriteFile(left, []byte("half"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(f.dir, ".keep")
+	os.WriteFile(keep, nil, 0o600)
+	f.r.Prepare()
+	if _, err := os.Lstat(left); err == nil {
+		t.Error("a leftover temporary name stayed after the helper's start")
+	}
+	if _, err := os.Lstat(keep); err != nil {
+		t.Errorf("a name that is not a temporary one was removed: %v", err)
+	}
+	var seen os.FileMode
+	var fail error
+	f.r.afterWrite = func(tmp string) error {
+		st, err := os.Stat(filepath.Join(f.dir, tmp))
+		if err != nil {
+			t.Error(err)
+			return nil
+		}
+		seen = st.Mode().Perm()
+		return fail
+	}
+	f.r.Refresh()
+	if seen != 0o600 {
+		t.Errorf("the temporary file is %v while it is written", seen)
+	}
+	if st, _ := os.Stat(filepath.Join(f.dir, "resolv.conf")); st.Mode().Perm() != 0o644 {
+		t.Errorf("the copy is %v", st.Mode().Perm())
+	}
+	fail = unix.ENOSPC
+	f.r.Refresh()
+	des, _ := os.ReadDir(f.dir)
+	for _, de := range des {
+		if strings.HasSuffix(de.Name(), ".tmp") {
+			t.Errorf("%s is left after a copy that failed", de.Name())
+		}
+	}
+}
+
+// A file that was bad is logged once; when a good copy is made the key is
+// cleared, so the same trouble later is logged again.
+func TestResolverCopyLogKeyIsClearedAfterAGoodCopy(t *testing.T) {
+	f := newCopyFx(t)
+	f.r.Prepare()
+	p := filepath.Join(f.view, "resolv.conf")
+	f.put(t, "resolv.conf", "nameserver 1.1.1.1\n", 0o644)
+	os.Chmod(p, 0o666)
+	f.r.Refresh()
+	f.r.Refresh()
+	if f.nlogs() != 1 {
+		t.Fatalf("%d lines for a file that stays bad", f.nlogs())
+	}
+	os.Chmod(p, 0o644)
+	f.r.Refresh()
+	if f.nlogs() != 1 {
+		t.Fatalf("the good copy logged: %d", f.nlogs())
+	}
+	os.Chmod(p, 0o666)
+	f.r.Refresh()
+	if f.nlogs() != 2 {
+		t.Errorf("the same trouble again was not logged: %d lines", f.nlogs())
+	}
+}
+
+// A source file that grows after it was judged: the limit holds on what is
+// read, and what is copied is what was read, or nothing.
+func TestResolverCopyFileGrowingAfterFstat(t *testing.T) {
+	f := newCopyFx(t)
+	f.r.Prepare()
+	p := filepath.Join(f.view, "resolv.conf")
+	for _, c := range []struct {
+		to     int
+		wantIn bool
+	}{{ResolverFileMax + 1, false}, {10 * ResolverFileMax, false}, {ResolverFileMax, true}} {
+		f.put(t, "resolv.conf", "nameserver 1.1.1.1\n", 0o644)
+		f.r.Refresh() // an old copy there
+		body := bytes.Repeat([]byte("#"), c.to)
+		f.r.afterFstat = func() {
+			if err := os.WriteFile(p, body, 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+		f.r.Refresh()
+		f.r.afterFstat = nil
+		got, ok := f.got("resolv.conf")
+		switch {
+		case c.wantIn && (!ok || got != string(body)):
+			t.Errorf("grown to %d: copy %d bytes there %v", c.to, len(got), ok)
+		case !c.wantIn && ok:
+			t.Errorf("grown to %d: a copy of %d bytes was made", c.to, len(got))
+		}
+	}
+}
+
+// A source with no folder at all while resolv.conf leads into resolved's: said
+// once.
+func TestResolverCopyNoFolderWhereResolvConfLeadsThereIsLogged(t *testing.T) {
+	f := newCopyFx(t)
+	os.RemoveAll(f.view)
+	rc := filepath.Join(t.TempDir(), "resolv.conf")
+	os.Symlink("../run/systemd/resolve/stub-resolv.conf", rc)
+	f.r.ResolvConf = rc
+	f.r.Prepare()
+	f.r.Refresh()
+	f.r.Refresh()
+	if f.nlogs() != 1 {
+		t.Errorf("%d lines for a folder that is not there", f.nlogs())
+	}
+	os.Remove(rc)
+	os.WriteFile(rc, nil, 0o644)
+	f2 := newCopyFx(t)
+	os.RemoveAll(f2.view)
+	f2.r.ResolvConf = rc
+	f2.r.Prepare()
+	f2.r.Refresh()
+	if f2.nlogs() != 0 {
+		t.Errorf("logged where resolv.conf does not lead into resolved: %v", f2.logs)
 	}
 }

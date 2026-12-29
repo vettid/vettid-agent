@@ -233,7 +233,10 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	w("Requires=%s", RunHelperSocketUnit(n))
 	// After the folders of the checker and the policy check exist
 	// (AGENT-LINUX-CHECKER §3.4).
-	w("After=%s systemd-tmpfiles-setup.service", RunHelperSocketUnit(n))
+	// And after resolved, if there is one, so that its folder is there when
+	// the unit binds it (no Wants=: a computer without resolved is no
+	// different, and a restart of resolved does not restart the helper).
+	w("After=%s systemd-tmpfiles-setup.service systemd-resolved.service", RunHelperSocketUnit(n))
 	// The helper exits after each connection, so every run is a start:
 	// thirty in a minute (systemd's default is five in ten seconds). Past
 	// that systemd stops the units, and the connector says so (chosen; not

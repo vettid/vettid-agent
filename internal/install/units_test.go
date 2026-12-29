@@ -96,7 +96,7 @@ func TestRunHelperUnitOptions(t *testing.T) {
 			t.Errorf("the helper's unit has %s: runs inherit it", bad)
 		}
 	}
-	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes", "ReadOnlyPaths=/run", "ReadWritePaths=/run/vettid-checker/work /run/vettid-policycheck", "After=vettid-runhelper-work.socket systemd-tmpfiles-setup.service", "InaccessiblePaths=-/run/dbus",
+	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes", "ReadOnlyPaths=/run", "ReadWritePaths=/run/vettid-checker/work /run/vettid-policycheck", "After=vettid-runhelper-work.socket systemd-tmpfiles-setup.service systemd-resolved.service", "InaccessiblePaths=-/run/dbus",
 		"TemporaryFileSystem=/run/systemd:ro", "BindReadOnlyPaths=/run/systemd/inaccessible", "BindReadOnlyPaths=-/run/systemd/journal/dev-log -/run/systemd/journal/socket -/run/systemd/journal/stdout",
 		"RuntimeDirectory=vettid-runhelper-work-view vettid-runhelper-work-copy", "RuntimeDirectoryMode=0700", "BindReadOnlyPaths=/run/systemd/userdb:/run/vettid-runhelper-work-view/userdb",
 		"BindReadOnlyPaths=-/run/systemd/resolve:/run/vettid-runhelper-work-view/resolve", "BindReadOnlyPaths=/run/vettid-runhelper-work-copy:/run/systemd/resolve"} {

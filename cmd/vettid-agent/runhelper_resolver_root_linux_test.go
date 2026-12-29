@@ -11,7 +11,9 @@ package main
 // copies, and the units of several pairings don't touch each other's view.
 // These tests use a resolver folder of their own, made for the test and bound
 // into the view in place of the machine's (ownResolverDir), and never change
-// the machine's. Run as root with VETTID_TEST_LINUX_ROOT=1.
+// the machine's, with one exception: TestRootRunHelperRunResolvesThroughTheKeptSocket
+// restarts the machine's systemd-resolved (and says so). Run as root with
+// VETTID_TEST_LINUX_ROOT=1.
 
 import (
 	"os"
@@ -277,15 +279,18 @@ func TestRootRunHelperRunCannotReachTheView(t *testing.T) {
 	}
 }
 
-// A name is resolved in a run through the kept socket of the resolver, which
-// the unit binds back; the run reads the reply.
-func TestRootRunHelperRunResolvesThroughTheKeptSocket(t *testing.T) {
-	const sock = runhelper.ResolveDir + "/io.systemd.Resolve"
+// keptResolveHelper is a helper whose unit keeps the machine's resolved
+// socket (the unit's own line, as install writes it) and whose varlink.json
+// lists it as kept, so the kept list reaches the helper's copier in the real
+// unit. It skips where resolved is not running.
+func keptResolveHelper(t *testing.T) (dir, sock string, h *hEnv) {
+	t.Helper()
+	sock = runhelper.ResolveDir + "/io.systemd.Resolve"
 	if st, err := os.Lstat(sock); err != nil || st.Mode()&os.ModeSocket == 0 {
 		t.Skip("systemd-resolved is not running here")
 	}
 	dir, own := ownResolverDir(t, "nameserver 127.0.0.53\n", "nameserver 127.0.0.53\n# old\n")
-	h := setupHelperWith(t, func(lines []string) []string {
+	h = setupHelperWith(t, func(lines []string) []string {
 		var out []string
 		for _, l := range own(lines) {
 			if strings.HasPrefix(l, "BindReadOnlyPaths=-") && strings.Contains(l, "/journal/dev-log") && !strings.Contains(l, sock) {
@@ -295,6 +300,48 @@ func TestRootRunHelperRunResolvesThroughTheKeptSocket(t *testing.T) {
 		}
 		return out
 	})
+	vf := machineFile(t)
+	if !slices.ContainsFunc(vf.Kept, func(k runhelper.VarlinkKept) bool { return k.Path == sock }) {
+		t.Skip("the machine's file does not keep the resolver's socket")
+	}
+	writeVarlink(t, h, vf)
+	return dir, sock, h
+}
+
+// A kept name that is a link in resolved's folder (the view shows it as it
+// is; the unit's bind follows it) refuses the run with kept_socket, and the
+// run goes on when the name is a socket again. This also shows the kept list
+// of varlink.json reaching the copier in the real unit.
+func TestRootRunHelperKeptSocketThatIsALinkRefusesTheRun(t *testing.T) {
+	dir, _, h := keptResolveHelper(t)
+	one := func() []outcome {
+		return h.connector("one", "VT_FIRST=readfile", "VT_PATH=/etc/hostname")
+	}
+	if res := one(); len(res) != 1 || res[0].Err != "" || !res[0].Started {
+		t.Fatalf("before: %+v", res)
+	}
+	link := dir + "/io.systemd.Resolve"
+	if err := os.Symlink(runhelper.ResolveDir+"/io.systemd.Resolve", link); err != nil {
+		t.Fatal(err)
+	}
+	if res := one(); len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, runhelper.CodeKeptSocket) {
+		t.Errorf("with a link in the view: %+v", res)
+	}
+	os.Remove(link)
+	if res := one(); len(res) != 1 || res[0].Err != "" || !res[0].Started {
+		t.Errorf("after: %+v", res)
+	}
+}
+
+// A name is resolved in a run through the kept socket of the resolver, which
+// the unit binds back; the run reads the reply. This test restarts the
+// machine's systemd-resolved once, with the copies in place (it needs
+// resolved, and changes the host's running service), against the rule of this
+// file's header that the tests never touch the machine's resolver: what it
+// shows is the mount point and the socket surviving a restart, which only the
+// real resolved can.
+func TestRootRunHelperRunResolvesThroughTheKeptSocket(t *testing.T) {
+	dir, sock, h := keptResolveHelper(t)
 	// The socket's mount point is a file systemd makes in the copy folder,
 	// and the copies are renamed next to it at each run start.
 	gate := gateIn(t)

@@ -1,7 +1,7 @@
 [Unit]
 Description=VettID agent run helper (work)
 Requires=vettid-runhelper-work.socket
-After=vettid-runhelper-work.socket systemd-tmpfiles-setup.service
+After=vettid-runhelper-work.socket systemd-tmpfiles-setup.service systemd-resolved.service
 StartLimitIntervalSec=60
 StartLimitBurst=30
 
