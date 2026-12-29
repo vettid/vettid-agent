@@ -200,11 +200,17 @@ func TestRpmRealDatabase(t *testing.T) {
 	}
 	hist := map[PkgStatus]int{}
 	agree, changed, excluded := 0, 0, 0
+	okWithDigest := 0 // ok among the files that have a digest: the numerator of the share
 	for i, f := range verdicts {
 		p := sample[i]
 		hist[f.Status]++
 		if noDigest[p] {
 			excluded++
+			if f.Status == PkgOK { // a file with no digest to compare can't be read as ok
+				t.Errorf("%s has no digest to compare and comes out ok", p)
+			}
+		} else if f.Status == PkgOK {
+			okWithDigest++
 		}
 		switch {
 		case f.Status == PkgAbsent:
@@ -231,8 +237,8 @@ func TestRpmRealDatabase(t *testing.T) {
 	// 99.7 percent on AlmaLinux 10.3 with rpm 4.19.1.1, 1377 of 1382; the
 	// limit is 95 percent).
 	withDigest := len(sample) - excluded
-	if withDigest <= 0 || hist[PkgOK]*100 < withDigest*rpmRealMinShare {
-		t.Errorf("only %d of %d sampled files with a digest are ok", hist[PkgOK], withDigest)
+	if withDigest <= 0 || okWithDigest*100 < withDigest*rpmRealMinShare {
+		t.Errorf("only %d of %d sampled files with a digest are ok", okWithDigest, withDigest)
 	}
 	keys := make([]string, 0, len(hist))
 	for k, n := range hist {
@@ -241,7 +247,7 @@ func TestRpmRealDatabase(t *testing.T) {
 	sort.Strings(keys)
 	fmt.Printf("IMAGE files=%d ghosts=%d sample=%d withdigest=%d excluded=%d agree=%d changed=%d statuses=%s\n", len(plain), len(ghosts), len(sample), withDigest, excluded, agree, changed, strings.Join(keys, ","))
 	if !t.Failed() {
-		fmt.Printf("PASS rpm-real: firewalld=%v sample=%d withdigest=%d excluded=%d agree=%d changed=%d ok=%d\n", fwSeen, len(sample), withDigest, excluded, agree, changed, hist[PkgOK])
+		fmt.Printf("PASS rpm-real: firewalld=%v sample=%d withdigest=%d excluded=%d agree=%d changed=%d ok=%d\n", fwSeen, len(sample), withDigest, excluded, agree, changed, okWithDigest)
 	}
 }
 
