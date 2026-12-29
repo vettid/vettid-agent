@@ -682,8 +682,8 @@ func TestGroupSourcesKeptSubgidAnswer(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(root, "etc/nsswitch.conf"), []byte("passwd: files\ngroup: files ldap\n"), 0o644)
 	p := check(context.Background())
-	if p.Scan.Verdict == ScanClean || p.GroupSrc == "" {
-		t.Errorf("a clean answer over a refusal: %+v", p.Scan)
+	if p.Scan.Verdict == ScanClean || p.GroupSrc != "" {
+		t.Errorf("a clean answer over a refusal, or a digest recorded from one: %+v", p.Scan)
 	}
 }
 

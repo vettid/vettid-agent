@@ -168,6 +168,7 @@ func TestWriteHelperListsRefusesAPartialJudging(t *testing.T) {
 func TestWriteHelperListsRefusesWhatCannotBeWritten(t *testing.T) {
 	bad := map[string]runhelper.VarlinkFile{
 		"a path with a space": {V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/resolve/a b", Interfaces: []string{"io.systemd.Resolve"}}}},
+		"a name with a colon": {V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/resolve/a:b", Interfaces: []string{"io.systemd.Resolve", "org.varlink.service"}}}},
 		"a path with a %":     {V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/resolve/a%h", Interfaces: []string{"io.systemd.Resolve"}}}},
 		"lists out of order": {V: 1, Hidden: []runhelper.VarlinkHidden{
 			{Path: "/run/systemd/resolve/b", Reason: runhelper.VarlinkReasonInterface}, {Path: "/run/systemd/resolve/a", Reason: runhelper.VarlinkReasonInterface}}},
@@ -233,7 +234,7 @@ func TestWriteHelperListsUpgradeRewrites(t *testing.T) {
 	// replaced.
 	want := []string{
 		"InaccessiblePaths=-/run/dbus",
-		"BindReadOnlyPaths=-/run/systemd/journal/dev-log -/run/systemd/journal/socket -/run/systemd/journal/stdout -/run/systemd/notify -/run/systemd/resolve/stub-resolv.conf -/run/systemd/resolve/resolv.conf -/run/systemd/resolve/io.systemd.Resolve",
+		"BindReadOnlyPaths=-/run/systemd/journal/dev-log -/run/systemd/journal/socket -/run/systemd/journal/stdout -/run/systemd/resolve/stub-resolv.conf -/run/systemd/resolve/resolv.conf -/run/systemd/resolve/io.systemd.Resolve",
 		"InaccessiblePaths=-/srv/alice",
 	}
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {

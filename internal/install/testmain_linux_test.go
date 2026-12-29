@@ -72,6 +72,21 @@ func probeSandbox(rwDirs ...string) int {
 			fmt.Printf("probe: ro %s ok\n", dir)
 		}
 	}
+	// What /run/systemd holds in the unit: the names, and those of the userdb
+	// folder (the policy check binds it; the checker unit does not).
+	names := func(dir string) string {
+		des, err := os.ReadDir(dir)
+		if err != nil {
+			return "ERR"
+		}
+		var n []string
+		for _, d := range des {
+			n = append(n, d.Name())
+		}
+		return strings.Join(n, ",")
+	}
+	fmt.Printf("probe: systemd names=%s\n", names("/run/systemd"))
+	fmt.Printf("probe: userdb names=%s\n", names("/run/systemd/userdb"))
 	for _, dir := range rwDirs {
 		p, err := try(dir)
 		if err != nil {

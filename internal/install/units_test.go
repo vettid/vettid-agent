@@ -97,7 +97,7 @@ func TestRunHelperUnitOptions(t *testing.T) {
 		}
 	}
 	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes", "ReadOnlyPaths=/run", "ReadWritePaths=/run/vettid-checker/work /run/vettid-policycheck", "After=vettid-runhelper-work.socket systemd-tmpfiles-setup.service", "InaccessiblePaths=-/run/dbus",
-		"TemporaryFileSystem=/run/systemd:ro", "BindReadOnlyPaths=/run/systemd/inaccessible", "BindReadOnlyPaths=-/run/systemd/journal/dev-log -/run/systemd/journal/socket -/run/systemd/journal/stdout -/run/systemd/notify -/run/systemd/resolve/stub-resolv.conf -/run/systemd/resolve/resolv.conf",
+		"TemporaryFileSystem=/run/systemd:ro", "BindReadOnlyPaths=/run/systemd/inaccessible", "BindReadOnlyPaths=-/run/systemd/journal/dev-log -/run/systemd/journal/socket -/run/systemd/journal/stdout -/run/systemd/resolve/stub-resolv.conf -/run/systemd/resolve/resolv.conf",
 		"RuntimeDirectory=vettid-runhelper-work-view", "RuntimeDirectoryMode=0700", "BindReadOnlyPaths=/run/systemd/userdb:/run/vettid-runhelper-work-view/userdb"} {
 		if !strings.Contains(s, "\n"+l+"\n") {
 			t.Errorf("the helper's unit has no %s", l)
@@ -208,6 +208,23 @@ func TestRunHelperUnitKeptSocketsAreBound(t *testing.T) {
 	if err != nil || !strings.Contains(s, "-/run/systemd/resolve/resolv.conf -/run/systemd/resolve/io.systemd.Resolve -/run/systemd/resolve/io.systemd.Foo\n") ||
 		strings.Contains(s, "-/run/systemd/resolve ") || strings.Contains(s, "-/run/systemd/journal ") || strings.Count(s, "InaccessiblePaths") != 1 {
 		t.Errorf("%v\n%s", err, s)
+	}
+}
+
+// A kept resolver socket is a plain name directly under the resolver's folder:
+// A-Z a-z 0-9 . _ - only. A colon in a name would be read as the separator of
+// BindReadOnlyPaths= (source and destination), a "/" is a deeper path, and
+// the rest is not a name resolved makes; each is refused before any text.
+func TestRunHelperUnitKeptSocketNamesAreAClosedList(t *testing.T) {
+	for _, n := range []string{"a:b", "a:/etc/shadow", "a b", "a,b", "a;b", "a\tb", "a*", "a?b", "a[b]", "a=b", "a@b", "a+b", "a~b", "a#b", "a&b", "a|b", "a(b)", "a<b>", "é", "a\x00b", "..", ".", "", "x/y", "a:b/c"} {
+		if _, err := RunHelperServiceText("work", HelperOptions{KeptSockets: []string{"/run/systemd/resolve/" + n}}); err == nil {
+			t.Errorf("%q accepted", n)
+		}
+	}
+	for _, n := range []string{"io.systemd.Resolve", "a_b-C.9", "A", "..a", "a.."} {
+		if _, err := RunHelperServiceText("work", HelperOptions{KeptSockets: []string{"/run/systemd/resolve/" + n}}); err != nil {
+			t.Errorf("%q refused: %v", n, err)
+		}
 	}
 }
 

@@ -16,6 +16,7 @@ package runhelper
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
@@ -73,6 +74,21 @@ func scanGroups(name string) groupScan {
 			userdb = groupsUserdb
 		}
 		return (&checker.ProcGroups{GroupsRoot: groupsRoot, GroupsUserdb: userdb, ManagerPID: managerPID, ManagerStart: managerStart}).Scan(ctx, uid)
+	}
+}
+
+// loggedScan is scan that tells the administrator, in the helper's journal,
+// when its view of systemd's userdb folder is the reason it refused (not
+// there, not root's 0700, or without io.systemd.DynamicUser): the member's
+// text cannot say which, and the cause is the unit's. Nothing of the folder's
+// content is logged.
+func loggedScan(scan groupScan, log *slog.Logger) groupScan {
+	return func(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error), managerStart uint64) (string, string) {
+		code, detail := scan(ctx, uid, managerPID, managerStart)
+		if code == checker.CodeGroupsSource && checker.UserdbViewDetail(detail) && log != nil {
+			log.Warn("the group sources' view of systemd's userdb folder is not as the unit makes it: runs are refused", "detail", detail)
+		}
+		return code, detail
 	}
 }
 

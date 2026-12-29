@@ -175,6 +175,19 @@ func ReadGroupSources(root, userdb string) GroupSources {
 	line := func(k, v string) { dig.WriteString(k + "=" + v + "\n") }
 	dig.WriteString("vettid-agent group sources 1\n")
 
+	// A view that is given is judged before anything else, and a bad one
+	// refuses whatever nsswitch.conf names: the helper's unit makes it, so a
+	// view that is not there, or not root's and 0700, means the unit is not
+	// the one the helper expects (the same refusal with no systemd in the
+	// file as with it). The first detail is kept, so it is this one.
+	dir, viewBad := root+runUserdbRel, ""
+	if userdb != "" {
+		dir, viewBad = userdb, checkUserdbView(userdb)
+		if viewBad != "" {
+			refuse(viewBad)
+		}
+	}
+
 	// nsswitch.conf: the three lines, and what they name.
 	var systemd, sss bool
 	b, err := readRegularFile(root+nsswitchRel, maxNsswitch)
@@ -232,10 +245,6 @@ func ReadGroupSources(root, userdb string) GroupSources {
 	}
 
 	// The services listening for systemd's userdb.
-	dir, viewBad := root+runUserdbRel, ""
-	if userdb != "" {
-		dir, viewBad = userdb, checkUserdbView(userdb)
-	}
 	var names []string
 	err = nil
 	if viewBad == "" {
@@ -255,13 +264,11 @@ func ReadGroupSources(root, userdb string) GroupSources {
 	line("userdb-unidentified", strconv.FormatBool(unidentified))
 	if systemd {
 		switch {
-		case viewBad != "":
-			refuse(viewBad)
 		case len(unlisted) > 0:
 			refuse("systemd:" + runUserdbRel + "/" + unlisted[0])
 		case unidentified:
 			refuse("systemd:" + runUserdbRel)
-		case !slices.Contains(names, dynamicUserService):
+		case !sawSocket(dir, dynamicUserService, names):
 			refuse(DetailUserdbNoDynamicUser)
 		}
 	}
@@ -290,6 +297,17 @@ func ReadGroupSources(root, userdb string) GroupSources {
 	sum := sha256.Sum256([]byte(dig.String()))
 	gs.Digest = hex.EncodeToString(sum[:])
 	return gs
+}
+
+// sawSocket says whether name is listed in names and was a socket when it was
+// looked at: an entry that is listed but gone, or not a socket, at the lstat
+// does not count as there (PID 1's io.systemd.DynamicUser is always a socket).
+func sawSocket(dir, name string, names []string) bool {
+	if !slices.Contains(names, name) {
+		return false
+	}
+	fi, err := lstatEntry(dir + "/" + name)
+	return err == nil && fi.Mode()&fs.ModeSocket != 0
 }
 
 // entryIdentified says whether an entry of /run/systemd/userdb/ is what its

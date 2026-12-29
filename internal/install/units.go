@@ -215,9 +215,13 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 			return "", fmt.Errorf("the socket %q to keep can't be written into a unit", s)
 		}
 		// Every other socket under /run/systemd is out of reach in the unit's
-		// tmpfs already, so a kept one is under the resolver's folder.
-		if !runhelper.UnderResolve(s) {
-			return "", fmt.Errorf("the socket %q is not under %s, where the unit binds back what install keeps", s, runhelper.ResolveDir)
+		// tmpfs already, so a kept one is a direct child of the resolver's
+		// folder, whose name is a closed list of characters: a colon in a
+		// name would be read as the separator of BindReadOnlyPaths= (source
+		// and destination), and a name with more than the plain
+		// characters is not one resolved makes.
+		if !runhelper.ResolverSocketPath(s) {
+			return "", fmt.Errorf("the socket %q is not a plain name (A-Z a-z 0-9 . _ -) directly under %s, where the unit binds back what install keeps", s, runhelper.ResolveDir)
 		}
 	}
 	noswap := ""
@@ -298,7 +302,7 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 		// inaccessible with are bound back so that the helper can still
 		// compare what shows at a hidden path with them (AGENT-LINUX-CHECKER
 		// §8), with what runs need (AGENT-LINUX-RUNTIME §6): the journal's
-		// three sockets, notify, the resolver's two files and the resolver's
+		// three sockets, the resolver's two files and the resolver's
 		// sockets that install kept, each by itself (runhelper.SystemdBound).
 		"TemporaryFileSystem=/run/systemd:ro",
 		"BindReadOnlyPaths=/run/systemd/inaccessible",

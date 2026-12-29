@@ -9,6 +9,7 @@ package checker
 // real folder.
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -187,5 +188,105 @@ func TestGroupSourcesOpensAreCloexecAndNothingConnects(t *testing.T) {
 	}
 	if opens != 2 {
 		t.Errorf("%d opens in the file; the test knows two (the file and the folder reads)", opens)
+	}
+}
+
+const filesOnlyNss = "passwd: files\ngroup: files\n"
+
+// A view that is given and is bad refuses whatever nsswitch.conf names: with
+// the files only (no systemd, no sss) the refusal is the same, and its detail
+// is the view's (checked first, before any other source).
+func TestGroupSourcesBadViewRefusesWhateverNsswitchSays(t *testing.T) {
+	for _, nss := range []string{filesOnlyNss, viewNss, "passwd: files\ngroup: files sss\n"} {
+		root := gsRootBare(t, nss)
+		view, userdb := viewOf(t)
+		for name, c := range map[string]struct {
+			prep   func()
+			detail string
+		}{
+			"view removed":   {func() { os.RemoveAll(view) }, DetailUserdbViewMissing},
+			"bind removed":   {func() { os.RemoveAll(userdb) }, DetailUserdbViewMissing},
+			"view mode 0755": {func() { os.Chmod(view, 0o755) }, DetailUserdbViewUnsafe},
+			"another owner":  {func() { viewRootUID++ }, DetailUserdbViewUnsafe},
+			"userdb 0777":    {func() { os.Chmod(userdb, 0o777) }, DetailUserdbViewUnsafe},
+		} {
+			c.prep()
+			if gs := ReadGroupSources(root, userdb); !gs.Refuse || gs.Detail != c.detail {
+				t.Errorf("nsswitch %q, %s: %+v, want %s", nss, name, gs, c.detail)
+			}
+			_ = os.Chmod(view, 0o700)
+			_ = os.Chmod(userdb, 0o755)
+			view, userdb = viewOf(t)
+		}
+		// The real folder is not given a view: no view check, as before.
+		if gs := ReadGroupSources(gsRoot(t, filesOnlyNss, stockServices...), ""); gs.Refuse {
+			t.Errorf("the real folder with the files only: %+v", gs)
+		}
+	}
+}
+
+// io.systemd.DynamicUser counts only when the lstat of it saw a socket: listed
+// and gone at the lstat, or not a socket, is not there.
+func TestGroupSourcesDynamicUserMustBeSeenAsASocket(t *testing.T) {
+	root := gsRoot(t, viewNss, stockServices...)
+	_, userdb := viewOf(t)
+	defer func(old func(string) (os.FileInfo, error)) { lstatEntry = old }(lstatEntry)
+	for name, f := range map[string]func(string) (os.FileInfo, error){
+		"gone at the lstat": func(p string) (os.FileInfo, error) {
+			if filepath.Base(p) == dynamicUserService {
+				return nil, os.ErrNotExist
+			}
+			return os.Lstat(p)
+		},
+		"not a socket": func(p string) (os.FileInfo, error) {
+			if filepath.Base(p) == dynamicUserService {
+				return os.Lstat(filepath.Dir(p))
+			}
+			return os.Lstat(p)
+		},
+	} {
+		lstatEntry = f
+		for who, ud := range map[string]string{"real": "", "view": userdb} {
+			if gs := ReadGroupSources(root, ud); !gs.Refuse {
+				t.Errorf("%s, %s: %+v", name, who, gs)
+			}
+		}
+	}
+	lstatEntry = os.Lstat
+	if gs := ReadGroupSources(root, userdb); gs.Refuse {
+		t.Errorf("a socket: %+v", gs)
+	}
+}
+
+// A refusal comes before any digest is compared or recorded, at every caller.
+func TestGroupSourcesRefusalBeforeAnyDigest(t *testing.T) {
+	root := gsRootBare(t, filesOnlyNss)
+	view, userdb := viewOf(t)
+	os.RemoveAll(view)
+	// The around-reading: the scan is not run and no second reading is
+	// compared.
+	ran := false
+	gs, changed := aroundGroupSources(root, userdb, func() { ran = true })
+	if !gs.Refuse || changed || ran {
+		t.Errorf("around: %+v changed %v ran %v", gs, changed, ran)
+	}
+	// The scanner (the checker's, the helper's): nothing of the reading is
+	// kept, so a later good one is not "changed" against a refused one.
+	sc := &SubgidScanner{GroupsRoot: root, GroupsUserdb: userdb}
+	if a := sc.VerdictWith(context.Background(), "s", "n", gs); a.Verdict != ScanUndecided || a.Reason != ScanReasonGroupsSource {
+		t.Errorf("verdict %+v", a)
+	}
+	if sc.done || sc.gsrc != "" || sc.sub != "" {
+		t.Errorf("the scanner kept something from a refused reading: %+v", sc)
+	}
+	fx := newScanFx(t, "alice:100000:10\n")
+	// Policycheck with the real folder (no view) over a refusing root too.
+	p := UnbuiltPolicyScan(InputsUnder(gsRootBare(t, "passwd: files\ngroup: files ldap\n")), fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, nil)(context.Background())
+	if p.GroupSrc != "" {
+		t.Errorf("policycheck recorded %q from a refused reading", p.GroupSrc)
+	}
+	// And one that passes records it.
+	if q := UnbuiltPolicyScan(InputsUnder(gsRootBare(t, filesOnlyNss)), fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, nil)(context.Background()); q.GroupSrc == "" {
+		t.Error("a reading that passes recorded no digest")
 	}
 }

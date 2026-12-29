@@ -599,6 +599,7 @@ func TestUnbuiltPolicy(t *testing.T) {
 	polk := filepath.Join(root, "polk")
 	os.MkdirAll(filepath.Join(polk, "etc/polkit-1/rules.d"), 0o755)
 	os.WriteFile(filepath.Join(root, "subgid"), []byte("a:1:2\n"), 0o644)
+	gsPut(t, polk, "/etc/nsswitch.conf", "passwd: files\ngroup: files\n") // sources that pass: a refusal records no digest
 	in := InputsUnder(polk)
 	p := UnbuiltPolicy(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background())
 	if p.Result != ResultNotChecked || !reflect.DeepEqual(p.NotChecked, []string{CodePolicyCheck}) {

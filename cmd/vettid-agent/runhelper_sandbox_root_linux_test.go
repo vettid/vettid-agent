@@ -53,7 +53,7 @@ func TestRootRunHelperSystemdFolderIsTheTmpfs(t *testing.T) {
 	for _, n := range namesIn(t, root+"/run/systemd") {
 		// incoming is the empty mount point that systemd 257 makes in a
 		// unit's namespace for the propagation of mounts into it.
-		if !slices.Contains([]string{"inaccessible", "incoming", "journal", "notify", "resolve"}, n) {
+		if !slices.Contains([]string{"inaccessible", "incoming", "journal", "resolve"}, n) {
 			t.Errorf("/run/systemd/%s is in the helper's view", n)
 		}
 	}
@@ -78,7 +78,7 @@ func TestRootRunHelperSystemdFolderIsTheTmpfs(t *testing.T) {
 			t.Errorf("%s is not shown: %v", p, err)
 		}
 	}
-	for _, p := range runhelper.SystemdBound[4:] {
+	for _, p := range runhelper.ResolverFiles {
 		if _, err := os.Lstat(p); err != nil {
 			continue // not on this machine
 		}
@@ -134,34 +134,23 @@ func TestRootRunHelperUserdbViewIsOnlyTheHelpers(t *testing.T) {
 	}
 }
 
-func nssNamesSystemd(t *testing.T) {
-	t.Helper()
-	b, err := os.ReadFile("/etc/nsswitch.conf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, l := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(l, "group:") && strings.Contains(l, "systemd") {
-			return
-		}
-	}
-	t.Skip("this computer's nsswitch.conf does not name systemd for groups")
-}
-
 // A helper whose view is not whole refuses every run, as "not checked" with
 // the text that says to try again: the bind of the userdb folder taken out of
 // the unit, and the view folder open to others. The same unit with them in
 // serves the run.
 func TestRootRunHelperUserdbViewNotWholeRefuses(t *testing.T) {
-	nssNamesSystemd(t)
-	for name, change := range map[string]func(string) (string, bool){
-		"no bind": func(l string) (string, bool) {
+	for name, c := range map[string]struct {
+		change func(string) (string, bool)
+		want   string
+	}{
+		"no bind": {func(l string) (string, bool) {
 			return l, !strings.HasPrefix(l, "BindReadOnlyPaths=/run/systemd/userdb:")
-		},
-		"mode 0755": func(l string) (string, bool) {
+		}, "Try again in a minute"},
+		"mode 0755": {func(l string) (string, bool) {
 			return strings.Replace(l, "RuntimeDirectoryMode=0700", "RuntimeDirectoryMode=0755", 1), true
-		},
+		}, "isn't set up safely"},
 	} {
+		change, want := c.change, c.want
 		t.Run(name, func(t *testing.T) {
 			h := setupHelperWith(t, func(lines []string) []string {
 				var out []string
@@ -173,8 +162,13 @@ func TestRootRunHelperUserdbViewNotWholeRefuses(t *testing.T) {
 				return out
 			})
 			res := h.connector("steps", "VT_STEPS=whoami")
-			if len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, "Try again in a minute") || !strings.Contains(res[0].Err, "group memberships only from the local group file") {
+			// Whatever nsswitch.conf names: a view that is not there asks to
+			// try again, one that is open to others needs the administrator.
+			if len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, want) {
 				t.Errorf("%+v", res)
+			}
+			if j := h.journal(); !strings.Contains(j, "not as the unit makes it") {
+				t.Errorf("the helper's journal does not say why:\n%s", j)
 			}
 		})
 	}

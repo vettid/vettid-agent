@@ -14,7 +14,7 @@ package runhelper
 // checked" and ends the runs (server_linux.go).
 //
 // The unit puts an empty tmpfs over /run/systemd, and binds back, each by
-// itself, what runs need (SystemdBound: the journal's three sockets, notify and
+// itself, what runs need (SystemdBound: the journal's three sockets and
 // the resolver's two files, and the resolver's sockets that install kept), and
 // the folder of the empty nodes themselves (AGENT-LINUX-RUNTIME §6). So what is
 // under /run/systemd and not bound is not there, and "not there" is how it is
