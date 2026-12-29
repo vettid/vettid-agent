@@ -770,7 +770,7 @@ func TestPacmanNone(t *testing.T) {
 	a := newFakeArch(t)
 	os.Remove(filepath.Join(a.fs.root, "usr/bin/pacman"))
 	p := a.pacman()
-	if _, err := p.Lookup([]string{"/usr/lib/x"}); !errors.Is(err, ErrPkgNone) {
+	if _, err := p.Lookup(context.Background(), []string{"/usr/lib/x"}); !errors.Is(err, ErrPkgNone) {
 		t.Errorf("no pacman: %v", err)
 	}
 	if err := p.LockFree(); !errors.Is(err, ErrPkgNone) {
@@ -779,21 +779,21 @@ func TestPacmanNone(t *testing.T) {
 	// no usr/bin at all
 	b := newFakeArch(t)
 	os.RemoveAll(filepath.Join(b.fs.root, "usr"))
-	if _, err := b.pacman().Lookup([]string{"/usr/lib/x"}); !errors.Is(err, ErrPkgNone) {
+	if _, err := b.pacman().Lookup(context.Background(), []string{"/usr/lib/x"}); !errors.Is(err, ErrPkgNone) {
 		t.Errorf("no usr: %v", err)
 	}
 	// pacman but no database
 	c := newFakeArch(t)
 	pc := c.pacman()
 	os.RemoveAll(filepath.Join(c.fs.root, c.dbRel))
-	if _, err := pc.Lookup([]string{"/usr/lib/x"}); !errors.Is(err, ErrPkgNone) {
+	if _, err := pc.Lookup(context.Background(), []string{"/usr/lib/x"}); !errors.Is(err, ErrPkgNone) {
 		t.Errorf("no database: %v", err)
 	}
 	// the local folder missing
 	d := newFakeArch(t)
 	p = d.pacman()
 	os.RemoveAll(filepath.Join(d.fs.root, d.dbRel, "local"))
-	if _, err := p.Lookup([]string{"/usr/lib/x"}); !errors.Is(err, ErrPkgNone) {
+	if _, err := p.Lookup(context.Background(), []string{"/usr/lib/x"}); !errors.Is(err, ErrPkgNone) {
 		t.Errorf("no local: %v", err)
 	}
 }
@@ -811,7 +811,7 @@ func TestPacmanProgramsMustBeFit(t *testing.T) {
 			a := newFakeArch(t)
 			p := a.pacman()
 			mutate(a.fs.root)
-			_, err := p.Lookup([]string{"/usr/lib/x"})
+			_, err := p.Lookup(context.Background(), []string{"/usr/lib/x"})
 			if err == nil || errors.Is(err, ErrPkgNone) {
 				t.Fatalf("%v", err)
 			}
@@ -873,20 +873,20 @@ esac
 exit 3
 `)
 	p := &Pacman{Root: root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx}
-	m, err := p.Lookup([]string{"/usr/lib/x"})
+	m, err := p.Lookup(context.Background(), []string{"/usr/lib/x"})
 	if err != nil || len(m) != 0 {
 		t.Fatalf("%v %v", m, err)
 	}
 	// output past the bound is an error
 	script("pacman", "head -c 3000000 /dev/zero | tr '\\0' a\n")
 	p = &Pacman{Root: root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx}
-	if _, err := p.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
+	if _, err := p.Lookup(context.Background(), []string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
 		t.Fatalf("%v", err)
 	}
 	// a program that fails
 	script("pacman-conf", "exit 4\n")
 	p = &Pacman{Root: root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx}
-	if _, err := p.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
+	if _, err := p.Lookup(context.Background(), []string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
 		t.Fatalf("%v", err)
 	}
 }
@@ -904,7 +904,7 @@ func TestPacmanDBPathAskedOnce(t *testing.T) {
 		return inner(ctx, prog, args...)
 	}
 	for i := 0; i < 3; i++ {
-		if _, err := p.Lookup(nil); err != nil {
+		if _, err := p.Lookup(context.Background(), nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := p.LockFree(); err != nil {
@@ -1146,7 +1146,7 @@ func TestPacmanAndDpkgWrongChainLevelIsNotAbsent(t *testing.T) {
 				a := newFakeArch(t)
 				p := a.pacman()
 				swap(a.fs.root, rel, how)
-				_, err := p.Lookup([]string{"/usr/lib/x"})
+				_, err := p.Lookup(context.Background(), []string{"/usr/lib/x"})
 				notNone(t, err)
 				if rel == "var/lib/pacman" {
 					notNone(t, p.LockFree())
@@ -1158,7 +1158,7 @@ func TestPacmanAndDpkgWrongChainLevelIsNotAbsent(t *testing.T) {
 				f := newFakeSys(t)
 				d := f.dpkg()
 				swap(f.root, rel, how)
-				_, err := d.Lookup([]string{"/usr/lib/x"})
+				_, err := d.Lookup(context.Background(), []string{"/usr/lib/x"})
 				notNone(t, err)
 				if rel == "var/lib/dpkg" {
 					notNone(t, d.LockFree())
@@ -1178,7 +1178,7 @@ func TestPacmanEntryVanishingDuringTheScan(t *testing.T) {
 	a.extraLocal["foo-3.0-1"] = descFiles("foo", "3.0-1")
 	a.extraLocal["zzz-1-1"] = descFiles("zzz", "1-1")
 	p := a.pacman()
-	if err := p.prepare(); err != nil {
+	if err := p.prepare(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	root := filepath.Join(a.fs.root, a.dbRel, "local")
@@ -1192,7 +1192,7 @@ func TestPacmanEntryVanishingDuringTheScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unix.Close(lfd)
-	ix, err := p.readLocal(lfd, map[string]bool{})
+	ix, err := p.readLocal(context.Background(), lfd, map[string]bool{})
 	if err != nil {
 		t.Fatal(err)
 	}

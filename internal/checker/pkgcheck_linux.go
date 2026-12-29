@@ -62,7 +62,9 @@ type PkgBackend interface {
 	// path no package lists has no key, or an entry with no owners.
 	// ErrPkgNone says there is no such database here; any other error, that
 	// it exists but can't be read.
-	Lookup(paths []string) (map[string]PkgEntry, error)
+	// A canceled ctx stops the read, kills a program it runs, and is the
+	// error returned (ctx.Err()).
+	Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error)
 }
 
 // Errors of the package check.
@@ -165,6 +167,8 @@ type PkgChecker struct {
 	// Polkitd lists where polkitd's program may be; the first that is there
 	// decides which manager is the system's.
 	Polkitd []string
+
+	stageHook func(stage string) // called by PackagePolicy between its steps (tests)
 }
 
 // PolkitdPrograms are where distributions put polkitd (the same list the
@@ -239,7 +243,7 @@ func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone boo
 // digestFile reads the regular file at real path rp (O_NOFOLLOW,
 // O_NONBLOCK, judged by fstat on the descriptor): its SHA-256, the digest of
 // the manager's algorithm, its size, and its content when keep.
-func digestFile(rp, algo string, keep bool) (sha, other string, size int64, content []byte, err error) {
+func digestFile(ctx context.Context, rp, algo string, keep bool) (sha, other string, size int64, content []byte, err error) {
 	fd, e := unix.Open(rp, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if e != nil {
 		return "", "", 0, nil, errUnread
@@ -263,6 +267,9 @@ func digestFile(rp, algo string, keep bool) (sha, other string, size int64, cont
 	}
 	buf := make([]byte, pkgChunk)
 	for {
+		if ctx.Err() != nil { // stops between chunks; the caller reports ctx's error
+			return "", "", 0, nil, ctx.Err()
+		}
 		n, e := f.Read(buf)
 		if n > 0 {
 			size += int64(n)
@@ -302,6 +309,16 @@ func targetSum(t string) string {
 	return hex.EncodeToString(s[:])
 }
 
+// ctxOr is ctx's error if ctx has ended, else err: whatever a read gave up
+// with after its context ended is the context's error, so the caller can tell
+// a cancel from a database that can't be read.
+func ctxOr(ctx context.Context, err error) error {
+	if cerr := ctx.Err(); cerr != nil && err != nil {
+		return cerr
+	}
+	return err
+}
+
 // Manager picks the package manager whose database owns polkitd's program:
 // none, or more than one, is an error (§11.4). A manager whose database is
 // there and can't be read is that error too. The wait for a lock held during
@@ -323,14 +340,14 @@ func (c *PkgChecker) Manager(ctx context.Context) (PkgBackend, error) {
 	}
 	var owner PkgBackend
 	for _, b := range c.Backends {
-		m, err := b.Lookup([]string{prog})
+		m, err := b.Lookup(ctx, []string{prog})
 		if errors.Is(err, ErrPkgLocked) {
 			// a change of the database during this first look is waited for
 			// like a lock held: the lock is waited for, and asked once more
 			if werr := b.WaitLock(ctx); werr != nil {
 				return nil, werr
 			}
-			m, err = b.Lookup([]string{prog})
+			m, err = b.Lookup(ctx, []string{prog})
 		}
 		switch {
 		case errors.Is(err, ErrPkgNone):
@@ -356,7 +373,19 @@ func (c *PkgChecker) Manager(ctx context.Context) (PkgBackend, error) {
 // database. An error is the check as a whole not made (the lock held, no or
 // many managers, a database that can't be read); a verdict of one input
 // that can't be made is in its Status.
+//
+// The context has the last word: if it has ended when Check returns, on any
+// path (the early exits and after the final probe of the lock too), the answer
+// is its error and no file.
 func (c *PkgChecker) Check(ctx context.Context, inputs []PkgInput) (PkgBackend, []PkgFile, error) {
+	b, files, err := c.check(ctx, inputs)
+	if cerr := ctx.Err(); cerr != nil {
+		return b, nil, cerr
+	}
+	return b, files, err
+}
+
+func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, []PkgFile, error) {
 	b, err := c.Manager(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -373,6 +402,9 @@ func (c *PkgChecker) Check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 	plans := make([]plan, len(inputs))
 	want := map[string]bool{}
 	for i, in := range inputs {
+		if err := ctx.Err(); err != nil {
+			return b, nil, err
+		}
 		pl := plan{in: in}
 		steps, final, gone, err := c.resolve(in.Path)
 		switch {
@@ -402,13 +434,20 @@ func (c *PkgChecker) Check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 	sort.Strings(paths)
 	var db map[string]PkgEntry
 	if len(paths) > 0 {
-		if db, err = b.Lookup(paths); err != nil {
+		if db, err = b.Lookup(ctx, paths); err != nil {
 			return b, nil, err
 		}
 	}
 	out := make([]PkgFile, len(plans))
 	for i, pl := range plans {
-		out[i] = c.judge(b, db, pl.in, pl.steps, pl.final, pl.stat)
+		if err := ctx.Err(); err != nil {
+			return b, nil, err
+		}
+		out[i] = c.judge(ctx, b, db, pl.in, pl.steps, pl.final, pl.stat)
+	}
+	// A file that stopped on a canceled ctx is not a verdict.
+	if err := ctx.Err(); err != nil {
+		return b, nil, err
 	}
 	// What was read must have been read under no lock, and with none taken
 	// meanwhile: asked again now.
@@ -419,7 +458,7 @@ func (c *PkgChecker) Check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 }
 
 // judge applies §11.4's rules to one path.
-func (c *PkgChecker) judge(b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final string, stat PkgStatus) PkgFile {
+func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final string, stat PkgStatus) PkgFile {
 	f := PkgFile{PkgInput: in, Status: stat, Final: final}
 	if stat != "" && stat != PkgAbsent {
 		return f
@@ -462,7 +501,7 @@ func (c *PkgChecker) judge(b PkgBackend, db map[string]PkgEntry, in PkgInput, st
 		return f
 	}
 	e := db[final]
-	sha, other, size, content, err := digestFile(c.real(final), e.Algo, in.Keep)
+	sha, other, size, content, err := digestFile(ctx, c.real(final), e.Algo, in.Keep)
 	if err != nil {
 		worse(PkgUnreadable)
 		f.Records = nil

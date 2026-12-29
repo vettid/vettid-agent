@@ -65,6 +65,7 @@ type Dpkg struct {
 	Poll     time.Duration
 	Now      func() (int64, error)                            // CLOCK_BOOTTIME ns (tests replace it)
 	Sleep    func(ctx context.Context, d time.Duration) error // sleeps (tests replace it)
+	loopHook func(loop, name string)                          // called in each loop of Lookup after its context check (tests)
 }
 
 // NewDpkg is the production dpkg backend.
@@ -99,7 +100,7 @@ func (d *Dpkg) WaitLock(ctx context.Context) error {
 	for {
 		held, err := d.lockHeld()
 		if err != nil {
-			return err
+			return ctxOr(ctx, err)
 		}
 		if !held {
 			return nil
@@ -173,7 +174,15 @@ func (d *Dpkg) lockHeldOn(name string) (bool, error) {
 
 // Lookup reads every package's .list for the paths asked, and the .md5sums
 // of the packages that list one.
-func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
+func (d *Dpkg) Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
+	m, err := d.lookupDB(ctx, paths)
+	if cerr := ctx.Err(); cerr != nil { // a canceled ctx is the answer
+		return nil, cerr
+	}
+	return m, err
+}
+
+func (d *Dpkg) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
 	info, err := d.chain(dpkgInfoRel).Open()
 	if err != nil {
 		if chainAbsent(err) {
@@ -207,6 +216,12 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 	owners := map[string][]string{}
 	folder := map[string]bool{}
 	for _, n := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if d.loopHook != nil {
+			d.loopHook("list", n)
+		}
 		pkg, ok := strings.CutSuffix(n, ".list")
 		if !ok {
 			continue
@@ -267,6 +282,12 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 		return m, nil
 	}
 	for p, pk := range owners {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if d.loopHook != nil {
+			d.loopHook("owner", p)
+		}
 		e := PkgEntry{Owners: pk, Size: -1, Folder: folder[p]}
 		for _, o := range pk {
 			if st := stateOf(status, o); st != "" && e.State == "" {
@@ -276,6 +297,12 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 		var first string
 		same := true
 		for i, o := range pk {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if d.loopHook != nil {
+				d.loopHook("sums", o)
+			}
 			m, err := sumsOf(o)
 			if err != nil {
 				if e.State == "" {

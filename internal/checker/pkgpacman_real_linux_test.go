@@ -75,14 +75,14 @@ func TestPacmanRealDatabase(t *testing.T) {
 	fmt.Printf("WALK entries=%d zero-byte-files=%d files-refused=%d desc-refused=%d\n", total, zeroFiles, refusedFiles, refusedDesc)
 	// our reader over the whole real database
 	pm := NewPacman()
-	if err := pm.prepare(); err != nil {
+	if err := pm.prepare(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	lfd, err := pm.chain(append(append([]string(nil), pm.dbRel...), "local")...).Open()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ix, err := pm.readLocal(lfd, map[string]bool{"/usr/bin/pacman": true})
+	ix, err := pm.readLocal(context.Background(), lfd, map[string]bool{"/usr/bin/pacman": true})
 	if err != nil || ix.filesBad != "" {
 		t.Fatalf("our reader refuses the real database: entry %q: %v", ix.filesBad, err)
 	}
@@ -123,7 +123,7 @@ func TestPacmanRealDatabase(t *testing.T) {
 		ex = append(ex, p)
 	}
 	sort.Strings(ex)
-	got, err := pm.Lookup(ex)
+	got, err := pm.Lookup(context.Background(), ex)
 	if err != nil {
 		t.Fatalf("Lookup: %v", err)
 	}

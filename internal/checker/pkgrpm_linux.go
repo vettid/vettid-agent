@@ -169,12 +169,13 @@ func runRpm(ctx context.Context, prog string, args ...string) ([]byte, []byte, i
 	return runProgramWith(ctx, maxRpmOut, []string{"LC_ALL=C", "PATH=/usr/bin"}, prog, args...)
 }
 
-func (r *Rpm) run(args ...string) ([]byte, []byte, int, error) {
+// run runs rpm under ctx: a canceled ctx kills the child at once.
+func (r *Rpm) run(ctx context.Context, args ...string) ([]byte, []byte, int, error) {
 	f := r.Run
 	if f == nil {
 		f = runRpm
 	}
-	return f(context.Background(), r.real(rpmProg), args...)
+	return f(ctx, r.real(rpmProg), args...)
 }
 
 // findProg is the pacman backend's check of a program, for rpm's.
@@ -189,7 +190,7 @@ func rpmCleanAbs(s string) bool {
 
 // prepare finds rpm, its database folder and its lock file, once. No rpm is
 // ErrPkgNone; an answer that is not two clean absolute paths is an error.
-func (r *Rpm) prepare() error {
+func (r *Rpm) prepare(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.ready {
@@ -202,7 +203,7 @@ func (r *Rpm) prepare() error {
 	if !found {
 		return ErrPkgNone
 	}
-	out, errb, code, err := r.run("-E", "%{_dbpath}\n%{_rpmlock_path}")
+	out, errb, code, err := r.run(ctx, "-E", "%{_dbpath}\n%{_rpmlock_path}")
 	if err != nil || code != 0 || len(errb) != 0 {
 		return fmt.Errorf("%w: rpm -E failed", errUnread)
 	}
@@ -232,8 +233,8 @@ func rpmLockFileFit(st *unix.Stat_t, owner uint32) bool {
 // lockHeld probes the transaction lock once, without taking it: a lock file
 // that is not there is free, one that is not a regular file of the owner's is
 // an error.
-func (r *Rpm) lockHeld() (bool, error) {
-	if err := r.prepare(); err != nil {
+func (r *Rpm) lockHeld(ctx context.Context) (bool, error) {
+	if err := r.prepare(ctx); err != nil {
 		return false, err
 	}
 	dfd, err := r.chain(r.lockRel...).Open()
@@ -277,8 +278,8 @@ func (r *Rpm) lockText() string { return r.lockLog }
 // is ErrPkgLocked, and the text names the lock file; a clock that can't be
 // read is a lock that can't be waited for.
 func (r *Rpm) WaitLock(ctx context.Context) error {
-	if err := r.prepare(); err != nil {
-		return err
+	if err := r.prepare(ctx); err != nil {
+		return ctxOr(ctx, err)
 	}
 	clockErr := func(err error) error {
 		return fmt.Errorf("%w: no clock: %v: %s", ErrPkgLocked, err, r.lockText())
@@ -288,9 +289,9 @@ func (r *Rpm) WaitLock(ctx context.Context) error {
 		return clockErr(err)
 	}
 	for {
-		held, err := r.lockHeld()
+		held, err := r.lockHeld(ctx)
 		if err != nil {
-			return err
+			return ctxOr(ctx, err)
 		}
 		if !held {
 			return nil
@@ -310,7 +311,9 @@ func (r *Rpm) WaitLock(ctx context.Context) error {
 
 // LockFree probes the lock once.
 func (r *Rpm) LockFree() error {
-	held, err := r.lockHeld()
+	// Asked only after a Lookup that succeeded (prepare has run, so nothing
+	// is run here); the context is the background's.
+	held, err := r.lockHeld(context.Background())
 	if err != nil {
 		return err
 	}
@@ -432,8 +435,8 @@ func rpmUnownedMessage(out []byte, file string) bool {
 // no package lists. Anything else, and any output on standard error, is an
 // error. A line that is not a package as rpm names one is an owner that can't
 // be named: its text is "?" and the second question is not asked for it.
-func (r *Rpm) ownersOf(file string) ([]rpmNEVRA, error) {
-	out, errb, code, err := r.run("--dbpath", r.dbLog, "-qf", "--qf", rpmOwnerFormat, "--", file)
+func (r *Rpm) ownersOf(ctx context.Context, file string) ([]rpmNEVRA, error) {
+	out, errb, code, err := r.run(ctx, "--dbpath", r.dbLog, "-qf", "--qf", rpmOwnerFormat, "--", file)
 	if err != nil || len(errb) != 0 {
 		return nil, fmt.Errorf("%w: rpm -qf", errUnread)
 	}
@@ -484,8 +487,8 @@ type rpmPkg map[string]*rpmRec
 // readPackage asks for the package's records by its full name, and keeps those
 // of the wanted paths. A package in doubt (the question failed, the answer
 // is another package, or is not in the format) is nil.
-func (r *Rpm) readPackage(n rpmNEVRA, want map[string]bool, canon func(string) string) rpmPkg {
-	out, errb, code, err := r.run("--dbpath", r.dbLog, "-q", "--qf", rpmQueryFormat, "--", n.String())
+func (r *Rpm) readPackage(ctx context.Context, n rpmNEVRA, want map[string]bool, canon func(string) string) rpmPkg {
+	out, errb, code, err := r.run(ctx, "--dbpath", r.dbLog, "-q", "--qf", rpmQueryFormat, "--", n.String())
 	if err != nil || code != 0 || len(errb) != 0 {
 		return nil
 	}
@@ -686,8 +689,18 @@ func (rec *rpmRec) entryOf() (e PkgEntry, ok bool) {
 // StateDatabase (not checked; chosen; not in the spec). If the database's
 // files change during the read the result is the same as a lock taken during
 // it.
-func (r *Rpm) Lookup(paths []string) (map[string]PkgEntry, error) {
-	if err := r.prepare(); err != nil {
+func (r *Rpm) Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
+	m, err := r.lookupDB(ctx, paths)
+	// A canceled ctx is the answer, whatever else went wrong or was
+	// swallowed on the way (a package in doubt, a child that was killed).
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, cerr
+	}
+	return m, err
+}
+
+func (r *Rpm) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
+	if err := r.prepare(ctx); err != nil {
 		return nil, err
 	}
 	dfd, err := r.chain(r.dbRel...).Open()
@@ -702,7 +715,7 @@ func (r *Rpm) Lookup(paths []string) (map[string]PkgEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, err := r.lookup(paths)
+	out, err := r.lookup(ctx, paths)
 	if err != nil {
 		return nil, err
 	}
@@ -718,7 +731,7 @@ func (r *Rpm) Lookup(paths []string) (map[string]PkgEntry, error) {
 	return out, nil
 }
 
-func (r *Rpm) lookup(paths []string) (map[string]PkgEntry, error) {
+func (r *Rpm) lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
 	owners := map[string][]rpmNEVRA{}
 	want := map[string]bool{}
 	byPkg := map[rpmNEVRA]map[string]bool{} // package: its wanted paths
@@ -728,7 +741,10 @@ func (r *Rpm) lookup(paths []string) (map[string]PkgEntry, error) {
 		if !path.IsAbs(f) || path.Clean(f) != f || !plainText(f) {
 			continue
 		}
-		own, err := r.ownersOf(f)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		own, err := r.ownersOf(ctx, f)
 		if err != nil {
 			return nil, err
 		}
@@ -759,7 +775,10 @@ func (r *Rpm) lookup(paths []string) (map[string]PkgEntry, error) {
 	canon := r.canon()
 	recs := map[rpmNEVRA]rpmPkg{}
 	for _, n := range pkgs {
-		recs[n] = r.readPackage(n, byPkg[n], canon)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		recs[n] = r.readPackage(ctx, n, byPkg[n], canon)
 	}
 	for f, own := range owners {
 		out[f] = combineRpm(own, f, recs)
