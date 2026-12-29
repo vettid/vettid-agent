@@ -84,20 +84,49 @@ func TestGroupSourcesPass(t *testing.T) {
 		"debian 13":                       {"passwd: files systemd\ngroup: files systemd\n", stockServices},
 		"ubuntu desktop":                  {"passwd: files systemd\ngroup: files systemd sss\n# comment\nshadow: files\n", append([]string{"/etc/userdb/", "/var/lib/sss/mc/", "/etc/sssd/conf.d/"}, stockServices...)},
 		"fedora 44":                       {"passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n", stockServices},
-		"actions on later words":          {"passwd: files [NOTFOUND=return] systemd\ngroup: files [NOTFOUND=return] systemd [!UNAVAIL=return]\ninitgroups: files\n", nil},
 		"merge after files":               {"passwd: files\ngroup: files [SUCCESS=merge] systemd\ninitgroups: files [SUCCESS=merge] systemd\n", nil},
-		"notfound continue after files":   {"passwd: files\ngroup: files [NOTFOUND=continue UNAVAIL=continue] systemd\n", nil},
+		"merge after every word":          {"passwd: files systemd sss\ngroup: files [SUCCESS=merge] sss [success=MERGE] systemd [Success=Merge]\ninitgroups: files systemd [SUCCESS=merge]\n", nil},
 		"last line a comment, no newline": {"passwd: files\ngroup: files\n# last", nil},
 		"last line blank, no newline":     {"passwd: files\ngroup: files\n \t", nil},
 		"uppercase line ignored":          {"passwd: files\ngroup: files\nGROUP: ldap\nPasswd: ldap\nInitgroups: ldap\n", nil},
 		"comment with backslash":          {"# old \\\npasswd: files\ngroup: files\n", nil},
 		"comment after blanks":            {"passwd: files\n\v\f# \x01\xff\x7f\ngroup: files\n \r\t# x\n", nil},
-		"other lines with actions":        {"passwd: files\ngroup: files\nhosts: files mdns4_minimal [NOTFOUND=return] dns\nnetgroup: nis\n", nil},
+		"other lines with actions":        {"passwd: files\ngroup: files\nhosts: files mdns4_minimal [NOTFOUND=return] dns [!UNAVAIL=continue] nis [TRYAGAIN=merge]\nnetgroup: nis\n", nil},
 		"tab after the name":              {"passwd:\tfiles\ngroup\t:\tfiles systemd\n", nil},
 	} {
 		root := gsRoot(t, c.nss, c.paths...)
 		if gs := ReadGroupSources(root); gs.Refuse || gs.Detail != "" || len(gs.Digest) != 64 {
 			t.Errorf("%s: %+v", name, gs)
+		}
+	}
+}
+
+// The stock forms of the distributions' nsswitch.conf and of every authselect
+// profile in each combination of its features (collected from Debian 12 and
+// 13, Ubuntu 24.04 and 26.04, Fedora 44 and 45, AlmaLinux 10): which pass the
+// closed list of forms and why the others don't.
+func TestGroupSourcesStockForms(t *testing.T) {
+	for _, c := range []struct {
+		name, group, passwd string
+		pass                bool
+	}{
+		{"debian 12", "files", "files", true},
+		{"debian 13, ubuntu, alma, fedora 45 stock", "files systemd", "files systemd", true},
+		{"ubuntu desktop", "files systemd sss", "files systemd sss", true},
+		{"fedora 44 stock, authselect local", "files [SUCCESS=merge] systemd", "files systemd", true},
+		{"authselect local, group-merging", "files [SUCCESS=merge] systemd [SUCCESS=merge]", "files systemd", true},
+		{"authselect sssd", "files sss systemd", "files sss systemd", true},
+		{"authselect sssd, group-merging", "files [SUCCESS=merge] sss [SUCCESS=merge] systemd [SUCCESS=merge]", "files sss systemd", true},
+		{"authselect sssd, with-tlog", "sss files systemd", "sss files systemd", false},
+		{"authselect sssd, with-tlog, group-merging", "sss [SUCCESS=merge] files [SUCCESS=merge] systemd [SUCCESS=merge]", "sss files systemd", false},
+		{"authselect with-altfiles", "files altfiles systemd", "files altfiles systemd", false},
+		{"authselect nis", "files nis systemd", "files nis systemd", false},
+		{"authselect winbind", "files winbind systemd", "files winbind systemd", false},
+	} {
+		nss := "passwd: " + c.passwd + "\ngroup: " + c.group + "\n"
+		gs := ReadGroupSources(gsRoot(t, nss, stockServices...))
+		if gs.Refuse == c.pass {
+			t.Errorf("%s: %+v, pass=%v", c.name, gs, c.pass)
 		}
 	}
 }
@@ -168,6 +197,30 @@ func TestGroupSourcesRefuse(t *testing.T) {
 		"group files lower-case continue":   {files + "group: files [success=continue] systemd\n", nil, ""},
 		"initgroups files continue":         {files + "group: files\ninitgroups: files [SUCCESS=continue] systemd\n", nil, ""},
 		"initgroups files not-notfound":     {files + "group: files\ninitgroups: files [!NOTFOUND=continue] systemd\n", nil, ""},
+		// Closed list of forms (§11.4 "Group sources"): the only bracket is
+		// [SUCCESS=merge], on group and initgroups; none on passwd.
+		"group files notfound return":       {files + "group: files [NOTFOUND=return] systemd\n", nil, ""},
+		"group later word action":           {files + "group: files systemd [!UNAVAIL=return]\n", nil, ""},
+		"group notfound continue":           {files + "group: files [NOTFOUND=continue UNAVAIL=continue] systemd\n", nil, ""},
+		"group success return":              {files + "group: files [SUCCESS=return] systemd\n", nil, ""},
+		"group not-success merge":           {files + "group: files [!SUCCESS=merge] systemd\n", nil, ""},
+		"group notfound merge":              {files + "group: files [NOTFOUND=merge] systemd\n", nil, ""},
+		"group two clauses":                 {files + "group: files [SUCCESS=merge NOTFOUND=return] systemd\n", nil, ""},
+		"group two clauses, merge twice":    {files + "group: files [SUCCESS=merge SUCCESS=merge] systemd\n", nil, ""},
+		"group blanks in the bracket":       {files + "group: files [ SUCCESS=merge ] systemd\n", nil, ""},
+		"group merge then continue":         {files + "group: files [SUCCESS=merge] [SUCCESS=continue] systemd\n", nil, ""},
+		"group files twice":                 {files + "group: files files\n", nil, "files"},
+		"group systemd twice":               {files + "group: files systemd systemd\n", nil, "systemd"},
+		"group sss twice":                   {files + "group: files sss systemd sss\n", nil, "sss"},
+		"group files twice with a merge":    {files + "group: files [SUCCESS=merge] systemd files\n", nil, "files"},
+		"the merge-and-continue text":       {files + "group: files [SUCCESS=merge] files [SUCCESS=continue] systemd\n", nil, "files"},
+		"initgroups notfound return":        {files + "group: files\ninitgroups: files [NOTFOUND=return] systemd\n", nil, ""},
+		"initgroups two clauses":            {files + "group: files\ninitgroups: files [SUCCESS=merge UNAVAIL=return]\n", nil, ""},
+		"initgroups systemd twice":          {files + "group: files\ninitgroups: files systemd systemd\n", nil, "systemd"},
+		"passwd any bracket":                {"passwd: files [NOTFOUND=return] systemd\ngroup: files\n", nil, ""},
+		"passwd bracket after systemd":      {"passwd: files systemd [!UNAVAIL=return]\ngroup: files\n", nil, ""},
+		"passwd sss twice":                  {"passwd: files sss sss\ngroup: files\n", nil, "sss"},
+		"passwd files twice":                {"passwd: files files\ngroup: files\n", nil, "files"},
 		"empty initgroups line":             {files + "group: files\ninitgroups:\n", nil, ""},
 		"empty initgroups line with blanks": {files + "group: files\ninitgroups: \t \n", nil, ""},
 		// A last line with no newline that isn't a comment or blank.

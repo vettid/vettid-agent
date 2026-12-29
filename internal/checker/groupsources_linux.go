@@ -342,48 +342,48 @@ func parseNssLine(v string) ([]nssEntry, bool) {
 	return out, true
 }
 
-// actionGoesOn parses the actions of one bracket (`status=action`, a status
-// possibly negated with "!") and says whether it is well formed and whether
-// it goes on past a success: goesOn for continue or merge on a success, and
-// continues for continue alone (a merge keeps the hit; a continue loses it,
-// since glibc ends with "not found").
-func actionGoesOn(act string) (ok, goesOn, continues bool) {
+// actionWellFormed says whether one bracket parses the way glibc's does
+// (`status=action` clauses, a status possibly negated with "!"): glibc rejects
+// the whole file when one doesn't. Which brackets the three lines may hold is
+// judgeNsswitch's closed list.
+func actionWellFormed(act string) bool {
 	f := strings.Fields(act)
 	if len(f) == 0 {
-		return false, false, false
+		return false
 	}
 	for _, a := range f {
 		st, action, found := strings.Cut(strings.ToLower(a), "=")
-		neg := strings.HasPrefix(st, "!")
-		st = strings.TrimPrefix(st, "!")
-		switch st {
+		switch strings.TrimPrefix(st, "!") {
 		case "success", "notfound", "unavail", "tryagain":
 		default:
-			return false, false, false
+			return false
 		}
 		switch action {
-		case "return":
-		case "continue", "merge":
-			if neg != (st == "success") {
-				goesOn = true // it applies to a success
-				continues = continues || action == "continue"
-			}
+		case "return", "continue", "merge":
 		default:
-			return false, false, false
+			return false
 		}
 		if !found {
-			return false, false, false
+			return false
 		}
 	}
-	return true, goesOn, continues
+	return true
 }
 
 // judgeNsswitch applies the rule to the `group:`, `initgroups:` and
 // `passwd:` lines of a nsswitch.conf and says which of systemd and sss they
-// name. A missing `group:` or `passwd:` line, a database twice, a word or an
-// action not known, and a line of the three that doesn't begin with files (or
-// whose first word has an action after it that goes on past a success)
-// refuse. So does a bracket that doesn't parse on any line (glibc rejects the
+// name. A missing `group:` or `passwd:` line and a database twice refuse. The
+// value of each of the three is a closed list of forms (§11.4 "Group
+// sources"), and anything else refuses:
+//   - `passwd:` is files, then systemd and sss, each at most once, in any
+//     order, with no bracket at all;
+//   - `group:` and `initgroups:` are the same, and each word may be followed by
+//     the one bracket [SUCCESS=merge] (any case), which keeps a hit and goes
+//     on, as the stock Fedora and authselect files have it after files and
+//     after the last word. Every other status or action, a "!", a continue or
+//     a return, several clauses in one bracket and a word twice refuse.
+//
+// A bracket that doesn't parse on any line also refuses (glibc rejects the
 // whole file), a NUL anywhere, and, outside a comment, any byte but a tab and
 // 0x20-0x7e (glibc takes every isspace byte for white space; the rule doesn't
 // follow it further).
@@ -419,10 +419,8 @@ func judgeNsswitch(b []byte, refuse func(string)) (systemd, sss bool) {
 			bad = true // a bracket that doesn't close, or comes first or twice
 		}
 		for _, e := range es {
-			if e.hasAct {
-				if aok, _, _ := actionGoesOn(e.act); !aok {
-					bad = true // glibc rejects the whole file
-				}
+			if e.hasAct && !actionWellFormed(e.act) {
+				bad = true // glibc rejects the whole file
 			}
 		}
 		if db != "group" && db != "initgroups" && db != "passwd" {
@@ -437,7 +435,14 @@ func judgeNsswitch(b []byte, refuse func(string)) (systemd, sss bool) {
 		refuse("")
 	}
 	for _, db := range []string{"group", "initgroups", "passwd"} {
-		for i, e := range lines[db] {
+		// files comes first, so that the member's local groups are never
+		// behind another source (and passwd's first source gives the
+		// primary group).
+		if l := lines[db]; len(l) > 0 && l[0].word != "files" {
+			refuse(l[0].word)
+		}
+		seen := map[string]bool{}
+		for _, e := range lines[db] {
 			switch e.word {
 			case "files":
 			case "systemd":
@@ -447,20 +452,14 @@ func judgeNsswitch(b []byte, refuse func(string)) (systemd, sss bool) {
 			default:
 				refuse(e.word)
 			}
-			if i == 0 && e.hasAct {
-				// After the first word (files) no action may go on past a
-				// success: for passwd's, not even a merge; for the other two,
-				// not a continue (a merge keeps the hit, §11.4).
-				if _, goesOn, continues := actionGoesOn(e.act); db == "passwd" && goesOn || db != "passwd" && continues {
-					refuse("")
-				}
+			if seen[e.word] {
+				refuse(e.word) // a word twice
 			}
-		}
-		// files comes first, so that the member's local groups are never
-		// behind another source (and passwd's first source gives the
-		// primary group).
-		if l := lines[db]; len(l) > 0 && l[0].word != "files" {
-			refuse(l[0].word)
+			seen[e.word] = true
+			// The only action is [SUCCESS=merge], on group and initgroups.
+			if e.hasAct && (db == "passwd" || !strings.EqualFold(e.act, "success=merge")) {
+				refuse("")
+			}
 		}
 	}
 	return systemd, sss

@@ -301,6 +301,11 @@ func TestNssDifferential(t *testing.T) {
 		texts = append(texts, nssMutate(r, nssPassing[r.Intn(len(nssPassing))]))
 	}
 	mutated := len(texts) - hand - fuzz
+	// Every form of the closed list (§11.4 "Group sources") must pass the rule
+	// and give the local file's answers.
+	formsStart := len(texts)
+	texts = append(texts, nssClosedForms()...)
+	forms := len(texts) - formsStart
 	var loaded, refused, passed, same, crashes int
 	for i, text := range texts {
 		used, answers, crashed := nssLookup(t, dir, text)
@@ -316,6 +321,9 @@ func TestNssDifferential(t *testing.T) {
 			refuse = !blindGroupLineOnly(text)
 		} else {
 			refuse = ReadGroupSources(root).Refuse
+		}
+		if refuse && i >= formsStart {
+			t.Errorf("case %d: the rule refused a form of the closed list:\n%q", i, text)
 		}
 		if refuse {
 			refused++
@@ -346,7 +354,51 @@ func TestNssDifferential(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	fmt.Printf("PASS glibc-differential: hand=%d fuzz=%d mutated=%d loaded=%d passed=%d same=%d refused=%d crashed=%d\n", hand, fuzz, mutated, loaded, passed, same, refused, crashes)
+	fmt.Printf("PASS glibc-differential: hand=%d fuzz=%d mutated=%d loaded=%d passed=%d same=%d forms=%d refused=%d crashed=%d\n", hand, fuzz, mutated, loaded, passed, same, forms, refused, crashes)
+}
+
+// nssClosedForms are the texts of every combination of the closed list: for
+// group: and initgroups: files first, then any order of the subsets of
+// systemd and sss, each word with or without [SUCCESS=merge] (in either case);
+// for passwd: the same words with no bracket. Each group form is paired with
+// every initgroups form (and none), and the passwd forms go round.
+func nssClosedForms() []string {
+	orders := [][]string{{}, {"systemd"}, {"sss"}, {"systemd", "sss"}, {"sss", "systemd"}}
+	var group []string
+	for _, o := range orders {
+		words := append([]string{"files"}, o...)
+		for m := 0; m < 1<<len(words); m++ {
+			var f []string
+			for i, w := range words {
+				f = append(f, w)
+				if m&(1<<i) != 0 {
+					if i%2 == 0 {
+						f = append(f, "[SUCCESS=merge]")
+					} else {
+						f = append(f, "[success=Merge]")
+					}
+				}
+			}
+			group = append(group, strings.Join(f, " "))
+		}
+	}
+	var passwd []string
+	for _, o := range orders {
+		passwd = append(passwd, strings.Join(append([]string{"files"}, o...), " "))
+	}
+	var out []string
+	n := 0
+	for _, g := range group {
+		for _, ig := range append([]string{""}, group...) {
+			text := "passwd: " + passwd[n%len(passwd)] + "\ngroup: " + g + "\n"
+			if ig != "" {
+				text += "initgroups: " + ig + "\n"
+			}
+			out = append(out, text)
+			n++
+		}
+	}
+	return out
 }
 
 // blindGroupLineOnly is the test-only stand-in of VETTID_TEST_NSS_DIFF_BLIND:
