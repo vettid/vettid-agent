@@ -367,4 +367,11 @@ var userdbFolders = []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "
 // the group sources (§2, §11.4 "Group sources"): the five userdb folders,
 // the services of systemd's userdb, nscd's folders and sssd's.
 var GroupSourceWatch = append(append([]string{}, userdbFolders...),
-	"/run/systemd/userdb", "/run/nscd", "/var/run/nscd", "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss/mc", "/var/lib/sss/pipes")
+	homedFolder, "/run/systemd/userdb", "/run/nscd", "/var/run/nscd", "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss/mc", "/var/lib/sss/pipes")
+
+// homedFolder holds systemd-homed's identities: a record there with the
+// member's own name adds its memberOf (§11.4, "Group sources").
+const (
+	homedFolder       = "/var/lib/systemd/home"
+	homedRecordSuffix = ".identity"
+)

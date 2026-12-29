@@ -58,9 +58,13 @@ const noManager = 1 << 30
 // group database, with the user manager's pid from managerPID.
 type groupScan func(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error), managerStart uint64) (code, detail string)
 
+// groupsRoot is the folder the group sources are read under: "" (the
+// system's) in production, a test's own where the system's can't be read.
+var groupsRoot string
+
 // scanGroups is the production scan: the checker's own, unchanged.
 func scanGroups(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error), managerStart uint64) (string, string) {
-	return (&checker.ProcGroups{ManagerPID: managerPID, ManagerStart: managerStart}).Scan(ctx, uid)
+	return (&checker.ProcGroups{GroupsRoot: groupsRoot, ManagerPID: managerPID, ManagerStart: managerStart}).Scan(ctx, uid)
 }
 
 // managerFrom is the ManagerPID of the helper's scan, built from the user

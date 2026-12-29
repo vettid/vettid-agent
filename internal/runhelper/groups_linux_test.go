@@ -127,7 +127,14 @@ func TestHelperScanOverrunIsBudget(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the scan was given no time limit")
 	}
-	// The real scan, with a context that has ended, says the same.
+	// The real scan, with a context that has ended, says the same. It reads
+	// the group sources under a root of its own (an ordinary user can't read
+	// every folder of a stock install).
+	root := t.TempDir()
+	os.MkdirAll(root+"/etc", 0o755)
+	os.WriteFile(root+"/etc/nsswitch.conf", []byte("passwd: files\ngroup: files\n"), 0o644)
+	groupsRoot = root
+	defer func() { groupsRoot = "" }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if code, _ := scanGroups(ctx, uint32(os.Getuid()), managerFrom(0, 0), 0); code != checker.CodeBudget && code != checker.CodeGroupsDB && code != checker.CodeGroupsProc {

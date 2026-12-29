@@ -5,10 +5,12 @@ package checker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -493,5 +495,109 @@ func TestGroupSourcesDigestOfAnError(t *testing.T) {
 	gsPut(t, b, "/etc/userdb", "x") // a file where a folder is read
 	if got := ReadGroupSources(b); got.Refuse || got.Digest == a {
 		t.Errorf("%+v", got)
+	}
+}
+
+// A FIFO where a file or a folder is read is an error, never a hang.
+func TestGroupSourcesFifoDoesNotHang(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		root := t.TempDir()
+		os.MkdirAll(filepath.Join(root, "etc"), 0o755)
+		if err := unix.Mkfifo(filepath.Join(root, "etc/nsswitch.conf"), 0o644); err != nil {
+			t.Error(err)
+			return
+		}
+		if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "" {
+			t.Errorf("nsswitch.conf as a FIFO: %+v", gs)
+		}
+		root = gsRoot(t, "passwd: files\ngroup: files systemd\n")
+		if err := unix.Mkfifo(filepath.Join(root, "etc/userdb"), 0o644); err != nil {
+			t.Error(err)
+			return
+		}
+		if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "systemd:/etc/userdb" {
+			t.Errorf("a folder as a FIFO: %+v", gs)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the read hung on a FIFO")
+	}
+}
+
+// A folder with more entries than the limit is an error (listed in batches).
+func TestGroupSourcesTooManyEntries(t *testing.T) {
+	defer func(old int) { maxGroupEntries = old }(maxGroupEntries)
+	maxGroupEntries = 600 // more than two batches
+	root := gsRoot(t, "passwd: files\ngroup: files systemd\n")
+	for i := 0; i < 600; i++ {
+		gsPut(t, root, fmt.Sprintf("/etc/userdb/n%d.txt", i), "")
+	}
+	if gs := ReadGroupSources(root); gs.Refuse {
+		t.Errorf("at the limit: %+v", gs)
+	}
+	gsPut(t, root, "/etc/userdb/last.txt", "")
+	if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "systemd:/etc/userdb" {
+		t.Errorf("over the limit: %+v", gs)
+	}
+}
+
+// homed's identities (§11.4, "Group sources"): a *.identity record refuses
+// when systemd is named; an empty or absent folder passes; the digest has it.
+func TestGroupSourcesHomed(t *testing.T) {
+	const nss = "passwd: files\ngroup: files systemd\n"
+	root := gsRoot(t, nss, "/var/lib/systemd/home/")
+	base := ReadGroupSources(root)
+	if base.Refuse {
+		t.Errorf("empty: %+v", base)
+	}
+	gsPut(t, root, "/var/lib/systemd/home/alice.home", "")
+	gsPut(t, root, "/var/lib/systemd/home/alice.identity.bak", "")
+	if gs := ReadGroupSources(root); gs.Refuse || gs.Digest != base.Digest {
+		t.Errorf("another name: %+v", gs)
+	}
+	gsPut(t, root, "/var/lib/systemd/home/alice.identity", "")
+	if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "systemd:/var/lib/systemd/home/alice.identity" {
+		t.Errorf("an identity: %+v", gs)
+	}
+	root = gsRoot(t, "passwd: files\ngroup: files\n", "/var/lib/systemd/home/alice.identity")
+	if gs := ReadGroupSources(root); gs.Refuse || gs.Digest == ReadGroupSources(gsRoot(t, "passwd: files\ngroup: files\n")).Digest {
+		t.Errorf("not named, but in the digest: %+v", gs)
+	}
+}
+
+// The kept subgid answer is bound to the group sources too: a second call
+// that finds them changed is "changed", and a refusal is carried on by the
+// policy part.
+func TestGroupSourcesKeptSubgidAnswer(t *testing.T) {
+	fx := newScanFx(t, "alice:100000:10\n")
+	if v := fx.verdict(); v.Verdict != ScanClean {
+		t.Fatalf("%+v", v)
+	}
+	if v := fx.verdict(); v.Verdict != ScanClean {
+		t.Errorf("unchanged: %+v", v)
+	}
+	gsPut(t, fx.sc.GroupsRoot, "/run/systemd/userdb/io.example.A", "") // decides nothing here, but changes the digest
+	if v := fx.verdict(); v != UndecidedScan(ScanReasonChanged) {
+		t.Errorf("only the group sources changed: %+v", v)
+	}
+	// The policy part: the kept clean answer, the sources now refusing.
+	fx = newScanFx(t, "alice:100000:10\n")
+	root := t.TempDir()
+	in := InputsUnder(root)
+	os.MkdirAll(filepath.Join(root, "etc"), 0o755)
+	os.WriteFile(filepath.Join(root, "etc/nsswitch.conf"), []byte("passwd: files\ngroup: files\n"), 0o644)
+	fx.sc.GroupsRoot = root
+	check := UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)
+	if p := check(context.Background()); p.Scan.Verdict != ScanClean {
+		t.Fatalf("%+v", p.Scan)
+	}
+	os.WriteFile(filepath.Join(root, "etc/nsswitch.conf"), []byte("passwd: files\ngroup: files ldap\n"), 0o644)
+	p := check(context.Background())
+	if p.Scan.Verdict == ScanClean || p.GroupSrc == "" {
+		t.Errorf("a clean answer over a refusal: %+v", p.Scan)
 	}
 }

@@ -151,6 +151,7 @@ type SubgidScanner struct {
 	done   bool
 	sub    string // the digests the answer was read under
 	nss    string
+	gsrc   string // and the group sources' digest the caller read
 	res    AdminScan
 	detail string
 	group  string
@@ -183,16 +184,26 @@ func (s *SubgidScanner) Group() string {
 // scan. A later call gives the kept answer if it is given the same digests
 // and "undecided: changed" if not (the files changed between the checks), so
 // a verdict never stands for files it did not read.
+//
+// The answer is also bound to the group sources (§11.4, "Group sources"):
+// Verdict reads their digest as it is called, and VerdictWith takes the one
+// the caller read, so a call that finds them changed gets "changed" too.
 func (s *SubgidScanner) Verdict(ctx context.Context, sub, nss string) AdminScan {
+	return s.VerdictWith(ctx, sub, nss, ReadGroupSources(s.GroupsRoot).Digest)
+}
+
+// VerdictWith is Verdict with the digest of the group sources the caller
+// read before the scan.
+func (s *SubgidScanner) VerdictWith(ctx context.Context, sub, nss, gsrc string) AdminScan {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.done {
-		if sub != s.sub || nss != s.nss {
+		if sub != s.sub || nss != s.nss || gsrc != s.gsrc {
 			return UndecidedScan(ScanReasonChanged)
 		}
 		return s.res
 	}
-	s.done, s.sub, s.nss = true, sub, nss
+	s.done, s.sub, s.nss, s.gsrc = true, sub, nss, gsrc
 	s.res = s.scan(ctx, sub, nss)
 	return s.res
 }

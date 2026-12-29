@@ -21,6 +21,7 @@ PathChanged=/run/userdb
 PathChanged=/run/host/userdb
 PathChanged=/usr/lib/userdb
 PathChanged=/usr/local/lib/userdb
+PathChanged=/var/lib/systemd/home
 PathChanged=/run/systemd/userdb
 PathChanged=/run/nscd
 PathChanged=/var/run/nscd

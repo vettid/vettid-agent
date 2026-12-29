@@ -15,11 +15,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // The paths the rule reads, below the root (production: "").
@@ -105,7 +108,7 @@ func ReadGroupSources(root string) GroupSources {
 
 	// nsswitch.conf: the three lines, and what they name.
 	var systemd, sss bool
-	b, err := readBounded(root+nsswitchRel, maxNsswitch)
+	b, err := readRegularFile(root+nsswitchRel, maxNsswitch)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		line("nsswitch", "absent")
@@ -128,12 +131,18 @@ func ReadGroupSources(root string) GroupSources {
 		}
 	}
 
-	// systemd's drop-in records, whatever nsswitch.conf names (for the digest).
-	for _, d := range userdbFolders {
+	// systemd's drop-in records and homed's identities, whatever
+	// nsswitch.conf names (for the digest).
+	folders := append(append([]string{}, userdbFolders...), homedFolder)
+	for _, d := range folders {
+		suffixes := userdbRecordSuffixes
+		if d == homedFolder {
+			suffixes = []string{homedRecordSuffix}
+		}
 		names, err := groupDirNames(root + d)
 		var recs []string
 		for _, n := range names {
-			for _, suf := range userdbRecordSuffixes {
+			for _, suf := range suffixes {
 				if strings.HasSuffix(n, suf) {
 					recs = append(recs, n)
 					break
@@ -235,16 +244,58 @@ func presence(p string) string {
 	return "?"
 }
 
-// groupDirNames lists a folder in name order; one that is absent is empty, and any
-// other error is an error.
-func groupDirNames(p string) ([]string, error) {
-	es, err := os.ReadDir(p)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+// maxGroupEntries is the most entries of one folder the rule reads (chosen;
+// not in the spec): more refuses, as an error.
+var maxGroupEntries = 4096
+
+var errTooMany = errors.New("too many entries")
+
+// readRegularFile reads a file of at most limit bytes, following links,
+// without blocking: it is opened with O_NONBLOCK and must be a regular file
+// (a FIFO or a device is an error, never a hang).
+func readRegularFile(p string, limit int64) ([]byte, error) {
+	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: p, Err: err}
 	}
+	f := os.NewFile(uintptr(fd), p)
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(b)) > limit {
+		return nil, errors.New("unreadable or too long")
+	}
+	return b, nil
+}
+
+// groupDirNames lists a folder in name order; one that is absent is empty, and
+// any other error is an error. It is opened as a folder without blocking and
+// read in batches, up to maxGroupEntries (more is an error).
+func groupDirNames(p string) ([]string, error) {
+	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, &fs.PathError{Op: "open", Path: p, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), p)
+	defer f.Close()
 	var out []string
-	for _, e := range es {
-		out = append(out, e.Name())
+	for {
+		names, err := f.Readdirnames(256)
+		out = append(out, names...)
+		if len(out) > maxGroupEntries {
+			return nil, errTooMany
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	sort.Strings(out)
 	return out, nil

@@ -604,11 +604,11 @@ func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 			t.Errorf("%s:\n%s", name, s)
 		}
 	}
-	// The watch has the twelve polkit paths, the two files and the twelve group
+	// The watch has the twelve polkit paths, the two files and the thirteen group
 	// sources (§11.4 "Group sources"), and the
 	// request watch has its folder and its service.
 	watch := units[PolicyCheckPathUnit]
-	if n := strings.Count(watch, "\nPathChanged="); n != 26 {
+	if n := strings.Count(watch, "\nPathChanged="); n != 27 {
 		t.Errorf("%d PathChanged= lines", n)
 	}
 	for _, base := range []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/polkit-1", "/usr/share/polkit-1"} {
@@ -854,7 +854,7 @@ func TestAddCheckerReportsTheLinkOfAWriteThatFailsAfterTheRename(t *testing.T) {
 // "Group sources"), whatever the golden file says.
 func TestPolicyCheckWatchesTheGroupSources(t *testing.T) {
 	text := PolicyCheckWatchText()
-	for _, p := range []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/lib/userdb", "/usr/local/lib/userdb",
+	for _, p := range []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/lib/userdb", "/usr/local/lib/userdb", "/var/lib/systemd/home",
 		"/run/systemd/userdb", "/run/nscd", "/var/run/nscd", "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss/mc", "/var/lib/sss/pipes"} {
 		if !strings.Contains(text, "\nPathChanged="+p+"\n") {
 			t.Errorf("%s is not watched", p)

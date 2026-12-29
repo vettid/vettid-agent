@@ -20,6 +20,7 @@ func TestUnbuiltPolicyScanVerdicts(t *testing.T) {
 		polk := filepath.Join(fx.dir, "polk")
 		os.MkdirAll(filepath.Join(polk, "etc/polkit-1/rules.d"), 0o755)
 		in := InputsUnder(polk)
+		in.Root = fx.sc.GroupsRoot // the sources the scan reads
 		return fx, func() AdminPolicy {
 			return UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)(context.Background())
 		}
