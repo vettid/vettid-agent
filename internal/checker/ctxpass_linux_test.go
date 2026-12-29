@@ -10,6 +10,7 @@ package checker
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -421,4 +422,92 @@ func TestRunProgramGroup(t *testing.T) {
 			t.Fatalf("%v", err)
 		}
 	})
+}
+
+// A read of the output that fails is an error of the run, whatever the exit,
+// unless it is our own limit or our own close of the pipe.
+func TestRunProgramReadErrorIsAnError(t *testing.T) {
+	sh := "/bin/sh"
+	if _, err := os.Stat(sh); err != nil {
+		t.Skip(err)
+	}
+	env := []string{"LC_ALL=C", "PATH=/usr/bin:/bin"}
+	old := copyPipe
+	defer func() { copyPipe = old }()
+	boom := errors.New("input/output error")
+	copyPipe = func(dst io.Writer, src io.Reader) (int64, error) {
+		n, _ := io.Copy(dst, src)
+		return n, boom
+	}
+	if _, _, code, err := runProgramWith(context.Background(), 1024, env, sh, "-c", "echo out"); !errors.Is(err, errPacmanRead) || code != -1 {
+		t.Fatalf("code %d, %v", code, err)
+	}
+	// our own close of the pipe is not a failure
+	copyPipe = func(dst io.Writer, src io.Reader) (int64, error) {
+		n, _ := io.Copy(dst, src)
+		return n, os.ErrClosed
+	}
+	if out, _, code, err := runProgramWith(context.Background(), 1024, env, sh, "-c", "echo out"); err != nil || code != 0 || string(out) != "out\n" {
+		t.Fatalf("%q %d %v", out, code, err)
+	}
+}
+
+// countBackend counts the look-ups and the probes of the lock, and runs
+// onLookup after each look-up.
+type countBackend struct {
+	PkgBackend
+	lookups, lockFrees int
+	onLookup           func(n int)
+}
+
+func (b *countBackend) Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
+	m, err := b.PkgBackend.Lookup(ctx, paths)
+	b.lookups++
+	if b.onLookup != nil {
+		b.onLookup(b.lookups)
+	}
+	return m, err
+}
+
+func (b *countBackend) LockFree() error {
+	b.lockFrees++
+	return b.PkgBackend.LockFree()
+}
+
+// A cancel during the last file, after the files were looked up and judged,
+// is the context's error and no file, and the lock is not probed again.
+func TestCheckCancelDuringTheLastFile(t *testing.T) {
+	f := newFakeSys(t)
+	f.install("a", "/usr/lib/a", "AAAA")
+	in := []PkgInput{{Path: "/usr/lib/a", Kind: PkgHelper}}
+	run := func(ok int) (*countBackend, *seqCtx, error, []PkgFile) {
+		ctx := &seqCtx{Context: context.Background(), ok: ok}
+		be := &countBackend{PkgBackend: f.dpkg()}
+		c := f.checker()
+		c.Backends = []PkgBackend{be}
+		_, files, err := c.Check(ctx, in)
+		return be, ctx, err, files
+	}
+	// the control, and the number of looks at the context when the file
+	// look-up (the second) has answered
+	var seen int
+	ctx := &seqCtx{Context: context.Background(), ok: 1 << 30}
+	be := &countBackend{PkgBackend: f.dpkg()}
+	be.onLookup = func(n int) {
+		if n == 2 {
+			seen = ctx.calls
+		}
+	}
+	c := f.checker()
+	c.Backends = []PkgBackend{be}
+	if _, files, err := c.Check(ctx, in); err != nil || files[0].Status != PkgOK || seen == 0 {
+		t.Fatalf("%v %v %d", files, err, seen)
+	}
+	// after the look-up: the judge loop's look, two looks inside the file's
+	// read (a small file: one chunk, then its end), and then the look after
+	// the judged files: that one finds the context ended
+	b2, _, err, files := run(seen + 3)
+	if !errors.Is(err, context.Canceled) || files != nil || b2.lockFrees != 0 {
+		t.Fatalf("%v %v, %d probes of the lock", files, err, b2.lockFrees)
+	}
 }

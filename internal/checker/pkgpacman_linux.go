@@ -130,8 +130,8 @@ func runProgram(ctx context.Context, prog string, args ...string) ([]byte, []byt
 // each output given (the rpm backend's answers are longer).
 //
 // The program runs in a process group of its own, and the whole group is
-// killed when ctx ends (cmd.Cancel), so a child it started does not outlive a
-// cancel. The group is also ended when the program exits, before it is
+// killed when ctx ends (before the program is reaped, so the number is still
+// the group's), so a child it started does not outlive a cancel. The group is also ended when the program exits, before it is
 // reaped (as RunGetent does, so the group id can't have gone to another
 // process); a program that leaves a process holding its output open for more
 // than WaitDelay after it exited is an error, whatever its exit code was,
@@ -143,7 +143,6 @@ func runProgramWith(ctx context.Context, maxOut int, env []string, prog string, 
 	cmd.Env = env
 	cmd.Dir = "/"
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 2 * time.Second
 	out, errb := &limitedBuf{max: maxOut}, &limitedBuf{max: maxOut}
 	// The outputs are read from pipes of our own, so that the end of the
@@ -171,11 +170,13 @@ func runProgramWith(ctx context.Context, maxOut int, env []string, prog string, 
 	pipes[0].w.Close()
 	pipes[1].w.Close()
 	var wg sync.WaitGroup
+	var copyErr [2]error
 	for i, dst := range []*limitedBuf{out, errb} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := io.Copy(dst, pipes[i].r); err != nil {
+			if _, err := copyPipe(dst, pipes[i].r); err != nil {
+				copyErr[i] = err
 				pipes[i].r.Close() // a write past the limit: the program gets EPIPE
 			}
 		}()
@@ -231,6 +232,13 @@ func runProgramWith(ctx context.Context, maxOut int, env []string, prog string, 
 	if out.over || errb.over { // output that was cut is never an answer, whatever the exit
 		return nil, nil, -1, errPacmanOut
 	}
+	// A read of a pipe that failed cuts the output short as well. Our own
+	// limit (above) and our own close of the pipe are not that.
+	for _, e := range copyErr {
+		if e != nil && !errors.Is(e, errPacmanOut) && !errors.Is(e, os.ErrClosed) {
+			return nil, nil, -1, fmt.Errorf("%w: %v", errPacmanRead, e)
+		}
+	}
 	var ee *exec.ExitError
 	switch {
 	case werr == nil:
@@ -240,6 +248,11 @@ func runProgramWith(ctx context.Context, maxOut int, env []string, prog string, 
 	}
 	return nil, nil, -1, werr
 }
+
+var errPacmanRead = errors.New("a program's output could not be read to its end")
+
+// copyPipe copies a program's output (tests replace it).
+var copyPipe = func(dst io.Writer, src io.Reader) (int64, error) { return io.Copy(dst, src) }
 
 var errPacmanStuck = errors.New("a program left a process holding its output open")
 
