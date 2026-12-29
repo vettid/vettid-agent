@@ -10,12 +10,14 @@ package main
 // Run as root with VETTID_TEST_LINUX_ROOT=1.
 
 import (
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -97,9 +99,32 @@ func TestRootRunHelperResolverFileReplacedIsServedByANewHelper(t *testing.T) {
 		t.Run(filepath.Base(p), func(t *testing.T) {
 			h := setupHelper(t)
 			gate := gateIn(t)
+			// A run has a /tmp of its own: each start of its program is one
+			// connection to an abstract socket the test listens on (the
+			// network namespace is the machine's).
+			count := "@vtcount-" + randHex(t, 6)
+			starts := 0
+			ln, err := net.Listen("unix", count)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					c.Close()
+					mu.Lock()
+					starts++
+					mu.Unlock()
+				}
+			}()
+			t.Cleanup(func() { ln.Close() })
 			done := make(chan []outcome, 1)
 			go func() {
-				done <- h.connector("gate", "VT_FIRST=readfile", "VT_SECOND=readfile", "VT_PATH="+p, "VT_GATE="+gate)
+				done <- h.connector("gate", "VT_FIRST=whoami", "VT_SECOND=readfile", "VT_PATH="+p, "VT_GATE="+gate, "VT_COUNT="+count)
 			}()
 			waitFor(t, "the first run to have ended", 60*time.Second, func() bool { _, err := os.Lstat(gate + ".ready"); return err == nil })
 			firstPID := h.mainPID()
@@ -118,8 +143,23 @@ func TestRootRunHelperResolverFileReplacedIsServedByANewHelper(t *testing.T) {
 			if len(res) != 2 || res[0].Err != "" || res[1].Err != "" || !res[0].Started || !res[1].Started {
 				t.Fatalf("%+v", res)
 			}
-			if strings.Contains(res[0].prog()["content"], marker) || !strings.Contains(res[1].prog()["content"], marker) {
-				t.Errorf("the first run read %q, the second %q (want the new file)", res[0].prog()["content"], res[1].prog()["content"])
+			if !strings.Contains(res[1].prog()["content"], marker) {
+				t.Errorf("the second run read %q (want the new file)", res[1].prog()["content"])
+			}
+			// `ended` came before anything started, so the request can't have
+			// run twice: the program started once across both helpers, and
+			// the request was sent again exactly once.
+			mu.Lock()
+			n := starts
+			mu.Unlock()
+			if n != 1 {
+				t.Errorf("the run's program started %d times (its own error: %q)", n, res[1].prog()["count_err"])
+			}
+			if n := strings.Count(h.journal(), "was replaced since the unit started"); n != 1 {
+				t.Errorf("the helper exited for the replaced file %d times, want once", n)
+			}
+			if n := strings.Count(h.journal(), "pairing "+h.name+": started"); n != 2 {
+				t.Errorf("%d helper starts, want 2 (the old one and the one that serves the resend)", n)
 			}
 			if j := h.journal(); !strings.Contains(j, "was replaced since the unit started") || firstPID == 0 {
 				t.Errorf("the helper's journal does not say it exited for the replaced file (first pid %d):\n%s", firstPID, j)
@@ -158,15 +198,23 @@ func TestRootRunHelperResolverNotCheckedWhileARunIsGoing(t *testing.T) {
 	}
 }
 
-// With no resolver file on the machine the helper exits once, for the marker,
-// and then goes ahead: two connectors in a row both get their runs, and the
-// helper's journal says it exited once. (Only where resolved has made none.)
-func TestRootRunHelperResolverMissingRestartsOnceOnly(t *testing.T) {
-	if _, err := os.Lstat(runhelper.ResolverFiles[0]); err == nil {
-		t.Skip("this computer has resolver files")
+// With no resolver file on the machine the helper restarts only when this
+// computer's resolv.conf leads to them (resolved is expected), and then not
+// more than once in ten minutes: three runs in a row all succeed, and the
+// journal holds one restart. Where resolv.conf leads elsewhere (no resolved,
+// AlmaLinux), a missing file never restarts the helper.
+func TestRootRunHelperResolverMissingRestartsByTheRule(t *testing.T) {
+	for _, p := range runhelper.ResolverFiles {
+		if _, err := os.Lstat(p); err == nil {
+			t.Skip("this computer has resolver files")
+		}
 	}
-	if _, err := os.Lstat(runhelper.ResolverFiles[1]); err == nil {
-		t.Skip("this computer has resolver files")
+	leads := false
+	if t0, err := os.Readlink("/etc/resolv.conf"); err == nil {
+		t0 = filepath.Clean(filepath.Join("/etc", t0))
+		for _, p := range runhelper.ResolverFiles {
+			leads = leads || t0 == p
+		}
 	}
 	h := setupHelper(t)
 	t.Cleanup(func() { _ = os.Remove(filepath.Join("/run/vettid-checker", h.name, "resolver-restarted")) })
@@ -176,8 +224,15 @@ func TestRootRunHelperResolverMissingRestartsOnceOnly(t *testing.T) {
 			t.Fatalf("run %d: %+v", i, res)
 		}
 	}
-	if n := strings.Count(h.journal(), "is not there: the helper exits once"); n != 1 {
-		t.Errorf("the helper exited for the missing file %d times, want once:\n%s", n, h.journal())
+	want := 0
+	if leads {
+		want = 1
+	}
+	if n := strings.Count(h.journal(), "is not there: the helper exits and starts again"); n != want {
+		t.Errorf("the helper exited for the missing file %d times, want %d (resolv.conf leads to the resolver: %v):\n%s", n, want, leads, h.journal())
+	}
+	if _, err := os.Lstat(filepath.Join("/run/vettid-checker", h.name, "resolver-restarted")); (err == nil) != leads {
+		t.Errorf("the marker's presence (%v) does not follow the rule (leads: %v)", err, leads)
 	}
 }
 

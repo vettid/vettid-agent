@@ -283,7 +283,7 @@ func TestRootHelperConnector(t *testing.T) {
 		}
 		return lr.startRun(t.Context(), &fakeHolder{}, runRequest{
 			Argv0: self, Args: []string{"-test.run=^TestRootProgram$", "-test.count=1"}, Pinned: self,
-			Listed: []string{"VT_ROLE", "VT_SECS", "VT_PID", "VT_PERM", "VT_PATH", "VT_VIEW", "VT_NAME"}, Env: env, Timeout: 60 * time.Second,
+			Listed: []string{"VT_ROLE", "VT_SECS", "VT_PID", "VT_PERM", "VT_PATH", "VT_VIEW", "VT_NAME", "VT_COUNT"}, Env: env, Timeout: 60 * time.Second,
 		})
 	}
 	scenario := os.Getenv("VETTID_TEST_SCENARIO")
@@ -329,7 +329,7 @@ func TestRootHelperConnector(t *testing.T) {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		printOutcome(step(os.Getenv("VT_SECOND"), "VT_PATH", os.Getenv("VT_PATH")))
+		printOutcome(step(os.Getenv("VT_SECOND"), "VT_PATH", os.Getenv("VT_PATH"), "VT_COUNT", os.Getenv("VT_COUNT")))
 	case "hold":
 		o := runRequestWithSecret(t, lr, self, "sleep", []string{"VT_ROLE", "VT_SECS"}, os.Getenv("VT_SECRET"))
 		printOutcome(o)
@@ -553,6 +553,13 @@ func TestRootProgram(t *testing.T) {
 			os.Remove(f.Name())
 		}
 	case "readfile":
+		if c := os.Getenv("VT_COUNT"); c != "" { // one connection for each start of this program
+			if cc, err := net.Dial("unix", c); err == nil {
+				cc.Close()
+			} else {
+				pf("count_err", err)
+			}
+		}
 		b, err := os.ReadFile(os.Getenv("VT_PATH"))
 		pf("content", strings.ReplaceAll(strings.TrimSpace(string(b)), "\n", "|"))
 		pf("read_err", err)

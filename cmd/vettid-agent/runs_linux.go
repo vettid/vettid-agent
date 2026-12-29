@@ -791,10 +791,9 @@ var textHelperCodes = map[string]string{
 }
 
 // textResolverFiles is the text of a run refused because a file of the
-// resolver's folder that the run helper binds is not as resolved makes it. It
-// is a placeholder: the wording is for the owner to approve (NEW text; chosen;
-// not in the spec).
-const textResolverFiles = "a file this computer gives runs for name resolution is not set up safely, so no run is made; tell your administrator"
+// resolver's folder that the run helper binds is not as resolved makes it (the
+// wording the owner gave for it).
+const textResolverFiles = "the settings runs use to find internet addresses aren't set up safely on this computer, so no run is made; tell your administrator"
 
 // textHelperLimit is said when systemd has stopped the helper's units for
 // being started too often (NEW text; chosen; not in the spec).

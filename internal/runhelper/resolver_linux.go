@@ -39,6 +39,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -56,14 +57,19 @@ const (
 type ResolverCheck struct {
 	// Files are the paths looked at (ResolverFiles).
 	Files []string
-	// Marker is the file whose presence says the helper restarted once for a
-	// missing file.
+	// Marker is the file whose mtime says when the helper last restarted for
+	// a missing file.
 	Marker string
 	// Owner is the uid the files must have; with ok false there is no
 	// resolver account, and root's is the owner.
 	Owner func() (uid uint32, ok bool)
 	// Log tells the administrator what the check found.
 	Log func(msg string, args ...any)
+	// MarkerUID is the owner the marker must have (root).
+	MarkerUID uint32
+	// Now is time.Now; Readlink is os.Readlink: tests replace them.
+	Now      func() time.Time
+	Readlink func(string) (string, error)
 	// lstat is unix.Lstat; a test replaces it (a link count of 0 needs a
 	// bound file that was replaced).
 	lstat func(string, *unix.Stat_t) error
@@ -123,17 +129,97 @@ func (r *ResolverCheck) Judge() string {
 		_ = os.Remove(r.Marker)
 		return ResolverOK
 	}
-	// Missing: once.
-	if _, err := os.Lstat(r.Marker); err == nil {
+	// Missing, and this computer's resolv.conf leads to the resolver's files:
+	// resolved may have started after the helper.
+	if !r.resolvConfLeadsHere() {
 		return ResolverOK
+	}
+	if r.markerAllows() {
+		r.Log("a resolver file is not there: the helper exits and starts again, in case resolved started after it")
+		return ResolverRestart
+	}
+	return ResolverOK
+}
+
+// ResolverMarkerAge is how old the marker must be for another restart for a
+// missing file: at most six an hour (chosen; not in the spec).
+const ResolverMarkerAge = 10 * time.Minute
+
+// markerAllows says whether this helper may restart for a missing file now,
+// and records it: the marker is made, or its mtime set to now, so the next
+// helper, found by a new connection, goes ahead until the marker is old. A
+// marker that is not a regular file of root's (a link, a folder, a file of
+// another owner) counts as old and is removed and made again (an unlink does
+// not follow a link); a marker with an mtime in the future counts as old. If
+// the marker can't be made or renewed the helper does not restart, since it
+// could not tell it had tried.
+func (r *ResolverCheck) markerAllows() bool {
+	now := time.Now()
+	if r.Now != nil {
+		now = r.Now()
+	}
+	var st unix.Stat_t
+	err := unix.Lstat(r.Marker, &st)
+	switch {
+	case errors.Is(err, unix.ENOENT):
+	case err != nil:
+		return false
+	case st.Mode&unix.S_IFMT == unix.S_IFREG && st.Uid == r.MarkerUID:
+		mt := time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec))
+		if age := now.Sub(mt); age >= 0 && age < ResolverMarkerAge {
+			return false
+		}
+		// Old (or from the future): renewed in place, never through a link.
+		fd, err := unix.Open(r.Marker, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return false
+		}
+		defer unix.Close(fd)
+		var fst unix.Stat_t
+		if unix.Fstat(fd, &fst) != nil || fst.Mode&unix.S_IFMT != unix.S_IFREG || fst.Uid != r.MarkerUID {
+			return false
+		}
+		ts := []unix.Timespec{unix.NsecToTimespec(now.UnixNano()), unix.NsecToTimespec(now.UnixNano())}
+		return unix.UtimesNanoAt(unix.AT_FDCWD, r.Marker, ts, unix.AT_SYMLINK_NOFOLLOW) == nil
+	default:
+		// Not what the helper makes: taken away (a folder only if empty).
+		if unix.Unlink(r.Marker) != nil && unix.Rmdir(r.Marker) != nil {
+			return false
+		}
 	}
 	f, err := os.OpenFile(r.Marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
-		// No marker can be made: the helper would not know it had tried, so
-		// it does not.
-		return ResolverOK
+		return false
 	}
 	f.Close()
-	r.Log("a resolver file is not there: the helper exits once and starts again, in case resolved started after it")
-	return ResolverRestart
+	return true
+}
+
+// resolvConfLeadsHere says whether /etc/resolv.conf, followed link by link
+// with readlink (nothing is opened), ends at one of the files the unit binds.
+// A machine whose resolv.conf is a plain file or leads elsewhere has no
+// resolved to wait for. /etc is the host's, read from inside under
+// ProtectSystem=.
+func (r *ResolverCheck) resolvConfLeadsHere() bool {
+	readlink := r.Readlink
+	if readlink == nil {
+		readlink = os.Readlink
+	}
+	p := "/etc/resolv.conf"
+	for i := 0; i < 40; i++ {
+		t, err := readlink(p)
+		if err != nil {
+			return false
+		}
+		if !filepath.IsAbs(t) {
+			t = filepath.Join(filepath.Dir(p), t)
+		}
+		p = filepath.Clean(t)
+		for _, f := range r.Files {
+			if p == f {
+				return true
+			}
+		}
+	}
+	return false
 }
