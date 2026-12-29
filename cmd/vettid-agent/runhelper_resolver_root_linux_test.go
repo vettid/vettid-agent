@@ -235,10 +235,11 @@ func TestRootRunHelperNoResolverFolderRunsGoOn(t *testing.T) {
 	// With no folder to copy, the helper's own programs (sudo looks up this
 	// computer's name) have no resolver files to read. Where /etc/resolv.conf
 	// leads into resolved's folder the name must then come from /etc/hosts:
-	// the test puts it there for its own time if it is not, and puts the file
-	// back as it was.
+	// the test's unit gets a copy of the host's file with the name added,
+	// bound over /etc/hosts. The host's file is never written.
+	hosts := ""
 	if l, err := os.Readlink("/etc/resolv.conf"); err == nil && strings.Contains(l, "systemd/resolve") {
-		nameInHosts(t)
+		hosts = hostsWithName(t)
 	}
 	h := setupHelperWith(t, func(lines []string) []string {
 		out := slices.Clone(lines)
@@ -246,6 +247,9 @@ func TestRootRunHelperNoResolverFolderRunsGoOn(t *testing.T) {
 			if strings.HasPrefix(l, "BindReadOnlyPaths=-"+runhelper.ResolveDir+":") {
 				out[i] = "BindReadOnlyPaths=-/run/vettid-test-no-such-folder:" + strings.SplitN(l, ":", 2)[1]
 			}
+		}
+		if hosts != "" {
+			out = append(out, "BindReadOnlyPaths="+hosts+":/etc/hosts")
 		}
 		return out
 	})
@@ -399,38 +403,33 @@ func TestRootRunHelperKilledAndStartedAgainServes(t *testing.T) {
 	}
 }
 
-// nameInHosts makes sure /etc/hosts has this computer's name, for the time of
-// the test: a line added at the end if it has none, and the file's bytes and
-// mode put back in cleanup (only if the test added the line).
-func nameInHosts(t *testing.T) {
+// hostsWithName is a file of the test's own: the host's /etc/hosts and, if no
+// line names this computer, one more line with its name. It is "" when the
+// host's file has the name already (nothing is bound then). The file has the
+// host's mode and, where there is SELinux, its label.
+func hostsWithName(t *testing.T) string {
 	t.Helper()
 	name, err := os.Hostname()
 	if err != nil || name == "" {
 		t.Fatal(err)
 	}
 	const p = "/etc/hosts"
-	before, err := os.ReadFile(p)
+	host, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := os.Stat(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, l := range strings.Split(string(before), "\n") {
+	for _, l := range strings.Split(string(host), "\n") {
 		if i := strings.Index(l, "#"); i >= 0 {
 			l = l[:i]
 		}
 		if f := strings.Fields(l); len(f) > 1 && slices.Contains(f[1:], name) {
-			return
+			return ""
 		}
 	}
-	if err := os.WriteFile(p, append(slices.Clone(before), []byte("\n127.0.0.1 "+name+"\n")...), st.Mode().Perm()); err != nil {
+	out := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(out, append(slices.Clone(host), []byte("\n127.0.0.1 "+name+"\n")...), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := os.WriteFile(p, before, st.Mode().Perm()); err != nil {
-			t.Errorf("/etc/hosts could not be put back: %v", err)
-		}
-	})
+	_ = exec.Command("chcon", "--reference="+p, out).Run()
+	return out
 }
