@@ -57,6 +57,41 @@ const (
 	CodePolicyCheck = "external:policycheck"
 )
 
+// Codes of the policy check's own, for the policy part's not-checked list
+// (chosen; not in the spec).
+const (
+	// CodePolicyDeadline: the pass ran out of PolicyPassDeadline, or its
+	// context was canceled, before it was done.
+	CodePolicyDeadline = "policycheck:deadline"
+	// CodePolicyManagerUnbuilt: the member's service-manager subject is not
+	// built, so the part can't be clear.
+	CodePolicyManagerUnbuilt = "policycheck:manager_unbuilt"
+	// CodePolicyConfig: a pairing's service.json can't be read, so what the
+	// pairing allows is not known.
+	CodePolicyConfig = "policycheck:config"
+)
+
+// The time of a pass and of writing "not checked" after it (chosen by the
+// owner's lead; not in the spec; AGENT-LINUX-RUNTIME §11.4 erratum).
+const (
+	// PolicyPassDeadline is the whole pass's time (declared only; nothing
+	// uses it yet).
+	PolicyPassDeadline = 10 * time.Minute
+	// PolicyNotCheckedWriteTime is the time of writing that result (declared
+	// only; nothing uses it yet).
+	PolicyNotCheckedWriteTime = 60 * time.Second
+)
+
+// NotCheckedPolicy is the policy part as written when nothing could be
+// checked: not checked with the one code, no digests and no files, the scan
+// of the rules and the subgid scan undecided. Never clear.
+func NotCheckedPolicy(code string) AdminPolicy {
+	return AdminPolicy{
+		AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{code}},
+		Rules:     UndecidedRules(RulesReasonCanceled), Scan: UndecidedScan(ScanReasonCanceled),
+	}
+}
+
 // AdminChain is pairing n's configuration folder as production walks it
 // (§2: root's, no group or other write, every folder up to /).
 func AdminChain(n string) Chain {
@@ -201,12 +236,27 @@ func (p AdminPolicy) canonPolicy() AdminPolicy {
 	return AdminFile{Policy: p}.Canon().Policy
 }
 
+// AgreePolicy compares two checks made a few seconds apart (their times
+// aside) and gives the policy to record: b if they agree (true), and "not
+// checked" with CodePolicyChanged and b's digests if they do not (false).
+func AgreePolicy(a, b AdminPolicy) (AdminPolicy, bool) {
+	if agree(a, b) {
+		return b, true
+	}
+	return AdminPolicy{
+		AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyChanged}},
+		D:         b.D, M: b.M, Subgid: b.Subgid, Nsswitch: b.Nsswitch, Files: b.Files,
+		Rules: UndecidedRules(RulesReasonChanged), Scan: UndecidedScan(ScanReasonChanged),
+	}, false
+}
+
 // RecordPolicy runs check, waits Gap, runs it again, and records the
 // policy part: the second check's findings if the two agree, and "not
 // checked" (CodePolicyChanged, with the second check's digests) if they do
-// not. It takes the pairing's lock only to read the file already there and
-// to write the new one, not across the wait, and it carries every other
-// part forward from what it reads under the lock. It returns what it wrote.
+// not (AgreePolicy). It takes the pairing's lock only to read the file
+// already there and to write the new one, not across the wait, and it carries
+// every other part forward from what it reads under the lock. It returns what
+// it wrote.
 func (w *AdminWriter) RecordPolicy(ctx context.Context, check func(context.Context) AdminPolicy) (AdminFile, error) {
 	// The first check is copied before the wait, so nothing the check
 	// returned (its lists) can change under the comparison.
@@ -214,15 +264,20 @@ func (w *AdminWriter) RecordPolicy(ctx context.Context, check func(context.Conte
 	if err := w.Wait(ctx, w.Gap); err != nil {
 		return AdminFile{}, err
 	}
-	second := check(ctx)
-	policy := second
-	if !agree(first, second) {
-		policy = AdminPolicy{
-			AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyChanged}},
-			D:         second.D, M: second.M, Subgid: second.Subgid, Nsswitch: second.Nsswitch, Files: second.Files,
-			Rules: UndecidedRules(RulesReasonChanged), Scan: UndecidedScan(ScanReasonChanged),
-		}
-	}
+	policy, _ := AgreePolicy(first, check(ctx))
+	return w.writePolicy(ctx, policy)
+}
+
+// WritePolicy records p as the pairing's policy part: it takes the pairing's
+// lock, reads the file there, carries every other part forward from that
+// copy, and writes the file. A verdict is kept only with the digests it was
+// read under (else it is undecided).
+func (w *AdminWriter) WritePolicy(ctx context.Context, p AdminPolicy) error {
+	_, err := w.writePolicy(ctx, p)
+	return err
+}
+
+func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (AdminFile, error) {
 	if (policy.D == "" || policy.M == "") && policy.Rules.Verdict != RulesUndecided {
 		// A verdict is recorded only with the digest it was read under.
 		policy.Rules = UndecidedRules(RulesReasonNoDigest)
@@ -230,10 +285,6 @@ func (w *AdminWriter) RecordPolicy(ctx context.Context, check func(context.Conte
 	if (policy.Subgid == "" || policy.Nsswitch == "") && policy.Scan.Verdict != ScanUndecided {
 		policy.Scan = UndecidedScan(ScanReasonNoDigest)
 	}
-	return w.writePolicy(ctx, policy)
-}
-
-func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (AdminFile, error) {
 	release, err := w.Lock(ctx)
 	if err != nil {
 		return AdminFile{}, err
