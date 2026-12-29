@@ -21,13 +21,31 @@ type token struct {
 	s    string // the text; for a string, what is between the quotes, raw
 	esc  bool   // a string with a backslash in it
 	nl   bool   // a line terminator comes before this token
+	line int    // the line it starts on, counting LF from 1
 }
 
 // failure is a reason the scan gives up on a file; it is raised with panic
 // inside the scan and recovered at its entry points.
-type failure struct{ r Reason }
+type failure struct {
+	r    Reason
+	line int // the line the failure is on (counting LF from 1); 0 until known
+}
 
-func fail(r Reason) { panic(failure{r}) }
+func fail(r Reason) { panic(failure{r: r}) }
+
+// lineAt is the line of src[i], counting LF from 1.
+func lineAt(src []byte, i int) int {
+	if i > len(src) {
+		i = len(src)
+	}
+	n := 1
+	for _, c := range src[:i] {
+		if c == '\n' {
+			n++
+		}
+	}
+	return n
+}
 
 func isIdentStart(c byte) bool {
 	return c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
@@ -54,13 +72,28 @@ const punct1 = "{}()[];,.<>=!+-*%&|^~?:"
 func tokenize(src []byte) []token {
 	var toks []token
 	nl := false
-	for i := 0; i < len(src); {
+	line := 1
+	i := 0
+	defer func() {
+		// a failure carries the line it happened on
+		if e := recover(); e != nil {
+			if f, ok := e.(failure); ok && f.line == 0 {
+				f.line = lineAt(src, i)
+				panic(f)
+			}
+			panic(e)
+		}
+	}()
+	for i < len(src) {
 		c := src[i]
 		switch {
 		case c == ' ' || c == '\t' || c == '\v' || c == '\f':
 			i++
 		case c == '\n' || c == '\r':
 			nl = true
+			if c == '\n' {
+				line++
+			}
 			i++
 		case c == 0xE2 && lineEnd(src, i) > 0: // U+2028, U+2029
 			nl = true
@@ -86,6 +119,9 @@ func tokenize(src []byte) []token {
 					}
 					if lineEnd(src, j) > 0 {
 						nl = true
+					}
+					if src[j] == '\n' {
+						line++
 					}
 				}
 				if end < 0 {
@@ -116,7 +152,7 @@ func tokenize(src []byte) []token {
 				}
 				j++
 			}
-			toks = append(toks, token{kind: tStr, s: string(src[i+1 : j]), esc: esc, nl: nl})
+			toks = append(toks, token{kind: tStr, s: string(src[i+1 : j]), esc: esc, nl: nl, line: line})
 			nl = false
 			i = j + 1
 		case c == '`':
@@ -131,7 +167,7 @@ func tokenize(src []byte) []token {
 			if j < len(src) && (src[j] == '\\' || src[j] >= 0x80) {
 				fail(ReasonEscape)
 			}
-			toks = append(toks, token{kind: tIdent, s: string(src[i:j]), nl: nl})
+			toks = append(toks, token{kind: tIdent, s: string(src[i:j]), nl: nl, line: line})
 			nl = false
 			i = j
 		case isDigit(c):
@@ -139,7 +175,7 @@ func tokenize(src []byte) []token {
 			if j < len(src) && (isIdentStart(src[j]) || isDigit(src[j]) || src[j] == '\\' || src[j] >= 0x80) {
 				fail(ReasonUnknownToken) // a name run into a number: JavaScript refuses it
 			}
-			toks = append(toks, token{kind: tNum, s: string(src[i:j]), nl: nl})
+			toks = append(toks, token{kind: tNum, s: string(src[i:j]), nl: nl, line: line})
 			nl = false
 			i = j
 		default:
@@ -166,7 +202,7 @@ func tokenize(src []byte) []token {
 				}
 				op = string(c)
 			}
-			toks = append(toks, token{kind: tPunct, s: op, nl: nl})
+			toks = append(toks, token{kind: tPunct, s: op, nl: nl, line: line})
 			nl = false
 			i += len(op)
 		}

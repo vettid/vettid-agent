@@ -72,10 +72,35 @@ func newHeldMember(t *testing.T) *heldMember {
 	uid, _ := strconv.ParseUint(u.Uid, 10, 32)
 	gid, _ := strconv.ParseUint(u.Gid, 10, 32)
 	xg, _ := strconv.ParseUint(g.Gid, 10, 32)
+	realView(t)
 	m := &heldMember{e: rootCenv(t), uid: uint32(uid), gid: uint32(gid), extra: uint32(xg), account: "vthmem",
 		unit: heldUnitPrefix + u.Uid + ".service"}
 	m.e.client.member = m.uid
 	return m
+}
+
+// realView makes the helper's view of the userdb folder as the unit does,
+// a root-owned 0700 folder holding a read-only bind of /run/systemd/userdb,
+// and has the helper's scan read it.
+func realView(t *testing.T) {
+	t.Helper()
+	dir := "/run/vettid-runhelper-vtest-view"
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir+"/userdb", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("umount", dir+"/userdb").Run()
+		_ = os.RemoveAll(dir)
+		groupsUserdb = ""
+	})
+	heldCmd(t, "mount", "--bind", "-o", "ro", "/run/systemd/userdb", dir+"/userdb")
+	groupsUserdb = dir + "/userdb"
 }
 
 // start runs a sleeping process of the account holding these groups.
@@ -165,12 +190,12 @@ func (m *heldMember) ext(t *testing.T, pid int, start uint64, scan groupScan) (r
 func TestRootHeldGroupsManagerNamedByTheCheckerIsExempt(t *testing.T) {
 	m := newHeldMember(t)
 	pid, start := m.manager(t)
-	if r := m.ext(t, pid, start, scanGroups); len(r.NotChecked) != 0 {
+	if r := m.ext(t, pid, start, scanGroups("work")); len(r.NotChecked) != 0 {
 		t.Errorf("a real manager, named as the checker names it: %+v", r)
 	}
 	// Without the manager named, the same (sd-pam) holds no groups and is
 	// not exempt: fail closed.
-	if r := m.ext(t, 0, 0, scanGroups); !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || !strings.Contains(r.Detail, "sd-pam") {
+	if r := m.ext(t, 0, 0, scanGroups("work")); !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || !strings.Contains(r.Detail, "sd-pam") {
 		t.Errorf("no manager named: %+v", r)
 	}
 }
@@ -186,14 +211,14 @@ func TestRootHeldGroupsManagerNamedByTheCheckerIsExempt(t *testing.T) {
 func TestRootHeldGroupsRestartedManagerIsNotAPass(t *testing.T) {
 	m := newHeldMember(t)
 	pid, start := m.manager(t)
-	if r := m.ext(t, pid, start, scanGroups); len(r.NotChecked) != 0 {
+	if r := m.ext(t, pid, start, scanGroups("work")); len(r.NotChecked) != 0 {
 		t.Fatalf("before the restart: %+v", r)
 	}
 	heldCmd(t, "systemctl", "restart", m.unit)
 	if now, _ := m.waitManager(t, pid); now == pid {
 		t.Fatal("the manager has the same pid")
 	}
-	r := m.ext(t, pid, start, scanGroups)
+	r := m.ext(t, pid, start, scanGroups("work"))
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || !strings.Contains(r.Detail, "sd-pam") {
 		t.Errorf("after the restart: %+v", r)
 	}
@@ -211,24 +236,24 @@ func TestRootHeldGroupsReusedPidIsNotAPass(t *testing.T) {
 	pid, start := m.manager(t)
 	other := m.start(t, m.gid)
 	// A member's process that is not the (sd-pam)'s parent.
-	if r := m.ext(t, other.Pid, start, scanGroups); !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) {
+	if r := m.ext(t, other.Pid, start, scanGroups("work")); !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) {
 		t.Errorf("a pid held by another process of the member's: %+v", r)
 	}
 	// The manager's own pid with a start time that is not its own.
-	if r := m.ext(t, pid, start+1, scanGroups); !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) {
+	if r := m.ext(t, pid, start+1, scanGroups("work")); !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) {
 		t.Errorf("the pid with another start time: %+v", r)
 	}
-	if r := m.ext(t, pid, start, scanGroups); len(r.NotChecked) != 0 {
+	if r := m.ext(t, pid, start, scanGroups("work")); len(r.NotChecked) != 0 {
 		t.Errorf("control, the true pair: %+v", r)
 	}
 	// scanGroups itself hands the start time on: given the manager's own
 	// pid directly (not through managerFrom) with another start time, the
 	// scan's own comparison refuses the exemption.
 	own := func(context.Context, uint32) (int, error) { return pid, nil }
-	if code, _ := scanGroups(withScanLeft(context.Background(), admincheck.Overall), m.uid, own, start+1); code != checker.CodeGroupsDiffer {
+	if code, _ := scanGroups("work")(withScanLeft(context.Background(), admincheck.Overall), m.uid, own, start+1); code != checker.CodeGroupsDiffer {
 		t.Errorf("scanGroups with another start time: %q", code)
 	}
-	if code, d := scanGroups(withScanLeft(context.Background(), admincheck.Overall), m.uid, own, start); code != "" {
+	if code, d := scanGroups("work")(withScanLeft(context.Background(), admincheck.Overall), m.uid, own, start); code != "" {
 		t.Errorf("scanGroups with the true start time: %q %s", code, d)
 	}
 }
@@ -245,7 +270,7 @@ func TestRootHeldGroupsSubsetScanNamesTheManager(t *testing.T) {
 	if code != "" || mgr.PID <= 1 || mgr.Start == 0 {
 		t.Fatalf("the checker's subset scan: %q %s %+v", code, d, mgr)
 	}
-	if r := m.ext(t, mgr.PID, mgr.Start, scanGroups); len(r.NotChecked) != 0 {
+	if r := m.ext(t, mgr.PID, mgr.Start, scanGroups("work")); len(r.NotChecked) != 0 {
 		t.Errorf("the helper's scan with the manager the subset scan named: %+v", r)
 	}
 }
@@ -264,11 +289,11 @@ func TestRootHeldGroupsProductionHoldStillSaysPolicyCheck(t *testing.T) {
 		return r.NotChecked, r.Detail
 	}
 	m.start(t, m.gid)
-	if got, _ := hold(scanGroups); !slices.Equal(got, []string{CodePolicyCheck}) {
+	if got, _ := hold(scanGroups("work")); !slices.Equal(got, []string{CodePolicyCheck}) {
 		t.Errorf("a clean member in the production build: %v", got)
 	}
 	p := m.start(t, m.gid, m.extra)
-	got, detail := hold(scanGroups)
+	got, detail := hold(scanGroups("work"))
 	if !slices.Equal(got, []string{checker.CodeGroupsDiffer}) || !strings.Contains(detail, "pid "+strconv.Itoa(p.Pid)) || !strings.Contains(detail, "sleep") {
 		t.Errorf("a process holding another group: %v %q", got, detail)
 	}

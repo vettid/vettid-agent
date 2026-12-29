@@ -18,7 +18,7 @@ func sampleAdmin() AdminFile {
 	f := AdminFile{V: 1, Made: 9, Result: ResultAdmin}
 	f.Policy = AdminPolicy{
 		AdminPart: AdminPart{Made: 9, Result: ResultNotChecked, NotChecked: []string{"external:policycheck", "checker:no_digest"}, Reported: []string{"x"}},
-		D:         hexD, M: hexD, Subgid: hexD, Nsswitch: hexD,
+		D:         hexD, M: hexD, Subgid: hexD, Nsswitch: hexD, GroupSrc: hexD,
 		Files: []FileDigest{{Path: "/usr/bin/a", Digest: hexD}, {Path: "/usr/share/polkit-1/actions/b.policy", Digest: hexD, Link: "../x/b.policy"}},
 	}
 	f.Parts = AdminParts{
@@ -385,5 +385,59 @@ func TestAdminValidateMore(t *testing.T) {
 	h.Result = h.Merge()
 	if _, err := h.Marshal(); err == nil {
 		t.Error("a clear policy with no M written")
+	}
+}
+
+// The policy part's detail for policycheck:rule_reaches_process: the safe
+// text of ReachDetail, with the code, in a not-checked part, and left out
+// when empty (so no byte of an ordinary file changes).
+func TestAdminPolicyDetail(t *testing.T) {
+	plain := string(mustMarshal(t, sampleAdmin()))
+	if strings.Contains(plain, `"detail"`) {
+		t.Fatalf("an empty detail is written: %s", plain)
+	}
+	if CodePolicyRuleReachesProcess != "policycheck:rule_reaches_process" || !codeRE.MatchString(CodePolicyRuleReachesProcess) {
+		t.Fatalf("the code %q", CodePolicyRuleReachesProcess)
+	}
+	with := func(detail string, nc ...string) AdminFile {
+		f := sampleAdmin()
+		f.Policy.NotChecked = nc
+		f.Policy.Detail = detail
+		return f
+	}
+	good := with(ReachDetail("/usr/share/polkit-1/rules.d/50-a.rules", 12), CodePolicyRuleReachesProcess, "external:policycheck")
+	b := mustMarshal(t, good)
+	if !strings.Contains(string(b), `"detail":"/usr/share/polkit-1/rules.d/50-a.rules:12"`) {
+		t.Errorf("%s", b)
+	}
+	if f, err := ParseAdmin(b); err != nil || f.Policy.Detail != good.Policy.Detail {
+		t.Errorf("%+v %v", f.Policy, err)
+	}
+	// a file-level reason: the path alone
+	if _, err := with("/etc/polkit-1/rules.d/.a.rules", CodePolicyRuleReachesProcess).Marshal(); err != nil {
+		t.Error(err)
+	}
+	for name, f := range map[string]AdminFile{
+		"unsafe bytes":      with("/etc/a\nb.rules:1", CodePolicyRuleReachesProcess),
+		"a quote":           with(`/etc/a".rules:1`, CodePolicyRuleReachesProcess),
+		"too long":          with(strings.Repeat("a", MaxDetail+1), CodePolicyRuleReachesProcess),
+		"another code":      with("/etc/a.rules:1", "external:policycheck"),
+		"no codes at all":   with("/etc/a.rules:1"),
+		"the checker's one": with("/etc/a.rules:1", CodeRuleReachesProcess),
+	} {
+		if _, err := f.Marshal(); err == nil {
+			t.Errorf("%s: written", name)
+		}
+	}
+	// not in a clear or admin part
+	clear := sampleAdmin()
+	clear.Policy = AdminPolicy{AdminPart: AdminPart{Result: ResultClear}, D: hexD, M: hexD, Subgid: hexD, Nsswitch: hexD,
+		Scan: AdminScan{Verdict: ScanClean}, Detail: "/etc/a.rules:1"}
+	if _, err := clear.Marshal(); err == nil {
+		t.Error("a detail in a clear part")
+	}
+	// and read back only canonically: a detail in other bytes is refused
+	if _, err := ParseAdmin([]byte(strings.Replace(string(b), `"detail":"/usr`, `"detail" : "/usr`, 1))); err == nil {
+		t.Error("a non-canonical detail was read")
 	}
 }

@@ -301,7 +301,10 @@ func TestRootPassWithTheGroupsScan(t *testing.T) {
 	rootTest(t)
 	m := newGroupsMember(t)
 	e := rootEnv(t)
-	e.rule("50-a.rules", "A")
+	// a rule that grants on no absence would let the member process holding
+	// fewer groups be clear (the subset rule); this one makes the scan exact,
+	// and passes the question of rules that reach the process
+	e.rule("50-a.rules", earlyRule)
 	e.settle()
 	e.cfg.Member = func() (uint32, error) { return m.uid, nil }
 	e.cfg.Groups = &ProcGroups{}

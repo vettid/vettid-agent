@@ -333,7 +333,9 @@ func TestPolicyEndedInTheSubgidScan(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	fx.hook = func(int) { cancel() }
-	p := UnbuiltPolicyScan(InputsUnder(polk), fx.path("subgid"), fx.path("nsswitch.conf"), &countSource{cancel: func() {}}, fx.sc)(ctx)
+	in := InputsUnder(polk)
+	in.Root = fx.sc.GroupsRoot // the group sources the scan reads, so it runs
+	p := UnbuiltPolicyScan(in, fx.path("subgid"), fx.path("nsswitch.conf"), &countSource{cancel: func() {}}, fx.sc)(ctx)
 	if len(fx.calls) == 0 {
 		t.Fatal("the scan did not run")
 	}

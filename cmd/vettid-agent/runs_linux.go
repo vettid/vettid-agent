@@ -168,8 +168,9 @@ type linuxRuns struct {
 	// results start no minute's wait (the checker is asked again at the next
 	// run, AGENT-LINUX-CHECKER §3.3, chosen).
 	checkerCode string
-	// checkerDetail is the process the held-groups code is about (its pid
-	// and program), as the helper sent it.
+	// checkerDetail is what the held-groups code (a process: its pid and
+	// program) or rule_reaches_process (a rules file and line) is about, as
+	// the helper sent it.
 	checkerDetail string
 	now           func() time.Time // the clock; tests replace it
 	client        *runhelper.Client
@@ -265,6 +266,12 @@ func (lr *linuxRuns) notCheckedText() string {
 	}
 	if lr.checkerCode == checker.CodeGroupsDiffer {
 		return textGroupsDiffer(lr.checkerDetail)
+	}
+	if lr.checkerCode == checker.CodeGroupsSource {
+		return textGroupsSource(lr.checkerDetail)
+	}
+	if lr.checkerCode == checker.CodeRuleReachesProcess {
+		return textRuleReaches(lr.checkerDetail)
 	}
 	if lr.checkerCode != "" {
 		if t, ok := checkerTexts[lr.checkerCode]; ok {
@@ -385,6 +392,49 @@ func textGroupsDiffer(detail string) string {
 		t += " (" + d + ")"
 	}
 	return t + ", so this run or proxy is refused. Sign out and in again, or end that process, and try again."
+}
+
+// textGroupsSource is the refusal for a group source other than the local group
+// file (AGENT-LINUX-RUNTIME §11.4, "Group sources"): the first names the
+// source from the detail, the second is for a refusal with none to name (no
+// group: line, an unreadable file, an unknown action, a change during the
+// read). Both texts are a proposal,
+// for approval; the code name's spec text follows in a later AGENT-LINUX-RUNTIME round.
+func textGroupsSource(detail string) string {
+	// The run helper's view of systemd's userdb folder is not there, or has no
+	// io.systemd.DynamicUser (the unit was just started or changed): the same
+	// text as for no source to name, which says to try again. A view or a
+	// folder that is not root's or has the wrong mode needs the administrator.
+	switch detail {
+	case checker.DetailUserdbViewUnsafe:
+		return textGroupsSourceViewUnsafe
+	case checker.DetailUserdbViewMissing, checker.DetailUserdbNoDynamicUser:
+		detail = ""
+	}
+	if d := checker.SafeDetail(detail); d != "" {
+		return "The administrator check can't be done because this computer may also take group memberships from \"" + d + "\". Only the local group file is supported, so this run or proxy is refused. This is not your doing. Tell your administrator."
+	}
+	return "The administrator check can't be done because it couldn't be shown that this computer takes group memberships only from the local group file, so this run or proxy is refused. This is not your doing. Try again in a minute. If it stays, tell your administrator."
+}
+
+// textGroupsSourceViewUnsafe is the refusal for a view of the userdb folder
+// that isn't set up safely (NEW text; chosen; not in the spec).
+const textGroupsSourceViewUnsafe = "The administrator check can't be done because a folder it reads isn't set up safely on this computer, so this run or proxy is refused. This is not your doing. Tell your administrator."
+
+// textRuleReaches is the refusal for polkit rules that can't be shown to
+// treat all of this account's programs alike (AGENT-LINUX-RUNTIME §11.4,
+// "Rules that reach the process": the text names the rules file and line, says
+// it is not the member's doing, and that a file of the distribution can be
+// reported so that it can be listed). The detail is the file's path and the
+// line ("<path>:<line>", or the path alone), made safe again here, and
+// shown in quotation marks so a file name's own words can't pass for ours.
+// It is never the file's text.
+func textRuleReaches(detail string) string {
+	t := "The administrator check can't be done because of the polkit rules on this computer."
+	if d := checker.SafeDetail(detail); d != "" {
+		t = "The administrator check can't be done because of the polkit rules in \"" + d + "\"."
+	}
+	return t + " It couldn't show that they treat all of this account's programs alike, so this run or proxy is refused. This is not your doing. Tell your administrator. If a file there came with this computer's Linux distribution, your administrator can report it to VettID so that it can be listed."
 }
 
 // Texts of the administrator check (NEW; chosen; not in the spec).
@@ -749,9 +799,14 @@ var textHelperCodes = map[string]string{
 	runhelper.CodeNotSupported:   "the request uses something the run helper does not carry out yet",
 	runhelper.CodeSlotOutOfUse:   "the run slot is out of use",
 	runhelper.CodeCoreHandler:    "this computer's crash handler (core_pattern) is one the run helper refuses",
+	runhelper.CodeKeptSocket:     textKeptSocket,
 	runhelper.CodeHiddenPath:     "a path this computer hides from runs showed through, so the run was ended; try again",
 	runhelper.CodeHelperNotReady: "the run helper could not start: something it checks (the accounts, its folders, its program or the cgroups) is not as install makes it",
 }
+
+// textKeptSocket is said when a socket the unit keeps for runs, to look up
+// internet addresses, is there and is not a socket.
+const textKeptSocket = "something this computer's runs use to find internet addresses isn't set up safely, so no run is made; tell your administrator"
 
 // textHelperLimit is said when systemd has stopped the helper's units for
 // being started too often (NEW text; chosen; not in the spec).

@@ -16,6 +16,7 @@ package runhelper
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
@@ -58,10 +59,41 @@ const noManager = 1 << 30
 // group database, with the user manager's pid from managerPID.
 type groupScan func(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error), managerStart uint64) (code, detail string)
 
-// scanGroups is the production scan: the checker's own, unchanged.
-func scanGroups(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error), managerStart uint64) (string, string) {
-	return (&checker.ProcGroups{ManagerPID: managerPID, ManagerStart: managerStart}).Scan(ctx, uid)
+// groupsRoot is the folder the group sources are read under: "" (the
+// system's) in production, a test's own where the system's can't be read.
+var groupsRoot string
+
+// scanGroups is the production scan of pairing name's helper: the checker's
+// own, unchanged, except that the userdb sockets' folder is the helper's view
+// of it (ViewUserdb), because the unit hides /run/systemd (§11.4, "Group
+// sources"). The folder given by groupsUserdb replaces it in tests.
+func scanGroups(name string) groupScan {
+	return func(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error), managerStart uint64) (string, string) {
+		userdb := ViewUserdb(name)
+		if groupsUserdb != "" {
+			userdb = groupsUserdb
+		}
+		return (&checker.ProcGroups{GroupsRoot: groupsRoot, GroupsUserdb: userdb, ManagerPID: managerPID, ManagerStart: managerStart}).Scan(ctx, uid)
+	}
 }
+
+// loggedScan is scan that tells the administrator, in the helper's journal,
+// when its view of systemd's userdb folder is the reason it refused (not
+// there, not root's 0700, or without io.systemd.DynamicUser): the member's
+// text cannot say which, and the cause is the unit's. Nothing of the folder's
+// content is logged.
+func loggedScan(scan groupScan, log *slog.Logger) groupScan {
+	return func(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error), managerStart uint64) (string, string) {
+		code, detail := scan(ctx, uid, managerPID, managerStart)
+		if code == checker.CodeGroupsSource && checker.UserdbViewDetail(detail) && log != nil {
+			log.Warn("the group sources' view of systemd's userdb folder is not as the unit makes it: runs are refused", "detail", detail)
+		}
+		return code, detail
+	}
+}
+
+// groupsUserdb replaces the view's folder in tests ("": the view).
+var groupsUserdb string
 
 // managerFrom is the ManagerPID of the helper's scan, built from the user
 // manager the checker named in the result accepted for this request: its pid
@@ -88,8 +120,9 @@ func managerFrom(pid int, start uint64) func(context.Context, uint32) (int, erro
 // withGroupScan makes the helper's own scan the last decision on a clear
 // result of ext (the checker's, accepted for this request): the result stays
 // clear only if the scan is clean too. Otherwise it is not checked with the
-// scan's code (checker:groups_differ, groups_proc, groups_db or budget),
-// and for groups_differ with the process named, made safe. An admin or
+// scan's code (checker:groups_differ, groups_proc, groups_db, groups_source or budget),
+// and for groups_differ with the process named, and groups_source with the group
+// source named (§11.4, "Group sources"), made safe. An admin or
 // not-checked result is not touched, and scans nothing (chosen; not in the
 // spec: the scan can only turn clear into not checked).
 func withGroupScan(ext admincheck.External, member uint32, scan groupScan) admincheck.External {
@@ -123,7 +156,7 @@ func withGroupScan(ext admincheck.External, member uint32, scan groupScan) admin
 			return r
 		}
 		r.NotChecked = []string{code}
-		if code == checker.CodeGroupsDiffer {
+		if code == checker.CodeGroupsDiffer || code == checker.CodeGroupsSource {
 			r.Detail = checker.SafeDetail(detail)
 		}
 		return r

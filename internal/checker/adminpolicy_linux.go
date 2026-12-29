@@ -175,11 +175,20 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 		if p.Nsswitch, err = FileSum(nsswitch, now, int64(time.Second)); err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoNsswitch)
 		}
+		// The digest of what decides in the group sources (§11.4, "Group
+		// sources"), recorded for the run-start comparison, which isn't wired
+		// yet. A reading that refuses comes first: it records no digest (a
+		// part that says it could not check holds none), so a digest is never
+		// kept from a reading the rule did not accept.
+		gsr := ReadGroupSources(in.Root, "")
+		if !gsr.Refuse {
+			p.GroupSrc = gsr.Digest // a refusal is the scan's answer below (not checked)
+		}
 		if ctx.Err() != nil {
 			return NotCheckedPolicy(CodePolicyDeadline)
 		}
 		if sc != nil {
-			p.Scan = sc.Verdict(ctx, p.Subgid, p.Nsswitch)
+			p.Scan = sc.VerdictWith(ctx, p.Subgid, p.Nsswitch, gsr)
 			if ctx.Err() != nil { // a cut-short scan is the deadline's, whatever it says
 				return NotCheckedPolicy(CodePolicyDeadline)
 			}

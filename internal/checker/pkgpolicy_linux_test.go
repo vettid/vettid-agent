@@ -37,7 +37,7 @@ func TestPolicyHasYes(t *testing.T) {
 }
 
 func stubBase(context.Context) AdminPolicy {
-	return AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}}, D: strings.Repeat("a", 64), M: strings.Repeat("d", 64), Subgid: strings.Repeat("b", 64), Nsswitch: strings.Repeat("c", 64)}
+	return AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}}, D: strings.Repeat("a", 64), M: strings.Repeat("d", 64), Subgid: strings.Repeat("b", 64), Nsswitch: strings.Repeat("c", 64), GroupSrc: strings.Repeat("e", 64)}
 }
 
 const actionsDir = "/usr/share/polkit-1/actions"

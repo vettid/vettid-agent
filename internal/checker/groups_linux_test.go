@@ -122,7 +122,7 @@ func (f *fakeProc) scanDetail(db func(uint32) (uint32, []uint32, error), mgr fun
 	if db == nil {
 		db = func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }
 	}
-	return (&ProcGroups{Proc: f.root, DB: db, ManagerPID: mgr, statOwner: f.statOwner, fstatOwner: f.fstatOwner}).Scan(context.Background(), 1000)
+	return (&ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, DB: db, ManagerPID: mgr, statOwner: f.statOwner, fstatOwner: f.fstatOwner}).Scan(context.Background(), 1000)
 }
 
 func TestScanDecisions(t *testing.T) {
@@ -255,7 +255,7 @@ func TestScanTheGroupDatabase(t *testing.T) {
 	// The database is asked about the member of the scan first, then about
 	// root.
 	var asked []uint32
-	_, _ = (&ProcGroups{Proc: f.root, DB: func(u uint32) (uint32, []uint32, error) { asked = append(asked, u); return 1000, []uint32{1000}, nil }}).Scan(context.Background(), 4242)
+	_, _ = (&ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, DB: func(u uint32) (uint32, []uint32, error) { asked = append(asked, u); return 1000, []uint32{1000}, nil }}).Scan(context.Background(), 4242)
 	if !slices.Equal(asked, []uint32{4242, 0}) {
 		t.Errorf("asked for %v", asked)
 	}
@@ -266,7 +266,7 @@ func TestScanEndsWithItsContext(t *testing.T) {
 	f.proc(10, statusText("a", 1, 1000, 1000, 1000, 4, 27))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if got, _ := (&ProcGroups{Proc: f.root, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}).Scan(ctx, 1000); got != CodeBudget {
+	if got, _ := (&ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}).Scan(ctx, 1000); got != CodeBudget {
 		t.Errorf("%q", got)
 	}
 }
@@ -332,7 +332,7 @@ func TestScanSdPamExemption(t *testing.T) {
 		// In either order of the listing: the answer does not depend on which
 		// of two processes is read first.
 		for _, rev := range []bool{false, true} {
-			g := &ProcGroups{Proc: f.root, ManagerPID: func(context.Context, uint32) (int, error) { return 20, nil },
+			g := &ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, ManagerPID: func(context.Context, uint32) (int, error) { return 20, nil },
 				DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil },
 				listDir: func(fd int, name string) ([]string, error) {
 					names, err := dirNames(fd, name)
@@ -735,7 +735,7 @@ func TestSafeDetail(t *testing.T) {
 
 // scanWith runs the scan over the fake /proc with a listing hook.
 func (f *fakeProc) scanWith(ctx context.Context, list func(fd int, name string) ([]string, error)) (string, string) {
-	g := &ProcGroups{Proc: f.root, listDir: list, statOwner: f.statOwner, fstatOwner: f.fstatOwner, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
+	g := &ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, listDir: list, statOwner: f.statOwner, fstatOwner: f.fstatOwner, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
 	return g.Scan(ctx, 1000)
 }
 
@@ -1075,7 +1075,7 @@ func TestScanThreadIdentity(t *testing.T) {
 	for i := 10; i < 15; i++ {
 		f.proc(i, good)
 	}
-	g := &ProcGroups{Proc: f.root, maxSeen: 3, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
+	g := &ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, maxSeen: 3, DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
 	if code, _ := g.Scan(context.Background(), 1000); code != CodeBudget {
 		t.Errorf("more threads than the bound: %q", code)
 	}
@@ -1387,7 +1387,7 @@ func TestScanManagerNamesWhatItRead(t *testing.T) {
 		f.write("21/task/21/cgroup", cg)
 	}
 	run := func(f *fakeProc, mgr func(context.Context, uint32) (int, error)) (string, Manager) {
-		g := &ProcGroups{Proc: f.root, ManagerPID: mgr,
+		g := &ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, ManagerPID: mgr,
 			DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
 		code, _, got := g.ScanManager(context.Background(), 1000)
 		return code, got
@@ -1441,7 +1441,7 @@ func TestScanSubsetStillNamesTheManager(t *testing.T) {
 	f.proc(21, statusText("(sd-pam)", 20, m, 1000))
 	f.write("21/task/21/cgroup", cg)
 	run := func(mgr func(context.Context, uint32) (int, error)) (string, Manager) {
-		g := &ProcGroups{Proc: f.root, ManagerPID: mgr, statOwner: f.statOwner, fstatOwner: f.fstatOwner,
+		g := &ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, ManagerPID: mgr, statOwner: f.statOwner, fstatOwner: f.fstatOwner,
 			DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
 		code, _, got := g.ScanSubsetManager(context.Background(), 1000, true)
 		return code, got
@@ -1472,7 +1472,7 @@ func TestScanSdPamExemptionBindsTheManagerStart(t *testing.T) {
 	}
 	mgr := func(context.Context, uint32) (int, error) { return 20, nil }
 	run := func(f *fakeProc, bound uint64, after func()) string {
-		g := &ProcGroups{Proc: f.root, ManagerPID: mgr, ManagerStart: bound, afterManager: after,
+		g := &ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, ManagerPID: mgr, ManagerStart: bound, afterManager: after,
 			DB: func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }}
 		code, _ := g.Scan(context.Background(), 1000)
 		return code

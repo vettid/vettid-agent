@@ -54,6 +54,8 @@ func init() {
 				c.Dbus = filepath.Join(val, "dbus")
 				c.Systemd = sys
 				c.Private = filepath.Join(sys, "private")
+				c.Manager = filepath.Join(sys, "io.systemd.Manager")
+				c.Userdb = filepath.Join(sys, "userdb")
 				c.SockNode = filepath.Join(sys, "inaccessible/sock")
 				c.DirNode = filepath.Join(sys, "inaccessible/dir")
 				c.Exempt = []string{}

@@ -10,7 +10,7 @@ package checker
 //
 //	{"v":1,"made":<unix seconds>,"result":"clear"|"admin"|"not_checked",
 //	 "policy":{"made":..,"result":..,"admin":[..],"not_checked":[..],"reported":[..],
-//	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>",
+//	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>","groupsrc":"<sha-256>",
 //	           "files":[{"path":"/..","digest":"<sha-256>","link":"<target>"},..]},
 //	 "parts":{"groups":{..},"kubernetes":{..},"pam":{..},"snapd":{..},"sudo":{..}}}
 //
@@ -41,6 +41,7 @@ import (
 	"errors"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -150,16 +151,17 @@ const (
 	ScanOverlap   = "overlap"   // a gid of a range resolves to a group
 	ScanUndecided = "undecided" // the scan could not be made or its answer could not be relied on
 
-	ScanReasonOverlap  = "external:subgid_overlap"
-	ScanReasonUnread   = "external:subgid_unread"    // /etc/subgid, or /etc/passwd where it is needed, can't be read
-	ScanReasonSyntax   = "external:subgid_syntax"    // a line of the member's is not name:start:count in plain decimals
-	ScanReasonNoGetent = "external:subgid_no_getent" // getent can't be started
-	ScanReasonGetent   = "external:subgid_getent"    // getent exited other than 0 or 2, or answered against its exit
-	ScanReasonTimeout  = "external:subgid_timeout"   // the time limit of the scan passed
-	ScanReasonCanceled = "external:subgid_canceled"  // the caller's context ended it
-	ScanReasonChanged  = "external:subgid_changed"   // a digest changed between the readings
-	ScanReasonNoDigest = "external:subgid_no_digest"
-	ScanReasonUnset    = "external:subgid_not_run" // the field was not set, or no scan was made
+	ScanReasonOverlap      = "external:subgid_overlap"
+	ScanReasonUnread       = "external:subgid_unread"        // /etc/subgid, or /etc/passwd where it is needed, can't be read
+	ScanReasonSyntax       = "external:subgid_syntax"        // a line of the member's is not name:start:count in plain decimals
+	ScanReasonNoGetent     = "external:subgid_no_getent"     // getent can't be started
+	ScanReasonGetent       = "external:subgid_getent"        // getent exited other than 0 or 2, or answered against its exit
+	ScanReasonTimeout      = "external:subgid_timeout"       // the time limit of the scan passed
+	ScanReasonCanceled     = "external:subgid_canceled"      // the caller's context ended it
+	ScanReasonChanged      = "external:subgid_changed"       // a digest changed between the readings
+	ScanReasonGroupsSource = "external:subgid_groups_source" // a group source other than /etc/group (§11.4, "Group sources")
+	ScanReasonNoDigest     = "external:subgid_no_digest"
+	ScanReasonUnset        = "external:subgid_not_run" // the field was not set, or no scan was made
 )
 
 // AdminScan is the subgid scan's verdict and why: "clean" with an empty
@@ -217,6 +219,7 @@ type AdminPolicy struct {
 	M        string       `json:"m"`
 	Subgid   string       `json:"subgid"`
 	Nsswitch string       `json:"nsswitch"`
+	GroupSrc string       `json:"groupsrc"` // GroupSources.Digest
 	Files    []FileDigest `json:"files"`
 	Rules    AdminRules   `json:"rules"`
 	Scan     AdminScan    `json:"subgid_scan"`
@@ -228,7 +231,20 @@ type AdminPolicy struct {
 	BootID  string `json:"boot_id"`
 	Written int64  `json:"written_boottime"`
 	Order   int64  `json:"order_boottime"`
+	// Detail is the first rules file that can reach the process, as
+	// ReachDetail writes it (<path>:<line>, or <path>), with the code
+	// CodePolicyRuleReachesProcess in not_checked (AGENT-LINUX-RUNTIME §11.4,
+	// "Rules that reach the process"). It is left out when empty, which is
+	// every part today: the service-manager subject that would set it is not
+	// built (C7g2), and until it is, nothing writes one.
+	Detail string `json:"detail,omitempty"`
 }
+
+// CodePolicyRuleReachesProcess is the policy part's code for a rules file
+// that can reach the process (the checker oneshot's is
+// CodeRuleReachesProcess); its detail is in AdminPolicy.Detail. Chosen; not
+// in the spec beyond the name.
+const CodePolicyRuleReachesProcess = "policycheck:rule_reaches_process"
 
 // AdminParts are the findings of the other checks, which the policy-check
 // oneshot carries forward and never writes (§11.4). The names are those of
@@ -418,7 +434,7 @@ func (f AdminFile) Validate() error {
 	}
 	// A digest that could not be made is "": only a part that says it could
 	// not check holds one.
-	for _, d := range []string{f.Policy.D, f.Policy.M, f.Policy.Subgid, f.Policy.Nsswitch} {
+	for _, d := range []string{f.Policy.D, f.Policy.M, f.Policy.Subgid, f.Policy.Nsswitch, f.Policy.GroupSrc} {
 		if d == "" && f.Policy.Result != ResultNotChecked || d != "" && !digestRE.MatchString(d) {
 			return bad()
 		}
@@ -433,6 +449,12 @@ func (f AdminFile) Validate() error {
 		return bad()
 	}
 	if f.Policy.BootID != "" && !bootIDRE.MatchString(f.Policy.BootID) || f.Policy.Written < 0 || f.Policy.Order < 0 {
+		return bad()
+	}
+	// A detail is the safe text of ReachDetail, and goes only with the code
+	// that it is about, in a not-checked part.
+	if d := f.Policy.Detail; d != "" && (d != SafeDetail(d) || f.Policy.Result != ResultNotChecked ||
+		!slices.Contains(f.Policy.NotChecked, CodePolicyRuleReachesProcess)) {
 		return bad()
 	}
 	if len(f.Policy.Files) > maxAdminFiles {

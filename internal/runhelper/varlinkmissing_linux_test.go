@@ -31,7 +31,8 @@ func TestVarlinkAbsentSeam(t *testing.T) {
 }
 
 // The guard refuses with its own code, does not latch, and leaves the hidden
-// list the two fixed paths.
+// list the four fixed paths (the bus, systemd's private socket, the Manager's
+// and userdb, all absent under the unit's tmpfs).
 func TestHiddenMissingFileRefuses(t *testing.T) {
 	h := newHiddenTree(t)
 	h.cfg.State = VarlinkMissing
@@ -40,7 +41,7 @@ func TestHiddenMissingFileRefuses(t *testing.T) {
 		t.Fatalf("%q", c)
 	}
 	expectQuiet(t, fired)
-	if len(g.hidden) != 2 {
+	if len(g.hidden) != 4 {
 		t.Errorf("hidden list %v", g.hidden)
 	}
 	// A socket on neither list is not asked: the judging is off.

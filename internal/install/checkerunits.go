@@ -153,6 +153,12 @@ func PolicyCheckWatchText() string {
 	}
 	w("PathChanged=/etc/subgid")
 	w("PathChanged=/etc/nsswitch.conf")
+	// The group sources (§11.4, "Group sources"): the five userdb folders,
+	// the services of systemd's userdb, nscd's and sssd's folders. systemd
+	// watches the nearest existing parent of one that is absent.
+	for _, p := range checker.GroupSourceWatch {
+		w("PathChanged=%s", p)
+	}
 	w("TriggerLimitIntervalSec=2s")
 	w("TriggerLimitBurst=200")
 	w("")
@@ -232,7 +238,24 @@ func PolicyCheckServiceText() string {
 		"ProtectHome=yes",
 		"ReadOnlyPaths=/run",
 		"ReadWritePaths=/etc/vettid-agent " + PolicyCheckDir + " " + PolicyCheckStateDir + " -/var/lib/rpm -/usr/lib/sysimage/rpm",
-		"InaccessiblePaths=-/run/dbus -/run/systemd/private",
+		"InaccessiblePaths=-/run/dbus",
+		// /run/systemd is an empty read-only tmpfs, with no "-": a unit that
+		// can't build it does not run. InaccessiblePaths=-/run/systemd/private
+		// made systemd fail with 226 under SELinux (an AVC on mounting over
+		// the socket node), so the folder is replaced (chosen; not in the
+		// spec). The unit logs to its standard error, which systemd opened
+		// before the sandbox, so it needs no socket of the journal, which the
+		// tmpfs leaves out; it does have AF_UNIX (§2), so what is left of
+		// /run/systemd is what it can connect to: only the sockets of the
+		// userdb folder below (chosen; not in the spec).
+		"TemporaryFileSystem=/run/systemd:ro",
+		// It reads the group sources (§11.4, "Group sources"), so it sees the
+		// real folder of systemd's userdb sockets. That brings
+		// io.systemd.DynamicUser back for this unit, which is only the
+		// program's own code as root (chosen; not in the spec). The "-" keeps
+		// the unit running where the folder is not there; the rule then
+		// refuses, since PID 1 always serves io.systemd.DynamicUser.
+		"BindReadOnlyPaths=-/run/systemd/userdb",
 		"CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_CHOWN",
 	} {
 		w("%s", l)

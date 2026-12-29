@@ -12,6 +12,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -27,10 +28,40 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/checker"
+	"github.com/vettid/vettid-agent/internal/install"
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
-// hiddenSock is a Unix socket of the test's, made in /run/systemd.
+// vtSockPath is where a test makes a socket of its own that the helper's unit
+// shows: the folder /run/systemd/resolve is the one the unit binds back that
+// a test can write to besides the journal's (the rest of /run/systemd is an
+// empty tmpfs in the unit, so a socket made there is never seen). The folder
+// is made if the machine has none (no resolved), and removed after.
+func vtSockPath(t *testing.T) string {
+	t.Helper()
+	ensureResolveDir(t)
+	return runhelper.ResolveDir + "/vt-" + randHex(t, 3) + ".sock"
+}
+
+// ensureResolveDir makes the folder if the machine has none. The helper's
+// unit binds it only when it is there at the start, so the tests that start a
+// helper make it first.
+func ensureResolveDir(t *testing.T) {
+	t.Helper()
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+	dir := runhelper.ResolveDir
+	if _, err := os.Lstat(dir); err != nil {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = exec.Command("restorecon", dir).Run()
+		t.Cleanup(func() { _ = os.Remove(dir) })
+	}
+}
+
+// hiddenSock is a Unix socket of the test's, made in /run/systemd/resolve.
 type hiddenSock struct {
 	t    *testing.T
 	path string
@@ -50,6 +81,11 @@ func bindHidden(t *testing.T, p string, interfaces ...string) *hiddenSock {
 		t.Fatal(err)
 	}
 	l.SetUnlinkOnClose(false)
+	// Under SELinux a socket made here by a test is labeled for what made it
+	// (init_var_run_t on AlmaLinux 10), which the manager may not mount over;
+	// the file contexts of the path give it the label of resolved's own
+	// sockets. Without SELinux there is no restorecon or it changes nothing.
+	_ = exec.Command("restorecon", p).Run()
 	s := &hiddenSock{t: t, path: p, l: l}
 	t.Cleanup(func() { l.Close(); os.Remove(p) })
 	go func() {
@@ -82,6 +118,83 @@ func (s *hiddenSock) remake(interfaces ...string) {
 	*s = *bindHidden(s.t, s.path, interfaces...)
 }
 
+// hiddenUnitLines are the lines that give a test's helper the configuration
+// the guard is for: the resolver's folder bound back whole, and each socket
+// of the file's hidden list made inaccessible in it, as a unit that binds a
+// folder would. The unit install writes binds only what it keeps, one by one,
+// so nothing in it needs hiding; these tests keep the guard's own work under
+// test, a socket made again over its node or a new one in a bound folder.
+func hiddenUnitLines(hide []string) []string {
+	out := []string{"BindReadOnlyPaths=-" + runhelper.ResolveDir}
+	if len(hide) > 0 {
+		out = append(out, "InaccessiblePaths=-"+strings.Join(hide, " -"))
+	}
+	return out
+}
+
+// hideByMount says that the tests hide their sockets by a mount of the empty
+// node made from outside, in the helper's mount namespace, and not with
+// InaccessiblePaths= in the unit. Under an enforcing SELinux the manager may
+// not mount over a socket (AlmaLinux 10 refuses it for every label of a
+// socket: an AVC on mounton, and the unit fails with 226), while a mount made
+// by root from outside is allowed. It is the form of the tests there, and
+// anywhere with VETTID_TEST_HIDE_BY_MOUNT=1. What the guard judges is the
+// same: the path in the helper's view is the empty node.
+func hideByMount() bool {
+	if os.Getenv("VETTID_TEST_HIDE_BY_MOUNT") == "1" {
+		return true
+	}
+	b, err := os.ReadFile("/sys/fs/selinux/enforce")
+	return err == nil && strings.TrimSpace(string(b)) == "1"
+}
+
+// gatedExecStart is the unit's start line made to wait: the process makes
+// up.<pid> in the policy check's folder (the one place under /run the unit
+// may write) and starts the helper, with the same pid, when go.<pid> is
+// there, which hideByMountWatcher makes after it has hidden the sockets. So
+// the helper starts with its paths hidden, as with the unit's own lines.
+func gatedExecStart(l string) string {
+	d := install.PolicyCheckDir
+	return "ExecStart=/bin/sh -c 'touch " + d + "/up.$$$$; while [ ! -e " + d + "/go.$$$$ ]; do sleep 0.02; done; rm -f " + d + "/up.$$$$ " + d + "/go.$$$$; exec " + strings.TrimPrefix(l, "ExecStart=") + "'"
+}
+
+// hideByMountWatcher answers each start of the helper's unit: it makes the
+// empty socket node the path of every hidden socket that is there in the
+// helper's namespace, then lets the helper start.
+func hideByMountWatcher(t *testing.T, h *hEnv, hide []string) {
+	t.Helper()
+	stop := make(chan struct{})
+	finished := make(chan struct{})
+	t.Cleanup(func() { close(stop); <-finished })
+	go func() {
+		defer close(finished)
+		done := map[string]bool{}
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+			ups, _ := filepath.Glob(install.PolicyCheckDir + "/up.*")
+			for _, u := range ups {
+				pid := strings.TrimPrefix(filepath.Base(u), "up.")
+				if done[pid] {
+					continue
+				}
+				done[pid] = true
+				for _, p := range hide {
+					in := []string{"-t", pid, "-m", "--"}
+					if exec.Command("nsenter", append(in, "test", "-S", p)...).Run() != nil {
+						continue // not there in the unit's view
+					}
+					_ = exec.Command("nsenter", append(in, "mount", "--bind", "/run/systemd/inaccessible/sock", p)...).Run()
+				}
+				_ = os.WriteFile(install.PolicyCheckDir+"/go."+pid, nil, 0o600)
+			}
+		}
+	}()
+}
+
 // machineFile is the file install would write for this machine now: every
 // socket under /run/systemd judged, with the extra hidden ones of the test.
 func machineFile(t *testing.T, extra ...string) runhelper.VarlinkFile {
@@ -109,21 +222,33 @@ func machineFile(t *testing.T, extra ...string) runhelper.VarlinkFile {
 // is then the file's.
 func setupHiddenHelper(t *testing.T, write bool, extra ...string) *hEnv {
 	t.Helper()
+	ensureResolveDir(t)
 	vf := machineFile(t, extra...)
 	var hide []string
 	for _, h := range vf.Hidden {
 		hide = append(hide, h.Path)
 	}
+	byMount := hideByMount()
 	h := setupHelperWith(t, func(lines []string) []string {
 		var out []string
 		for _, l := range lines {
+			if byMount && strings.HasPrefix(l, "ExecStart=") {
+				l = gatedExecStart(l)
+			}
 			out = append(out, l)
-			if strings.HasPrefix(l, "InaccessiblePaths=-/run/dbus") && len(hide) > 0 {
-				out = append(out, "InaccessiblePaths=-"+strings.Join(hide, " -"))
+			if strings.HasPrefix(l, "InaccessiblePaths=-/run/dbus") {
+				if byMount {
+					out = append(out, "BindReadOnlyPaths=-"+runhelper.ResolveDir)
+				} else {
+					out = append(out, hiddenUnitLines(hide)...)
+				}
 			}
 		}
 		return out
 	})
+	if byMount {
+		hideByMountWatcher(t, h, hide)
+	}
 	if write {
 		writeVarlink(t, h, vf)
 	}
@@ -244,7 +369,7 @@ const (
 // with hidden_path and killed, the helper exits 0, and the next start has a
 // fresh helper that hides the new file (§8, §9).
 func TestRootRunHelperHiddenPathShowsThroughEndsTheRun(t *testing.T) {
-	sock := "/run/systemd/vt-" + randHex(t, 3) + ".sock"
+	sock := vtSockPath(t)
 	s := bindHidden(t, sock, "io.systemd.Manager")
 	h := setupHiddenHelper(t, true, sock)
 	done := holdRun(t, h)
@@ -279,7 +404,7 @@ func TestRootRunHelperHiddenPathShowsThroughEndsTheRun(t *testing.T) {
 // it is made while the helper runs, the run is ended (§9: a transient socket
 // on the list).
 func TestRootRunHelperHiddenTransientSocketOnTheList(t *testing.T) {
-	sock := "/run/systemd/vt-" + randHex(t, 3) + ".sock"
+	sock := vtSockPath(t)
 	h := setupHiddenHelper(t, true, sock)
 	res := h.connector("steps", "VT_STEPS=whoami")
 	if len(res) != 1 || res[0].Err != "" || !res[0].Started {
@@ -331,36 +456,36 @@ func TestRootRunHelperHiddenDbusMadeAgain(t *testing.T) {
 }
 
 // systemd re-executing itself makes /run/systemd/private again, as a
-// systemd upgrade does: the helper's list hides it by its own unit line, and
-// the run is ended when it shows (measured: it does, on 24.04 and 26.04).
+// systemd upgrade does. The unit's tmpfs has no such file for the helper:
+// it is not there before, and not there after, so the run goes on and ends
+// as any other (before the tmpfs the helper's list hid the file by a unit
+// line, and the run was ended when the new one showed).
 func TestRootRunHelperHiddenDaemonReexec(t *testing.T) {
 	h := setupHelper(t)
 	done := holdRun(t, h)
-	pid := h.mainPID()
-	t0 := time.Now()
+	pid := strconv.Itoa(h.mainPID())
 	if out, err := exec.Command("systemctl", "daemon-reexec").CombinedOutput(); err != nil {
 		t.Fatalf("daemon-reexec: %v %s", err, out)
 	}
-	// Whether the new socket shows in the helper's view is up to the
-	// systemd of this machine; what must hold is that it never shows
-	// while the run goes on.
+	// The new socket is made at once; give the watch time to have seen
+	// anything it would see.
+	time.Sleep(4 * time.Second)
+	for _, n := range []string{"private", "io.systemd.Manager", "userdb"} {
+		if _, err := os.Lstat("/proc/" + pid + "/root/run/systemd/" + n); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("/run/systemd/%s in the helper's view after the re-exec: %v", n, err)
+		}
+	}
 	select {
 	case res := <-done:
-		if len(res) != 1 || !strings.Contains(res[0].Err, textShown) || res[0].Signal != "KILL" {
-			t.Fatalf("%+v", res)
+		if len(res) != 1 || res[0].Err != "" || !res[0].Started || res[0].Signal != "" {
+			t.Fatalf("the run did not end as any other: %+v", res)
 		}
-		if time.Since(t0) > 8*time.Second {
-			t.Errorf("slow: %v", time.Since(t0))
-		}
-		h.helperExitedClean(t)
-		if r := h.connector("steps", "VT_STEPS=whoami"); len(r) != 1 || r[0].Err != "" {
-			t.Errorf("the next start: %+v", r)
-		}
-		h.hiddenAgain(t, "/run/systemd/private")
-	case <-time.After(20 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("no end")
 	}
-	_ = pid
+	if r := h.connector("steps", "VT_STEPS=whoami"); len(r) != 1 || r[0].Err != "" {
+		t.Errorf("the next start: %+v", r)
+	}
 }
 
 // After a restart of systemd-resolved, whatever the helper's view shows:
@@ -372,7 +497,7 @@ func TestRootRunHelperHiddenDaemonReexec(t *testing.T) {
 // skip: a machine without it fails (VETTID_TEST_REQUIRE_RESOLVED=1, set by the CI step).
 func TestRootRunHelperHiddenResolvedRestart(t *testing.T) {
 	const sock = "/run/systemd/resolve/io.systemd.Resolve"
-	if out, _ := exec.Command("systemctl", "is-active", "systemd-resolved").Output(); !strings.Contains(string(out), "active") {
+	if out, _ := exec.Command("systemctl", "is-active", "systemd-resolved").Output(); strings.TrimSpace(string(out)) != "active" {
 		if os.Getenv("VETTID_TEST_REQUIRE_RESOLVED") != "" {
 			t.Fatal("systemd-resolved is not running on the CI machine")
 		}
@@ -414,7 +539,7 @@ func TestRootRunHelperHiddenNewSocketJudgedOnTheEvent(t *testing.T) {
 	h := setupHiddenHelper(t, true)
 	done := holdRun(t, h)
 	t0 := time.Now()
-	bindHidden(t, "/run/systemd/vt-"+randHex(t, 3)+".sock", "io.systemd.Manager")
+	bindHidden(t, vtSockPath(t), "io.systemd.Manager")
 	o := endedAtOnce(t, done, t0)
 	if o.Signal != "KILL" || o.Err == "" {
 		t.Errorf("%+v", o)
@@ -427,7 +552,7 @@ func TestRootRunHelperHiddenNewSocketJudgedOnTheEvent(t *testing.T) {
 // and the helper exits each time without failing (§9).
 func TestRootRunHelperHiddenNewSocketAtTheRunStart(t *testing.T) {
 	h := setupHiddenHelper(t, true)
-	bad := bindHidden(t, "/run/systemd/vt-"+randHex(t, 3)+".sock", "io.systemd.Manager")
+	bad := bindHidden(t, vtSockPath(t), "io.systemd.Manager")
 	for i := 0; i < 3; i++ {
 		res := h.connector("steps", "VT_STEPS=whoami")
 		if len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, textUpgrade) {
@@ -451,7 +576,7 @@ func TestRootRunHelperHiddenNewSocketAtTheRunStart(t *testing.T) {
 // kept: it refuses nothing.
 func TestRootRunHelperHiddenKeptSocketRefusesNothing(t *testing.T) {
 	h := setupHiddenHelper(t, true)
-	bindHidden(t, "/run/systemd/vt-"+randHex(t, 3)+".sock", "io.systemd", "org.varlink.service")
+	bindHidden(t, vtSockPath(t), "io.systemd", "org.varlink.service")
 	if res := h.connector("steps", "VT_STEPS=whoami"); len(res) != 1 || res[0].Err != "" || !res[0].Started {
 		t.Fatalf("%+v", res)
 	}
@@ -461,7 +586,7 @@ func TestRootRunHelperHiddenKeptSocketRefusesNothing(t *testing.T) {
 // "not checked" in the install part); a file that is there and not usable
 // refuses every run with the text naming the elevated upgrade.
 func TestRootRunHelperHiddenVarlinkFileStates(t *testing.T) {
-	bad := bindHidden(t, "/run/systemd/vt-"+randHex(t, 3)+".sock", "io.systemd.Manager")
+	bad := bindHidden(t, vtSockPath(t), "io.systemd.Manager")
 	_ = bad
 	t.Run("absent", func(t *testing.T) {
 		h := setupHiddenHelper(t, false)
@@ -503,7 +628,7 @@ func TestRootRunHelperHiddenVarlinkFileStates(t *testing.T) {
 // still out of use for the next helper (§9; the exit with a slot out of use
 // is chosen, not in the spec).
 func TestRootRunHelperHiddenEndWithAFailedCleanup(t *testing.T) {
-	sock := "/run/systemd/vt-" + randHex(t, 3) + ".sock"
+	sock := vtSockPath(t)
 	s := bindHidden(t, sock, "io.systemd.Manager")
 	h := setupHiddenHelper(t, true, sock)
 	done := holdRun(t, h)

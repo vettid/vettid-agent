@@ -28,8 +28,9 @@ type JudgeFunc func() (runhelper.VarlinkFile, error)
 
 // WriteHelperLists judges the Varlink sockets, writes varlink.json to
 // /etc/vettid-agent/<n>/varlink.json (root, 0644, through a temporary file
-// and a rename) and writes pairing n's helper service unit with the hidden
-// sockets in its InaccessiblePaths=, then reloads systemd. `install` calls it
+// and a rename) and writes pairing n's helper service unit with the kept
+// sockets bound back (the unit's tmpfs over /run/systemd holds nothing else of
+// the folder, so a socket that is not kept needs no line), then reloads systemd. `install` calls it
 // the first time and `install --upgrade` again, which rewrites both lists
 // from a new judging; the caller restarts the helper, whose lists are those
 // of its start.
@@ -37,9 +38,9 @@ type JudgeFunc func() (runhelper.VarlinkFile, error)
 // It writes nothing, and gives an error, when the sockets could not all be
 // judged (a walk that is not whole, or a socket name that is not valid UTF-8),
 // when the file would not be one the helper accepts or would say other than
-// what was judged, or when a hidden socket's path can't be written into a
+// what was judged, or when a kept socket's path can't be written into a
 // unit: a list made from part of the folder, or one that leaves a socket
-// out, would be taken for the whole. opt.HiddenSockets is replaced by the judged ones.
+// out, would be taken for the whole. opt.KeptSockets is replaced by the judged ones.
 // The configuration folder must be there already, as a folder and not a link;
 // the installer makes and checks it.
 //
@@ -48,10 +49,10 @@ type JudgeFunc func() (runhelper.VarlinkFile, error)
 //
 // The file is written before the unit. A stop between the two leaves a file
 // and a unit that disagree, and the helper then refuses runs rather than
-// allow one: a socket in the file but not hidden in the unit shows through
-// its identity check, and one hidden in the unit but not in the file stays
-// hidden (the helper's judging skips the empty nodes by identity), so it is
-// only missing from the file's list.
+// allow one: a socket the file lists as hidden but the unit binds shows
+// through the helper's identity check, and one the unit does not bind but the
+// file does not list is not there for the helper at all, so it is only missing
+// from the file's list.
 //
 // The installer must write the helper unit only through this function.
 // Writing it with RunHelperServiceText directly leaves no varlink.json, and
@@ -89,9 +90,9 @@ func WriteHelperLists(h Host, n string, opt HelperOptions, judge JudgeFunc) (rep
 	if !sameLists(vf, pf) {
 		return nil, fmt.Errorf("the judged lists are not what varlink.json says%s: a socket name is not valid UTF-8", socketNamed(vf))
 	}
-	opt.HiddenSockets = nil
-	for _, s := range pf.Hidden {
-		opt.HiddenSockets = append(opt.HiddenSockets, s.Path)
+	opt.KeptSockets = nil
+	for _, k := range pf.Kept {
+		opt.KeptSockets = append(opt.KeptSockets, k.Path)
 	}
 	text, err := RunHelperServiceText(n, opt)
 	if err != nil {

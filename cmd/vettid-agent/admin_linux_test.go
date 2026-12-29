@@ -903,6 +903,57 @@ func TestGroupsDifferTextNamesTheProcess(t *testing.T) {
 	}
 }
 
+// A rule that reaches the process gives its own text with the file and line,
+// made safe again, and no detail gives the text without them.
+func TestRuleReachesTextNamesTheFileAndLine(t *testing.T) {
+	lr := newAdminRuns()
+	m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeRuleReachesProcess)
+	m.Detail = "/usr/share/polkit-1/rules.d/50-a.rules:12"
+	lr.applyAdmin(m)
+	if err := lr.gate(); err != nil {
+		t.Fatalf("the gate waited: %v", err)
+	}
+	lr.mu.Lock()
+	got := lr.notCheckedText()
+	lr.mu.Unlock()
+	if got != `The administrator check can't be done because of the polkit rules in "/usr/share/polkit-1/rules.d/50-a.rules:12". It couldn't show that they treat all of this account's programs alike, so this run or proxy is refused. This is not your doing. Tell your administrator. If a file there came with this computer's Linux distribution, your administrator can report it to VettID so that it can be listed.` {
+		t.Errorf("%q", got)
+	}
+	m = adminMsgGen(2, runhelper.AdminNotChecked, checker.CodeRuleReachesProcess)
+	m.Detail = "/etc/a\n\x1b[31m.rules:1"
+	lr.applyAdmin(m)
+	lr.mu.Lock()
+	got = lr.notCheckedText()
+	lr.mu.Unlock()
+	if strings.ContainsAny(got, "\n\x1b") || !strings.Contains(got, `rules in "/etc/a???31m.rules:1". It couldn't`) {
+		t.Errorf("%q", got)
+	}
+	lr.applyAdmin(adminMsgGen(3, runhelper.AdminNotChecked, checker.CodeRuleReachesProcess))
+	lr.mu.Lock()
+	got = lr.notCheckedText()
+	lr.mu.Unlock()
+	if strings.Contains(got, `"`) || !strings.HasPrefix(got, "The administrator check can't be done because of the polkit rules on this computer. It couldn't show") ||
+		!strings.HasSuffix(got, "so that it can be listed.") {
+		t.Errorf("no file: %q", got)
+	}
+	// across the real framing
+	sent := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeRuleReachesProcess)
+	sent.Detail = "/etc/polkit-1/rules.d/50-a.rules:3"
+	b, err := runhelper.Marshal(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, err = runhelper.Unmarshal(b[4:]); err != nil || m.Detail != sent.Detail {
+		t.Errorf("%+v %v", m, err)
+	}
+	sent.Detail = "/etc/a\nb.rules:3"
+	if b, err = runhelper.Marshal(sent); err == nil {
+		if _, err = runhelper.Unmarshal(b[4:]); err == nil {
+			t.Error("a detail with a line break crossed the framing")
+		}
+	}
+}
+
 // The message the helper sends crosses the real framing and then gives the
 // groups_differ text naming the process.
 func TestGroupsDifferTextAfterTheRealFraming(t *testing.T) {
@@ -947,5 +998,65 @@ func TestConnectorOutwaitsTheHelpersWorstCase(t *testing.T) {
 	need := 2*worst + admincheck.Overall + 30*time.Second + 60*time.Second
 	if need >= startGuard {
 		t.Errorf("the helper's worst case before a start, %v, is not inside startGuard %v", need, startGuard)
+	}
+}
+
+// A group source other than the local group file (AGENT-LINUX-RUNTIME §11.4,
+// "Group sources"): the first text names the source from the detail, made
+// safe; the second is for a refusal with none to name.
+func TestGroupsSourceTexts(t *testing.T) {
+	lr := newAdminRuns()
+	m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsSource)
+	m.Detail = "sss:/var/lib/sss/mc/group"
+	lr.applyAdmin(m)
+	lr.mu.Lock()
+	got := lr.notCheckedText()
+	lr.mu.Unlock()
+	if got != "The administrator check can't be done because this computer may also take group memberships from \"sss:/var/lib/sss/mc/group\". Only the local group file is supported, so this run or proxy is refused. This is not your doing. Tell your administrator." {
+		t.Errorf("%q", got)
+	}
+	lr.applyAdmin(adminMsgGen(2, runhelper.AdminNotChecked, checker.CodeGroupsSource))
+	lr.mu.Lock()
+	got = lr.notCheckedText()
+	lr.mu.Unlock()
+	if got != "The administrator check can't be done because it couldn't be shown that this computer takes group memberships only from the local group file, so this run or proxy is refused. This is not your doing. Try again in a minute. If it stays, tell your administrator." {
+		t.Errorf("%q", got)
+	}
+}
+
+// The run helper's view of the userdb folder missing, or without
+// io.systemd.DynamicUser, is not a source to name: the text says to try again.
+// A view or folder that is not root's or has the wrong mode needs the
+// administrator, and says so (a placeholder text, for approval).
+func TestGroupsSourceViewTextsSayTryAgain(t *testing.T) {
+	if got := textGroupsSource(checker.DetailUserdbViewUnsafe); got != textGroupsSourceViewUnsafe || strings.Contains(got, "Try again") || !strings.Contains(got, "Tell your administrator") {
+		t.Errorf("the unsafe view: %q", got)
+	}
+	for _, d := range []string{checker.DetailUserdbViewMissing, checker.DetailUserdbNoDynamicUser} {
+		lr := newAdminRuns()
+		m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsSource)
+		m.Detail = d
+		lr.applyAdmin(m)
+		lr.mu.Lock()
+		got := lr.notCheckedText()
+		lr.mu.Unlock()
+		if got != textGroupsSource("") || !strings.Contains(got, "Try again in a minute") || strings.Contains(got, "userdb") {
+			t.Errorf("%s: %q", d, got)
+		}
+	}
+}
+
+// groups_db is back to the account's or root's groups that couldn't be read:
+// its own text, and no detail.
+func TestGroupsDBTextIsItsOwn(t *testing.T) {
+	lr := newAdminRuns()
+	m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsDB)
+	m.Detail = "sss:/x"
+	lr.applyAdmin(m)
+	lr.mu.Lock()
+	got := lr.notCheckedText()
+	lr.mu.Unlock()
+	if got != "The administrator check could not read this account's groups from the group database, so this run or proxy is refused. Tell your administrator." {
+		t.Errorf("%q", got)
 	}
 }

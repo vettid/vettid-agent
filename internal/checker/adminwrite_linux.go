@@ -332,7 +332,7 @@ func AgreePolicy(a, b CheckedPolicy) (AgreedPolicy, bool) {
 	}
 	return AgreedPolicy{AdminPolicy{
 		AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyChanged}},
-		D:         b.p.D, M: b.p.M, Subgid: b.p.Subgid, Nsswitch: b.p.Nsswitch, Files: b.p.Files,
+		D:         b.p.D, M: b.p.M, Subgid: b.p.Subgid, Nsswitch: b.p.Nsswitch, GroupSrc: b.p.GroupSrc, Files: b.p.Files,
 		Rules: UndecidedRules(RulesReasonChanged), Scan: UndecidedScan(ScanReasonChanged),
 	}}, false
 }

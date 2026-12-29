@@ -1,7 +1,7 @@
 [Unit]
 Description=VettID agent run helper (work)
 Requires=vettid-runhelper-work.socket
-After=vettid-runhelper-work.socket systemd-tmpfiles-setup.service
+After=vettid-runhelper-work.socket systemd-tmpfiles-setup.service systemd-resolved.service
 StartLimitIntervalSec=60
 StartLimitBurst=30
 
@@ -35,9 +35,15 @@ ProtectSystem=strict
 ReadWritePaths=/run/vettid-checker/work /run/vettid-policycheck
 ProtectHome=yes
 ReadOnlyPaths=/run
-InaccessiblePaths=-/run/dbus -/run/systemd/private
+InaccessiblePaths=-/run/dbus
+TemporaryFileSystem=/run/systemd:ro
+BindReadOnlyPaths=/run/systemd/inaccessible
+BindReadOnlyPaths=-/run/systemd/journal/dev-log -/run/systemd/journal/socket -/run/systemd/journal/stdout -/run/systemd/resolve/io.systemd.Resolve
+RuntimeDirectory=vettid-runhelper-work-view vettid-runhelper-work-copy
+RuntimeDirectoryMode=0700
+BindReadOnlyPaths=/run/systemd/userdb:/run/vettid-runhelper-work-view/userdb
+BindReadOnlyPaths=-/run/systemd/resolve:/run/vettid-runhelper-work-view/resolve
+BindReadOnlyPaths=/run/vettid-runhelper-work-copy:/run/systemd/resolve
 InaccessiblePaths=-/var/home/alice
-InaccessiblePaths=-/run/systemd/io.systemd.Manager
-InaccessiblePaths=-/run/systemd/userdb/io.systemd.DynamicUser
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL
 SyslogIdentifier=vettid-runhelper-work
