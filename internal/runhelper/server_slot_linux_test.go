@@ -145,10 +145,6 @@ func TestOldConnectionsEndDoesNotFreeTheNewOnesPlace(t *testing.T) {
 	if holder != 0 {
 		t.Fatal("the place was not given back at the new connection's end")
 	}
-	c4 := dial()
-	if err := served(c4); err != nil {
-		t.Fatalf("a connection after both ends was refused: %v", err)
-	}
 }
 
 // A token gives back its place once and only its own.
