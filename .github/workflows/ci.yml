@@ -234,6 +234,8 @@ jobs:
         shell: bash
         env:
           VETTID_AGENT_TEST_OTHER_USER: "1"
+          # Only here: the real installs and uninstalls (A5.5's rare cases).
+          VETTID_AGENT_TEST_REAL_INSTALL: "1"
         run: |
           set -o pipefail
           go test -count=1 -v ./internal/install | tee "$RUNNER_TEMP/install.txt"
@@ -253,7 +255,9 @@ jobs:
                    TestUninstallRecordedLookupFails TestUninstallRecordNextRemoved TestUninstallUntouchedKeepsNothing TestUninstallShareUntouchedAccount \
                    TestUninstallShareUnreachableKeepsNoKeys TestUninstallGoneAccountNoShares TestUninstallLeft \
                    TestUpgradeRecordHeld TestUninstallFoldersNamed TestUninstallShareOnlyUnknownEntry \
-                   TestUninstallStopNamesChanged TestUninstallGoneRightsLeft TestUninstallReplacedAtRemoval; do
+                   TestUninstallStopNamesChanged TestUninstallGoneRightsLeft TestUninstallReplacedAtRemoval TestUninstallReplacedThenFree \
+                   TestUninstallReal TestUninstallRealRenamed TestUninstallRealReplaced TestUninstallRealNoRecord TestUninstallRealRecordOfOne \
+                   TestUninstallRealChain TestUpgradeRealRecordUntrusted; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):

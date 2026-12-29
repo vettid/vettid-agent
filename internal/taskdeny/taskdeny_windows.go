@@ -150,6 +150,11 @@ func addTo(sid *windows.SID, tok windows.Token, folders []string, keep bool) err
 		done := map[string]bool{}
 		fail := func(err error) error {
 			if keep {
+				// Said only when one was made: before the first, there is
+				// nothing for the undo.
+				if len(done) == 0 {
+					return err
+				}
 				return fmt.Errorf("%w (the entries already made stay, for the undo)", err)
 			}
 			var errs []error
@@ -346,6 +351,52 @@ func checkTreeIn(sid *windows.SID, folders []string) error {
 		}
 		return nil
 	})
+}
+
+// Count is the number of explicit (not inherited) deny entries for sid
+// on both task folders and every task file and folder under them: 0 once
+// Remove took them all off. An item with no list, or a NULL one, holds
+// none.
+func Count(sid *windows.SID) (int, error) {
+	folders, err := Folders()
+	if err != nil {
+		return 0, err
+	}
+	return countIn(sid, folders)
+}
+
+// countIn is Count for the task folders given.
+func countIn(sid *windows.SID, folders []string) (int, error) {
+	n := 0
+	err := withBackup(func() error {
+		for _, f := range folders {
+			if err := walkHeld(f, false, func(it item) error {
+				sd, err := readHandle(it.h)
+				if err != nil {
+					return fmt.Errorf("%s: %w", it.path, err)
+				}
+				acl, _, err := sd.DACL()
+				switch {
+				case errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND):
+					return nil // no list
+				case err != nil:
+					return fmt.Errorf("%s: its list: %w", it.path, err)
+				case acl == nil:
+					return nil // a NULL list
+				}
+				c, err := countEntries(sd, sid, true)
+				if err != nil {
+					return fmt.Errorf("%s: %w", it.path, err)
+				}
+				n += c
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return n, err
 }
 
 // walk lists every file and folder under root, root excluded, as the
