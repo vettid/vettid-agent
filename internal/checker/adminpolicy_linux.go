@@ -25,6 +25,9 @@ import (
 	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
+// policyClock is the clock of the policy check's bounds (tests count its reads).
+var policyClock = Boottime
+
 // Paths of the two files whose digests the policy part records (§11.5).
 const (
 	SubgidPath   = "/etc/subgid"
@@ -133,15 +136,18 @@ func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source
 // "subgid_<word>" of the reason.
 func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, sc *SubgidScanner) func(context.Context) AdminPolicy {
 	return func(ctx context.Context) AdminPolicy {
+		if ctx.Err() != nil {
+			return NotCheckedPolicy(CodePolicyDeadline)
+		}
 		p := AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}},
 			Rules: UndecidedRules(RulesReasonNoDigest), Scan: UndecidedScan(ScanReasonUnset)}
-		start, err := Boottime()
+		start, err := policyClock()
 		if err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoClock)
 			return p
 		}
 		now := func() int64 {
-			if t, err := Boottime(); err == nil {
+			if t, err := policyClock(); err == nil {
 				return t
 			}
 			return start + int64(time.Hour) // a clock that failed ends the bound
@@ -158,7 +164,10 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 			p.NotChecked = append(p.NotChecked, CodeNoRecord)
 		default:
 			p.D, p.M = d, m
-			p.Rules = scanRulesAround(in, src, d, m, now)
+			p.Rules = scanRulesAround(ctx, in, src, d, m, now)
+		}
+		if ctx.Err() != nil { // the deadline or a cancel: nothing after it is read
+			return NotCheckedPolicy(CodePolicyDeadline)
 		}
 		if p.Subgid, err = FileSum(subgid, now, int64(time.Second)); err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoSubgid)
@@ -171,8 +180,14 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 		// yet; made whether they pass.
 		gsr := ReadGroupSources(in.Root)
 		p.GroupSrc = gsr.Digest
+		if ctx.Err() != nil {
+			return NotCheckedPolicy(CodePolicyDeadline)
+		}
 		if sc != nil {
 			p.Scan = sc.VerdictWith(ctx, p.Subgid, p.Nsswitch, gsr)
+			if ctx.Err() != nil { // a cut-short scan is the deadline's, whatever it says
+				return NotCheckedPolicy(CodePolicyDeadline)
+			}
 			switch p.Scan.Verdict {
 			case ScanOverlap:
 				p.NotChecked = append(p.NotChecked, "subgid_overlap:"+admincheck.Name(sc.Group()))
@@ -188,12 +203,19 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 
 // scanRulesAround scans the rules after D was read as d and reads D again:
 // the verdict stands only if D is d still.
-func scanRulesAround(in Inputs, src polkitscan.Source, d, m string, now func() int64) AdminRules {
+//
+// ctx is checked before each folder and each file the scan reads (the source
+// is wrapped, as ScanRules takes no context), so a canceled ctx stops the
+// scan at the next one and the verdict is undecided.
+func scanRulesAround(ctx context.Context, in Inputs, src polkitscan.Source, d, m string, now func() int64) AdminRules {
 	dirs := in.RulesDirs()
 	if !standardRulesDirs(dirs) {
 		return RulesFrom(polkitscan.Undecided, polkitscan.ReasonRead)
 	}
-	v, r := polkitscan.ScanRules(src, dirs)
+	v, r := polkitscan.ScanRules(ctxSource{ctx, src}, dirs)
+	if ctx.Err() != nil {
+		return UndecidedRules(RulesReasonCanceled)
+	}
 	// D and M both held still: a file written and put back while it was
 	// scanned has the same D but not the same M.
 	again, mAgain, err := Digest(in, now, int64(time.Second))
@@ -201,4 +223,34 @@ func scanRulesAround(in Inputs, src polkitscan.Source, d, m string, now func() i
 		return UndecidedRules(RulesReasonChanged)
 	}
 	return RulesFrom(v, r)
+}
+
+// ctxSource is a polkitscan.Source whose every folder opened and every file
+// read first asks ctx, so a scan stops at the next one after ctx ends.
+type ctxSource struct {
+	ctx context.Context
+	src polkitscan.Source
+}
+
+func (s ctxSource) OpenDir(dir string) (polkitscan.Folder, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := s.src.OpenDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	return ctxFolder{s.ctx, f}, nil
+}
+
+type ctxFolder struct {
+	ctx context.Context
+	polkitscan.Folder
+}
+
+func (f ctxFolder) ReadFile(name string, max int) ([]byte, error) {
+	if err := f.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return f.Folder.ReadFile(name, max)
 }

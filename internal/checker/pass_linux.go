@@ -237,7 +237,9 @@ func Run(c Config) {
 		// anything the scan can't be sure of, makes it not checked with the
 		// scan's own code. An admin answer stays admin (it says more than was
 		// asked: chosen; the note says every answer, §11.4) and another
-		// not-checked answer keeps its own codes.
+		// not-checked answer keeps its own codes. The same walk of polkit's
+		// rules also answers whether a rule can reach the process: if one
+		// can, a clear answer is not checked with rule_reaches_process.
 		if ans.Result == ResultClear {
 			sleft := deadline - p.now()
 		scanning:
@@ -248,22 +250,25 @@ func Run(c Config) {
 				// No time to scan in: never clear without the scan.
 				ans = notChecked(CodeLate)
 			default:
-				// The subset rule needs the scan of polkit's rules, run
-				// here, after the first reading and before the second, so a rules
-				// change after it makes the answer not checked. No time left
-				// counts as Undecided: the exact rule.
+				// The scan of polkit's rules runs here, after the first reading
+				// and before the second, so a rules change after it makes the
+				// answer not checked. It gives both answers from one walk: the
+				// group verdict (the subset rule needs it) and whether a rule
+				// can reach the process (AGENT-LINUX-RUNTIME §11.4). No time
+				// left counts as Undecided for the first: the exact rule, and
+				// as late below.
 				subset := false
 				ss, canSubset := c.Groups.(SubsetGroupScan)
+				v, r, reach := p.scanRules(deadline)
 				if canSubset {
-					v, r := p.scanRules(deadline)
 					subset = v == polkitscan.None
 					// Said once per pass, and again only when it changes.
 					if said := polkitscan.Describe(v, r); !subset && c.Logf != nil && said != p.rulesSaid {
 						c.Logf("the scan of polkit's rules: %s", said)
 						p.rulesSaid = said
 					}
-					sleft = deadline - p.now()
 				}
+				sleft = deadline - p.now()
 				if p.clockErr != nil {
 					ans = notChecked(CodeNoClock)
 					break scanning
@@ -283,9 +288,19 @@ func Run(c Config) {
 					code, detail = c.Groups.Scan(sctx, uid)
 				}
 				scancel()
-				if code == "" {
+				switch {
+				case code == "" && !reach.OK:
+					// A rule that can reach the process: not checked, naming the
+					// first file and line. A held-groups finding, which the
+					// member can fix, keeps its own code and detail.
+					ans = Answer{Result: ResultNotChecked, NotChecked: []string{CodeRuleReachesProcess}, Polkit: ans.Polkit,
+						Detail: ReachDetail(reach.Path, reach.Line)}
+					if c.Logf != nil {
+						c.Logf("the scan of polkit's rules: %s %s", reach.Reason, ans.Detail)
+					}
+				case code == "":
 					ans.ManagerPID, ans.ManagerStart = mgr.PID, mgr.Start
-				} else {
+				default:
 					ans = Answer{Result: ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit, Detail: SafeDetail(detail)}
 					if c.Logf != nil {
 						c.Logf("the scan of the groups the member holds: %s %s", code, ans.Detail)
@@ -348,10 +363,16 @@ func Run(c Config) {
 }
 
 // scanRules is the scan of polkit's rules over the folders the digest
-// covers. With no time left it is Undecided.
-func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason) {
+// covers: the group verdict and the answer to whether a rule can reach the
+// process. With no time left, or folders other than the four, it is Undecided
+// and refuses (the pass then says late where no time is left).
+func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason, polkitscan.ReachResult) {
+	// A refusal that blames no file: no path, so no detail.
+	refused := func() (polkitscan.Verdict, polkitscan.Reason, polkitscan.ReachResult) {
+		return polkitscan.Undecided, polkitscan.ReasonRead, polkitscan.ReachResult{Reason: polkitscan.ReasonRead}
+	}
 	if p.now() >= deadline {
-		return polkitscan.Undecided, polkitscan.ReasonRead
+		return refused()
 	}
 	var src polkitscan.Source = polkitscan.OSSource{}
 	if p.c.RulesSource != nil {
@@ -363,13 +384,13 @@ func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason)
 	// out (chosen; not in the spec).
 	dirs := p.c.Inputs.RulesDirs()
 	if !standardRulesDirs(dirs) {
-		return polkitscan.Undecided, polkitscan.ReasonRead
+		return refused()
 	}
-	v, r := polkitscan.ScanRules(src, dirs)
+	v, r, reach := polkitscan.ScanRulesBoth(src, dirs)
 	if p.now() >= deadline {
-		return polkitscan.Undecided, polkitscan.ReasonRead
+		return refused()
 	}
-	return v, r
+	return v, r, reach
 }
 
 // standardRulesDirs says whether dirs are exactly the four rules.d folders

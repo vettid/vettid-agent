@@ -41,6 +41,7 @@ import (
 	"errors"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -97,6 +98,7 @@ const (
 	RulesReasonUnrecordable = "external:policy_unrecordable"
 	RulesReasonNoDigest     = "external:rules_no_digest"
 	RulesReasonUnset        = "external:rules_not_read"
+	RulesReasonCanceled     = "external:rules_canceled" // the pass's context ended (its deadline, or a cancel)
 )
 
 var reasonRE = regexp.MustCompile(`^(polkitscan|external):[a-z0-9_]{1,40}$`)
@@ -221,7 +223,20 @@ type AdminPolicy struct {
 	Files    []FileDigest `json:"files"`
 	Rules    AdminRules   `json:"rules"`
 	Scan     AdminScan    `json:"subgid_scan"`
+	// Detail is the first rules file that can reach the process, as
+	// ReachDetail writes it (<path>:<line>, or <path>), with the code
+	// CodePolicyRuleReachesProcess in not_checked (AGENT-LINUX-RUNTIME §11.4,
+	// "Rules that reach the process"). It is left out when empty, which is
+	// every part today: the service-manager subject that would set it is not
+	// built (C7g2), and until it is, nothing writes one.
+	Detail string `json:"detail,omitempty"`
 }
+
+// CodePolicyRuleReachesProcess is the policy part's code for a rules file
+// that can reach the process (the checker oneshot's is
+// CodeRuleReachesProcess); its detail is in AdminPolicy.Detail. Chosen; not
+// in the spec beyond the name.
+const CodePolicyRuleReachesProcess = "policycheck:rule_reaches_process"
 
 // AdminParts are the findings of the other checks, which the policy-check
 // oneshot carries forward and never writes (§11.4). The names are those of
@@ -422,6 +437,12 @@ func (f AdminFile) Validate() error {
 	// a policy that says clear says it only over a clean scan.
 	if !f.Policy.Scan.valid() || f.Policy.Scan.Verdict != ScanUndecided && (f.Policy.Subgid == "" || f.Policy.Nsswitch == "") ||
 		f.Policy.Result == ResultClear && f.Policy.Scan.Verdict != ScanClean {
+		return bad()
+	}
+	// A detail is the safe text of ReachDetail, and goes only with the code
+	// that it is about, in a not-checked part.
+	if d := f.Policy.Detail; d != "" && (d != SafeDetail(d) || f.Policy.Result != ResultNotChecked ||
+		!slices.Contains(f.Policy.NotChecked, CodePolicyRuleReachesProcess)) {
 		return bad()
 	}
 	if len(f.Policy.Files) > maxAdminFiles {
