@@ -156,15 +156,13 @@ func runProgramWith(ctx context.Context, maxOut int, env []string, prog string, 
 // absent database.
 func chainAbsent(err error) bool { return errors.Is(err, unix.ENOENT) }
 
-// Limit: the context given to WaitLock does not reach a pacman that is
-// running (Lookup has no context), so a cancel waits for the program's own
-// timeout.
-func (p *Pacman) run(prog string, args ...string) ([]byte, []byte, int, error) {
+// run runs prog under ctx: a cancelled ctx kills the child at once.
+func (p *Pacman) run(ctx context.Context, prog string, args ...string) ([]byte, []byte, int, error) {
 	f := p.Run
 	if f == nil {
 		f = runProgram
 	}
-	return f(context.Background(), p.real(prog), args...)
+	return f(ctx, p.real(prog), args...)
 }
 
 // findProg says whether the program at prog is there and fit to run as root:
@@ -196,7 +194,7 @@ func (p *Pacman) findProg(prog string) (bool, error) {
 // prepare finds the programs and DBPath, once. No pacman is ErrPkgNone; a
 // pacman with no pacman-conf, or a DBPath that is not a clean absolute path,
 // is an error.
-func (p *Pacman) prepare() error {
+func (p *Pacman) prepare(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.ready {
@@ -216,7 +214,7 @@ func (p *Pacman) prepare() error {
 	if !found {
 		return fmt.Errorf("%w: pacman-conf is not there", errUnread)
 	}
-	out, _, code, err := p.run(pacmanConfProg, "DBPath")
+	out, _, code, err := p.run(ctx, pacmanConfProg, "DBPath")
 	if err != nil || code != 0 {
 		return fmt.Errorf("%w: pacman-conf DBPath failed", errUnread)
 	}
@@ -241,8 +239,8 @@ func (p *Pacman) lockText() string { return path.Join(p.dbLog, pacmanLockName) }
 
 // lockHeld says whether <DBPath>/db.lck is there: its presence is the lock
 // (of whatever kind it is).
-func (p *Pacman) lockHeld() (bool, error) {
-	if err := p.prepare(); err != nil {
+func (p *Pacman) lockHeld(ctx context.Context) (bool, error) {
+	if err := p.prepare(ctx); err != nil {
 		return false, err
 	}
 	dfd, err := p.chain(p.dbRel...).Open()
@@ -267,8 +265,8 @@ func (p *Pacman) lockHeld() (bool, error) {
 // the text names the file (a lock file a crashed pacman left stays for
 // good); a clock that can't be read is a lock that can't be waited for.
 func (p *Pacman) WaitLock(ctx context.Context) error {
-	if err := p.prepare(); err != nil {
-		return err
+	if err := p.prepare(ctx); err != nil {
+		return ctxOr(ctx, err)
 	}
 	clockErr := func(err error) error {
 		return fmt.Errorf("%w: no clock: %v: %s", ErrPkgLocked, err, p.lockText())
@@ -278,9 +276,9 @@ func (p *Pacman) WaitLock(ctx context.Context) error {
 		return clockErr(err)
 	}
 	for {
-		held, err := p.lockHeld()
+		held, err := p.lockHeld(ctx)
 		if err != nil {
-			return err
+			return ctxOr(ctx, err)
 		}
 		if !held {
 			return nil
@@ -300,7 +298,9 @@ func (p *Pacman) WaitLock(ctx context.Context) error {
 
 // LockFree probes db.lck once.
 func (p *Pacman) LockFree() error {
-	held, err := p.lockHeld()
+	// prepare ran in WaitLock or Lookup, so nothing is run here and the
+	// context is the background's.
+	held, err := p.lockHeld(context.Background())
 	if err != nil {
 		return err
 	}
@@ -325,8 +325,8 @@ func pacmanName(s string) bool {
 
 // ownersOf asks `pacman -Qqo`: the packages that list the path, none for a
 // path no package lists. Anything else is an error.
-func (p *Pacman) ownersOf(file string) ([]string, error) {
-	out, errb, code, err := p.run(pacmanProg, "-Qqo", file)
+func (p *Pacman) ownersOf(ctx context.Context, file string) ([]string, error) {
+	out, errb, code, err := p.run(ctx, pacmanProg, "-Qqo", file)
 	if err != nil {
 		return nil, fmt.Errorf("%w: pacman -Qqo", errUnread)
 	}
@@ -368,8 +368,8 @@ func unownedMessage(errb []byte, file string) bool {
 }
 
 // installedVersion asks `pacman -Q <name>`: the version installed.
-func (p *Pacman) installedVersion(name string) (string, error) {
-	out, _, code, err := p.run(pacmanProg, "-Q", name)
+func (p *Pacman) installedVersion(ctx context.Context, name string) (string, error) {
+	out, _, code, err := p.run(ctx, pacmanProg, "-Q", name)
 	if err != nil || code != 0 {
 		return "", fmt.Errorf("%w: pacman -Q", errUnread)
 	}
@@ -564,7 +564,7 @@ func parseDesc(b []byte) (name, version string, err error) {
 
 // readLocal reads every entry's desc: the local database folder is
 // searched by %NAME%, never by what a folder is called.
-func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
+func (p *Pacman) readLocal(ctx context.Context, lfd int, want map[string]bool) (*localIndex, error) {
 	dup, err := unix.Dup(lfd)
 	if err != nil {
 		return nil, errUnread
@@ -582,6 +582,9 @@ func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 	sort.Strings(names)
 	ix := &localIndex{byName: map[string][]localEntry{}, claims: map[string]map[string]bool{}}
 	for _, n := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if n == pacmanLocalVersionFile {
 			continue
 		}
@@ -717,8 +720,18 @@ type mtreeRec struct {
 // folder's times change during the read, the database changed (a whole
 // install and remove can fall between the two lock probes): the same result
 // as a lock taken during the read.
-func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
-	if err := p.prepare(); err != nil {
+func (p *Pacman) Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
+	m, err := p.lookupDB(ctx, paths)
+	// A cancelled ctx is the answer, whatever else went wrong or was
+	// swallowed on the way (a package in doubt, a child that was killed).
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, cerr
+	}
+	return m, err
+}
+
+func (p *Pacman) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
+	if err := p.prepare(ctx); err != nil {
 		return nil, err
 	}
 	lfd, err := p.chain(append(append([]string(nil), p.dbRel...), "local")...).Open()
@@ -733,7 +746,7 @@ func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
 	if unix.Fstat(lfd, &before) != nil {
 		return nil, errUnread
 	}
-	out, err := p.lookup(lfd, paths)
+	out, err := p.lookup(ctx, lfd, paths)
 	if err != nil {
 		return nil, err
 	}
@@ -746,7 +759,7 @@ func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
 	return out, nil
 }
 
-func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
+func (p *Pacman) lookup(ctx context.Context, lfd int, paths []string) (map[string]PkgEntry, error) {
 	asked := map[string][]string{} // path: what -Qqo printed (none for no owner)
 	want := map[string]bool{}
 	for _, f := range paths {
@@ -755,7 +768,10 @@ func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
 		if !path.IsAbs(f) || path.Clean(f) != f || !plainText(f) {
 			continue
 		}
-		own, err := p.ownersOf(f)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		own, err := p.ownersOf(ctx, f)
 		if err != nil {
 			return nil, err
 		}
@@ -766,7 +782,7 @@ func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
 	if len(want) == 0 {
 		return out, nil
 	}
-	ix, err := p.readLocal(lfd, want)
+	ix, err := p.readLocal(ctx, lfd, want)
 	if err != nil {
 		return nil, err
 	}
@@ -827,7 +843,10 @@ func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
 	}
 	sort.Strings(pkgNames)
 	for _, n := range pkgNames {
-		recs[n] = p.readPackage(lfd, ix, n, byPkg[n])
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		recs[n] = p.readPackage(ctx, lfd, ix, n, byPkg[n])
 	}
 	for f, own := range owners {
 		if doubt[f] {
@@ -850,8 +869,8 @@ func contains(l []string, s string) bool {
 
 // readPackage returns the records of the wanted paths in the package's
 // mtree, or nil for a package in doubt.
-func (p *Pacman) readPackage(lfd int, ix *localIndex, name string, want map[string]bool) map[string]*mtreeRec {
-	installed, err := p.installedVersion(name)
+func (p *Pacman) readPackage(ctx context.Context, lfd int, ix *localIndex, name string, want map[string]bool) map[string]*mtreeRec {
+	installed, err := p.installedVersion(ctx, name)
 	if err != nil {
 		return nil
 	}

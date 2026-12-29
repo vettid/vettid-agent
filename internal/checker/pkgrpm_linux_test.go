@@ -903,7 +903,7 @@ func TestRpmOddNamesAreReadUnambiguously(t *testing.T) {
 		}
 	}
 	rp := a.rpm()
-	m, err := rp.Lookup([]string{"/opt/f0", "/opt/with space"})
+	m, err := rp.Lookup(context.Background(), []string{"/opt/f0", "/opt/with space"})
 	if err != nil || len(m["/opt/f0"].Owners) != 0 || len(m["/opt/with space"].Owners) != 1 {
 		t.Fatalf("%v %+v", err, m)
 	}
@@ -1030,7 +1030,7 @@ func TestRpmPathsThatAreNotPlainAreNeverAsked(t *testing.T) {
 	a := newFakeRpmSys(t)
 	rp := a.rpm()
 	for _, p := range []string{"/usr/lib/a\nb", "/usr/lib/../x", "usr/lib/x", "/usr//lib", "/usr/lib/\x01"} {
-		if m, err := rp.Lookup([]string{p}); err != nil || len(m) != 0 {
+		if m, err := rp.Lookup(context.Background(), []string{p}); err != nil || len(m) != 0 {
 			t.Errorf("%q: %v %v", p, m, err)
 		}
 	}
@@ -1131,7 +1131,7 @@ func TestRpmNone(t *testing.T) {
 	if err := os.Remove(filepath.Join(a.fs.root, "usr/bin/rpm")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rp.Lookup([]string{"/x"}); !errors.Is(err, ErrPkgNone) {
+	if _, err := rp.Lookup(context.Background(), []string{"/x"}); !errors.Is(err, ErrPkgNone) {
 		t.Fatalf("no rpm: %v", err)
 	}
 	// rpm without a database folder, or with a folder that holds no database
@@ -1139,14 +1139,14 @@ func TestRpmNone(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(b.fs.root, "var/lib/rpm")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.rpm().Lookup([]string{"/x"}); !errors.Is(err, ErrPkgNone) {
+	if _, err := b.rpm().Lookup(context.Background(), []string{"/x"}); !errors.Is(err, ErrPkgNone) {
 		t.Fatalf("no database folder: %v", err)
 	}
 	c := newFakeRpmSys(t)
 	if err := os.Remove(filepath.Join(c.fs.root, "var/lib/rpm/rpmdb.sqlite")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.rpm().Lookup([]string{"/x"}); !errors.Is(err, ErrPkgNone) {
+	if _, err := c.rpm().Lookup(context.Background(), []string{"/x"}); !errors.Is(err, ErrPkgNone) {
 		t.Fatalf("no database file: %v", err)
 	}
 }
@@ -1161,7 +1161,7 @@ func TestRpmProgramMustBeFit(t *testing.T) {
 	} {
 		a := newFakeRpmSys(t)
 		mod(filepath.Join(a.fs.root, "usr/bin/rpm"))
-		if _, err := a.rpm().Lookup([]string{"/usr/lib/h"}); err == nil || errors.Is(err, ErrPkgNone) {
+		if _, err := a.rpm().Lookup(context.Background(), []string{"/usr/lib/h"}); err == nil || errors.Is(err, ErrPkgNone) {
 			t.Errorf("%s: %v", name, err)
 		}
 		if len(a.log) != 0 {
@@ -1172,7 +1172,7 @@ func TestRpmProgramMustBeFit(t *testing.T) {
 	b := newFakeRpmSys(t)
 	rp := b.rpm()
 	rp.Owner = uint32(os.Getuid()) + 1
-	if _, err := rp.Lookup([]string{"/usr/lib/h"}); err == nil || errors.Is(err, ErrPkgNone) {
+	if _, err := rp.Lookup(context.Background(), []string{"/usr/lib/h"}); err == nil || errors.Is(err, ErrPkgNone) {
 		t.Errorf("another owner: %v", err)
 	}
 	if len(b.log) != 0 {
@@ -1213,7 +1213,7 @@ func TestRpmDatabaseFilesMustBeFit(t *testing.T) {
 		a.install("gnome", "/usr/lib/h", "AAAA")
 		rp := a.rpm()
 		mod(a.fs.root)
-		if m, err := rp.Lookup([]string{"/usr/lib/h"}); err == nil || errors.Is(err, ErrPkgNone) && name != "link folder" {
+		if m, err := rp.Lookup(context.Background(), []string{"/usr/lib/h"}); err == nil || errors.Is(err, ErrPkgNone) && name != "link folder" {
 			t.Errorf("%s: %v %v", name, m, err)
 		}
 	}
@@ -1253,14 +1253,14 @@ esac
 	t.Setenv("XDG_CONFIG_HOME", "/home/member/.config")
 	t.Setenv("RPM_CONFIGDIR", "/home/member/rpm")
 	rp := &Rpm{Root: root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx}
-	m, err := rp.Lookup([]string{"/usr/lib/x"})
+	m, err := rp.Lookup(context.Background(), []string{"/usr/lib/x"})
 	if err != nil || len(m) != 0 {
 		t.Fatalf("%v %v", m, err)
 	}
 	// a program that fails
 	script("exit 4\n")
 	rp = &Rpm{Root: root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx}
-	if _, err := rp.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
+	if _, err := rp.Lookup(context.Background(), []string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
 		t.Fatalf("%v", err)
 	}
 	// the cut of an output is an error whatever the exit
@@ -1770,21 +1770,21 @@ func TestRpmSeparatorsAreCountedBeforeTheSplit(t *testing.T) {
 	a := newFakeRpmSys(t)
 	a.rawQf["/x"] = qoAnswer{out: strings.Repeat("\n", n)}
 	rp := a.rpm()
-	if err := rp.prepare(); err != nil {
+	if err := rp.prepare(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	var err error
-	if got := allocated(func() { _, err = rp.ownersOf("/x") }); err == nil || got > limit {
+	if got := allocated(func() { _, err = rp.ownersOf(context.Background(), "/x") }); err == nil || got > limit {
 		t.Errorf("lines: %v, %d bytes allocated", err, got)
 	}
 	// the limit itself: 64 owners are read, 65 are not
 	line := strings.Join(asked.fields(), rpmSepElement) + "\n"
 	a.rawQf["/x"] = qoAnswer{out: strings.Repeat(line, maxRpmOwners)}
-	if o, err := rp.ownersOf("/x"); err != nil || len(o) != maxRpmOwners {
+	if o, err := rp.ownersOf(context.Background(), "/x"); err != nil || len(o) != maxRpmOwners {
 		t.Errorf("%d owners: %v", len(o), err)
 	}
 	a.rawQf["/x"] = qoAnswer{out: strings.Repeat(line, maxRpmOwners+1)}
-	if _, err := rp.ownersOf("/x"); err == nil {
+	if _, err := rp.ownersOf(context.Background(), "/x"); err == nil {
 		t.Error("one owner too many")
 	}
 }
@@ -1893,10 +1893,10 @@ func TestRpmUnownedWithStderrIsNotUnowned(t *testing.T) {
 	}
 	// and directly: the owner question is an error, not "no owner"
 	rp := a.rpm()
-	if err := rp.prepare(); err != nil {
+	if err := rp.prepare(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if o, err := rp.ownersOf("/usr/lib/h"); err == nil || o != nil {
+	if o, err := rp.ownersOf(context.Background(), "/usr/lib/h"); err == nil || o != nil {
 		t.Fatalf("%v %v", o, err)
 	}
 }

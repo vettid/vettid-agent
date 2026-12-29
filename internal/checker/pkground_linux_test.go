@@ -271,11 +271,11 @@ func TestPkgDigestFileRefusesALinkAndANonFile(t *testing.T) {
 	f := newFakeSys(t)
 	f.write("/usr/libexec/real", "x")
 	f.link("/usr/libexec/l", "real")
-	if _, _, _, _, err := digestFile(filepath.Join(f.root, "usr/libexec/l"), "md5", false); err == nil {
+	if _, _, _, _, err := digestFile(context.Background(), filepath.Join(f.root, "usr/libexec/l"), "md5", false); err == nil {
 		t.Error("digested a link")
 	}
 	f.mkdir("usr/libexec/dir")
-	if _, _, _, _, err := digestFile(filepath.Join(f.root, "usr/libexec/dir"), "md5", false); err == nil {
+	if _, _, _, _, err := digestFile(context.Background(), filepath.Join(f.root, "usr/libexec/dir"), "md5", false); err == nil {
 		t.Error("digested a folder")
 	}
 	_ = time.Second

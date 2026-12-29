@@ -234,7 +234,7 @@ type fakeBackend struct {
 func (b *fakeBackend) Name() string                   { return b.name }
 func (b *fakeBackend) WaitLock(context.Context) error { return nil }
 func (b *fakeBackend) LockFree() error                { return b.lockAfter }
-func (b *fakeBackend) Lookup(ps []string) (map[string]PkgEntry, error) {
+func (b *fakeBackend) Lookup(_ context.Context, ps []string) (map[string]PkgEntry, error) {
 	if b.none {
 		return nil, ErrPkgNone
 	}

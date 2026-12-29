@@ -148,7 +148,7 @@ func TestRpmRealDatabase(t *testing.T) {
 		fwSeen = true
 		tgt, _ := os.Readlink(fw)
 		f := check(fw)
-		m, err := rp.Lookup([]string{fw})
+		m, err := rp.Lookup(context.Background(), []string{fw})
 		if err != nil || len(m[fw].Owners) != 1 || m[fw].State != "" || m[fw].Regular || m[fw].Target != nil && *m[fw].Target != tgt {
 			t.Errorf("FirewallD's link: %+v %v", m[fw], err)
 		}
@@ -379,7 +379,7 @@ ln -s "with space" "%{buildroot}/opt/vt/lnk"
 	if err != nil || fs[0].Status != PkgNoDigest {
 		t.Errorf("ghost: %v %+v", err, fs)
 	}
-	m, err := rp.Lookup([]string{"/opt/vt/plain"})
+	m, err := rp.Lookup(context.Background(), []string{"/opt/vt/plain"})
 	if err != nil || len(m["/opt/vt/plain"].Owners) != 1 || m["/opt/vt/plain"].Owners[0] != "vttest-2:1.0~rc1-1.noarch" {
 		t.Errorf("owner: %v %+v", err, m)
 	}

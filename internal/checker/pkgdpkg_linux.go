@@ -173,7 +173,15 @@ func (d *Dpkg) lockHeldOn(name string) (bool, error) {
 
 // Lookup reads every package's .list for the paths asked, and the .md5sums
 // of the packages that list one.
-func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
+func (d *Dpkg) Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
+	m, err := d.lookupDB(ctx, paths)
+	if cerr := ctx.Err(); cerr != nil { // a cancelled ctx is the answer
+		return nil, cerr
+	}
+	return m, err
+}
+
+func (d *Dpkg) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
 	info, err := d.chain(dpkgInfoRel).Open()
 	if err != nil {
 		if chainAbsent(err) {
@@ -207,6 +215,9 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 	owners := map[string][]string{}
 	folder := map[string]bool{}
 	for _, n := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		pkg, ok := strings.CutSuffix(n, ".list")
 		if !ok {
 			continue
@@ -267,6 +278,9 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 		return m, nil
 	}
 	for p, pk := range owners {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		e := PkgEntry{Owners: pk, Size: -1, Folder: folder[p]}
 		for _, o := range pk {
 			if st := stateOf(status, o); st != "" && e.State == "" {
