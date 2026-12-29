@@ -421,3 +421,45 @@ func TestReachFileGuards(t *testing.T) {
 		t.Errorf("panic: %v %s %d", ok, r, l)
 	}
 }
+
+// The line is that of the refused token, not of what follows it: a misspelled
+// result on line 2 with its semicolon on line 3 is a finding on line 2.
+func TestReachLineIsTheRefusedToken(t *testing.T) {
+	src := "polkit.addRule(function(a, s) {\n  return polkit.Result.YEZ\n;\n});\n"
+	if rr := reachOf(t, "10-a.rules", src); rr.OK || rr.Reason != ReasonParse || rr.Line != 2 {
+		t.Errorf("%+v", rr)
+	}
+}
+
+// A named function given to addAdminRule or addRule, alone and after a group
+// finding, and two registrations on one line.
+func TestReachNamedHandlersAndGluedRegistrations(t *testing.T) {
+	for _, reg := range []string{"addRule", "addAdminRule"} {
+		named := "polkit." + reg + "(function handler(action, subject) { return null; });\n"
+		byName := "polkit." + reg + "(handler);\n"
+		for _, g := range groupFindings {
+			for _, text := range []string{named, byName} {
+				src := wrap(g.admin, g.body) + text
+				rr := reachOf(t, "10-a.rules", src)
+				if rr.OK || groupOnly[rr.Reason] || rr.Line < 1 {
+					t.Errorf("%s after %s: %+v", reg, g.name, rr)
+				}
+				gv, gr, _ := ScanRulesBoth(newMem().put(etc, "10-a.rules", src), DefaultDirs(""))
+				if gv == None {
+					t.Errorf("%s after %s: group %s", reg, g.name, Describe(gv, gr))
+				}
+			}
+		}
+		for _, text := range []string{named, byName} {
+			if rr := reachOf(t, "10-a.rules", text); rr.OK || groupOnly[rr.Reason] || rr.Line != 1 {
+				t.Errorf("%s alone: %+v", reg, rr)
+			}
+		}
+	}
+	glued := "polkit.addRule(function(a, s) { return; }); polkit.addRule(function(a, s) { return; });\n"
+	// the same on one line with no semicolon between them is a syntax error
+	glued = strings.Replace(glued, "); polkit", ") polkit", 1)
+	if rr := reachOf(t, "10-a.rules", "\n"+glued); rr.OK || rr.Reason != ReasonParse || rr.Line != 2 {
+		t.Errorf("glued: %+v", rr)
+	}
+}

@@ -222,7 +222,8 @@ func Unmarshal(body []byte) (Message, error) {
 	if m.Type == TypeAdmin && m.Gen == 0 {
 		return Message{}, ErrFrame
 	}
-	// A `detail` is the process a held-groups refusal names: not empty, at
+	// A `detail` is the process a held-groups refusal names, or the rules file
+	// and line of rule_reaches_process: not empty, at
 	// most MaxDetail bytes, and exactly what checker.SafeDetail gives (so no
 	// byte that is not safe to show the member). Only `admin` may carry one;
 	// the field list refuses it elsewhere.

@@ -261,9 +261,9 @@ func TestReachDetail(t *testing.T) {
 		{"/etc/a b(c)-d_e.rules", 3, "/etc/a b(c)-d_e.rules:3"},
 		{"/etc/a\n\x1b[31m\xc3\xa9\"'$;|.rules", 1, "/etc/a???31m???????.rules:1"},
 		{"", 0, ""},
-		{long, 7, long[len(long)-94:] + ":7"},
-		{long, 0, long[len(long)-96:]},
-		{long, 123456, long[len(long)-89:] + ":123456"},
+		{long, 7, "..." + long[len(long)-91:] + ":7"},
+		{long, 0, "..." + long[len(long)-93:]},
+		{long, 123456, "..." + long[len(long)-86:] + ":123456"},
 		{"/e/x.rules", 1, "/e/x.rules:1"},
 	} {
 		got := ReachDetail(tc.path, tc.line)

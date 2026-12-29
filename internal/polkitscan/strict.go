@@ -414,6 +414,7 @@ func (p *parser) ret(c ctx) {
 		name := p.ident()
 		y, ok := results[name]
 		if !ok {
+			p.i-- // the finding is on the refused token, not on what follows it
 			fail(ReasonParse)
 		}
 		yes = y

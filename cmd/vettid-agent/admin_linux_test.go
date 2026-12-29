@@ -916,8 +916,7 @@ func TestRuleReachesTextNamesTheFileAndLine(t *testing.T) {
 	lr.mu.Lock()
 	got := lr.notCheckedText()
 	lr.mu.Unlock()
-	if !strings.Contains(got, "A polkit rule in /usr/share/polkit-1/rules.d/50-a.rules:12 keeps the polkit check from being done") ||
-		!strings.Contains(got, "not your doing") || !strings.Contains(got, "report it to VettID") || strings.Contains(got, "in a minute") {
+	if got != `The administrator check can't be done because of the polkit rules in "/usr/share/polkit-1/rules.d/50-a.rules:12". It couldn't show that they treat all of this account's programs alike, so this run or proxy is refused. This is not your doing. Tell your administrator. If a file there came with this computer's Linux distribution, your administrator can report it to VettID so that it can be listed.` {
 		t.Errorf("%q", got)
 	}
 	m = adminMsgGen(2, runhelper.AdminNotChecked, checker.CodeRuleReachesProcess)
@@ -926,14 +925,15 @@ func TestRuleReachesTextNamesTheFileAndLine(t *testing.T) {
 	lr.mu.Lock()
 	got = lr.notCheckedText()
 	lr.mu.Unlock()
-	if strings.ContainsAny(got, "\n\x1b") || !strings.Contains(got, "A polkit rule in /etc/a???31m.rules:1 keeps") {
+	if strings.ContainsAny(got, "\n\x1b") || !strings.Contains(got, `rules in "/etc/a???31m.rules:1". It couldn't`) {
 		t.Errorf("%q", got)
 	}
 	lr.applyAdmin(adminMsgGen(3, runhelper.AdminNotChecked, checker.CodeRuleReachesProcess))
 	lr.mu.Lock()
 	got = lr.notCheckedText()
 	lr.mu.Unlock()
-	if strings.Contains(got, " in /") || !strings.Contains(got, "A polkit rule on this computer keeps the polkit check from being done") {
+	if strings.Contains(got, `"`) || !strings.HasPrefix(got, "The administrator check can't be done because of the polkit rules on this computer. It couldn't show") ||
+		!strings.HasSuffix(got, "so that it can be listed.") {
 		t.Errorf("no file: %q", got)
 	}
 	// across the real framing

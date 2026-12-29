@@ -61,7 +61,7 @@ func TestPassReachingRuleMakesAClearAnswerNotChecked(t *testing.T) {
 			}
 			want = strings.ReplaceAll(want, "#", "?") // outside the alphabet
 			if len(want) > MaxDetail {                // the path is cut from the left
-				want = want[len(want)-MaxDetail:]
+				want = "..." + want[len(want)-(MaxDetail-3):]
 			}
 			if !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeRuleReachesProcess}) || r.Detail != want {
 				t.Errorf("%+v, want detail %q", r, want)
@@ -79,7 +79,7 @@ func TestPassReachDetailIsSafeAndShort(t *testing.T) {
 	id := e.request()
 	Run(e.cfg)
 	r, ok := e.result(id)
-	if !ok || !slices.Equal(r.NotChecked, []string{CodeRuleReachesProcess}) || len(r.Detail) != MaxDetail || !strings.HasSuffix(r.Detail, ".rules:2") ||
+	if !ok || !slices.Equal(r.NotChecked, []string{CodeRuleReachesProcess}) || len(r.Detail) != MaxDetail || !strings.HasSuffix(r.Detail, ".rules:2") || !strings.HasPrefix(r.Detail, "...") ||
 		r.Detail != SafeDetail(r.Detail) {
 		t.Errorf("%+v", r)
 	}

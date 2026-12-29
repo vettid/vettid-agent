@@ -246,8 +246,9 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 // ScanRulesBoth is one walk over the files that gives both answers: the
 // group verdict and reason of ScanRules, unchanged, and the result for
 // reaching the process. The first failing file of the reach result is the
-// first in polkit's order (by name, then by path), a folder's own failure
-// after the files'.
+// first in polkit's order (by name, then by path); a folder that can't be
+// opened or listed ends the walk before any file is read and is named first,
+// and a folder's own failure after the files' comes last.
 func ScanRulesBoth(src Source, dirs []string) (Verdict, Reason, ReachResult) {
 	return scanRules(src, dirs, true)
 }

@@ -144,10 +144,12 @@ type Result struct {
 	Reasons    []string `json:"reasons"`
 	NotChecked []string `json:"not_checked"`
 	Polkit     string   `json:"polkit"`
-	// Detail is the process a held-groups code is about (its pid and
-	// program, SafeDetail text), for the member's refusal text: written for
-	// groups_differ and groups_proc, and kept by the helper only for
-	// groups_differ; absent for every other result. Not part of the code.
+	// Detail is what a code is about, for the member's refusal text, in
+	// SafeDetail's alphabet: the process of a held-groups code (its pid and
+	// program; written for groups_differ and groups_proc), or the first
+	// rules file and line of rule_reaches_process (ReachDetail). The helper
+	// keeps it only for groups_differ and rule_reaches_process; absent for
+	// every other result. Not part of the code.
 	Detail string `json:"detail,omitempty"`
 	// ManagerPID and ManagerStart are the member's user manager as the
 	// checker read it over the bus while it scanned the groups the member
@@ -356,7 +358,8 @@ func safeBytes(s string, max int) string {
 // ReachDetail is the detail of rule_reaches_process: <path>:<line> of the
 // first failing rules file, or <path> alone for a failure of the file as a
 // whole (line 0), in SafeDetail's alphabet, at most MaxDetail bytes with the
-// line, the path cut from the left first (AGENT-LINUX-RUNTIME §11.4).
+// line, the path cut from the left first and then beginning with "..."
+// (AGENT-LINUX-RUNTIME §11.4).
 func ReachDetail(path string, line int) string {
 	suffix := ""
 	if line > 0 {
@@ -366,7 +369,13 @@ func ReachDetail(path string, line int) string {
 	if keep := MaxDetail - len(suffix); keep <= 0 {
 		p = ""
 	} else if len(p) > keep {
-		p = p[len(p)-keep:]
+		// cut on the left: it begins with "...", so that a file name's own
+		// words can't pass for ours, and the whole still fits
+		if keep < 3 {
+			p = p[len(p)-keep:]
+		} else {
+			p = "..." + p[len(p)-(keep-3):]
+		}
 	}
 	return p + suffix
 }

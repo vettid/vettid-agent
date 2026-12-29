@@ -168,8 +168,9 @@ type linuxRuns struct {
 	// results start no minute's wait (the checker is asked again at the next
 	// run, AGENT-LINUX-CHECKER §3.3, chosen).
 	checkerCode string
-	// checkerDetail is the process the held-groups code is about (its pid
-	// and program), as the helper sent it.
+	// checkerDetail is what the held-groups code (a process: its pid and
+	// program) or rule_reaches_process (a rules file and line) is about, as
+	// the helper sent it.
 	checkerDetail string
 	now           func() time.Time // the clock; tests replace it
 	client        *runhelper.Client
@@ -390,20 +391,20 @@ func textGroupsDiffer(detail string) string {
 	return t + ", so this run or proxy is refused. Sign out and in again, or end that process, and try again."
 }
 
-// textRuleReaches is the refusal for a polkit rule that can tell this
-// account's processes apart (AGENT-LINUX-RUNTIME §11.4, "Rules that reach the
-// process": the text names the rules file and line, says a polkit rule there
-// keeps the check from being done, that it is not the member's doing, and,
-// for a file of the distribution, that reporting it lets it be listed). The
-// detail is the file's path and the line ("<folder>/<name>:<line>", or the
-// path alone), made safe again here. It is never the file's text. A file that
-// can't be read or trusted is named the same way.
+// textRuleReaches is the refusal for polkit rules that can't be shown to
+// treat all of this account's programs alike (AGENT-LINUX-RUNTIME §11.4,
+// "Rules that reach the process": the text names the rules file and line, says
+// it is not the member's doing, and that a file of the distribution can be
+// reported so that it can be listed). The detail is the file's path and the
+// line ("<path>:<line>", or the path alone), made safe again here, and
+// shown in quotation marks so a file name's own words can't pass for ours.
+// It is never the file's text.
 func textRuleReaches(detail string) string {
-	t := "A polkit rule on this computer"
+	t := "The administrator check can't be done because of the polkit rules on this computer."
 	if d := checker.SafeDetail(detail); d != "" {
-		t = "A polkit rule in " + d
+		t = "The administrator check can't be done because of the polkit rules in \"" + d + "\"."
 	}
-	return t + " keeps the polkit check from being done (it can tell this account's processes apart, or its file can't be read as a rule), so this run or proxy is refused. This is not your doing. If that file comes with your distribution, report it to VettID so it can be listed. Tell your administrator."
+	return t + " It couldn't show that they treat all of this account's programs alike, so this run or proxy is refused. This is not your doing. Tell your administrator. If a file there came with this computer's Linux distribution, your administrator can report it to VettID so that it can be listed."
 }
 
 // Texts of the administrator check (NEW; chosen; not in the spec).
