@@ -149,6 +149,7 @@ func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log 
 	}
 	rc := NewResolverCopy(name, kept, log.Warn)
 	rc.Prepare()
+	rc.Refresh()
 	hc := HiddenConfig{File: vf, State: vstate, Log: log}
 	if hiddenTestConfig != nil {
 		hiddenTestConfig(&hc)

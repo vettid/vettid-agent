@@ -264,9 +264,20 @@ func refusalCode(res AdminResult) string {
 	return CodeMemberIsAdmin
 }
 
+// copyResolver puts the resolver's files as they are now in the runs' folder:
+// before a run start, and before the administrator check, whose own
+// programs (sudo looks up this computer's name) read them too. The answer of
+// the kept-socket look is the start's (TypeStart), not this one's.
+func (h *Helper) copyResolver() {
+	if h.cfg.Resolver != nil {
+		h.cfg.Resolver.Refresh()
+	}
+}
+
 // askMerged asks the administrator check and merges code, if any, into its
 // answer.
 func (h *Helper) askMerged(proxy bool, code string) AdminResult {
+	h.copyResolver()
 	ask := h.cfg.Admin
 	if proxy && h.cfg.AdminProxy != nil {
 		ask = h.cfg.AdminProxy
@@ -297,6 +308,7 @@ func (h *Helper) mergeCode(res AdminResult, code string) AdminResult {
 // check that could not be made, refuses as "not checked" with its own
 // reason, unless the check itself found the member an administrator.
 func (h *Helper) admin(proxy bool) AdminResult {
+	h.copyResolver()
 	// The two are asked at once, so the hidden-path check's wait and
 	// judging are counted in the helper's 10 s bound (§8) with the check's
 	// own (admincheck.Overall), not after it: with the checker's wait the

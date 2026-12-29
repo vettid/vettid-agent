@@ -232,8 +232,11 @@ func TestRootRunHelperNoResolverFolderRunsGoOn(t *testing.T) {
 	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
 		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
 	}
-	if _, err := os.Lstat(runhelper.ResolveDir); err == nil {
-		t.Skip("this computer has a resolver folder: the unit binds it")
+	// Where /etc/resolv.conf leads into resolved's folder the helper's own
+	// programs (sudo) need the files, and without a folder to copy there is
+	// no name resolution: that is a computer with resolved, not this case.
+	if l, err := os.Readlink("/etc/resolv.conf"); err == nil && strings.Contains(l, "systemd/resolve") {
+		t.Skip("this computer's resolv.conf leads into resolved's folder")
 	}
 	h := setupHelperWith(t, func(lines []string) []string {
 		out := slices.Clone(lines)

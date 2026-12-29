@@ -410,3 +410,33 @@ func TestStartCopiesTheFilesAndRefusesAKeptThatIsNotASocket(t *testing.T) {
 		t.Errorf("the copy at the start: %q %v", got, ok)
 	}
 }
+
+// The administrator check's own programs (sudo looks up this computer's name)
+// read the resolver's files too: they are in the runs' folder when the check
+// is asked, for a run start and for a proxy opening, before any run.
+func TestResolverCopyIsThereWhenTheAdministratorCheckIsAsked(t *testing.T) {
+	f := newCopyFx(t)
+	f.put(t, "resolv.conf", "nameserver 5.5.5.5\n", 0o644)
+	f.r.Prepare()
+	h := testHelper(t)
+	h.cfg.Resolver = f.r
+	for _, proxy := range []bool{false, true} {
+		os.Remove(filepath.Join(f.dir, "resolv.conf"))
+		seen := false
+		h.cfg.Admin = func(uint32) AdminResult {
+			_, seen = f.got("resolv.conf")
+			return AdminResult{Result: AdminClear}
+		}
+		h.cfg.AdminProxy = h.cfg.Admin
+		h.admin(proxy)
+		if !seen {
+			t.Errorf("proxy=%v: no copy when the check was asked", proxy)
+		}
+		os.Remove(filepath.Join(f.dir, "resolv.conf"))
+		seen = false
+		h.askMerged(proxy, "")
+		if !seen {
+			t.Errorf("askMerged proxy=%v: no copy when the check was asked", proxy)
+		}
+	}
+}

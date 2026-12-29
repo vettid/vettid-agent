@@ -414,8 +414,8 @@ func TestRootCheckerHelperListsOnRealSystemd(t *testing.T) {
 	if tf := show(t, RunHelperServiceUnit(n), "TemporaryFileSystem"); !strings.Contains(tf, "/run/systemd:ro") {
 		t.Errorf("systemd's TemporaryFileSystem=%q has no /run/systemd:ro", tf)
 	}
-	if rd := show(t, RunHelperServiceUnit(n), "RuntimeDirectory"); rd != "vettid-runhelper-"+n+"-view" {
-		t.Errorf("systemd's RuntimeDirectory=%q", rd)
+	if rd := show(t, RunHelperServiceUnit(n), "RuntimeDirectory"); rd != "vettid-runhelper-"+n+"-copy vettid-runhelper-"+n+"-view" {
+		t.Errorf("systemd's RuntimeDirectory=%q: the view and the copy folder", rd)
 	}
 	if rm := show(t, RunHelperServiceUnit(n), "RuntimeDirectoryMode"); rm != "0700" {
 		t.Errorf("systemd's RuntimeDirectoryMode=%q", rm)
