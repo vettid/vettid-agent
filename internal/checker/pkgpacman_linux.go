@@ -156,7 +156,7 @@ func runProgramWith(ctx context.Context, maxOut int, env []string, prog string, 
 // absent database.
 func chainAbsent(err error) bool { return errors.Is(err, unix.ENOENT) }
 
-// run runs prog under ctx: a cancelled ctx kills the child at once.
+// run runs prog under ctx: a canceled ctx kills the child at once.
 func (p *Pacman) run(ctx context.Context, prog string, args ...string) ([]byte, []byte, int, error) {
 	f := p.Run
 	if f == nil {
@@ -298,8 +298,8 @@ func (p *Pacman) WaitLock(ctx context.Context) error {
 
 // LockFree probes db.lck once.
 func (p *Pacman) LockFree() error {
-	// prepare ran in WaitLock or Lookup, so nothing is run here and the
-	// context is the background's.
+	// Asked only after a Lookup that succeeded (prepare has run, so nothing
+	// is run here); the context is the background's.
 	held, err := p.lockHeld(context.Background())
 	if err != nil {
 		return err
@@ -722,7 +722,7 @@ type mtreeRec struct {
 // as a lock taken during the read.
 func (p *Pacman) Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
 	m, err := p.lookupDB(ctx, paths)
-	// A cancelled ctx is the answer, whatever else went wrong or was
+	// A canceled ctx is the answer, whatever else went wrong or was
 	// swallowed on the way (a package in doubt, a child that was killed).
 	if cerr := ctx.Err(); cerr != nil {
 		return nil, cerr

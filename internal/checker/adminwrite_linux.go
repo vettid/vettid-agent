@@ -84,11 +84,18 @@ const (
 
 // NotCheckedPolicy is the policy part as written when nothing could be
 // checked: not checked with the one code, no digests and no files, the scan
-// of the rules and the subgid scan undecided. Never clear.
+// of the rules and the subgid scan undecided. Never clear. For
+// CodePolicyDeadline the two reasons are the canceled ones (the scans were cut
+// short); for any other code they are the neutral "not read" ones. It drops
+// external:policycheck, which is harmless: the result is not clear.
 func NotCheckedPolicy(code string) AdminPolicy {
+	rules, scan := RulesReasonUnset, ScanReasonUnset
+	if code == CodePolicyDeadline {
+		rules, scan = RulesReasonCanceled, ScanReasonCanceled
+	}
 	return AdminPolicy{
 		AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{code}},
-		Rules:     UndecidedRules(RulesReasonCanceled), Scan: UndecidedScan(ScanReasonCanceled),
+		Rules:     UndecidedRules(rules), Scan: UndecidedScan(scan),
 	}
 }
 

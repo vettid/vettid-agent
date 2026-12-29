@@ -62,7 +62,7 @@ type PkgBackend interface {
 	// path no package lists has no key, or an entry with no owners.
 	// ErrPkgNone says there is no such database here; any other error, that
 	// it exists but can't be read.
-	// A cancelled ctx stops the read, kills a program it runs, and is the
+	// A canceled ctx stops the read, kills a program it runs, and is the
 	// error returned (ctx.Err()).
 	Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error)
 }
@@ -431,7 +431,7 @@ func (c *PkgChecker) Check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		}
 		out[i] = c.judge(ctx, b, db, pl.in, pl.steps, pl.final, pl.stat)
 	}
-	// A file that stopped on a cancelled ctx is not a verdict.
+	// A file that stopped on a canceled ctx is not a verdict.
 	if err := ctx.Err(); err != nil {
 		return b, nil, err
 	}

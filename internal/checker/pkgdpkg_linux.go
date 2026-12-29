@@ -65,6 +65,7 @@ type Dpkg struct {
 	Poll     time.Duration
 	Now      func() (int64, error)                            // CLOCK_BOOTTIME ns (tests replace it)
 	Sleep    func(ctx context.Context, d time.Duration) error // sleeps (tests replace it)
+	loopHook func(loop, name string)                          // called in each loop of Lookup after its context check (tests)
 }
 
 // NewDpkg is the production dpkg backend.
@@ -175,7 +176,7 @@ func (d *Dpkg) lockHeldOn(name string) (bool, error) {
 // of the packages that list one.
 func (d *Dpkg) Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
 	m, err := d.lookupDB(ctx, paths)
-	if cerr := ctx.Err(); cerr != nil { // a cancelled ctx is the answer
+	if cerr := ctx.Err(); cerr != nil { // a canceled ctx is the answer
 		return nil, cerr
 	}
 	return m, err
@@ -217,6 +218,9 @@ func (d *Dpkg) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntr
 	for _, n := range names {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if d.loopHook != nil {
+			d.loopHook("list", n)
 		}
 		pkg, ok := strings.CutSuffix(n, ".list")
 		if !ok {
@@ -280,6 +284,9 @@ func (d *Dpkg) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntr
 	for p, pk := range owners {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if d.loopHook != nil {
+			d.loopHook("owner", p)
 		}
 		e := PkgEntry{Owners: pk, Size: -1, Folder: folder[p]}
 		for _, o := range pk {

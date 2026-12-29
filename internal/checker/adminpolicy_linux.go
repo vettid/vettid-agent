@@ -25,6 +25,9 @@ import (
 	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
+// policyClock is the clock of the policy check's bounds (tests count its reads).
+var policyClock = Boottime
+
 // Paths of the two files whose digests the policy part records (§11.5).
 const (
 	SubgidPath   = "/etc/subgid"
@@ -135,13 +138,13 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 	return func(ctx context.Context) AdminPolicy {
 		p := AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}},
 			Rules: UndecidedRules(RulesReasonNoDigest), Scan: UndecidedScan(ScanReasonUnset)}
-		start, err := Boottime()
+		start, err := policyClock()
 		if err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoClock)
 			return p
 		}
 		now := func() int64 {
-			if t, err := Boottime(); err == nil {
+			if t, err := policyClock(); err == nil {
 				return t
 			}
 			return start + int64(time.Hour) // a clock that failed ends the bound
@@ -191,7 +194,7 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 // the verdict stands only if D is d still.
 //
 // ctx is checked before each folder and each file the scan reads (the source
-// is wrapped, as ScanRules takes no context), so a cancelled ctx stops the
+// is wrapped, as ScanRules takes no context), so a canceled ctx stops the
 // scan at the next one and the verdict is undecided.
 func scanRulesAround(ctx context.Context, in Inputs, src polkitscan.Source, d, m string, now func() int64) AdminRules {
 	dirs := in.RulesDirs()
