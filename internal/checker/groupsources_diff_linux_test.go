@@ -320,7 +320,7 @@ func TestNssDifferential(t *testing.T) {
 		if blind {
 			refuse = !blindGroupLineOnly(text)
 		} else {
-			refuse = ReadGroupSources(root).Refuse
+			refuse = ReadGroupSources(root, "").Refuse
 		}
 		if refuse && i >= formsStart {
 			t.Errorf("case %d: the rule refused a form of the closed list:\n%q", i, text)

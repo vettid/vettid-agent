@@ -20,3 +20,16 @@ func RunRootPath(n string) string { return path.Join(RunRootBase, n) }
 
 // UnitDir is where install writes the helper's unit (AGENT-LINUX-RUNTIME §6).
 const UnitDir = "/etc/systemd/system"
+
+// ViewDir is pairing n's view folder: a RuntimeDirectory= of the helper's unit
+// (root, 0700), made by systemd when the helper starts and removed when it
+// stops. One folder for each pairing, so that units of several pairings
+// never share or remove each other's (chosen; not in the spec).
+func ViewDir(n string) string { return path.Join("/run", "vettid-runhelper-"+n+"-view") }
+
+// ViewUserdb is where the unit binds /run/systemd/userdb, read only, into the
+// view. The unit hides /run/systemd, and this is the only way the helper reads
+// the folder: ViewDir is root's and 0700, so the runs it starts (other
+// accounts') can't enter it. The helper's scan of the group sources is given
+// this folder (checker.ReadGroupSources), and refuses when it is not whole.
+func ViewUserdb(n string) string { return path.Join(ViewDir(n), "userdb") }

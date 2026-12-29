@@ -608,7 +608,7 @@ func TestUnbuiltPolicy(t *testing.T) {
 		t.Fatalf("%+v", p)
 	}
 	// The group sources' digest is read under the inputs' root (§11.4).
-	if p.GroupSrc != ReadGroupSources(polk).Digest || !digestRE.MatchString(p.GroupSrc) {
+	if p.GroupSrc != ReadGroupSources(polk, "").Digest || !digestRE.MatchString(p.GroupSrc) {
 		t.Fatalf("group sources: %+v", p)
 	}
 	q := UnbuiltPolicy(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background())

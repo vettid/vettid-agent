@@ -397,6 +397,12 @@ func textGroupsDiffer(detail string) string {
 // read). Both texts are a proposal,
 // for approval; the code name's spec text follows in a later AGENT-LINUX-RUNTIME round.
 func textGroupsSource(detail string) string {
+	// The run helper's view of systemd's userdb folder is missing or not
+	// whole (the unit was just started or changed): the same text as for no
+	// source to name, which says to try again.
+	if checker.UserdbViewDetail(detail) {
+		detail = ""
+	}
 	if d := checker.SafeDetail(detail); d != "" {
 		return "The administrator check can't be done because this computer may also take group memberships from \"" + d + "\". Only the local group file is supported, so this run or proxy is refused. This is not your doing. Tell your administrator."
 	}

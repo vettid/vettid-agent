@@ -62,10 +62,22 @@ type groupScan func(ctx context.Context, uid uint32, managerPID func(context.Con
 // system's) in production, a test's own where the system's can't be read.
 var groupsRoot string
 
-// scanGroups is the production scan: the checker's own, unchanged.
-func scanGroups(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error), managerStart uint64) (string, string) {
-	return (&checker.ProcGroups{GroupsRoot: groupsRoot, ManagerPID: managerPID, ManagerStart: managerStart}).Scan(ctx, uid)
+// scanGroups is the production scan of pairing name's helper: the checker's
+// own, unchanged, except that the userdb sockets' folder is the helper's view
+// of it (ViewUserdb), because the unit hides /run/systemd (§11.4, "Group
+// sources"). The folder given by groupsUserdb replaces it in tests.
+func scanGroups(name string) groupScan {
+	return func(ctx context.Context, uid uint32, managerPID func(context.Context, uint32) (int, error), managerStart uint64) (string, string) {
+		userdb := ViewUserdb(name)
+		if groupsUserdb != "" {
+			userdb = groupsUserdb
+		}
+		return (&checker.ProcGroups{GroupsRoot: groupsRoot, GroupsUserdb: userdb, ManagerPID: managerPID, ManagerStart: managerStart}).Scan(ctx, uid)
+	}
 }
+
+// groupsUserdb replaces the view's folder in tests ("": the view).
+var groupsUserdb string
 
 // managerFrom is the ManagerPID of the helper's scan, built from the user
 // manager the checker named in the result accepted for this request: its pid

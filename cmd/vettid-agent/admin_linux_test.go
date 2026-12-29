@@ -973,6 +973,23 @@ func TestGroupsSourceTexts(t *testing.T) {
 	}
 }
 
+// The run helper's view of the userdb folder missing or not whole is not a
+// source to name: the text says to try again.
+func TestGroupsSourceViewTextsSayTryAgain(t *testing.T) {
+	for _, d := range []string{checker.DetailUserdbViewMissing, checker.DetailUserdbViewUnsafe, checker.DetailUserdbNoDynamicUser} {
+		lr := newAdminRuns()
+		m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsSource)
+		m.Detail = d
+		lr.applyAdmin(m)
+		lr.mu.Lock()
+		got := lr.notCheckedText()
+		lr.mu.Unlock()
+		if got != textGroupsSource("") || !strings.Contains(got, "Try again in a minute") || strings.Contains(got, "userdb") {
+			t.Errorf("%s: %q", d, got)
+		}
+	}
+}
+
 // groups_db is back to the account's or root's groups that couldn't be read:
 // its own text, and no detail.
 func TestGroupsDBTextIsItsOwn(t *testing.T) {

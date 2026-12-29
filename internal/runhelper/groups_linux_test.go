@@ -137,7 +137,7 @@ func TestHelperScanOverrunIsBudget(t *testing.T) {
 	defer func() { groupsRoot = "" }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if code, _ := scanGroups(ctx, uint32(os.Getuid()), managerFrom(0, 0), 0); code != checker.CodeBudget && code != checker.CodeGroupsDB && code != checker.CodeGroupsProc {
+	if code, _ := scanGroups("work")(ctx, uint32(os.Getuid()), managerFrom(0, 0), 0); code != checker.CodeBudget && code != checker.CodeGroupsDB && code != checker.CodeGroupsProc {
 		t.Errorf("the real scan with no time: %q", code)
 	}
 }

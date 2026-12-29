@@ -17,8 +17,8 @@ import (
 // The helper's own scan of the groups the member holds is the real one in
 // this build too (it needs nothing the stand-in lacks); the stand-in has no
 // user manager to name, so no "(sd-pam)" is exempt.
-func startExternal(_ string, memberUID uint32, _ *slog.Logger) admincheck.External {
+func startExternal(name string, memberUID uint32, _ *slog.Logger) admincheck.External {
 	return withGroupScan(func(context.Context) admincheck.ExternalResult {
 		return admincheck.ExternalResult{Reported: []string{"external:runtest_standin"}}
-	}, memberUID, scanGroups)
+	}, memberUID, scanGroups(name))
 }

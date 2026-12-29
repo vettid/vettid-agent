@@ -169,7 +169,7 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 		// The digest of what decides in the group sources (§11.4, "Group
 		// sources"), recorded for the run-start comparison, which isn't wired
 		// yet; made whether they pass.
-		gsr := ReadGroupSources(in.Root)
+		gsr := ReadGroupSources(in.Root, "")
 		p.GroupSrc = gsr.Digest
 		if sc != nil {
 			p.Scan = sc.VerdictWith(ctx, p.Subgid, p.Nsswitch, gsr)
