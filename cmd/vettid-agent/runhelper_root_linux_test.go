@@ -1764,7 +1764,8 @@ func TestRootRunHelperHiddenInputsAreNotChecked(t *testing.T) {
 }
 
 // The helper itself can't reach the system bus either: its unit hides
-// /run/dbus and /run/systemd/private from it, so it can't ask polkit or
+// /run/dbus, and puts a tmpfs over /run/systemd, where systemd's private
+// socket is not there, so it can't ask polkit or
 // logind (those are asked by a separate checker, AGENT-LINUX-RUNTIME
 // §11.4), and a helper that is led astray can't set linger, start units
 // or call any other bus method. The same socket, from outside, answers.
@@ -1788,9 +1789,16 @@ func TestRootRunHelperCannotReachTheBus(t *testing.T) {
 			c.Close()
 			t.Errorf("a connection to %s from inside the helper's unit succeeded", p)
 		}
-		// What the unit leaves in its place is an inaccessible node (mode
-		// 0000), not the service's socket.
-		if fi, err := os.Stat(via); err == nil && fi.Mode().Perm() != 0 {
+		// What the unit leaves in place of the bus is an inaccessible node
+		// (mode 0000), not the service's socket; of systemd's private socket,
+		// nothing (the tmpfs has none).
+		fi, err := os.Stat(via)
+		switch {
+		case p == "/run/systemd/private":
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s is in the helper's view: %v %v", p, fi, err)
+			}
+		case err == nil && fi.Mode().Perm() != 0:
 			t.Errorf("%s is visible to the helper: mode %v", p, fi.Mode())
 		}
 	}

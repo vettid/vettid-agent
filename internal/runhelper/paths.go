@@ -2,7 +2,11 @@ package runhelper
 
 // The paths are Linux paths on every build (the unit tests run on Windows too),
 // so they are joined with path, never filepath.
-import "path"
+import (
+	"path"
+	"slices"
+	"strings"
+)
 
 // SocketDir is the folder of the helpers' sockets (root, 0755).
 const SocketDir = "/run/vettid-runhelper"
@@ -33,3 +37,42 @@ func ViewDir(n string) string { return path.Join("/run", "vettid-runhelper-"+n+"
 // accounts') can't enter it. The helper's scan of the group sources is given
 // this folder (checker.ReadGroupSources), and refuses when it is not whole.
 func ViewUserdb(n string) string { return path.Join(ViewDir(n), "userdb") }
+
+// SystemdSockets are the four sockets under /run/systemd that are not Varlink
+// and are never judged: the journal's three (dev-log, socket, stdout) and
+// notify. Runs log through them.
+var SystemdSockets = []string{
+	"/run/systemd/journal/dev-log",
+	"/run/systemd/journal/socket",
+	"/run/systemd/journal/stdout",
+	"/run/systemd/notify",
+}
+
+// ResolveDir is the resolver's folder under /run/systemd. The unit does not
+// bind it, but the files in SystemdBound and the sockets in it that install
+// kept (HelperOptions.KeptSockets).
+const ResolveDir = "/run/systemd/resolve"
+
+// SystemdBound are what the helper's unit always binds back, read only, into
+// the empty tmpfs it puts over /run/systemd (AGENT-LINUX-RUNTIME §6): the
+// four sockets above and the resolver's two files, which the libc resolver
+// reads (/etc/resolv.conf links to the second). Everything else under
+// /run/systemd is not there for the helper and the runs, so no list names it.
+// What is bound is each file or socket by itself, not a folder: a socket that
+// is not bound needs no hiding, and the unit can't hide one in a folder it
+// binds when SELinux does not let the manager mount over it (it refuses it for
+// the journal's Varlink socket, labeled syslogd_var_run_t, on every system
+// measured, and for the resolver's on AlmaLinux 10: an AVC on mounton, and the
+// unit fails with 226) (chosen; not in the spec).
+var SystemdBound = append(slices.Clone(SystemdSockets), ResolveDir+"/stub-resolv.conf", ResolveDir+"/resolv.conf")
+
+// UnderResolve says whether p is under the resolver's folder, the one place
+// under /run/systemd whose sockets are judged: install keeps the ones that
+// serve only the allowed interfaces (bound back) and leaves the others out.
+func UnderResolve(p string) bool { return underResolve("/run/systemd", p) }
+
+// underResolve is UnderResolve for the folder dir that is judged (the folder's
+// name below it is the same).
+func underResolve(dir, p string) bool {
+	return strings.HasPrefix(p, dir+strings.TrimPrefix(ResolveDir, "/run/systemd")+"/")
+}

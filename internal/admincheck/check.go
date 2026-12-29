@@ -146,7 +146,15 @@ type Config struct {
 // "/dev" is there for PrivateDevices=yes, which gives the unit a minimal
 // /dev of its own (no input lives there; listing it keeps the test that
 // derives the list from the unit honest about every option that hides).
-var UnitHidden = []string{"/home", "/root", "/run/user", "/tmp", "/var/tmp", "/dev", "/dev/shm", "/run/dbus", "/run/systemd/private"}
+//
+// "/run/systemd" is all of it: the unit puts an empty tmpfs over the folder
+// (systemd's private socket and Manager socket, the userdb sockets and every
+// other entry are not there), and binds back only the journal's three sockets,
+// notify, the resolver's folder and the empty nodes, none of which the check
+// reads; the whole folder counts as unread, which only errs towards "could not
+// check". A path under it that is not there is hidden, so the absence of
+// /run/systemd/private is no sign of anything.
+var UnitHidden = []string{"/home", "/root", "/run/user", "/tmp", "/var/tmp", "/dev", "/dev/shm", "/run/dbus", "/run/systemd"}
 
 // ResolvedHidden gives the link-resolved form of each UnitHidden entry that
 // differs from it (/home -> /var/home on some systems): a path reached by

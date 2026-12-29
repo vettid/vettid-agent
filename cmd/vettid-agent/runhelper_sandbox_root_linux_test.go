@@ -1,0 +1,187 @@
+//go:build linux
+
+package main
+
+// The helper's unit with the tmpfs over /run/systemd (AGENT-LINUX-RUNTIME §6,
+// §11.4 "Group sources"), as root on a real systemd: what the helper sees of
+// the folder, the view of the userdb sockets that only the helper can read, and
+// the refusal of a helper whose view is not whole. Run as root with
+// VETTID_TEST_LINUX_ROOT=1 (see runhelper_root_linux_test.go).
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/vettid/vettid-agent/internal/runhelper"
+)
+
+// held starts a run that keeps the helper up and gives the helper's pid; the
+// run's end is waited for in cleanup.
+func heldHelper(t *testing.T, h *hEnv) int {
+	t.Helper()
+	done := holdRun(t, h)
+	t.Cleanup(func() { <-done })
+	return h.mainPID()
+}
+
+func namesIn(t *testing.T, dir string) []string {
+	t.Helper()
+	des, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, d := range des {
+		out = append(out, d.Name())
+	}
+	slices.Sort(out)
+	return out
+}
+
+// /run/systemd in the helper holds the empty tmpfs, with only what the unit
+// binds back: nothing of systemd's private socket, its Manager's socket or
+// the userdb sockets, which the runs would otherwise reach.
+func TestRootRunHelperSystemdFolderIsTheTmpfs(t *testing.T) {
+	h := setupHelper(t)
+	pid := heldHelper(t, h)
+	root := "/proc/" + strconv.Itoa(pid) + "/root"
+	for _, n := range namesIn(t, root+"/run/systemd") {
+		// incoming is the empty mount point that systemd 257 makes in a
+		// unit's namespace for the propagation of mounts into it.
+		if !slices.Contains([]string{"inaccessible", "incoming", "journal", "notify", "resolve"}, n) {
+			t.Errorf("/run/systemd/%s is in the helper's view", n)
+		}
+	}
+	for _, n := range []string{"private", "io.systemd.Manager", "userdb"} {
+		if _, err := os.Lstat(root + "/run/systemd/" + n); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("/run/systemd/%s: %v", n, err)
+		}
+	}
+	// Of the journal only its three plain sockets are bound, not its Varlink
+	// socket or its folders, and of the resolver only what install keeps and
+	// the two files, not the folder: its other sockets are not there.
+	if got := namesIn(t, root+"/run/systemd/journal"); !slices.Equal(got, []string{"dev-log", "socket", "stdout"}) {
+		t.Errorf("/run/systemd/journal in the helper's view holds %v", got)
+	}
+	// What a run needs is there, read only: a socket of the journal, and
+	// the nodes the hidden-path check compares with.
+	for _, p := range []string{"/run/systemd/journal/dev-log", "/run/systemd/journal/socket", "/run/systemd/inaccessible/sock", "/run/systemd/inaccessible/dir"} {
+		if _, err := os.Lstat("/" + strings.TrimPrefix(p, "/")); err != nil {
+			continue // not on this machine
+		}
+		if _, err := os.Lstat(root + p); err != nil {
+			t.Errorf("%s is not shown: %v", p, err)
+		}
+	}
+	for _, p := range runhelper.SystemdBound[4:] {
+		if _, err := os.Lstat(p); err != nil {
+			continue // not on this machine
+		}
+		if _, err := os.Lstat(root + p); err != nil {
+			t.Errorf("%s is not shown: %v", p, err)
+		}
+	}
+	if des, err := os.ReadDir(root + runhelper.ResolveDir); err == nil {
+		for _, d := range des {
+			if !slices.Contains(runhelper.SystemdBound, runhelper.ResolveDir+"/"+d.Name()) {
+				t.Errorf("%s/%s is in the helper's view, which binds only the resolver's files", runhelper.ResolveDir, d.Name())
+			}
+		}
+	}
+}
+
+// The view of the userdb sockets is the helper's own: root's, 0700, holding a
+// read-only bind of the real folder; an account that is not root, as a run's
+// is, can't list or enter it, and there is no other view.
+func TestRootRunHelperUserdbViewIsOnlyTheHelpers(t *testing.T) {
+	h := setupHelper(t)
+	pid := heldHelper(t, h)
+	root := "/proc/" + strconv.Itoa(pid) + "/root"
+	view := runhelper.ViewDir(h.name)
+	fi, err := os.Lstat(root + view)
+	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("the view folder: %v %v", fi, err)
+	}
+	if got, want := namesIn(t, root+runhelper.ViewUserdb(h.name)), namesIn(t, "/run/systemd/userdb"); !slices.Equal(got, want) {
+		t.Errorf("the view lists %v, the real folder %v", got, want)
+	}
+	if !slices.Contains(namesIn(t, root+runhelper.ViewUserdb(h.name)), "io.systemd.DynamicUser") {
+		t.Error("the view has no io.systemd.DynamicUser")
+	}
+	// Only root: inside the helper's own mount namespace, as nobody.
+	for _, p := range []string{view, runhelper.ViewUserdb(h.name), runhelper.ViewUserdb(h.name) + "/io.systemd.DynamicUser"} {
+		out, err := exec.Command("nsenter", "-t", strconv.Itoa(pid), "-m", "--",
+			"setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--", "ls", "-la", p).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "Permission denied") {
+			t.Errorf("nobody listing %s in the helper's namespace: %v %s", p, err, out)
+		}
+	}
+	// The real folder is not there for nobody or anyone else.
+	out, err := exec.Command("nsenter", "-t", strconv.Itoa(pid), "-m", "--",
+		"setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--", "ls", "/run/systemd/userdb").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "No such file") {
+		t.Errorf("nobody listing /run/systemd/userdb: %v %s", err, out)
+	}
+	// The bind is read only.
+	if err := os.WriteFile(root+runhelper.ViewUserdb(h.name)+"/vt-probe", nil, 0o600); err == nil {
+		_ = os.Remove(root + runhelper.ViewUserdb(h.name) + "/vt-probe")
+		t.Error("a write into the view succeeded")
+	}
+}
+
+func nssNamesSystemd(t *testing.T) {
+	t.Helper()
+	b, err := os.ReadFile("/etc/nsswitch.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(l, "group:") && strings.Contains(l, "systemd") {
+			return
+		}
+	}
+	t.Skip("this computer's nsswitch.conf does not name systemd for groups")
+}
+
+// A helper whose view is not whole refuses every run, as "not checked" with
+// the text that says to try again: the bind of the userdb folder taken out of
+// the unit, and the view folder open to others. The same unit with them in
+// serves the run.
+func TestRootRunHelperUserdbViewNotWholeRefuses(t *testing.T) {
+	nssNamesSystemd(t)
+	for name, change := range map[string]func(string) (string, bool){
+		"no bind": func(l string) (string, bool) {
+			return l, !strings.HasPrefix(l, "BindReadOnlyPaths=/run/systemd/userdb:")
+		},
+		"mode 0755": func(l string) (string, bool) {
+			return strings.Replace(l, "RuntimeDirectoryMode=0700", "RuntimeDirectoryMode=0755", 1), true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := setupHelperWith(t, func(lines []string) []string {
+				var out []string
+				for _, l := range lines {
+					if l, keep := change(l); keep {
+						out = append(out, l)
+					}
+				}
+				return out
+			})
+			res := h.connector("steps", "VT_STEPS=whoami")
+			if len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, "Try again in a minute") || !strings.Contains(res[0].Err, "group memberships only from the local group file") {
+				t.Errorf("%+v", res)
+			}
+		})
+	}
+	t.Run("whole", func(t *testing.T) {
+		h := setupHelper(t)
+		if res := h.connector("steps", "VT_STEPS=whoami"); len(res) != 1 || res[0].Err != "" || !res[0].Started {
+			t.Errorf("the whole unit: %+v", res)
+		}
+	})
+}

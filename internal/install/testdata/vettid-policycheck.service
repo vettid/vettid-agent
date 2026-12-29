@@ -32,7 +32,9 @@ ProtectSystem=strict
 ProtectHome=yes
 ReadOnlyPaths=/run
 ReadWritePaths=/etc/vettid-agent /run/vettid-policycheck
-InaccessiblePaths=-/run/dbus -/run/systemd/private
+InaccessiblePaths=-/run/dbus
+TemporaryFileSystem=/run/systemd:ro
+BindReadOnlyPaths=-/run/systemd/userdb
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 
 [Install]
