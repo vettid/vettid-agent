@@ -936,11 +936,14 @@ func TestPassPairingsFolderCannotBeOpenedOrListed(t *testing.T) {
 // start can't be written the record is removed. The markers stay in all of
 // them, and no result is written.
 func TestPassListFailedLeavesAnUnendedRecord(t *testing.T) {
+	var curRoot string
+	p0 := func(*testing.T) string { return curRoot }
 	cases := []struct {
-		name   string
-		before *PassRecord // nil: no record
-		full   bool        // the record can't be written
-		want   func(t *testing.T, rec PassRecord, err error)
+		name    string
+		before  *PassRecord // nil: no record
+		full    bool        // the record can't be written
+		garbled bool        // the record is there but can't be read
+		want    func(t *testing.T, rec PassRecord, err error)
 	}{
 		{name: "ended", before: &PassRecord{BootID: bootA, Start: 1, End: 2}, want: func(t *testing.T, rec PassRecord, err error) {
 			if err != nil || rec.Ended() || rec.Start != 1_000_000_000 || rec.BootID != bootA {
@@ -955,6 +958,11 @@ func TestPassListFailedLeavesAnUnendedRecord(t *testing.T) {
 		{name: "unfinished", before: &PassRecord{BootID: bootA, Start: 500, End: NoEnd}, want: func(t *testing.T, rec PassRecord, err error) {
 			if err != nil || rec.Ended() || rec.Start != 500 {
 				t.Errorf("want the older start unchanged: %+v %v", rec, err)
+			}
+		}},
+		{name: "unreadable", garbled: true, want: func(t *testing.T, rec PassRecord, err error) {
+			if b, rerr := os.ReadFile(filepath.Join(p0(t), "state", RecordName)); rerr != nil || string(b) != "garbled" {
+				t.Errorf("want the unreadable record as it was: %q %v", b, rerr)
 			}
 		}},
 		{name: "full disk", before: &PassRecord{BootID: bootA, Start: 1, End: 2}, full: true, want: func(t *testing.T, rec PassRecord, err error) {
@@ -973,6 +981,12 @@ func TestPassListFailedLeavesAnUnendedRecord(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				if c.garbled {
+					if err := os.WriteFile(filepath.Join(p.root, "state", RecordName), []byte("garbled"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				curRoot = p.root
 				if err := p.env.State.SetMarker("ghost"); err != nil {
 					t.Fatal(err)
 				}
