@@ -10,6 +10,7 @@ package install
 
 import (
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/vettid/vettid-agent/internal/checker"
@@ -137,9 +138,7 @@ var polkitBases = []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/p
 // trigger limit is written out, as the other path units' is.
 //
 // Also watched: each of the allowed helper programs (checker.HelperPrograms,
-// a fixed list). The resolved targets of the linked .policy files are in a
-// drop-in of this unit (SyncPolicyTargets), since the set is found by the
-// package check and changes.
+// a fixed list).
 func PolicyCheckWatchText() string {
 	return policyCheckWatchText(checker.HelperPrograms())
 }
@@ -322,4 +321,23 @@ func CheckerSharedTmpfilesText() string { return dLines(checker.BaseDir) }
 // (chosen; not in the spec).
 func PolicyCheckTmpfilesText() string {
 	return dLines(PolicyCheckDir, PolicyCheckDir+"/tmp", PolicyCheckDir+"/req", PolicyCheckDir+"/quarantine", PolicyCheckStateDir)
+}
+
+// unitPathValue is p as the value of PathChanged= in a unit file, and false
+// for a path the unit file can't hold. Measured on systemd 255 to 259: the
+// value is the rest of the line, so a space is plain; `%` is a specifier and
+// is written `%%`; a backslash is plain, except as the last character of the
+// line, which continues the line, so a path ending in one can't be written;
+// leading or trailing white space is cut off, so a path with it can't be
+// written either; a quote is plain text, not quoting.
+func unitPathValue(p string) (string, bool) {
+	if !path.IsAbs(p) || path.Clean(p) != p || p == "/" || strings.HasSuffix(p, `\`) || strings.TrimSpace(p) != p {
+		return "", false
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	return strings.ReplaceAll(p, "%", "%%"), true
 }

@@ -320,10 +320,6 @@ func RemoveChecker(h Host, n string) error {
 				return err
 			}
 		}
-		// The drop-in of the watch (the resolved targets) goes with its unit.
-		if err := os.RemoveAll(h.path(UnitDir + "/" + PolicyCheckPathDropInDir)); err != nil {
-			return err
-		}
 		for _, d := range []string{PolicyCheckDir, PolicyCheckStateDir} { // the record and markers go with the last pairing
 			if err := os.RemoveAll(h.path(d)); err != nil {
 				return err
