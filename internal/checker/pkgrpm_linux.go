@@ -216,6 +216,13 @@ func (r *Rpm) prepare(ctx context.Context) error {
 	if !rpmCleanAbs(db) || !rpmCleanAbs(lock) {
 		return fmt.Errorf("%w: rpm's database or lock path is not a clean absolute path", errUnread)
 	}
+	// rpm writes its -shm and -wal files and its lock files in the database
+	// folder, so the unit makes only the two folders writable; a folder that
+	// rpm names other than these gives pkg_database at once, before any
+	// `rpm -q`, since rpm's own write would fail there (§2, §11.4).
+	if db != "/var/lib/rpm" && db != "/usr/lib/sysimage/rpm" {
+		return fmt.Errorf("%w: rpm's database folder is not one of the two it may write", errUnread)
+	}
 	r.dbLog, r.dbRel = db, strings.Split(strings.TrimPrefix(db, "/"), "/")
 	r.lockLog = lock
 	dir, base := path.Split(lock)
@@ -718,6 +725,12 @@ func (r *Rpm) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntry
 	}
 	defer unix.Close(dfd)
 	before, err := r.fingerprint(dfd)
+	if errors.Is(err, ErrPkgNone) {
+		// The folder is there and holds no database: no `rpm -q` is run, since
+		// a root rpm in an empty folder that is writable makes one and answers
+		// "not installed" (§2, §11.4).
+		return nil, ErrPkgEmptyDB
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -159,7 +159,9 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 	}
 
 	var late []*Pairing
-	failed = e.sweep(ctx, root, pairings, &sum, &late) || failed
+	if len(pairings) > 0 { // no pairing, no package check
+		failed = e.sweep(ctx, root, pairings, &sum, &late) || failed
+	}
 	if len(late) > 0 {
 		failed = e.lateRound(root, late, &sum) || failed
 	}
