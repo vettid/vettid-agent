@@ -344,11 +344,13 @@ func parseNssLine(v string) ([]nssEntry, bool) {
 
 // actionGoesOn parses the actions of one bracket (`status=action`, a status
 // possibly negated with "!") and says whether it is well formed and whether
-// it goes on past a success (continue or merge for a success).
-func actionGoesOn(act string) (ok, goesOn bool) {
+// it goes on past a success: goesOn for continue or merge on a success, and
+// continues for continue alone (a merge keeps the hit; a continue loses it,
+// since glibc ends with "not found").
+func actionGoesOn(act string) (ok, goesOn, continues bool) {
 	f := strings.Fields(act)
 	if len(f) == 0 {
-		return false, false
+		return false, false, false
 	}
 	for _, a := range f {
 		st, action, found := strings.Cut(strings.ToLower(a), "=")
@@ -357,22 +359,23 @@ func actionGoesOn(act string) (ok, goesOn bool) {
 		switch st {
 		case "success", "notfound", "unavail", "tryagain":
 		default:
-			return false, false
+			return false, false, false
 		}
 		switch action {
 		case "return":
 		case "continue", "merge":
 			if neg != (st == "success") {
 				goesOn = true // it applies to a success
+				continues = continues || action == "continue"
 			}
 		default:
-			return false, false
+			return false, false, false
 		}
 		if !found {
-			return false, false
+			return false, false, false
 		}
 	}
-	return true, goesOn
+	return true, goesOn, continues
 }
 
 // judgeNsswitch applies the rule to the `group:`, `initgroups:` and
@@ -391,9 +394,13 @@ func judgeNsswitch(b []byte, refuse func(string)) (systemd, sss bool) {
 	// takes a "#" for a comment only at the start of a line (after any
 	// isspace byte), ends the database's name at a space, a tab or a colon,
 	// and matches it case-sensitively (process_line).
-	for _, l := range strings.Split(string(b), "\n") {
+	ls := strings.Split(string(b), "\n")
+	for n, l := range ls {
 		if strings.HasPrefix(strings.TrimLeft(l, " \t\v\f\r"), "#") {
 			continue // a comment is a whole line only: a "#" later in a line is a word
+		}
+		if n == len(ls)-1 && strings.TrimLeft(l, " \t\v\f\r") != "" {
+			bad = true // a last line with no newline (glibc may skip it) that isn't a comment or blank
 		}
 		for i := 0; i < len(l); i++ {
 			if c := l[i]; c != '\t' && (c < 0x20 || c > 0x7e) {
@@ -413,7 +420,7 @@ func judgeNsswitch(b []byte, refuse func(string)) (systemd, sss bool) {
 		}
 		for _, e := range es {
 			if e.hasAct {
-				if aok, _ := actionGoesOn(e.act); !aok {
+				if aok, _, _ := actionGoesOn(e.act); !aok {
 					bad = true // glibc rejects the whole file
 				}
 			}
@@ -441,7 +448,10 @@ func judgeNsswitch(b []byte, refuse func(string)) (systemd, sss bool) {
 				refuse(e.word)
 			}
 			if i == 0 && e.hasAct {
-				if _, goesOn := actionGoesOn(e.act); db == "passwd" && goesOn {
+				// After the first word (files) no action may go on past a
+				// success: for passwd's, not even a merge; for the other two,
+				// not a continue (a merge keeps the hit, §11.4).
+				if _, goesOn, continues := actionGoesOn(e.act); db == "passwd" && goesOn || db != "passwd" && continues {
 					refuse("")
 				}
 			}

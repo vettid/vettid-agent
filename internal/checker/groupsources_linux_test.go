@@ -80,16 +80,20 @@ func TestGroupSourcesPass(t *testing.T) {
 		nss   string
 		paths []string
 	}{
-		"debian 12":                {"passwd: files\ngroup: files\ninitgroups: files\n", nil},
-		"debian 13":                {"passwd: files systemd\ngroup: files systemd\n", stockServices},
-		"ubuntu desktop":           {"passwd: files systemd\ngroup: files systemd sss\n# comment\nshadow: files\n", append([]string{"/etc/userdb/", "/var/lib/sss/mc/", "/etc/sssd/conf.d/"}, stockServices...)},
-		"fedora 44":                {"passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n", stockServices},
-		"actions on later words":   {"passwd: files [NOTFOUND=return] systemd\ngroup: files [NOTFOUND=return] systemd [!UNAVAIL=return]\ninitgroups: files\n", nil},
-		"uppercase line ignored":   {"passwd: files\ngroup: files\nGROUP: ldap\nPasswd: ldap\nInitgroups: ldap\n", nil},
-		"comment with backslash":   {"# old \\\npasswd: files\ngroup: files\n", nil},
-		"comment after blanks":     {"passwd: files\n\v\f# \x01\xff\x7f\ngroup: files\n \r\t# x\n", nil},
-		"other lines with actions": {"passwd: files\ngroup: files\nhosts: files mdns4_minimal [NOTFOUND=return] dns\nnetgroup: nis\n", nil},
-		"tab after the name":       {"passwd:\tfiles\ngroup\t:\tfiles systemd\n", nil},
+		"debian 12":                       {"passwd: files\ngroup: files\ninitgroups: files\n", nil},
+		"debian 13":                       {"passwd: files systemd\ngroup: files systemd\n", stockServices},
+		"ubuntu desktop":                  {"passwd: files systemd\ngroup: files systemd sss\n# comment\nshadow: files\n", append([]string{"/etc/userdb/", "/var/lib/sss/mc/", "/etc/sssd/conf.d/"}, stockServices...)},
+		"fedora 44":                       {"passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n", stockServices},
+		"actions on later words":          {"passwd: files [NOTFOUND=return] systemd\ngroup: files [NOTFOUND=return] systemd [!UNAVAIL=return]\ninitgroups: files\n", nil},
+		"merge after files":               {"passwd: files\ngroup: files [SUCCESS=merge] systemd\ninitgroups: files [SUCCESS=merge] systemd\n", nil},
+		"notfound continue after files":   {"passwd: files\ngroup: files [NOTFOUND=continue UNAVAIL=continue] systemd\n", nil},
+		"last line a comment, no newline": {"passwd: files\ngroup: files\n# last", nil},
+		"last line blank, no newline":     {"passwd: files\ngroup: files\n \t", nil},
+		"uppercase line ignored":          {"passwd: files\ngroup: files\nGROUP: ldap\nPasswd: ldap\nInitgroups: ldap\n", nil},
+		"comment with backslash":          {"# old \\\npasswd: files\ngroup: files\n", nil},
+		"comment after blanks":            {"passwd: files\n\v\f# \x01\xff\x7f\ngroup: files\n \r\t# x\n", nil},
+		"other lines with actions":        {"passwd: files\ngroup: files\nhosts: files mdns4_minimal [NOTFOUND=return] dns\nnetgroup: nis\n", nil},
+		"tab after the name":              {"passwd:\tfiles\ngroup\t:\tfiles systemd\n", nil},
 	} {
 		root := gsRoot(t, c.nss, c.paths...)
 		if gs := ReadGroupSources(root); gs.Refuse || gs.Detail != "" || len(gs.Digest) != 64 {
@@ -157,7 +161,20 @@ func TestGroupSourcesRefuse(t *testing.T) {
 		"hidden entry":                      {files + "group: files systemd\n", []string{"/run/systemd/userdb/.foo"}, "systemd:/run/systemd/userdb/.foo"},
 		"comment in the middle is a word":   {files + "group: files # x\n", nil, "?"},
 		"comment hiding a module":           {files + "group: files # ldap\n", nil, "?"},
-		"a text that crashes glibc 2.44":    {strings.Repeat(" ", 99) + "files\x00  vtprobe3:x  \ngroup:] \\\ngroup\n", nil, ""},
+		// A continue after a hit loses it (glibc ends with "not found"); a merge keeps it.
+		"group files continue systemd":      {files + "group: files [SUCCESS=continue] systemd\n", nil, ""},
+		"group files continue sss":          {files + "group: files [SUCCESS=continue] sss\n", nil, ""},
+		"group files not-notfound continue": {files + "group: files [!NOTFOUND=continue] systemd\n", nil, ""},
+		"group files lower-case continue":   {files + "group: files [success=continue] systemd\n", nil, ""},
+		"initgroups files continue":         {files + "group: files\ninitgroups: files [SUCCESS=continue] systemd\n", nil, ""},
+		"initgroups files not-notfound":     {files + "group: files\ninitgroups: files [!NOTFOUND=continue] systemd\n", nil, ""},
+		"empty initgroups line":             {files + "group: files\ninitgroups:\n", nil, ""},
+		"empty initgroups line with blanks": {files + "group: files\ninitgroups: \t \n", nil, ""},
+		// A last line with no newline that isn't a comment or blank.
+		"last line without a newline":        {files + "group: files", nil, ""},
+		"last line, a database, no newline":  {"group: files\npasswd: files", nil, ""},
+		"last line, a name only, no newline": {files + "group: files\nhosts", nil, ""},
+		"a text that crashes glibc 2.44":     {strings.Repeat(" ", 99) + "files\x00  vtprobe3:x  \ngroup:] \\\ngroup\n", nil, ""},
 		// White space: any byte but a tab and 0x20-0x7e refuses outside a comment.
 		"vertical tab before the name":   {files + "group: files\n\vgroup: files ldap\n", nil, ""},
 		"form feed in the name":          {files + "group: files\ngroup\fldap\n", nil, ""},
@@ -612,5 +629,47 @@ func TestGroupSourcesRefusalCarriedOnByThePolicyPart(t *testing.T) {
 	p := UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)(context.Background())
 	if p.Scan != UndecidedScan(ScanReasonGroupsSource) || !slicesHas(p.NotChecked, "subgid_groups_source") {
 		t.Errorf("%+v %v", p.Scan, p.NotChecked)
+	}
+}
+
+// The scanner honors the caller's whole reading of the group sources: its
+// refusal answers at once and caches nothing, and the answer is clean only if
+// the caller's digest, the scan's reading before and after all agree.
+func TestGroupSourcesSubgidCallerReading(t *testing.T) {
+	root := gsRoot(t, "passwd: files\ngroup: files\n")
+	fx := newScanFx(t, "alice:100000:10\n")
+	fx.sc.GroupsRoot = root
+	a, b := fx.digests()
+	ctx := context.Background()
+	// A refusal in the caller's reading: groups_source, the source in Detail,
+	// no scan, nothing kept.
+	refusing := ReadGroupSources(gsRoot(t, "passwd: files\ngroup: files ldap\n"))
+	if v := fx.sc.VerdictWith(ctx, a, b, refusing); v != UndecidedScan(ScanReasonGroupsSource) || len(fx.calls) != 0 {
+		t.Fatalf("refused: %+v %v", v, fx.calls)
+	}
+	// A first call whose digest is not the one the scan reads: changed.
+	other := ReadGroupSources(gsRoot(t, "passwd: files\ngroup: files\n# another\n"))
+	if v := fx.sc.VerdictWith(ctx, a, b, other); v != UndecidedScan(ScanReasonChanged) {
+		t.Fatalf("a caller's digest that differs from the scan's: %+v", v)
+	}
+	// The same state read by the caller (nothing was kept by the refusal): clean
+	// would need a fresh scanner, since the answer above is now kept.
+	fx = newScanFx(t, "alice:100000:10\n")
+	fx.sc.GroupsRoot = root
+	a, b = fx.digests()
+	mine := ReadGroupSources(root)
+	if v := fx.sc.VerdictWith(ctx, a, b, mine); v.Verdict != ScanClean {
+		t.Fatalf("all agree: %+v", v)
+	}
+	// A reuse with the same reading keeps the answer; with another it is changed.
+	if v := fx.sc.VerdictWith(ctx, a, b, mine); v.Verdict != ScanClean {
+		t.Errorf("reuse: %+v", v)
+	}
+	if v := fx.sc.VerdictWith(ctx, a, b, other); v != UndecidedScan(ScanReasonChanged) {
+		t.Errorf("reuse with another reading: %+v", v)
+	}
+	// A refusal on a reuse is the refusal.
+	if v := fx.sc.VerdictWith(ctx, a, b, refusing); v != UndecidedScan(ScanReasonGroupsSource) {
+		t.Errorf("reuse with a refusal: %+v", v)
 	}
 }

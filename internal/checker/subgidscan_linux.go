@@ -186,25 +186,32 @@ func (s *SubgidScanner) Group() string {
 // a verdict never stands for files it did not read.
 //
 // The answer is also bound to the group sources (§11.4, "Group sources"):
-// Verdict reads their digest as it is called, and VerdictWith takes the one
-// the caller read, so a call that finds them changed gets "changed" too.
+// Verdict reads them as it is called, and VerdictWith takes the reading the
+// caller made, so a call that finds them changed gets "changed" too.
 func (s *SubgidScanner) Verdict(ctx context.Context, sub, nss string) AdminScan {
-	return s.VerdictWith(ctx, sub, nss, ReadGroupSources(s.GroupsRoot).Digest)
+	return s.VerdictWith(ctx, sub, nss, ReadGroupSources(s.GroupsRoot))
 }
 
-// VerdictWith is Verdict with the digest of the group sources the caller
-// read before the scan.
-func (s *SubgidScanner) VerdictWith(ctx context.Context, sub, nss, gsrc string) AdminScan {
+// VerdictWith is Verdict with the group sources the caller read before the
+// scan. A refusal in that reading is the answer (undecided, the source in
+// Detail) and nothing is kept; otherwise the answer is clean only if the
+// caller's digest, the scan's reading before and its reading after all agree,
+// so the digest recorded is always the state the scan stood on.
+func (s *SubgidScanner) VerdictWith(ctx context.Context, sub, nss string, gs GroupSources) AdminScan {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if gs.Refuse {
+		s.detail = gs.Detail
+		return UndecidedScan(ScanReasonGroupsSource)
+	}
 	if s.done {
-		if sub != s.sub || nss != s.nss || gsrc != s.gsrc {
+		if sub != s.sub || nss != s.nss || gs.Digest != s.gsrc {
 			return UndecidedScan(ScanReasonChanged)
 		}
 		return s.res
 	}
-	s.done, s.sub, s.nss, s.gsrc = true, sub, nss, gsrc
-	s.res = s.scan(ctx, sub, nss)
+	s.done, s.sub, s.nss, s.gsrc = true, sub, nss, gs.Digest
+	s.res = s.scan(ctx, sub, nss, gs.Digest)
 	return s.res
 }
 
@@ -261,14 +268,14 @@ func LoadSubgid(subgid, passwd string, uid uint32) (SubgidState, error) {
 // sources"): getent asks every source, so /etc/group must be the only one. A
 // source that isn't is undecided (its name goes to Detail), and so is a change
 // in them during the scan.
-func (s *SubgidScanner) scan(ctx context.Context, sub, nss string) AdminScan {
+func (s *SubgidScanner) scan(ctx context.Context, sub, nss, gsrc string) AdminScan {
 	var res AdminScan
 	gs, changed := aroundGroupSources(s.GroupsRoot, func() { res = s.scanFiles(ctx, sub, nss) })
 	switch {
 	case gs.Refuse:
 		s.detail = gs.Detail
 		return UndecidedScan(ScanReasonGroupsSource)
-	case changed:
+	case changed || gs.Digest != gsrc:
 		return UndecidedScan(ScanReasonChanged)
 	}
 	return res

@@ -172,11 +172,7 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 		gsr := ReadGroupSources(in.Root)
 		p.GroupSrc = gsr.Digest
 		if sc != nil {
-			p.Scan = sc.VerdictWith(ctx, p.Subgid, p.Nsswitch, p.GroupSrc)
-			if gsr.Refuse && p.Scan.Verdict == ScanClean {
-				// A refusal is carried on: no clean answer stands over it.
-				p.Scan = UndecidedScan(ScanReasonGroupsSource)
-			}
+			p.Scan = sc.VerdictWith(ctx, p.Subgid, p.Nsswitch, gsr)
 			switch p.Scan.Verdict {
 			case ScanOverlap:
 				p.NotChecked = append(p.NotChecked, "subgid_overlap:"+admincheck.Name(sc.Group()))

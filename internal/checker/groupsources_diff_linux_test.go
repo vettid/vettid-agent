@@ -102,6 +102,14 @@ var nssDiffHand = []string{
 	"passwd: files\ngroup\f{p}\n",
 	"passwd: files\ngroup: files\ninitgroups\r: {p}\n",
 	"passwd: files\ngroup: files\r\n",
+	"passwd: files\ngroup: files [SUCCESS=continue] systemd\n",
+	"passwd: files\ngroup: files [SUCCESS=continue] sss\n",
+	"passwd: files\ngroup: files [!NOTFOUND=continue] systemd\n",
+	"passwd: files\ngroup: files [SUCCESS=merge] systemd\n",
+	"passwd: files\ngroup: files\ninitgroups: files [SUCCESS=continue] systemd\n",
+	"passwd: files\ngroup: files\ninitgroups: files [!NOTFOUND=continue] systemd\n",
+	"passwd: files\ngroup: files\ninitgroups:\n",
+	"passwd: files\ngroup: files",
 	"passwd: files\n\r\f\v group: files {p}\n",
 	"passwd: files\ngroup: {p} [NOTFOUND=return] files\n",
 	"passwd: files\ngroup: systemd [NOTFOUND=return] files\n",
@@ -120,7 +128,7 @@ var nssDiffHand = []string{
 func nssGen(r *rand.Rand) string {
 	names := []string{"group", "group", "group", "passwd", "passwd", "initgroups", "GROUP", "Group", "shadow", "hosts", "gro", "groups"}
 	seps := []string{":", ": ", " :", "\t:", ":\t", " ", "\t", "", ": \t", "::", " : ", "\v:", ":\f", "\r:", ":\v ", "\f"}
-	words := []string{"files", "files", "{p}", "{p}", "files", "[NOTFOUND=return]", "[SUCCESS=continue]", "[SUCCESS=merge]",
+	words := []string{"files", "files", "{p}", "{p}", "files", "systemd", "sss", "[NOTFOUND=return]", "[SUCCESS=continue]", "[SUCCESS=merge]",
 		"[!SUCCESS=return]", "[SUCCESS=return]", "[", "]", "{p}:x", "\\", "systemdx", "FILES", "files\x00", "[success=continue]"}
 	pre := []string{"", "", "", " ", "\t", "# ", "#", "  \t", "\v", "\f", "\r", "\v#", " \f"}
 	post := []string{"", "", "", " # c", "#", " #{p}", "\\"}
@@ -171,7 +179,7 @@ func nssLookup(t *testing.T, dir, text string) (used map[string]bool, answers st
 mount --bind "$2" /etc/passwd || exit 99
 mount --bind "$3" /etc/group || exit 99
 export LD_DEBUG=libs
-for a in "group vtnobody" "group root" "initgroups vtnobody" "initgroups root" "passwd vtnobody" "passwd root" "initgroups vtmember" "passwd vtmember" "group vtgrp"; do
+for a in "group vtnobody" "group root" "initgroups vtnobody" "initgroups root" "passwd vtnobody" "passwd root" "initgroups vtmember" "passwd vtmember" "group vtgrp" "group 59002"; do
   getent $a 2>>"$4" >>"$5"; echo "rc=$? $a" >>"$5"
 done
 exit 0`
@@ -181,7 +189,10 @@ exit 0`
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("the lookups did not run: %v\n%s", err, out.String())
 	}
-	ans, _ := os.ReadFile(outf)
+	ans, err := os.ReadFile(outf)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, l := range strings.Split(string(ans), "\n") {
 		if !strings.HasPrefix(l, "rc=") || strings.HasPrefix(l, "rc=0 ") || strings.HasPrefix(l, "rc=2 ") {
 			continue
@@ -195,7 +206,10 @@ exit 0`
 		}
 		t.Errorf("a lookup ended unexpectedly: %s on %q", l, text)
 	}
-	dbg, _ := os.ReadFile(errf)
+	dbg, err := os.ReadFile(errf)
+	if err != nil {
+		t.Fatal(err)
+	}
 	used = map[string]bool{}
 	for _, m := range probeRE.FindAllStringSubmatch(string(dbg), -1) {
 		used[m[1]] = true
@@ -213,7 +227,7 @@ func nssMutate(r *rand.Rand, base string) string {
 		case 0:
 			b[i] = byte(r.Intn(256))
 		case 1:
-			b = append(b[:i], append([]byte{[]byte(" \t\v\f\r\n:#[]\\!=\x00\x7f\xff")[r.Intn(14)]}, b[i:]...)...)
+			b = append(b[:i], append([]byte{[]byte(" \t\v\f\r\n:#[]\\!=\x00\x7f\xff")[r.Intn(16)]}, b[i:]...)...)
 		case 2:
 			b = append(b[:i], b[i+1:]...)
 		case 3:
