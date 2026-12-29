@@ -11,6 +11,7 @@ package checker
 // are read.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -287,7 +288,7 @@ func parseNssLine(v string) ([]nssEntry, bool) {
 			i = j
 		}
 	}
-	return out, len(out) > 0
+	return out, true
 }
 
 // actionGoesOn parses the actions of one bracket (`status=action`, a status
@@ -325,33 +326,52 @@ func actionGoesOn(act string) (ok, goesOn bool) {
 
 // judgeNsswitch applies the rule to the `group:`, `initgroups:` and
 // `passwd:` lines of a nsswitch.conf and says which of systemd and sss they
-// name. A missing `group:` or `passwd:` line, a line that is not one, a word
-// or an action not known, and `passwd:` not beginning with files (or with an
-// action after it that goes on past a success) refuse.
+// name. A missing `group:` or `passwd:` line, a database twice, a word or an
+// action not known, and a line of the three that doesn't begin with files (or
+// whose first word has an action after it that goes on past a success)
+// refuse. So does a bracket that doesn't parse on any line (glibc rejects the
+// whole file), a NUL anywhere, and, outside a comment, any byte but a tab and
+// 0x20-0x7e (glibc takes every isspace byte for white space; the rule doesn't
+// follow it further).
 func judgeNsswitch(b []byte, refuse func(string)) (systemd, sss bool) {
 	lines := map[string][]nssEntry{}
-	bad := false
+	bad := bytes.IndexByte(b, 0) >= 0
 	// glibc never joins lines (a trailing backslash is a word, which refuses),
-	// takes a "#" for a comment only at the start of a line,
-	// ends the database's name at a space, a tab or a colon, and matches it
-	// case-sensitively (process_line).
+	// takes a "#" for a comment only at the start of a line (after any
+	// isspace byte), ends the database's name at a space, a tab or a colon,
+	// and matches it case-sensitively (process_line).
 	for _, l := range strings.Split(string(b), "\n") {
-		l = strings.TrimLeft(l, " \t")
-		if strings.HasPrefix(l, "#") {
+		if strings.HasPrefix(strings.TrimLeft(l, " \t\v\f\r"), "#") {
 			continue // a comment is a whole line only: a "#" later in a line is a word
 		}
+		for i := 0; i < len(l); i++ {
+			if c := l[i]; c != '\t' && (c < 0x20 || c > 0x7e) {
+				bad = true
+			}
+		}
+		l = strings.TrimLeft(l, " \t")
 		end := strings.IndexAny(l, " \t:")
 		if end < 0 {
 			end = len(l)
 		}
 		db, v := l[:end], strings.TrimLeft(l[end:], " \t")
 		v = strings.TrimPrefix(v, ":")
+		es, ok := parseNssLine(v)
+		if !ok {
+			bad = true // a bracket that doesn't close, or comes first or twice
+		}
+		for _, e := range es {
+			if e.hasAct {
+				if aok, _ := actionGoesOn(e.act); !aok {
+					bad = true // glibc rejects the whole file
+				}
+			}
+		}
 		if db != "group" && db != "initgroups" && db != "passwd" {
 			continue
 		}
-		es, ok := parseNssLine(v)
-		if _, again := lines[db]; again || !ok {
-			bad = true // twice, or not a list of words
+		if _, again := lines[db]; again || len(es) == 0 {
+			bad = true // twice, or no words
 		}
 		lines[db] = es
 	}
@@ -369,17 +389,18 @@ func judgeNsswitch(b []byte, refuse func(string)) (systemd, sss bool) {
 			default:
 				refuse(e.word)
 			}
-			if !e.hasAct {
-				continue
-			}
-			ok, goesOn := actionGoesOn(e.act)
-			if !ok || db == "passwd" && i == 0 && goesOn {
-				refuse("")
+			if i == 0 && e.hasAct {
+				if _, goesOn := actionGoesOn(e.act); db == "passwd" && goesOn {
+					refuse("")
+				}
 			}
 		}
-	}
-	if p := lines["passwd"]; len(p) > 0 && p[0].word != "files" {
-		refuse(p[0].word)
+		// files comes first, so that the member's local groups are never
+		// behind another source (and passwd's first source gives the
+		// primary group).
+		if l := lines[db]; len(l) > 0 && l[0].word != "files" {
+			refuse(l[0].word)
+		}
 	}
 	return systemd, sss
 }

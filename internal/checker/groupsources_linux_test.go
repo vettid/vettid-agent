@@ -78,14 +78,16 @@ func TestGroupSourcesPass(t *testing.T) {
 		nss   string
 		paths []string
 	}{
-		"debian 12":              {"passwd: files\ngroup: files\ninitgroups: files\n", nil},
-		"debian 13":              {"passwd: files systemd\ngroup: files systemd\n", stockServices},
-		"ubuntu desktop":         {"passwd: files systemd\ngroup: files systemd sss\n# comment\nshadow: files\n", append([]string{"/etc/userdb/", "/var/lib/sss/mc/", "/etc/sssd/conf.d/"}, stockServices...)},
-		"fedora 44":              {"passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n", stockServices},
-		"actions on later words": {"passwd: files [NOTFOUND=return] systemd\ngroup: files [NOTFOUND=return] systemd [!UNAVAIL=return]\ninitgroups: files\n", nil},
-		"uppercase line ignored": {"passwd: files\ngroup: files\nGROUP: ldap\nPasswd: ldap\nInitgroups: ldap\n", nil},
-		"comment with backslash": {"# old \\\npasswd: files\ngroup: files\n", nil},
-		"tab after the name":     {"passwd:\tfiles\ngroup\t:\tfiles systemd\n", nil},
+		"debian 12":                {"passwd: files\ngroup: files\ninitgroups: files\n", nil},
+		"debian 13":                {"passwd: files systemd\ngroup: files systemd\n", stockServices},
+		"ubuntu desktop":           {"passwd: files systemd\ngroup: files systemd sss\n# comment\nshadow: files\n", append([]string{"/etc/userdb/", "/var/lib/sss/mc/", "/etc/sssd/conf.d/"}, stockServices...)},
+		"fedora 44":                {"passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n", stockServices},
+		"actions on later words":   {"passwd: files [NOTFOUND=return] systemd\ngroup: files [NOTFOUND=return] systemd [!UNAVAIL=return]\ninitgroups: files\n", nil},
+		"uppercase line ignored":   {"passwd: files\ngroup: files\nGROUP: ldap\nPasswd: ldap\nInitgroups: ldap\n", nil},
+		"comment with backslash":   {"# old \\\npasswd: files\ngroup: files\n", nil},
+		"comment after blanks":     {"passwd: files\n\v\f# \x01\xff\x7f\ngroup: files\n \r\t# x\n", nil},
+		"other lines with actions": {"passwd: files\ngroup: files\nhosts: files mdns4_minimal [NOTFOUND=return] dns\nnetgroup: nis\n", nil},
+		"tab after the name":       {"passwd:\tfiles\ngroup\t:\tfiles systemd\n", nil},
 	} {
 		root := gsRoot(t, c.nss, c.paths...)
 		if gs := ReadGroupSources(root); gs.Refuse || gs.Detail != "" || len(gs.Digest) != 64 {
@@ -106,7 +108,7 @@ func TestGroupSourcesRefuse(t *testing.T) {
 		"nis":                             {files + "group: nis\n", nil, "nis"},
 		"compat":                          {files + "group: compat\n", nil, "compat"},
 		"winbind":                         {files + "group: files winbind\n", nil, "winbind"},
-		"a word with a byte":              {files + "group: files l\x01dap\n", nil, "l?dap"},
+		"a word with a byte":              {files + "group: files l\x01dap\n", nil, ""},
 		"no group line":                   {files, nil, ""},
 		"no passwd line":                  {"group: files\n", nil, ""},
 		"group twice":                     {files + "group: files\ngroup: files\n", nil, ""},
@@ -153,6 +155,26 @@ func TestGroupSourcesRefuse(t *testing.T) {
 		"hidden entry":                      {files + "group: files systemd\n", []string{"/run/systemd/userdb/.foo"}, "systemd:/run/systemd/userdb/.foo"},
 		"comment in the middle is a word":   {files + "group: files # x\n", nil, "?"},
 		"comment hiding a module":           {files + "group: files # ldap\n", nil, "?"},
+		// White space: any byte but a tab and 0x20-0x7e refuses outside a comment.
+		"vertical tab before the name":   {files + "group: files\n\vgroup: files ldap\n", nil, ""},
+		"form feed in the name":          {files + "group: files\ngroup\fldap\n", nil, ""},
+		"carriage return after the name": {files + "group: files\ninitgroups\r: ldap\n", nil, ""},
+		"carriage return, a CRLF file":   {"passwd: files\r\ngroup: files\r\n", nil, ""},
+		"DEL":                            {files + "group: files\x7f\n", nil, ""},
+		"a high byte":                    {files + "group: files \xc3\xa9\n", nil, ""},
+		"NUL in a comment":               {files + "group: files\n# a\x00b\n", nil, ""},
+		"NUL in a line":                  {files + "group: files\x00\n", nil, ""},
+		"a control byte in another line": {files + "group: files\nhosts: files\x01\n", nil, ""},
+		// files is the first word of the three lines.
+		"group systemd first":      {files + "group: systemd [NOTFOUND=return] files\n", nil, "systemd"},
+		"group sss first":          {files + "group: sss files\n", nil, "sss"},
+		"initgroups systemd first": {files + "group: files\ninitgroups: systemd files\n", nil, "systemd"},
+		// A bracket that doesn't parse on any line makes glibc reject the file.
+		"hosts unknown action": {files + "group: files\nhosts: files [FOO=return] dns\n", nil, ""},
+		"hosts unclosed":       {files + "group: files\nhosts: files [NOTFOUND=return\n", nil, ""},
+		"hosts bracket first":  {files + "group: files\nhosts: [NOTFOUND=return] files\n", nil, ""},
+		"hosts two in a row":   {files + "group: files\nhosts: files [NOTFOUND=return] [SUCCESS=return]\n", nil, ""},
+		"group two in a row":   {files + "group: files [NOTFOUND=return] [SUCCESS=return]\n", nil, ""},
 	}
 	for _, d := range userdbFolders {
 		for _, suf := range []string{".group", ".membership", ".user"} {
@@ -452,4 +474,24 @@ func TestGroupSourcesRealRoot(t *testing.T) {
 		t.Fatalf("REAL-ROOT refuse detail=%q", gs.Detail)
 	}
 	t.Log("REAL-ROOT pass")
+}
+
+// A file over the limit is not read: it refuses.
+func TestGroupSourcesNsswitchTooLong(t *testing.T) {
+	root := gsRoot(t, "passwd: files\ngroup: files\n# "+strings.Repeat("x", maxNsswitch))
+	if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "" {
+		t.Errorf("%+v", gs)
+	}
+}
+
+// A folder that can't be read and one that is absent are not the same digest
+// (the "?" of the record lines), whatever nsswitch.conf names.
+func TestGroupSourcesDigestOfAnError(t *testing.T) {
+	const nss = "passwd: files\ngroup: files\n"
+	a := ReadGroupSources(gsRoot(t, nss)).Digest
+	b := gsRoot(t, nss)
+	gsPut(t, b, "/etc/userdb", "x") // a file where a folder is read
+	if got := ReadGroupSources(b); got.Refuse || got.Digest == a {
+		t.Errorf("%+v", got)
+	}
 }
