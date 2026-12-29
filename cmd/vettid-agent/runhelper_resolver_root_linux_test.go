@@ -324,7 +324,7 @@ func TestRootRunHelperKeptSocketThatIsALinkRefusesTheRun(t *testing.T) {
 	if err := os.Symlink(runhelper.ResolveDir+"/io.systemd.Resolve", link); err != nil {
 		t.Fatal(err)
 	}
-	if res := one(); len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, runhelper.CodeKeptSocket) {
+	if res := one(); len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, textKeptSocket) {
 		t.Errorf("with a link in the view: %+v", res)
 	}
 	os.Remove(link)
