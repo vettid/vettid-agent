@@ -143,6 +143,9 @@ type SubgidScanner struct {
 	Getent GetentFunc
 	// Limit is the time for the whole scan; 0 is SubgidScanLimit.
 	Limit time.Duration
+	// GroupsRoot is the folder the group sources are read under ("" is the
+	// system's: tests give another).
+	GroupsRoot string
 
 	mu     sync.Mutex
 	done   bool
@@ -158,7 +161,8 @@ func NewSubgidScanner(uid uint32) *SubgidScanner {
 	return &SubgidScanner{UID: uid, Passwd: "/etc/passwd", Subgid: SubgidPath, Nsswitch: NsswitchPath}
 }
 
-// Detail names the range and the group of an overlap, and is empty for any
+// Detail names the range and the group of an overlap, or the group source
+// that refused the scan (§11.4, "Group sources"), and is empty for any
 // other answer. It is for a log or the member's status, never for the file
 // (a group's name is a file's text).
 func (s *SubgidScanner) Detail() string {
@@ -242,7 +246,24 @@ func LoadSubgid(subgid, passwd string, uid uint32) (SubgidState, error) {
 	return SubgidState{Sum: sum, Ranges: r}, nil
 }
 
+// scan is scanFiles between two readings of the group sources (§11.4, "Group
+// sources"): getent asks every source, so /etc/group must be the only one. A
+// source that isn't is undecided (its name goes to Detail), and so is a change
+// in them during the scan.
 func (s *SubgidScanner) scan(ctx context.Context, sub, nss string) AdminScan {
+	var res AdminScan
+	gs, changed := aroundGroupSources(s.GroupsRoot, func() { res = s.scanFiles(ctx, sub, nss) })
+	switch {
+	case gs.Refuse:
+		s.detail = gs.Detail
+		return UndecidedScan(ScanReasonGroupsDB)
+	case changed:
+		return UndecidedScan(ScanReasonChanged)
+	}
+	return res
+}
+
+func (s *SubgidScanner) scanFiles(ctx context.Context, sub, nss string) AdminScan {
 	if sub == "" || nss == "" {
 		return UndecidedScan(ScanReasonNoDigest)
 	}

@@ -166,6 +166,9 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 		if p.Nsswitch, err = FileSum(nsswitch, now, int64(time.Second)); err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoNsswitch)
 		}
+		// The digest the helper compares at a run start, of what decides in
+		// the group sources (§11.4, "Group sources"); made whether they pass.
+		p.GroupSrc = ReadGroupSources(in.Root).Digest
 		if sc != nil {
 			p.Scan = sc.Verdict(ctx, p.Subgid, p.Nsswitch)
 			switch p.Scan.Verdict {

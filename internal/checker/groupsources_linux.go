@@ -1,0 +1,349 @@
+//go:build linux
+
+package checker
+
+// Group sources (AGENT-LINUX-RUNTIME §11.4, "Group sources"). The static
+// build reads only /etc/passwd and /etc/group, while polkitd resolves groups
+// through glibc over every source of nsswitch.conf. So the subgid scan and
+// both held-groups scans first prove that /etc/group is the only source of
+// memberships: ReadGroupSources is the one function that does it, and
+// aroundGroupSources reads it before and after a scan, as the rules files
+// are read.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io/fs"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// The paths the rule reads, below the root (production: "").
+const (
+	nsswitchRel   = "/etc/nsswitch.conf"
+	runUserdbRel  = "/run/systemd/userdb"
+	sssConfRel    = "/etc/sssd/sssd.conf"
+	sssConfDRel   = "/etc/sssd/conf.d"
+	sssCacheRel   = "/var/lib/sss/mc"
+	sssNSSPipeRel = "/var/lib/sss/pipes/nss"
+	maxNsswitch   = 1 << 20
+)
+
+var (
+	// userdbRecordSuffixes are the records that make a folder refuse.
+	userdbRecordSuffixes = []string{".group", ".membership", ".user"}
+	// userdbServices are the only entries of /run/systemd/userdb/ that pass
+	// (chosen as to the list; the reasons are in §11.4).
+	userdbServices = map[string]bool{
+		"io.systemd.DynamicUser": true, "io.systemd.Machine": true, "io.systemd.Home": true,
+		"io.systemd.Multiplexer": true, "io.systemd.NamespaceResource": true,
+		"org.gnome.DisplayManager": true,
+		"io.systemd.DropIn":        true, "io.systemd.NameServiceSwitch": true,
+	}
+	nscdSockets = []string{"/run/nscd/socket", "/var/run/nscd/socket"}
+)
+
+// lstatEntry identifies an entry of /run/systemd/userdb/ (tests change it).
+var lstatEntry = os.Lstat
+
+// GroupSources is what one reading of the group sources found.
+type GroupSources struct {
+	// Refuse says the rule refuses (the code is groups_db).
+	Refuse bool
+	// Detail is `<source>` or `<source>:<path>` in SafeDetail's alphabet,
+	// "" when the refusal has nothing to name (and for a pass).
+	Detail string
+	// Digest covers what decides, not a raw listing: nsswitch.conf's
+	// content; the sorted names of the unlisted entries of
+	// /run/systemd/userdb/ and whether one could not be identified; the
+	// sorted record names of the five userdb folders; and whether each
+	// sssd path and nscd socket is present. The run helper compares it at
+	// each run start. It is made whether or not the rule refuses.
+	Digest string
+}
+
+// aroundGroupSources reads the sources, runs scan if they pass, and reads
+// them again: the second reading refusing is a refusal, and a different
+// digest is changed (the caller says "could not check"). A refusal means
+// scan did not run (first reading) or its answer is not to be used.
+func aroundGroupSources(root string, scan func()) (gs GroupSources, changed bool) {
+	first := ReadGroupSources(root)
+	if first.Refuse {
+		return first, false
+	}
+	scan()
+	second := ReadGroupSources(root)
+	if second.Refuse {
+		return second, false
+	}
+	return first, second.Digest != first.Digest
+}
+
+// ReadGroupSources reads the system under root ("" is the real one).
+func ReadGroupSources(root string) GroupSources {
+	var gs GroupSources
+	var dig strings.Builder
+	refuse := func(detail string) {
+		if !gs.Refuse {
+			gs.Refuse, gs.Detail = true, SafeDetail(detail)
+		}
+	}
+	line := func(k, v string) { dig.WriteString(k + "=" + v + "\n") }
+	dig.WriteString("vettid-agent group sources 1\n")
+
+	// nsswitch.conf: the three lines, and what they name.
+	var systemd, sss bool
+	b, err := readBounded(root+nsswitchRel, maxNsswitch)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		line("nsswitch", "absent")
+		refuse("")
+	case err != nil:
+		line("nsswitch", "unread")
+		refuse("")
+	default:
+		s := sha256.Sum256(b)
+		line("nsswitch", hex.EncodeToString(s[:]))
+		systemd, sss = judgeNsswitch(b, refuse)
+	}
+
+	// nscd answers before any source.
+	for _, p := range nscdSockets {
+		st := presence(root + p)
+		line("nscd:"+p, st)
+		if st != "-" {
+			refuse("nscd:" + p)
+		}
+	}
+
+	// systemd's drop-in records, whatever nsswitch.conf names (for the digest).
+	for _, d := range userdbFolders {
+		names, err := groupDirNames(root + d)
+		var recs []string
+		for _, n := range names {
+			for _, suf := range userdbRecordSuffixes {
+				if strings.HasSuffix(n, suf) {
+					recs = append(recs, n)
+					break
+				}
+			}
+		}
+		if err != nil {
+			line("records:"+d, "?")
+			if systemd {
+				refuse("systemd:" + d)
+			}
+			continue
+		}
+		line("records:"+d, quoteAll(recs))
+		if systemd && len(recs) > 0 {
+			refuse("systemd:" + d + "/" + recs[0])
+		}
+	}
+
+	// The services listening for systemd's userdb.
+	names, err := groupDirNames(root + runUserdbRel)
+	var unlisted []string
+	unidentified := err != nil
+	for _, n := range names {
+		if _, err := lstatEntry(root + runUserdbRel + "/" + n); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			unidentified = true
+		}
+		if !userdbServices[n] {
+			unlisted = append(unlisted, n)
+		}
+	}
+	line("userdb-unlisted", quoteAll(unlisted))
+	line("userdb-unidentified", strconv.FormatBool(unidentified))
+	if systemd {
+		switch {
+		case len(unlisted) > 0:
+			refuse("systemd:" + runUserdbRel + "/" + unlisted[0])
+		case unidentified:
+			refuse("systemd:" + runUserdbRel)
+		}
+	}
+
+	// sssd's configuration, memory cache and pipe. A folder counts as present
+	// when it holds something: absent and empty both pass.
+	for _, p := range []string{sssConfRel, sssConfDRel, sssCacheRel, sssNSSPipeRel} {
+		st, first := presence(root+p), ""
+		if p == sssConfDRel || p == sssCacheRel {
+			names, err := groupDirNames(root + p)
+			switch {
+			case err != nil:
+				st = "?"
+			case len(names) > 0:
+				st, first = "+", "/"+names[0]
+			default:
+				st = "-"
+			}
+		}
+		line("sss:"+p, st)
+		if sss && st != "-" {
+			refuse("sss:" + p + first)
+		}
+	}
+
+	sum := sha256.Sum256([]byte(dig.String()))
+	gs.Digest = hex.EncodeToString(sum[:])
+	return gs
+}
+
+// presence is "-" for a path that does not exist, "+" for one that does and
+// "?" for any other answer: an error counts as present.
+func presence(p string) string {
+	_, err := os.Lstat(p)
+	switch {
+	case err == nil:
+		return "+"
+	case errors.Is(err, fs.ErrNotExist):
+		return "-"
+	}
+	return "?"
+}
+
+// groupDirNames lists a folder in name order; one that is absent is empty, and any
+// other error is an error.
+func groupDirNames(p string) ([]string, error) {
+	es, err := os.ReadDir(p)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	var out []string
+	for _, e := range es {
+		out = append(out, e.Name())
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func quoteAll(l []string) string {
+	q := make([]string, len(l))
+	for i, s := range l {
+		q[i] = strconv.Quote(s)
+	}
+	return strings.Join(q, " ")
+}
+
+// nssEntry is a word of a nsswitch.conf line with the action in brackets that
+// follows it ("" for none).
+type nssEntry struct {
+	word, act string
+	hasAct    bool
+}
+
+// parseNssLine reads the value of a line: words and `[...]` actions.
+func parseNssLine(v string) ([]nssEntry, bool) {
+	var out []nssEntry
+	for i := 0; i < len(v); {
+		switch c := v[i]; {
+		case c == ' ' || c == '\t':
+			i++
+		case c == '[':
+			j := strings.IndexByte(v[i:], ']')
+			if j < 0 || len(out) == 0 || out[len(out)-1].hasAct {
+				return nil, false // unclosed, first, or a second in a row
+			}
+			out[len(out)-1].act, out[len(out)-1].hasAct = v[i+1:i+j], true
+			i += j + 1
+		default:
+			j := i
+			for j < len(v) && v[j] != ' ' && v[j] != '\t' && v[j] != '[' {
+				j++
+			}
+			out = append(out, nssEntry{word: v[i:j]})
+			i = j
+		}
+	}
+	return out, len(out) > 0
+}
+
+// actionGoesOn parses the actions of one bracket (`status=action`, a status
+// possibly negated with "!") and says whether it is well formed and whether
+// it goes on past a success (continue or merge for a success).
+func actionGoesOn(act string) (ok, goesOn bool) {
+	f := strings.Fields(act)
+	if len(f) == 0 {
+		return false, false
+	}
+	for _, a := range f {
+		st, action, found := strings.Cut(strings.ToLower(a), "=")
+		neg := strings.HasPrefix(st, "!")
+		st = strings.TrimPrefix(st, "!")
+		switch st {
+		case "success", "notfound", "unavail", "tryagain":
+		default:
+			return false, false
+		}
+		switch action {
+		case "return":
+		case "continue", "merge":
+			if neg != (st == "success") {
+				goesOn = true // it applies to a success
+			}
+		default:
+			return false, false
+		}
+		if !found {
+			return false, false
+		}
+	}
+	return true, goesOn
+}
+
+// judgeNsswitch applies the rule to the `group:`, `initgroups:` and
+// `passwd:` lines of a nsswitch.conf and says which of systemd and sss they
+// name. A missing `group:` or `passwd:` line, a line that is not one, a word
+// or an action not known, and `passwd:` not beginning with files (or with an
+// action after it that goes on past a success) refuse.
+func judgeNsswitch(b []byte, refuse func(string)) (systemd, sss bool) {
+	lines := map[string][]nssEntry{}
+	bad := false
+	text := strings.ReplaceAll(string(b), "\\\n", " ")
+	for _, l := range strings.Split(text, "\n") {
+		if i := strings.IndexByte(l, '#'); i >= 0 {
+			l = l[:i]
+		}
+		db, v, ok := strings.Cut(l, ":")
+		db = strings.TrimSpace(db)
+		if !ok || (db != "group" && db != "initgroups" && db != "passwd") {
+			continue
+		}
+		es, ok := parseNssLine(v)
+		if _, again := lines[db]; again || !ok {
+			bad = true // twice, or not a list of words
+		}
+		lines[db] = es
+	}
+	if bad || lines["group"] == nil || lines["passwd"] == nil {
+		refuse("")
+	}
+	for _, db := range []string{"group", "initgroups", "passwd"} {
+		for i, e := range lines[db] {
+			switch e.word {
+			case "files":
+			case "systemd":
+				systemd = true
+			case "sss":
+				sss = true
+			default:
+				refuse(e.word)
+			}
+			if !e.hasAct {
+				continue
+			}
+			ok, goesOn := actionGoesOn(e.act)
+			if !ok || db == "passwd" && i == 0 && goesOn {
+				refuse("")
+			}
+		}
+	}
+	if p := lines["passwd"]; len(p) > 0 && p[0].word != "files" {
+		refuse(p[0].word)
+	}
+	return systemd, sss
+}

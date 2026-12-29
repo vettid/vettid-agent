@@ -266,6 +266,9 @@ func (lr *linuxRuns) notCheckedText() string {
 	if lr.checkerCode == checker.CodeGroupsDiffer {
 		return textGroupsDiffer(lr.checkerDetail)
 	}
+	if lr.checkerCode == checker.CodeGroupsDB {
+		return textGroupsDB(lr.checkerDetail)
+	}
 	if lr.checkerCode != "" {
 		if t, ok := checkerTexts[lr.checkerCode]; ok {
 			return t
@@ -357,7 +360,6 @@ var checkerTexts = map[string]string{
 	// The scan of the groups the member holds (AGENT-LINUX-RUNTIME §11.4;
 	// groups_differ has its own text, with the process named).
 	checker.CodeGroupsProc: "The administrator check could not read this computer's processes as it needs to, so this run or proxy is refused. Tell your administrator.",
-	checker.CodeGroupsDB:   "The administrator check could not read this account's groups from the group database, so this run or proxy is refused. Tell your administrator.",
 
 	// The hidden-path check's refusals (NEW; chosen; not in the spec,
 	// AGENT-LINUX-CHECKER §8). A path that showed through says to try again:
@@ -385,6 +387,19 @@ func textGroupsDiffer(detail string) string {
 		t += " (" + d + ")"
 	}
 	return t + ", so this run or proxy is refused. Sign out and in again, or end that process, and try again."
+}
+
+// textGroupsDB is the refusal for a group source other than the local group
+// file (AGENT-LINUX-RUNTIME §11.4, "Group sources"): the first names the
+// source from the detail, the second is for a refusal with none to name (no
+// group: line, an unreadable file, an unknown action, a change during the
+// read, a group database that could not be read). Both texts are a proposal,
+// for approval.
+func textGroupsDB(detail string) string {
+	if d := checker.SafeDetail(detail); d != "" {
+		return "The administrator check can't be done because this computer may also take group memberships from \"" + d + "\". Only the local group file is supported, so this run or proxy is refused. This is not your doing. Tell your administrator."
+	}
+	return "The administrator check can't be done because it couldn't be shown that this computer takes group memberships only from the local group file, so this run or proxy is refused. This is not your doing. Try again in a minute. If it stays, tell your administrator."
 }
 
 // Texts of the administrator check (NEW; chosen; not in the spec).

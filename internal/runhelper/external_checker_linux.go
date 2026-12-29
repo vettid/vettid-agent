@@ -237,9 +237,10 @@ func (c *checkerClient) accept(id, boot string, b []byte) (admincheck.ExternalRe
 		return out, true
 	case checker.ResultNotChecked:
 		out := admincheck.ExternalResult{NotChecked: capCodes(r.NotChecked)}
-		if len(out.NotChecked) == 1 && out.NotChecked[0] == checker.CodeGroupsDiffer {
-			// The process is named for the member; what the checker wrote is
-			// made safe again here.
+		if len(out.NotChecked) == 1 && (out.NotChecked[0] == checker.CodeGroupsDiffer || out.NotChecked[0] == checker.CodeGroupsDB) {
+			// The process (or the group source, §11.4 "Group sources") is
+			// named for the member; what the checker wrote is made safe again
+			// here.
 			out.Detail = checker.SafeDetail(r.Detail)
 		}
 		if len(out.NotChecked) == 0 {

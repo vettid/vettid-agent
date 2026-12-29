@@ -353,3 +353,13 @@ func SafeName(s string) string {
 	}
 	return string(b)
 }
+
+// userdbFolders hold the drop-in records systemd's userdb reads (§11.4,
+// "Group sources").
+var userdbFolders = []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/lib/userdb", "/usr/local/lib/userdb"}
+
+// GroupSourceWatch are the folders the policy check's path unit watches for
+// the group sources (§2, §11.4 "Group sources"): the five userdb folders,
+// the services of systemd's userdb, nscd's folders and sssd's.
+var GroupSourceWatch = append(append([]string{}, userdbFolders...),
+	"/run/systemd/userdb", "/run/nscd", "/var/run/nscd", "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss/mc", "/var/lib/sss/pipes")

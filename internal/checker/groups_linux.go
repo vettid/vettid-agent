@@ -63,6 +63,10 @@ type ProcGroups struct {
 	// (chosen; not in the spec).
 	ManagerStart uint64
 
+	// GroupsRoot is the folder the group sources are read under ("" is the
+	// system's: tests give another).
+	GroupsRoot string
+
 	// afterManager is called once the manager's pid and start time are read;
 	// tests change the process there.
 	afterManager func()
@@ -190,7 +194,24 @@ func (g *ProcGroups) ScanSubset(ctx context.Context, uid uint32, subset bool) (c
 
 // ScanSubsetManager is ScanSubset that also says which user manager it read,
 // as ScanManager does.
+//
+// The scan first needs /etc/group to be the only source of memberships, read
+// before and after it (AGENT-LINUX-RUNTIME §11.4, "Group sources"): a source
+// that isn't, or a change in them during the scan, is groups_db.
 func (g *ProcGroups) ScanSubsetManager(ctx context.Context, uid uint32, subset bool) (code, detail string, mgr Manager) {
+	gs, changed := aroundGroupSources(g.GroupsRoot, func() {
+		code, detail, mgr = g.scanSubsetManager(ctx, uid, subset)
+	})
+	if gs.Refuse {
+		return CodeGroupsDB, gs.Detail, Manager{}
+	}
+	if changed {
+		return CodeGroupsDB, "", Manager{}
+	}
+	return code, detail, mgr
+}
+
+func (g *ProcGroups) scanSubsetManager(ctx context.Context, uid uint32, subset bool) (code, detail string, mgr Manager) {
 	db := g.DB
 	if db == nil {
 		db = DatabaseGroups

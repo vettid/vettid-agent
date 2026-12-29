@@ -10,7 +10,7 @@ package checker
 //
 //	{"v":1,"made":<unix seconds>,"result":"clear"|"admin"|"not_checked",
 //	 "policy":{"made":..,"result":..,"admin":[..],"not_checked":[..],"reported":[..],
-//	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>",
+//	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>","groupsrc":"<sha-256>",
 //	           "files":[{"path":"/..","digest":"<sha-256>","link":"<target>"},..]},
 //	 "parts":{"groups":{..},"kubernetes":{..},"pam":{..},"snapd":{..},"sudo":{..}}}
 //
@@ -157,6 +157,7 @@ const (
 	ScanReasonTimeout  = "external:subgid_timeout"   // the time limit of the scan passed
 	ScanReasonCanceled = "external:subgid_canceled"  // the caller's context ended it
 	ScanReasonChanged  = "external:subgid_changed"   // a digest changed between the readings
+	ScanReasonGroupsDB = "external:subgid_groups_db" // a group source other than /etc/group (§11.4, "Group sources")
 	ScanReasonNoDigest = "external:subgid_no_digest"
 	ScanReasonUnset    = "external:subgid_not_run" // the field was not set, or no scan was made
 )
@@ -212,10 +213,12 @@ func (r AdminRules) valid() bool {
 // not-checked part may hold.
 type AdminPolicy struct {
 	AdminPart
-	D        string       `json:"d"`
-	M        string       `json:"m"`
-	Subgid   string       `json:"subgid"`
-	Nsswitch string       `json:"nsswitch"`
+	D        string `json:"d"`
+	M        string `json:"m"`
+	Subgid   string `json:"subgid"`
+	Nsswitch string `json:"nsswitch"`
+	// GroupSrc is the digest of what decides the group sources (GroupSources.Digest).
+	GroupSrc string       `json:"groupsrc"`
 	Files    []FileDigest `json:"files"`
 	Rules    AdminRules   `json:"rules"`
 	Scan     AdminScan    `json:"subgid_scan"`
@@ -408,7 +411,7 @@ func (f AdminFile) Validate() error {
 	}
 	// A digest that could not be made is "": only a part that says it could
 	// not check holds one.
-	for _, d := range []string{f.Policy.D, f.Policy.M, f.Policy.Subgid, f.Policy.Nsswitch} {
+	for _, d := range []string{f.Policy.D, f.Policy.M, f.Policy.Subgid, f.Policy.Nsswitch, f.Policy.GroupSrc} {
 		if d == "" && f.Policy.Result != ResultNotChecked || d != "" && !digestRE.MatchString(d) {
 			return bad()
 		}

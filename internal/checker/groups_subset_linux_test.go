@@ -15,7 +15,7 @@ import (
 
 func (f *fakeProc) scanSubset(subset bool) (string, string) {
 	db := func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }
-	return (&ProcGroups{Proc: f.root, DB: db, statOwner: f.statOwner, fstatOwner: f.fstatOwner}).ScanSubset(context.Background(), 1000, subset)
+	return (&ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, DB: db, statOwner: f.statOwner, fstatOwner: f.fstatOwner}).ScanSubset(context.Background(), 1000, subset)
 }
 
 func TestScanSubsetRule(t *testing.T) {

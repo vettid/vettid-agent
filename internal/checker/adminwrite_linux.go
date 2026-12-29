@@ -219,7 +219,7 @@ func (w *AdminWriter) RecordPolicy(ctx context.Context, check func(context.Conte
 	if !agree(first, second) {
 		policy = AdminPolicy{
 			AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyChanged}},
-			D:         second.D, M: second.M, Subgid: second.Subgid, Nsswitch: second.Nsswitch, Files: second.Files,
+			D:         second.D, M: second.M, Subgid: second.Subgid, Nsswitch: second.Nsswitch, GroupSrc: second.GroupSrc, Files: second.Files,
 			Rules: UndecidedRules(RulesReasonChanged), Scan: UndecidedScan(ScanReasonChanged),
 		}
 	}

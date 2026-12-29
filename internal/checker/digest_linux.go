@@ -34,6 +34,9 @@ type Input struct {
 type Inputs struct {
 	Inputs  []Input
 	Folders []string
+	// Root is the folder the group sources are read under ("" is the
+	// system's; InputsUnder sets it).
+	Root string
 }
 
 // DefaultInputs are the `actions` and `rules.d` folders and `polkitd.conf`
@@ -43,7 +46,7 @@ func DefaultInputs() Inputs { return InputsUnder("") }
 // InputsUnder is DefaultInputs with every path below root (tests).
 func InputsUnder(root string) Inputs {
 	labels := []string{"etc", "run", "usr_local", "usr"} // the order of polkitscan.BaseFolders
-	var in Inputs
+	in := Inputs{Root: root}
 	for i, b := range polkitscan.BaseFolders("") {
 		dir := path.Join(root, b)
 		in.Folders = append(in.Folders, dir)

@@ -1,0 +1,358 @@
+//go:build linux
+
+package checker
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Group sources (AGENT-LINUX-RUNTIME §11.4, "Group sources"; §13).
+
+// gsRoot is a fake root folder with this nsswitch.conf and these paths (a
+// trailing "/" makes a folder).
+func gsRoot(t *testing.T, nss string, paths ...string) string {
+	t.Helper()
+	root := t.TempDir()
+	gsPut(t, root, "/etc/nsswitch.conf", nss)
+	for _, p := range paths {
+		gsPut(t, root, p, "")
+	}
+	return root
+}
+
+func gsPut(t *testing.T, root, rel, content string) {
+	t.Helper()
+	p := filepath.Join(root, rel)
+	if strings.HasSuffix(rel, "/") {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// passRoot is a root that passes, for the tests of the scans themselves.
+func passRoot(t *testing.T) string { return gsRoot(t, "passwd: files\ngroup: files\n") }
+
+// stockServices are the entries of /run/systemd/userdb/ of a desktop with GDM
+// and systemd-nsresourced running.
+var stockServices = []string{
+	"/run/systemd/userdb/io.systemd.DynamicUser", "/run/systemd/userdb/io.systemd.Machine",
+	"/run/systemd/userdb/io.systemd.Home", "/run/systemd/userdb/io.systemd.Multiplexer",
+	"/run/systemd/userdb/io.systemd.NamespaceResource", "/run/systemd/userdb/org.gnome.DisplayManager",
+	"/run/systemd/userdb/io.systemd.DropIn", "/run/systemd/userdb/io.systemd.NameServiceSwitch",
+}
+
+func TestGroupSourcesPass(t *testing.T) {
+	for name, c := range map[string]struct {
+		nss   string
+		paths []string
+	}{
+		"debian 12":              {"passwd: files\ngroup: files\ninitgroups: files\n", nil},
+		"debian 13":              {"passwd: files systemd\ngroup: files systemd\n", stockServices},
+		"ubuntu desktop":         {"passwd: files systemd\ngroup: files systemd sss\n# comment\nshadow: files\n", append([]string{"/etc/userdb/", "/var/lib/sss/mc/", "/etc/sssd/conf.d/"}, stockServices...)},
+		"fedora 44":              {"passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n", stockServices},
+		"actions on later words": {"passwd: files [NOTFOUND=return] systemd\ngroup: files [NOTFOUND=return] systemd [!UNAVAIL=return]\ninitgroups: files\n", nil},
+		"continued line":         {"passwd: files\ngroup: files \\\n  systemd\n", nil},
+	} {
+		root := gsRoot(t, c.nss, c.paths...)
+		if gs := ReadGroupSources(root); gs.Refuse || gs.Detail != "" || len(gs.Digest) != 64 {
+			t.Errorf("%s: %+v", name, gs)
+		}
+	}
+}
+
+func TestGroupSourcesRefuse(t *testing.T) {
+	const files = "passwd: files\n"
+	type c struct {
+		nss    string
+		paths  []string
+		detail string
+	}
+	cases := map[string]c{
+		"ldap":                            {files + "group: files ldap\n", nil, "ldap"},
+		"nis":                             {files + "group: nis\n", nil, "nis"},
+		"compat":                          {files + "group: compat\n", nil, "compat"},
+		"winbind":                         {files + "group: files winbind\n", nil, "winbind"},
+		"a word with a byte":              {files + "group: files l\x01dap\n", nil, "l?dap"},
+		"no group line":                   {files, nil, ""},
+		"no passwd line":                  {"group: files\n", nil, ""},
+		"group twice":                     {files + "group: files\ngroup: files\n", nil, ""},
+		"empty group line":                {files + "group:\n", nil, ""},
+		"unknown action":                  {files + "group: files [FOO=return]\n", nil, ""},
+		"unknown action word":             {files + "group: files [SUCCESS=explode]\n", nil, ""},
+		"unclosed action":                 {files + "group: files [SUCCESS=return\n", nil, ""},
+		"empty action":                    {files + "group: files []\n", nil, ""},
+		"action first":                    {files + "group: [SUCCESS=return] files\n", nil, ""},
+		"initgroups ldap":                 {files + "group: files\ninitgroups: files ldap\n", nil, "ldap"},
+		"initgroups action":               {files + "group: files\ninitgroups: files [X=return]\n", nil, ""},
+		"initgroups sss":                  {files + "group: files\ninitgroups: files sss\n", []string{"/var/lib/sss/pipes/nss"}, "sss:/var/lib/sss/pipes/nss"},
+		"initgroups systemd":              {files + "group: files\ninitgroups: files systemd\n", []string{"/etc/userdb/a.user"}, "systemd:/etc/userdb/a.user"},
+		"passwd systemd first":            {"passwd: systemd files\ngroup: files\n", []string{"/etc/userdb/a.user"}, "systemd"},
+		"passwd systemd first, no record": {"passwd: systemd files\ngroup: files\n", nil, "systemd"},
+		"passwd sss first":                {"passwd: sss files\ngroup: files\n", nil, "sss"},
+		"passwd success continue":         {"passwd: files [SUCCESS=continue]\ngroup: files\n", nil, ""},
+		"passwd success merge":            {"passwd: files [SUCCESS=merge] systemd\ngroup: files\n", nil, ""},
+		"passwd not-notfound":             {"passwd: files [!NOTFOUND=continue] systemd\ngroup: files\n", nil, ""},
+		"passwd later word":               {"passwd: files ldap\ngroup: files\n", nil, "ldap"},
+		"passwd later sss":                {"passwd: files sss\ngroup: files\n", []string{"/etc/sssd/sssd.conf"}, "sss:/etc/sssd/sssd.conf"},
+		"passwd only systemd, record":     {"passwd: files systemd\ngroup: files\n", []string{"/run/userdb/b.group"}, "systemd:/run/userdb/b.group"},
+		"sss sssd.conf":                   {files + "group: files sss\n", []string{"/etc/sssd/sssd.conf"}, "sss:/etc/sssd/sssd.conf"},
+		"sss conf.d":                      {files + "group: files sss\n", []string{"/etc/sssd/conf.d/10.conf"}, "sss:/etc/sssd/conf.d/10.conf"},
+		"sss cache":                       {files + "group: files sss\n", []string{"/var/lib/sss/mc/group"}, "sss:/var/lib/sss/mc/group"},
+		"sss pipe":                        {files + "group: files sss\n", []string{"/var/lib/sss/pipes/nss"}, "sss:/var/lib/sss/pipes/nss"},
+		"unknown service":                 {files + "group: files systemd\n", []string{"/run/systemd/userdb/io.example.Directory"}, "systemd:/run/systemd/userdb/io.example.Directory"},
+		"unknown among stock":             {files + "group: files systemd\n", append([]string{"/run/systemd/userdb/io.example.A"}, stockServices...), "systemd:/run/systemd/userdb/io.example.A"},
+		"nscd run":                        {files + "group: files\n", []string{"/run/nscd/socket"}, "nscd:/run/nscd/socket"},
+		"nscd var run":                    {files + "group: files\n", []string{"/var/run/nscd/socket"}, "nscd:/var/run/nscd/socket"},
+		"nsswitch is a folder":            {"", nil, ""},
+	}
+	for _, d := range userdbFolders {
+		for _, suf := range []string{".group", ".membership", ".user"} {
+			cases["record "+d+suf] = c{files + "group: files systemd\n", []string{d + "/x" + suf}, "systemd:" + d + "/x" + suf}
+		}
+	}
+	for name, c := range cases {
+		root := gsRoot(t, c.nss, c.paths...)
+		if name == "nsswitch is a folder" {
+			os.Remove(filepath.Join(root, "etc/nsswitch.conf"))
+			gsPut(t, root, "/etc/nsswitch.conf/", "")
+		}
+		gs := ReadGroupSources(root)
+		if !gs.Refuse || gs.Detail != c.detail {
+			t.Errorf("%s: %+v, want a refusal with %q", name, gs, c.detail)
+		}
+		if len(gs.Digest) != 64 {
+			t.Errorf("%s: no digest %+v", name, gs)
+		}
+	}
+	// A file that is not there.
+	root := t.TempDir()
+	if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "" {
+		t.Errorf("no nsswitch.conf: %+v", gs)
+	}
+}
+
+// A record or a folder that is not named by nsswitch.conf is not a refusal
+// (the digest still covers it).
+func TestGroupSourcesOnlyWhatIsNamedRefuses(t *testing.T) {
+	root := gsRoot(t, "passwd: files\ngroup: files\n", "/etc/userdb/a.group", "/run/systemd/userdb/io.example.A",
+		"/var/lib/sss/mc/group", "/etc/sssd/sssd.conf")
+	if gs := ReadGroupSources(root); gs.Refuse {
+		t.Errorf("%+v", gs)
+	}
+}
+
+// An error counts as present: only "doesn't exist" and "is empty" pass.
+func TestGroupSourcesErrorsRefuse(t *testing.T) {
+	// A path that is a file where a folder is read, and a folder where a file is.
+	for name, c := range map[string]struct {
+		nss, file, detail string
+	}{
+		"userdb folder":    {"passwd: files\ngroup: files systemd\n", "/etc/userdb", "systemd:/etc/userdb"},
+		"run userdb":       {"passwd: files\ngroup: files systemd\n", "/run/systemd", "systemd:/run/systemd/userdb"},
+		"sssd conf.d":      {"passwd: files\ngroup: files sss\n", "/etc/sssd/conf.d", "sss:/etc/sssd/conf.d"},
+		"sss cache":        {"passwd: files\ngroup: files sss\n", "/var/lib/sss/mc", "sss:/var/lib/sss/mc"},
+		"sss pipes parent": {"passwd: files\ngroup: files sss\n", "/var/lib/sss/pipes", "sss:/var/lib/sss/pipes/nss"},
+		"nscd":             {"passwd: files\ngroup: files\n", "/run/nscd", "nscd:/run/nscd/socket"},
+	} {
+		root := gsRoot(t, c.nss)
+		gsPut(t, root, c.file, "x")
+		if gs := ReadGroupSources(root); !gs.Refuse || !strings.HasPrefix(gs.Detail, strings.Split(c.detail, "/")[0]) {
+			t.Errorf("%s: %+v", name, gs)
+		}
+	}
+	// An entry of /run/systemd/userdb/ that can't be identified.
+	root := gsRoot(t, "passwd: files\ngroup: files systemd\n", stockServices...)
+	defer func(old func(string) (os.FileInfo, error)) { lstatEntry = old }(lstatEntry)
+	lstatEntry = func(p string) (os.FileInfo, error) {
+		if strings.HasSuffix(p, "io.systemd.Home") {
+			return nil, errors.New("denied")
+		}
+		return os.Lstat(p)
+	}
+	if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "systemd:/run/systemd/userdb" {
+		t.Errorf("unidentified: %+v", gs)
+	}
+	// An unreadable folder, where the account is not root.
+	if os.Getuid() != 0 {
+		root = gsRoot(t, "passwd: files\ngroup: files systemd\n", "/etc/userdb/")
+		os.Chmod(filepath.Join(root, "etc/userdb"), 0)
+		defer os.Chmod(filepath.Join(root, "etc/userdb"), 0o755)
+		if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "systemd:/etc/userdb" {
+			t.Errorf("unreadable folder: %+v", gs)
+		}
+	}
+}
+
+func TestGroupSourcesDetailAlphabet(t *testing.T) {
+	long := strings.Repeat("a", 120)
+	root := gsRoot(t, "passwd: files\ngroup: files systemd\n", "/etc/userdb/"+long+".group", "/etc/userdb/b\x01c.group")
+	gs := ReadGroupSources(root)
+	if !gs.Refuse || len(gs.Detail) != MaxDetail || gs.Detail != SafeDetail(gs.Detail) {
+		t.Errorf("%q", gs.Detail)
+	}
+}
+
+// The digest covers what decides: an entry on the passing list that comes and
+// goes keeps it; any other entry, a record, the content of nsswitch.conf and
+// the presence of an sssd path or a nscd socket change it.
+func TestGroupSourcesDigest(t *testing.T) {
+	const nss = "passwd: files\ngroup: files systemd\n"
+	base := ReadGroupSources(gsRoot(t, nss, stockServices...)).Digest
+	mk := func(extra ...string) string {
+		return ReadGroupSources(gsRoot(t, nss, append(append([]string{}, stockServices...), extra...)...)).Digest
+	}
+	if got := ReadGroupSources(gsRoot(t, nss)).Digest; got != base {
+		t.Error("the passing entries change the digest")
+	}
+	for _, s := range stockServices {
+		root := gsRoot(t, nss, stockServices...)
+		os.Remove(filepath.Join(root, s))
+		if got := ReadGroupSources(root).Digest; got != base {
+			t.Errorf("a passing entry gone: %s", s)
+		}
+	}
+	for name, extra := range map[string]string{
+		"an unlisted entry": "/run/systemd/userdb/io.example.A", "a record": "/etc/userdb/a.group",
+		"a record in another folder": "/usr/lib/userdb/a.group", "sssd.conf": "/etc/sssd/sssd.conf",
+		"conf.d": "/etc/sssd/conf.d/a", "cache": "/var/lib/sss/mc/group", "pipe": "/var/lib/sss/pipes/nss",
+		"nscd": "/run/nscd/socket", "nscd in var": "/var/run/nscd/socket",
+	} {
+		if mk(extra) == base {
+			t.Errorf("%s keeps the digest", name)
+		}
+	}
+	// Names, not counts: two unlisted entries differ from one, and a rename does.
+	a, b := mk("/run/systemd/userdb/io.example.A"), mk("/run/systemd/userdb/io.example.B")
+	if a == b || mk("/run/systemd/userdb/io.example.A", "/run/systemd/userdb/io.example.B") == a {
+		t.Error("the names of unlisted entries")
+	}
+	if mk("/etc/userdb/a.group") == mk("/etc/userdb/a.user") || mk("/etc/userdb/a.group") == mk("/run/userdb/a.group") {
+		t.Error("the record names and folders")
+	}
+	// An empty folder is not a present path; a file with another suffix is no record.
+	if mk("/etc/sssd/conf.d/", "/var/lib/sss/mc/", "/etc/userdb/a.txt") != base {
+		t.Error("an empty folder or another suffix changes the digest")
+	}
+	// nsswitch.conf's content, a comment included.
+	if ReadGroupSources(gsRoot(t, nss+"# x\n", stockServices...)).Digest == base {
+		t.Error("the content of nsswitch.conf")
+	}
+	// An entry that can't be identified.
+	root := gsRoot(t, nss, stockServices...)
+	defer func(old func(string) (os.FileInfo, error)) { lstatEntry = old }(lstatEntry)
+	lstatEntry = func(p string) (os.FileInfo, error) { return nil, errors.New("denied") }
+	if ReadGroupSources(root).Digest == base {
+		t.Error("an entry that can't be identified")
+	}
+}
+
+// The sources are read before and after a scan: a refusal before keeps the
+// scan from running, one after and a change are not clear.
+func TestGroupSourcesAround(t *testing.T) {
+	root := gsRoot(t, "passwd: files\ngroup: files systemd\n")
+	ran := 0
+	gs, changed := aroundGroupSources(root, func() { ran++ })
+	if gs.Refuse || changed || ran != 1 {
+		t.Errorf("quiet: %+v %v %d", gs, changed, ran)
+	}
+	// An allowed entry appears: no change.
+	gs, changed = aroundGroupSources(root, func() { gsPut(t, root, "/run/systemd/userdb/io.systemd.Home", "") })
+	if gs.Refuse || changed {
+		t.Errorf("an allowed entry: %+v %v", gs, changed)
+	}
+	// An unlisted entry appears while systemd is named: refused after.
+	gs, changed = aroundGroupSources(root, func() { gsPut(t, root, "/run/systemd/userdb/io.example.A", "") })
+	if !gs.Refuse || gs.Detail != "systemd:/run/systemd/userdb/io.example.A" {
+		t.Errorf("an unlisted entry: %+v %v", gs, changed)
+	}
+	// Something that decides nothing appears: a change.
+	root = gsRoot(t, "passwd: files\ngroup: files\n")
+	gs, changed = aroundGroupSources(root, func() { gsPut(t, root, "/run/systemd/userdb/io.example.A", "") })
+	if gs.Refuse || !changed {
+		t.Errorf("an unlisted entry, systemd not named: %+v %v", gs, changed)
+	}
+	// nsswitch.conf rewritten to the same words with another comment.
+	gs, changed = aroundGroupSources(root, func() { gsPut(t, root, "/etc/nsswitch.conf", "passwd: files\ngroup: files\n# x\n") })
+	if gs.Refuse || !changed {
+		t.Errorf("a rewrite: %+v %v", gs, changed)
+	}
+	// A refusal before: the scan does not run.
+	root = gsRoot(t, "passwd: files\ngroup: ldap\n")
+	ran = 0
+	gs, _ = aroundGroupSources(root, func() { ran++ })
+	if !gs.Refuse || ran != 0 {
+		t.Errorf("refused before: %+v %d", gs, ran)
+	}
+}
+
+// The held-groups scan: a refusal is groups_db naming the source, with no
+// scan; a change during the scan is groups_db with nothing to name.
+func TestGroupSourcesHeldGroupsScan(t *testing.T) {
+	db := func(calls *int, mid func()) func(uint32) (uint32, []uint32, error) {
+		return func(uint32) (uint32, []uint32, error) {
+			*calls++
+			if mid != nil {
+				mid()
+			}
+			return 1000, []uint32{1000, 4, 27}, nil
+		}
+	}
+	scan := func(root string, d func(uint32) (uint32, []uint32, error)) (string, string) {
+		f := newFakeProc(t)
+		return (&ProcGroups{GroupsRoot: root, Proc: f.root, DB: d, statOwner: f.statOwner, fstatOwner: f.fstatOwner}).Scan(context.Background(), 1000)
+	}
+	var calls int
+	root := gsRoot(t, "passwd: files\ngroup: files sss\n", "/var/lib/sss/mc/group")
+	if code, detail := scan(root, db(&calls, nil)); code != CodeGroupsDB || detail != "sss:/var/lib/sss/mc/group" || calls != 0 {
+		t.Errorf("refused: %s %q %d", code, detail, calls)
+	}
+	root = gsRoot(t, "passwd: files\ngroup: files\n")
+	if code, detail := scan(root, db(&calls, func() { gsPut(t, root, "/run/nscd/socket", "") })); code != CodeGroupsDB || detail != "nscd:/run/nscd/socket" {
+		t.Errorf("refused after: %s %q", code, detail)
+	}
+	root = gsRoot(t, "passwd: files\ngroup: files\n")
+	if code, detail := scan(root, db(&calls, func() { gsPut(t, root, "/run/systemd/userdb/io.example.A", "") })); code != CodeGroupsDB || detail != "" {
+		t.Errorf("changed: %s %q", code, detail)
+	}
+}
+
+// The subgid scan: a refusal gives its own reason, with the source in
+// Detail and no getent; a change during the scan is "changed".
+func TestGroupSourcesSubgidScan(t *testing.T) {
+	fx := newScanFx(t, "alice:100000:10\n")
+	fx.sc.GroupsRoot = gsRoot(t, "passwd: files\ngroup: files sss\n", "/etc/sssd/sssd.conf")
+	if v := fx.verdict(); v.Verdict != ScanUndecided || v.Reason != ScanReasonGroupsDB || fx.sc.Detail() != "sss:/etc/sssd/sssd.conf" || len(fx.calls) != 0 {
+		t.Errorf("refused: %+v %q %v", v, fx.sc.Detail(), fx.calls)
+	}
+	fx = newScanFx(t, "alice:100000:10\n")
+	fx.sc.GroupsRoot = gsRoot(t, "passwd: files\ngroup: files\n")
+	fx.hook = func(int) { gsPut(t, fx.sc.GroupsRoot, "/run/nscd/socket", "") }
+	if v := fx.verdict(); v.Verdict != ScanUndecided || v.Reason != ScanReasonGroupsDB || fx.sc.Detail() != "nscd:/run/nscd/socket" {
+		t.Errorf("refused after: %+v %q", v, fx.sc.Detail())
+	}
+	fx = newScanFx(t, "alice:100000:10\n")
+	fx.sc.GroupsRoot = gsRoot(t, "passwd: files\ngroup: files\n")
+	fx.hook = func(int) { gsPut(t, fx.sc.GroupsRoot, "/run/systemd/userdb/io.example.A", "") }
+	if v := fx.verdict(); v.Verdict != ScanUndecided || v.Reason != ScanReasonChanged {
+		t.Errorf("changed: %+v", v)
+	}
+	fx = newScanFx(t, "alice:100000:10\n")
+	fx.sc.GroupsRoot = gsRoot(t, "passwd: files\ngroup: files systemd\n", stockServices...)
+	fx.hook = func(int) { gsPut(t, fx.sc.GroupsRoot, "/run/systemd/userdb/io.systemd.Home", "") }
+	if v := fx.verdict(); v.Verdict != ScanClean {
+		t.Errorf("an allowed entry: %+v", v)
+	}
+}
