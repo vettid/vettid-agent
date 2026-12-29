@@ -195,6 +195,11 @@ func TestPlaceIsFreeBeforeTheCloseOnEveryExit(t *testing.T) {
 			h.mu.Unlock()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			if tc == "panic" {
+				old := afterIDState
+				t.Cleanup(func() { afterIDState = old })
+				afterIDState = func(*idSet, string) { panic("test panic") }
+			}
 			ended := make(chan any, 1)
 			go func() {
 				defer func() { ended <- recover() }()
@@ -217,9 +222,6 @@ func TestPlaceIsFreeBeforeTheCloseOnEveryExit(t *testing.T) {
 			case "shutdown after a hidden path":
 				h.onHidden("test")
 			case "panic":
-				old := afterIDState
-				t.Cleanup(func() { afterIDState = old })
-				afterIDState = func(*idSet, string) { panic("test panic") }
 				id, _ := NewRunID()
 				_ = c.Send(Message{Type: TypeCheck, Run: id})
 			}
