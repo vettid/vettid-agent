@@ -368,6 +368,9 @@ func TestGroupSourcesHeldGroupsScan(t *testing.T) {
 // The subgid scan: a refusal gives its own reason, with the source in
 // Detail and no getent; a change during the scan is "changed".
 func TestGroupSourcesSubgidScan(t *testing.T) {
+	if ScanReasonGroupsSource != "external:subgid_groups_source" {
+		t.Errorf("the reason is %q", ScanReasonGroupsSource)
+	}
 	fx := newScanFx(t, "alice:100000:10\n")
 	fx.sc.GroupsRoot = gsRoot(t, "passwd: files\ngroup: files sss\n", "/etc/sssd/sssd.conf")
 	if v := fx.verdict(); v.Verdict != ScanUndecided || v.Reason != ScanReasonGroupsSource || fx.sc.Detail() != "sss:/etc/sssd/sssd.conf" || len(fx.calls) != 0 {
@@ -435,4 +438,18 @@ func TestGroupSourcesEntryKind(t *testing.T) {
 	if gs := ReadGroupSources(root); !gs.Refuse {
 		t.Errorf("unreadable link: %+v", gs)
 	}
+}
+
+// With VETTID_TEST_REAL_ROOT=1 (as root) the rule reads the real system and
+// prints "REAL-ROOT pass", or the refusal and its detail: a check that a stock
+// install passes. It fails on a refusal.
+func TestGroupSourcesRealRoot(t *testing.T) {
+	if os.Getenv("VETTID_TEST_REAL_ROOT") != "1" {
+		t.Skip("set VETTID_TEST_REAL_ROOT=1 (as root, on a real system)")
+	}
+	gs := ReadGroupSources("")
+	if gs.Refuse {
+		t.Fatalf("REAL-ROOT refuse detail=%q", gs.Detail)
+	}
+	t.Log("REAL-ROOT pass")
 }
