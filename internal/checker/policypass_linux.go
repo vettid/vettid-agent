@@ -272,7 +272,7 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 	for _, n := range sum.Skipped {
 		if err := e.State.SetMarker(n); err != nil {
 			e.Logf("the marker of skipped pairing %s can't be set: %v", n, err)
-			failed, traceFailed = true, true
+			failed = true
 			if !e.onDisk[n] {
 				e.dropSkippedAdmin(n)
 			}

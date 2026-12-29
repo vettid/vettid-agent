@@ -589,9 +589,9 @@ func TestPassDeadPassLeavesAMarkerForEveryPairing(t *testing.T) {
 	eq(t, "an unreadable record counts as one with no end", got, []string{"alpha"})
 }
 
-// A full disk: the start can't be written, so last-pass is removed (and a
-// missing record counts as a marker for pairings whose part was not written
-// in this boot); the pass goes on.
+// A full disk: the start can't be written, so last-pass is removed (a
+// missing record counts as a marker for every pairing, whatever the boot, and
+// no part lifts it); the pass goes on.
 func TestPassStartCannotBeWritten(t *testing.T) {
 	p := newPassT(t, "alpha")
 	_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 1, End: 2})
