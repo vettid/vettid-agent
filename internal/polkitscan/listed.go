@@ -15,7 +15,11 @@ import (
 //     Details constructors the engine builds each call from, nor polkit);
 //     touches no prototype, no Object.* mutator, no property of polkit or of
 //     polkit.Result; uses its second parameter only as .user, .local,
-//     .active, .system_unit, .no_new_privileges, .isInGroup or .isInNetGroup,
+//     .active, .system_unit, .no_new_privileges, .isInGroup or .isInNetGroup
+//     (the grammar's own reach parse allows .system_unit only as a grant that
+//     a missing field can only take away, and .no_new_privileges not at all;
+//     a listed file that uses them otherwise was read for what a missing
+//     field does there),
 //     and never passes, stores, prints or loops over it, and never reads
 //     .pid, .uid, .seat or .session; keeps nothing between calls and reads no
 //     clock or chance; and a polkit.spawn is handed only the user's name,

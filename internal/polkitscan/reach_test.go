@@ -463,3 +463,130 @@ func TestReachNamedHandlersAndGluedRegistrations(t *testing.T) {
 		t.Errorf("glued: %+v", rr)
 	}
 }
+
+func suRule(body string) string { return wrap(false, body) }
+
+// subject.system_unit is a fixed field only as a grant that a missing field
+// can only take away: == or === to a "….service" literal not beginning with
+// "user@", under no "!", in an if without else whose body returns only YES.
+// The group question is unchanged.
+func TestReachSystemUnit(t *testing.T) {
+	const yes = "return polkit.Result.YES;"
+	for name, tc := range map[string]struct {
+		body string
+		ok   bool
+	}{
+		"a.service":                 {`if (subject.system_unit == "a.service") ` + yes, true},
+		"===":                       {`if (subject.system_unit === "a.service") ` + yes, true},
+		"a block":                   {`if (subject.system_unit == "a.service") { ` + yes + ` }`, true},
+		"&& harmless":               {`if (action.id == "x" && subject.system_unit == "a.service") ` + yes, true},
+		"|| harmless":               {`if (action.id == "x" || subject.system_unit == "a.service") ` + yes, true},
+		"nested if with YES":        {`if (subject.system_unit == "a.service") { if (action.id == "x") ` + yes + ` }`, true},
+		"no return at all":          {`if (subject.system_unit == "a.service") { }`, true},
+		"NO then YES, user@":        {`if (subject.system_unit == "user@1000.service") return polkit.Result.NO; ` + yes, false},
+		"YES, user@":                {`if (subject.system_unit == "user@1000.service") ` + yes, false},
+		"else":                      {`if (subject.system_unit == "a.service") ` + yes + ` else return polkit.Result.NO;`, false},
+		"else YES":                  {`if (subject.system_unit == "a.service") ` + yes + ` else ` + yes, false},
+		"!":                         {`if (!(subject.system_unit == "a.service")) ` + yes, false},
+		"!!":                        {`if (!!(subject.system_unit == "a.service")) ` + yes, false},
+		"!=":                        {`if (subject.system_unit != "a.service") ` + yes, false},
+		"!==":                       {`if (subject.system_unit !== "a.service") ` + yes, false},
+		"bare":                      {`if (subject.system_unit) ` + yes, false},
+		"bare and harmless":         {`if (action.id == "x" && subject.system_unit) ` + yes, false},
+		"a nested NO":               {`if (subject.system_unit == "a.service") { if (action.id == "x") return polkit.Result.NO; ` + yes + ` }`, false},
+		"a bare return":             {`if (subject.system_unit == "a.service") { return; }`, false},
+		"NOT_HANDLED":               {`if (subject.system_unit == "a.service") return polkit.Result.NOT_HANDLED;`, false},
+		"scope":                     {`if (subject.system_unit == "session-3.scope") ` + yes, false},
+		"slice":                     {`if (subject.system_unit == "user.slice") ` + yes, false},
+		"socket":                    {`if (subject.system_unit == "x.socket") ` + yes, false},
+		"empty":                     {`if (subject.system_unit == "") ` + yes, false},
+		"not a literal":             {`if (subject.system_unit == x) ` + yes, false},
+		"a literal that only ends":  {`if (subject.system_unit == "a.service.d") ` + yes, false},
+		"no_new_privileges bare":    {`if (subject.no_new_privileges) ` + yes, false},
+		"no_new_privileges == true": {`if (subject.no_new_privileges == true) ` + yes, false},
+		"no_new_privileges false":   {`if (subject.no_new_privileges == false) ` + yes, false},
+		"no_new_privileges !":       {`if (!subject.no_new_privileges) ` + yes, false},
+		"no_new_privileges and":     {`if (action.id == "x" && subject.no_new_privileges == true) ` + yes, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			src := suRule(tc.body)
+			rr := reachOf(t, "10-a.rules", src)
+			if rr.OK != tc.ok {
+				t.Fatalf("%+v", rr)
+			}
+			if !tc.ok && (rr.Reason != ReasonSystemUnit && rr.Reason != ReasonNoNewPriv && rr.Reason != ReasonGroupName || rr.Line < 2) {
+				t.Errorf("%+v", rr)
+			}
+			if !tc.ok && strings.Contains(tc.body, "no_new_privileges") && rr.Reason != ReasonNoNewPriv {
+				t.Errorf("%+v", rr)
+			}
+		})
+	}
+	// the refused reasons are the new ones
+	for body, want := range map[string]Reason{
+		`if (subject.system_unit != "a.service") return polkit.Result.YES;`:        ReasonSystemUnit,
+		`if (subject.system_unit == "a.service") return polkit.Result.NO;`:         ReasonSystemUnit,
+		`if (subject.no_new_privileges == true) return polkit.Result.YES;`:         ReasonNoNewPriv,
+		`if (subject.system_unit == "user@1.service") return polkit.Result.YES;`:   ReasonSystemUnit,
+		`if (subject.system_unit == "a.service") return polkit.Result.YES; else ;`: ReasonSystemUnit,
+	} {
+		if rr := reachOf(t, "10-a.rules", suRule(body)); rr.OK || rr.Reason != want || rr.Line != 2 {
+			t.Errorf("%s: %+v, want %s", body, rr, want)
+		}
+	}
+	// an administrator rule returns no YES: refused
+	if rr := reachOf(t, "10-a.rules", wrap(true, `if (subject.system_unit == "a.service") return null;`)); rr.OK || rr.Reason != ReasonSystemUnit {
+		t.Errorf("admin: %+v", rr)
+	}
+	// the group question is unchanged: every one of these is None for it
+	for _, body := range []string{
+		`if (subject.system_unit != "a.service") return polkit.Result.YES;`,
+		`if (subject.no_new_privileges == true) return polkit.Result.YES;`,
+		`if (subject.system_unit == "a.service") return polkit.Result.YES; else return polkit.Result.YES;`,
+	} {
+		if v, r := ScanFile("10-a.rules", []byte(suRule(body))); v != None {
+			t.Errorf("group question changed for %s: %s", body, Describe(v, r))
+		}
+	}
+	// after a group finding, and as the refused form in the first of two rules
+	src := wrap(false, `if (!subject.isInGroup("g")) return polkit.Result.YES;`) + suRule(`if (subject.system_unit != "a.service") return polkit.Result.YES;`)
+	if rr := reachOf(t, "10-a.rules", src); rr.OK || rr.Reason != ReasonSystemUnit || rr.Line != 5 {
+		t.Errorf("after a group finding: %+v", rr)
+	}
+	// a state kept from one condition doesn't leak into the next
+	two := suRule(`if (subject.system_unit == "a.service") return polkit.Result.YES;
+if (action.id == "x") return polkit.Result.NO;
+if (action.id == "y") return polkit.Result.NO; else return polkit.Result.YES;`)
+	if rr := reachOf(t, "10-a.rules", two); !rr.OK {
+		t.Errorf("leak: %+v", rr)
+	}
+}
+
+// Stock texts that use system_unit as a grant pass the reach question by the
+// grammar alone; the two listed ones use it in ways the grammar refuses and
+// pass through their listing.
+func TestReachStockSystemUnitFixtures(t *testing.T) {
+	for _, rel := range []string{
+		"fedora-45/malcontent/com.endlessm.ParentalControls.rules",
+		"ubuntu-26.04/libmalcontent-common/com.endlessm.ParentalControls.rules",
+		"fedora-45/gnome-remote-desktop/20-gnome-remote-desktop.rules",
+	} {
+		b := stockText(t, rel)
+		withoutList(t, func() {
+			if ok, r, l := ReachFile("x.rules", b); !ok {
+				t.Errorf("%s by the grammar: %s line %d", rel, r, l)
+			}
+		})
+	}
+	for _, rel := range []string{"fedora-45/gdm/20-gdm.rules", "fedora-45/upower/org.freedesktop.upower.rules"} {
+		b := stockText(t, rel)
+		withoutList(t, func() {
+			if ok, _, _ := ReachFile("x.rules", b); ok {
+				t.Errorf("%s passes without its listing", rel)
+			}
+		})
+		if ok, r, _ := ReachFile("x.rules", b); !ok || !strings.HasPrefix(string(r), listedPrefix) {
+			t.Errorf("%s with its listing: %v %s", rel, ok, r)
+		}
+	}
+}

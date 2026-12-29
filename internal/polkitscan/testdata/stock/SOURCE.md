@@ -40,7 +40,8 @@ the file in `/usr/share/polkit-1/rules.d`:
 - `fedora-44/gnome-initial-setup/20-gnome-initial-setup.rules`:
   gnome-initial-setup 50.1-1.fc44 (Fedora 44), sha256 `6241e147...`.
 
-`fedora-45/gdm/20-gdm.rules` (gdm 51.2-1.fc45) and
+`ubuntu-26.04/libmalcontent-common/com.endlessm.ParentalControls.rules` (sha256 `78a56355...`)
+is kept as a fixture of the reach question: it uses `subject.system_unit` only as a grant. `fedora-45/gdm/20-gdm.rules` (gdm 51.2-1.fc45) and
 `fedora-45/gnome-initial-setup/20-gnome-initial-setup.rules` were already here;
 the first's text is the same as Ubuntu 26.04's gdm3 50.3-0ubuntu0.2 and Fedora 44's
 gdm 50.3-1.fc44 (sha256 `134e91ed...`). The two `gnome-initial-setup` texts of GNOME
@@ -141,6 +142,7 @@ tag is a list of the Rust dependencies' licenses and is not repeated.
 | debian-13/gdm3/20-gdm.rules | gdm3 48.0-2 | not recorded here: the package's copyright file | no notice in the file; license metadata not re-read for this entry |
 | ubuntu-26.04/gnome-initial-setup/20-gnome-initial-setup.rules | gnome-initial-setup 50.0-0ubuntu7.1 | as the 24.04 entry above (GPL-2+) | no notice in the file; license metadata not re-read for this entry |
 | fedora-44/gnome-initial-setup/20-gnome-initial-setup.rules | gnome-initial-setup 50.1-1.fc44 | as the Fedora 45 entry (GPL-2.0-or-later) | no notice in the file; license metadata not re-read for this entry |
+| ubuntu-26.04/libmalcontent-common/com.endlessm.ParentalControls.rules | libmalcontent-common 0.14.0-0ubuntu1.2 (Ubuntu 26.04) | LGPL-2.1-or-later | the notice in the file |
 | fedora-45/upower/org.freedesktop.upower.rules | upower 1.91.6-1.fc45 | GPL-2.0-or-later | the notice in the file |
 
 ## sha256sum of each file
@@ -194,5 +196,6 @@ c2f31790da082bd2afc09206a0785ac92fa18437b59476909828fa9c9f9f9a7b testdata/stock/
 4b5c4ab810923eacab94cefd3bf91661a3ea656e13be9abdc71fc18cdf14fcf9 testdata/stock/debian-13/gdm3/20-gdm.rules
 6241e147d107fbc2f786b7149c26abb75185cf9db5d921401e310f78f4e8bced testdata/stock/fedora-44/gnome-initial-setup/20-gnome-initial-setup.rules
 23c736505b58fa915009a4bb6fe2b80bd72116b16d90e1993326564edf14a78d testdata/stock/ubuntu-26.04/gnome-initial-setup/20-gnome-initial-setup.rules
+78a563551d252afa918f248c46737d40c8049881f997bfb31b7c1a326b63266b testdata/stock/ubuntu-26.04/libmalcontent-common/com.endlessm.ParentalControls.rules
 9f54043fa031fafdee3d66f78154f0be99799b5beebf5b65370cc0212209a016  testdata/stock/fedora-45/firewalld/org.fedoraproject.FirewallD1.desktop.rules.choice
 ```
