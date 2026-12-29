@@ -477,6 +477,10 @@ func endRunDir(c *Cleaner, rd *RunDir, made bool, between func()) (reasons []str
 // error, and the run's end skips every wait for what can't come.
 func (h *Helper) killFailed(cg *RunCgroup) bool {
 	if err := cg.FreezeKill(); err != nil {
+		if errors.Is(err, os.ErrClosed) {
+			// A cgroup the run's end has closed has nothing left.
+			return false
+		}
 		h.cfg.Log.Warn("a run that was to end at once could not be killed", "code", CodeHiddenPath)
 		h.unkillable.Store(true)
 		return true
