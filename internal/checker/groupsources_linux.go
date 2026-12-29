@@ -332,13 +332,14 @@ func judgeNsswitch(b []byte, refuse func(string)) (systemd, sss bool) {
 	lines := map[string][]nssEntry{}
 	bad := false
 	// glibc never joins lines (a trailing backslash is a word, which refuses),
+	// takes a "#" for a comment only at the start of a line,
 	// ends the database's name at a space, a tab or a colon, and matches it
 	// case-sensitively (process_line).
 	for _, l := range strings.Split(string(b), "\n") {
-		if i := strings.IndexByte(l, '#'); i >= 0 {
-			l = l[:i]
-		}
 		l = strings.TrimLeft(l, " \t")
+		if strings.HasPrefix(l, "#") {
+			continue // a comment is a whole line only: a "#" later in a line is a word
+		}
 		end := strings.IndexAny(l, " \t:")
 		if end < 0 {
 			end = len(l)

@@ -151,6 +151,8 @@ func TestGroupSourcesRefuse(t *testing.T) {
 		"tab then second group":             {files + "group: files\n\tgroup\tldap\n", nil, ""},
 		"colon inside a word":               {files + "group: files ldap:x\n", nil, "ldap:x"},
 		"hidden entry":                      {files + "group: files systemd\n", []string{"/run/systemd/userdb/.foo"}, "systemd:/run/systemd/userdb/.foo"},
+		"comment in the middle is a word":   {files + "group: files # x\n", nil, "?"},
+		"comment hiding a module":           {files + "group: files # ldap\n", nil, "?"},
 	}
 	for _, d := range userdbFolders {
 		for _, suf := range []string{".group", ".membership", ".user"} {

@@ -48,6 +48,12 @@ jobs:
         run: go mod verify
       - name: go vet
         run: go vet ./...
+      # The build-tagged differential (nssdiff) is vetted here; the job
+      # "nss differential (glibc)" runs it. (Becomes one line with the others'
+      # tags, "-tags pacmandiff,rpmdiff,nssdiff", once they are all on main.)
+      - name: go vet with the nssdiff tag
+        if: runner.os == 'Linux'
+        run: go vet -tags nssdiff ./internal/checker
       # The runner's user is an administrator, for whom every folder can be
       # changed, so internal/run's on-disk access checks skip in "go test".
       # Here the package's tests run again as a new standard user, and the
@@ -954,6 +960,45 @@ jobs:
           grep -q '^PASS pacman-real: polkit=true explicit=[1-9][0-9]* image=[1-9][0-9][0-9][0-9]* ' "$RUNNER_TEMP/pacman-real-polkit.txt" || { echo "::error::no PASS line with counts"; exit 1; }
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/pacman-real-polkit.txt"; then echo "::error::a test skipped"; exit 1; fi
           grep '^WALK\|^READER\|^REFUSED\|^IMAGE' "$RUNNER_TEMP/pacman-real-polkit.txt"
+
+  # The group sources rule against the real glibc (AGENT-LINUX-RUNTIME §11.4,
+  # "Group sources"; internal/checker/groupsources_diff_linux_test.go, build
+  # tag nssdiff): generated nsswitch.conf texts with made-up module words are
+  # bind-mounted over /etc/nsswitch.conf in a private mount namespace, and
+  # `getent group`, `getent initgroups` and `getent passwd` run with
+  # LD_DEBUG=libs. The test fails if glibc looks for a module that the rule
+  # passed. It runs as root on the runner (glibc). The first step fails
+  # unless it prints its PASS line with counts, and a skip fails it. The
+  # second step switches to a stand-in rule that reads the group: line only
+  # (a test-only variable) and fails the job unless the differential then
+  # FAILS: the differential must be able to see a bypass.
+  nss-differential:
+    name: nss differential (glibc)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: build the checker's test binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/nss-diff"
+          CGO_ENABLED=0 go test -tags nssdiff -c -o "$RUNNER_TEMP/nss-diff/diff.test" ./internal/checker
+      - name: differential against glibc
+        run: |
+          set -o pipefail
+          sudo env VETTID_TEST_NSS_DIFF=1 "$RUNNER_TEMP/nss-diff/diff.test" -test.run '^TestNssDifferential$' -test.v | tee "$RUNNER_TEMP/nss-diff.txt"
+          grep -q -- '^--- PASS: TestNssDifferential ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::the differential did not pass"; exit 1; }
+          grep -q '^PASS glibc-differential: hand=[1-9][0-9]* fuzz=[1-9][0-9]* loaded=[1-9][0-9]* ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::no PASS line with counts"; exit 1; }
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/nss-diff.txt"; then echo "::error::a test skipped"; exit 1; fi
+      - name: the differential fails with a rule that reads the group line only
+        run: |
+          set +e
+          sudo env VETTID_TEST_NSS_DIFF=1 VETTID_TEST_NSS_DIFF_BLIND=1 "$RUNNER_TEMP/nss-diff/diff.test" -test.run '^TestNssDifferential$' -test.v > "$RUNNER_TEMP/nss-diff-blind.txt" 2>&1
+          set -e
+          if grep -q '^PASS glibc-differential:' "$RUNNER_TEMP/nss-diff-blind.txt"; then echo "::error::the differential passed with a blind rule"; exit 1; fi
+          grep -q -- '^--- FAIL: TestNssDifferential ' "$RUNNER_TEMP/nss-diff-blind.txt" || { echo "::error::the differential did not fail as a test"; exit 1; }
+          grep -q 'glibc looked for' "$RUNNER_TEMP/nss-diff-blind.txt" || { echo "::error::it failed for another reason"; exit 1; }
 
   # The rpm backend against the real rpm of a throwaway container, on two
   # rpm generations (AGENT-LINUX-RUNTIME §11.4;
