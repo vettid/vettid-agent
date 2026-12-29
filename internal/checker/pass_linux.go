@@ -367,12 +367,12 @@ func Run(c Config) {
 // process. With no time left, or folders other than the four, it is Undecided
 // and refuses (the pass then says late where no time is left).
 func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason, polkitscan.ReachResult) {
-	refused := func(path string) (polkitscan.Verdict, polkitscan.Reason, polkitscan.ReachResult) {
-		return polkitscan.Undecided, polkitscan.ReasonRead, polkitscan.ReachResult{Reason: polkitscan.ReasonRead, Path: path}
+	// A refusal that blames no file: no path, so no detail.
+	refused := func() (polkitscan.Verdict, polkitscan.Reason, polkitscan.ReachResult) {
+		return polkitscan.Undecided, polkitscan.ReasonRead, polkitscan.ReachResult{Reason: polkitscan.ReasonRead}
 	}
-	std := polkitscan.DefaultDirs("")[0]
 	if p.now() >= deadline {
-		return refused(std)
+		return refused()
 	}
 	var src polkitscan.Source = polkitscan.OSSource{}
 	if p.c.RulesSource != nil {
@@ -384,11 +384,11 @@ func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason,
 	// out (chosen; not in the spec).
 	dirs := p.c.Inputs.RulesDirs()
 	if !standardRulesDirs(dirs) {
-		return refused(std)
+		return refused()
 	}
 	v, r, reach := polkitscan.ScanRulesBoth(src, dirs)
 	if p.now() >= deadline {
-		return refused(std)
+		return refused()
 	}
 	return v, r, reach
 }

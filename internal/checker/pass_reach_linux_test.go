@@ -196,3 +196,28 @@ func TestPassReachWithNoTimeIsLate(t *testing.T) {
 		t.Errorf("%+v", r)
 	}
 }
+
+// Folders other than the four standard ones: the rules can't be judged, and
+// no file is blamed, so the result has no detail.
+func TestPassReachWithOtherFoldersBlamesNoFile(t *testing.T) {
+	e, _ := reachEnv(t, "50-a.rules", plainRule)
+	var kept []Input
+	dropped := false
+	for _, in := range e.cfg.Inputs.Inputs {
+		if !dropped && strings.HasSuffix(in.Label, ".rules.d") {
+			dropped = true
+			continue
+		}
+		kept = append(kept, in)
+	}
+	if !dropped {
+		t.Fatal("no rules folder among the inputs")
+	}
+	e.cfg.Inputs.Inputs = kept
+	id := e.request()
+	Run(e.cfg)
+	r, ok := e.result(id)
+	if !ok || r.Result != ResultNotChecked || !slices.Equal(r.NotChecked, []string{CodeRuleReachesProcess}) || r.Detail != "" {
+		t.Errorf("%+v", r)
+	}
+}

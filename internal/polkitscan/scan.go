@@ -181,6 +181,9 @@ type ReachResult struct {
 	Line   int
 }
 
+// reachTestHook is set by a test to make ReachFile panic.
+var reachTestHook func()
+
 // ReachFile judges one rules file for that property, with the grammar of
 // ScanFile and no other: the five group reasons (neg_group, nonyes_group,
 // admin_group, absence_grant, early_return) don't refuse, everything else
@@ -210,6 +213,9 @@ func ReachFile(name string, src []byte) (ok bool, r Reason, line int) {
 			ok, r, line = false, ReasonInternal, 0
 		}
 	}()
+	if reachTestHook != nil {
+		reachTestHook()
+	}
 	toks, ferr, fline := tokenizeLine(src)
 	if ferr != "" {
 		return false, ferr, fline

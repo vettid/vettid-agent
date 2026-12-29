@@ -362,3 +362,62 @@ func TestReachFileLevel(t *testing.T) {
 		t.Errorf("empty: %+v", rr)
 	}
 }
+
+// A folder that is gone, or can't be read, after its files were read, and a
+// folder with too many names, refuse with the folder's path and no line.
+func TestReachFolderLevelRefusals(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want Reason
+	}{"gone": {ErrAbsent, ReasonGone}, "unreadable": {errTest, ReasonRead}, "a link": {ErrSymlink, ReasonSymlink}} {
+		t.Run(name, func(t *testing.T) {
+			m := newMem().put(etc, "a.rules", "// ok\n")
+			m.checkErr[etc] = tc.err
+			gv, gr, rr := ScanRulesBoth(m, DefaultDirs(""))
+			if gv != Undecided || gr != tc.want {
+				t.Errorf("group: %s", Describe(gv, gr))
+			}
+			if rr.OK || rr.Reason != tc.want || rr.Path != etc || rr.Line != 0 {
+				t.Errorf("reach: %+v", rr)
+			}
+		})
+	}
+	// the folder is the second one opened: the path is its own
+	m := newMem().put(etc, "a.rules", "").put(usr, "b.rules", "")
+	m.checkErr[usr] = ErrAbsent
+	if _, _, rr := ScanRulesBoth(m, DefaultDirs("")); rr.Path != usr || rr.Reason != ReasonGone {
+		t.Errorf("second folder: %+v", rr)
+	}
+	// more names than the folder bound (the source says so), and more rules
+	// files than MaxFiles over two folders
+	m = newMem().put(etc, "a.rules", "")
+	m.dirErr[usr] = ErrTooLarge
+	if _, _, rr := ScanRulesBoth(m, DefaultDirs("")); rr.OK || rr.Reason != ReasonTooMany || rr.Path != usr {
+		t.Errorf("names: %+v", rr)
+	}
+	m = newMem()
+	for i := 0; i <= MaxFiles/2; i++ {
+		m.put(etc, fmt.Sprintf("%05d.rules", i), "")
+		m.put(usr, fmt.Sprintf("%05d.rules", i+10000), "")
+	}
+	gv, gr, rr := ScanRulesBoth(m, DefaultDirs(""))
+	if gv != Undecided || gr != ReasonTooMany || rr.OK || rr.Reason != ReasonTooMany || rr.Path != usr || rr.Line != 0 {
+		t.Errorf("files: %s %+v", Describe(gv, gr), rr)
+	}
+}
+
+func TestReachFileGuards(t *testing.T) {
+	big := []byte("// " + strings.Repeat("x", MaxFileSize) + "\n")
+	if ok, r, l := ReachFile("a.rules", big); ok || r != ReasonTooLarge || l != 0 {
+		t.Errorf("too large: %v %s %d", ok, r, l)
+	}
+	if ok, _, _ := ReachFile("a.rules", big[:MaxFileSize]); !ok {
+		t.Error("a file of exactly MaxFileSize refused")
+	}
+	// a panic in the parse is an internal refusal, never a pass
+	reachTestHook = func() { panic("boom") }
+	defer func() { reachTestHook = nil }()
+	if ok, r, l := ReachFile("a.rules", []byte("// x\n")); ok || r != ReasonInternal || l != 0 {
+		t.Errorf("panic: %v %s %d", ok, r, l)
+	}
+}
