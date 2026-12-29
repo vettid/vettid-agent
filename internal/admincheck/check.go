@@ -748,11 +748,10 @@ func (k *checkRun) allHosts(ctx context.Context, b sudoBin, j *sudoJudge) {
 	if k.execFailed(er, err) {
 		return
 	}
-	if OwnNameWarning(er) {
-		k.c.NotChecked(NSudo, WhyOwnName)
-		return
-	}
 	if er.Stderr != "" || er.Code != 0 {
+		// Not the own-name code: cvtsudoers never prints that warning (the
+		// message is in sudo's own plugin; cvtsudoers 1.9.17 does not link it
+		// and ran with an unresolvable name printed nothing).
 		k.c.NotChecked(NSudoersHosts, "")
 		return
 	}
@@ -1158,7 +1157,7 @@ const WhyOwnName = "own_name"
 
 // ownNameRE is sudo's one warning for a name that does not resolve, and
 // nothing else: exactly one line, ending in a line feed or not.
-var ownNameRE = regexp.MustCompile(`^sudo: unable to resolve host [^ :]+: .*\n?$`)
+var ownNameRE = regexp.MustCompile(`^sudo: unable to resolve host [^\s:]+: .+\n?$`)
 
 // OwnNameWarning says whether the program's whole standard error is that one
 // warning and it exited 0: the check is still "could not check", with a code
