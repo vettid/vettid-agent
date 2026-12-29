@@ -234,7 +234,8 @@ func TestWriteHelperListsUpgradeRewrites(t *testing.T) {
 	// replaced.
 	want := []string{
 		"InaccessiblePaths=-/run/dbus",
-		"BindReadOnlyPaths=-/run/systemd/journal/dev-log -/run/systemd/journal/socket -/run/systemd/journal/stdout -/run/systemd/resolve/stub-resolv.conf -/run/systemd/resolve/resolv.conf -/run/systemd/resolve/io.systemd.Resolve",
+		"BindReadOnlyPaths=-/run/systemd/journal/dev-log -/run/systemd/journal/socket -/run/systemd/journal/stdout -/run/systemd/resolve/io.systemd.Resolve",
+		"BindReadOnlyPaths=-/run/systemd/resolve:/run/vettid-runhelper-work-view/resolve",
 		"InaccessiblePaths=-/srv/alice",
 	}
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {

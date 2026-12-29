@@ -68,9 +68,9 @@ type Config struct {
 	// Hidden checks what the unit hides (AGENT-LINUX-CHECKER §8); nil: no
 	// check is made (the helper's tests that are not about it).
 	Hidden *HiddenGuard
-	// Resolver looks at the resolver's files the unit binds, before a run
-	// starts and while none is going; nil: no check.
-	Resolver *ResolverCheck
+	// Resolver copies the resolver's two files into the runs' folder before
+	// each run starts; nil: none (the helper's tests that are not about it).
+	Resolver *ResolverCopy
 
 	// Waits; zero means the default.
 	LaunchWait  time.Duration // the launcher's answer (30 s; chosen)
@@ -129,12 +129,8 @@ type Helper struct {
 	// not be shown to have ended: the helper then exits with an error, so
 	// that the unit's stop kills what the helper could not.
 	unkillable atomic.Bool
-	// restart is set when the helper ended a request unanswered because a
-	// resolver file was replaced (ResolverCheck): the helper then exits when
-	// the connection is closed, whether the slots are clean or not.
-	restart atomic.Bool
-	settle  chan struct{}
-	pending atomic.Int32
+	settle     chan struct{}
+	pending    atomic.Int32
 }
 
 // adminMessage is the `admin` message for a result: every result carries
@@ -177,18 +173,6 @@ func (h *Helper) onHidden(code string) {
 	close(h.hidCh)
 	h.mu.Unlock()
 	h.cfg.Log.Warn("a hidden path shows through: runs are refused and the helper will exit", "code", code)
-}
-
-// resolverCode is the error code of a run start the resolver check stops, ""
-// if it goes ahead.
-func (h *Helper) resolverCode() string {
-	switch h.cfg.Resolver.Judge() {
-	case ResolverRestart:
-		return CodeHelperRestart
-	case ResolverUnsafe:
-		return CodeResolverFiles
-	}
-	return ""
 }
 
 // hiddenCode is the code of what showed through, "" if nothing did.
@@ -432,7 +416,7 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 		h.mu.Lock()
 		busy := h.active
 		h.mu.Unlock()
-		if busy || (!h.Clean() && h.hiddenCode() == "" && !h.unkillable.Load() && !h.restart.Load()) {
+		if busy || (!h.Clean() && h.hiddenCode() == "" && !h.unkillable.Load()) {
 			// A connection was accepted in the meantime: the helper
 			// stays for it, and exits at its end.
 			return false, nil
@@ -692,25 +676,16 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 		}
 		switch m.Type {
 		case TypeStart:
-			// The resolver's files, while no run is going: a replaced one
-			// ends the helper before the request is looked at, and the
-			// connector sends it again (nothing was started, and no
-			// descriptor of it is kept).
-			rmu.Lock()
-			idle := len(runs) == 0
-			rmu.Unlock()
-			if idle && h.cfg.Resolver != nil {
-				if code := h.resolverCode(); code != "" {
+			// The resolver's files as they are now, for the run about to
+			// start (and the kept sockets, which must be sockets).
+			if h.cfg.Resolver != nil {
+				if code := h.cfg.Resolver.Refresh(); code != "" {
 					closeAll(files)
 					rid := runIfValid(m.Run)
 					_ = conn.Send(Message{Type: TypeError, Run: rid, Code: CodeWord(code)})
 					if rid != "" {
 						clean := true
 						_ = conn.Send(Message{Type: TypeEnded, Run: rid, Clean: &clean})
-					}
-					if code == CodeHelperRestart {
-						h.restart.Store(true)
-						return
 					}
 					continue
 				}

@@ -162,7 +162,7 @@ type HelperOptions struct {
 	MemberHome string
 	// KeptSockets are the Varlink sockets under /run/systemd/resolve that
 	// install judged and found to keep (AGENT-LINUX-CHECKER §8): each is bound
-	// back, read only, into the unit's tmpfs over /run/systemd, with the "-" so
+	// back, read only, onto the resolver's folder the unit shows (the copy folder), with the "-" so
 	// that a socket that is gone when the helper starts doesn't stop it. A
 	// socket that is not kept is not bound, and so is not there for the helper
 	// or the runs. Each must be a clean absolute path under the resolver's
@@ -182,7 +182,7 @@ func unitPathOK(p string) bool {
 // the unit shows of /run/systemd: the fixed ones, then the kept sockets.
 func boundPaths(kept []string) string {
 	var l []string
-	for _, p := range append(slices.Clone(runhelper.SystemdBound), kept...) {
+	for _, p := range append(slices.Clone(runhelper.JournalBound), kept...) {
 		l = append(l, "-"+p)
 	}
 	return strings.Join(l, " ")
@@ -302,8 +302,8 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 		// inaccessible with are bound back so that the helper can still
 		// compare what shows at a hidden path with them (AGENT-LINUX-CHECKER
 		// §8), with what runs need (AGENT-LINUX-RUNTIME §6): the journal's
-		// three sockets, the resolver's two files and the resolver's
-		// sockets that install kept, each by itself (runhelper.SystemdBound).
+		// three sockets and the resolver's
+		// sockets that install kept, each by itself (runhelper.JournalBound).
 		"TemporaryFileSystem=/run/systemd:ro",
 		"BindReadOnlyPaths=/run/systemd/inaccessible",
 		"BindReadOnlyPaths=" + boundPaths(opt.KeptSockets),
@@ -315,9 +315,18 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 		// helper's reading of the view, and its refusal when the view is not
 		// whole (checker.ReadGroupSources, with ViewUserdb), is in the same
 		// change; runs see no userdb socket at all.
-		"RuntimeDirectory=" + strings.TrimPrefix(runhelper.ViewDir(n), "/run/"),
+		// The same view holds resolved's own folder, which the helper copies
+		// the two resolver files from before each run start, into a folder of
+		// its own that is shown to runs, read only, as /run/systemd/resolve
+		// (runhelper.ResolverCopy). The copy folder is made 0700 here and
+		// 0755 by the helper at its start, before any run can exist; the
+		// resolver's sockets that install kept are bound onto it by themselves
+		// (above). "-": a computer without systemd-resolved has no folder.
+		"RuntimeDirectory=" + strings.TrimPrefix(runhelper.ViewDir(n), "/run/") + " " + strings.TrimPrefix(runhelper.CopyDir(n), "/run/"),
 		"RuntimeDirectoryMode=0700",
 		"BindReadOnlyPaths=/run/systemd/userdb:" + runhelper.ViewUserdb(n),
+		"BindReadOnlyPaths=-" + runhelper.ResolveDir + ":" + runhelper.ViewResolve(n),
+		"BindReadOnlyPaths=" + runhelper.CopyDir(n) + ":" + runhelper.ResolveDir,
 	} {
 		w("%s", l)
 	}

@@ -102,11 +102,6 @@ type runOutcome struct {
 	// Err is why the run did not start or why it did not end well; a
 	// helper's `error` is a fixed text here, never its detail.
 	Err error
-	// restart says the helper ended itself before the run started, because
-	// a resolver file it binds was replaced (runhelper.CodeHelperRestart):
-	// nothing of the run was done, and the request goes again to the helper
-	// the socket unit starts.
-	restart bool
 	// Unclean is why the slot is out of use after the run (the helper's
 	// `ended`), "" when it is clean.
 	Unclean string
@@ -784,16 +779,15 @@ var textHelperCodes = map[string]string{
 	runhelper.CodeNotSupported:   "the request uses something the run helper does not carry out yet",
 	runhelper.CodeSlotOutOfUse:   "the run slot is out of use",
 	runhelper.CodeCoreHandler:    "this computer's crash handler (core_pattern) is one the run helper refuses",
-	runhelper.CodeHelperRestart:  "the run helper was starting again and could not take the run; try again",
-	runhelper.CodeResolverFiles:  textResolverFiles,
+	runhelper.CodeKeptSocket:     textKeptSocket,
 	runhelper.CodeHiddenPath:     "a path this computer hides from runs showed through, so the run was ended; try again",
 	runhelper.CodeHelperNotReady: "the run helper could not start: something it checks (the accounts, its folders, its program or the cgroups) is not as install makes it",
 }
 
-// textResolverFiles is the text of a run refused because a file of the
-// resolver's folder that the run helper binds is not as resolved makes it (the
-// wording the owner gave for it).
-const textResolverFiles = "the settings runs use to find internet addresses aren't set up safely on this computer, so no run is made; tell your administrator"
+// textKeptSocket is said when a socket the unit keeps for runs, to look up
+// internet addresses, is there and is not a socket (a placeholder: NEW text;
+// chosen; not in the spec; for the owner to approve).
+const textKeptSocket = "A socket runs use to find internet addresses is not set up as expected on this computer, so no run is made. This is not your doing. Tell your administrator."
 
 // textHelperLimit is said when systemd has stopped the helper's units for
 // being started too often (NEW text; chosen; not in the spec).
@@ -935,36 +929,7 @@ func (lr *linuxRuns) giveSlot(s int) {
 
 // startRun runs the request in a free slot: it holds the service from the
 // slot's taking until answerKept after the end.
-func (lr *linuxRuns) startRun(ctx context.Context, h holder, rq runRequest) runOutcome {
-	o := lr.startRunOnce(ctx, h, rq)
-	if !o.restart {
-		return o
-	}
-	// The helper ended itself before the run: a resolver file it binds was
-	// replaced (or missing, once). Its connection closes a moment after its
-	// `ended`; the request then goes, once, to the helper the socket unit
-	// starts, so the member sees nothing of it (the same way as for a helper
-	// that closed after a hidden path showed through).
-	lr.waitHelperClosed(ctx)
-	return lr.startRunOnce(ctx, h, rq)
-}
-
-// waitHelperClosed waits, for up to a second, until the connection in use is
-// known to be closed, so that the next request opens a new one.
-func (lr *linuxRuns) waitHelperClosed(ctx context.Context) {
-	for i := 0; i < 100; i++ {
-		lr.mu.Lock()
-		c := lr.client
-		lr.mu.Unlock()
-		if c == nil || !c.Alive() || ctx.Err() != nil {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// startRunOnce is one attempt of startRun.
-func (lr *linuxRuns) startRunOnce(ctx context.Context, h holder, rq runRequest) (o runOutcome) {
+func (lr *linuxRuns) startRun(ctx context.Context, h holder, rq runRequest) (o runOutcome) {
 	// First of all: a service whose accounts are not kept apart refuses.
 	if err := lr.gate(); err != nil {
 		return runOutcome{Err: err}
@@ -1280,9 +1245,6 @@ func (lr *linuxRuns) converse(ctx context.Context, run helperRun, dir string, ti
 			case runhelper.TypeOutputs:
 				_ = run.Collected()
 			case runhelper.TypeError:
-				if m.ErrorCode() == runhelper.CodeHelperRestart && !o.Started {
-					o.restart = true
-				}
 				if o.Err == nil {
 					text, ok := textHelperCodes[m.ErrorCode()]
 					if !ok {

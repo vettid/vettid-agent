@@ -3,421 +3,407 @@
 package runhelper
 
 import (
-	"context"
+	"bytes"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// resolverFx is a resolver check over files of the test's own, owned by the
-// test's account, which stands for the resolver's.
-type resolverFx struct {
-	r     *ResolverCheck
-	dir   string
-	owner uint32
-	logs  int
-	nlink map[string]int // a link count to say for a path (the bound file replaced)
-	now   time.Time
-	links map[string]string // what readlink says
+type copyFx struct {
+	r         *ResolverCopy
+	view, dir string
+	logs      []string
+	mu        sync.Mutex
 }
 
-func (f *resolverFx) linkErr(p string) error {
-	if _, ok := f.links[p]; ok {
-		return nil
-	}
-	return unix.EINVAL
-}
-
-// setNlink sets the link count whatever the type of the field is on this
-// architecture.
-func setNlink(st *unix.Stat_t, n int) {
-	st.Nlink -= st.Nlink
-	for i := 0; i < n; i++ {
-		st.Nlink++
-	}
-}
-
-func newResolverFx(t *testing.T) *resolverFx {
+// newCopyFx is a copier over folders of the test's own, owned by the test's
+// user: the files' owner and the folder's are this uid.
+func newCopyFx(t *testing.T) *copyFx {
 	t.Helper()
-	d := t.TempDir()
-	f := &resolverFx{dir: d, owner: uint32(os.Getuid()), nlink: map[string]int{}, now: time.Now(),
-		links: map[string]string{}}
-	f.r = &ResolverCheck{
-		Files:  []string{filepath.Join(d, "stub-resolv.conf"), filepath.Join(d, "resolv.conf")},
-		Marker: filepath.Join(d, "marker"),
-		// Our own uid owns the marker here; resolv.conf leads to the files.
-		MarkerUID: uint32(os.Getuid()),
-		Now:       func() time.Time { return f.now },
-		Readlink:  func(p string) (string, error) { return f.links[p], f.linkErr(p) },
-		Owner:     func() (uint32, bool) { return f.owner, true },
-		Log:       func(string, ...any) { f.logs++ },
-		lstat: func(p string, st *unix.Stat_t) error {
-			if err := unix.Lstat(p, st); err != nil {
-				return err
-			}
-			if n, ok := f.nlink[p]; ok {
-				setNlink(st, n)
-			}
-			return nil
-		},
-	}
-	f.links["/etc/resolv.conf"] = f.r.Files[0]
-	for _, p := range f.r.Files {
-		if err := os.WriteFile(p, []byte("nameserver 127.0.0.53\n"), 0o644); err != nil {
+	root := t.TempDir()
+	f := &copyFx{view: filepath.Join(root, "view"), dir: filepath.Join(root, "copy")}
+	for _, d := range []string{f.view, f.dir} {
+		if err := os.Mkdir(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
+	uid := uint32(os.Getuid())
+	f.r = &ResolverCopy{View: f.view, Dir: f.dir, Owner: func() (uint32, bool) { return uid, true }, DirUID: uid, dirfd: -1,
+		Log: func(msg string, a ...any) { f.mu.Lock(); f.logs = append(f.logs, msg); f.mu.Unlock() }}
+	t.Cleanup(f.r.Close)
 	return f
 }
 
-func TestResolverCheckGoesAheadWhenTheFilesAreThere(t *testing.T) {
-	f := newResolverFx(t)
-	if got := f.r.Judge(); got != ResolverOK {
-		t.Errorf("%q", got)
-	}
-}
-
-// Each file with a link count of 0 (replaced by a rename since the unit bound
-// it) restarts the helper, whichever it is; the count of 1 or more does not.
-func TestResolverCheckLinkCountZeroRestarts(t *testing.T) {
-	for i := range []int{0, 1} {
-		f := newResolverFx(t)
-		f.nlink[f.r.Files[i]] = 0
-		if got := f.r.Judge(); got != ResolverRestart || f.logs == 0 {
-			t.Errorf("file %d: %q (logged %d)", i, got, f.logs)
-		}
-		f.nlink[f.r.Files[i]] = 1
-		if got := f.r.Judge(); got != ResolverOK {
-			t.Errorf("file %d with a name: %q", i, got)
-		}
-	}
-}
-
-// What is bound is judged for its type and owner too: a link, a folder or
-// another account's file is not given to runs.
-func TestResolverCheckTypeOwnerAndMode(t *testing.T) {
-	for name, prep := range map[string]func(f *resolverFx, p string){
-		"a link":            func(f *resolverFx, p string) { os.Remove(p); os.Symlink("/etc/passwd", p) },
-		"a folder":          func(f *resolverFx, p string) { os.Remove(p); os.Mkdir(p, 0o755) },
-		"another owner":     func(f *resolverFx, p string) { f.owner++ },
-		"group writable":    func(f *resolverFx, p string) { os.Chmod(p, 0o664) },
-		"others writable":   func(f *resolverFx, p string) { os.Chmod(p, 0o646) },
-		"a fifo":            func(f *resolverFx, p string) { os.Remove(p); unix.Mkfifo(p, 0o644) },
-		"a socket":          func(f *resolverFx, p string) { os.Remove(p); unix.Mknod(p, unix.S_IFSOCK|0o644, 0) },
-		"the second is bad": nil,
-	} {
-		for i := range []int{0, 1} {
-			if prep == nil {
-				continue
-			}
-			f := newResolverFx(t)
-			prep(f, f.r.Files[i])
-			if got := f.r.Judge(); got != ResolverUnsafe {
-				t.Errorf("%s, file %d: %q", name, i, got)
-			}
-		}
-	}
-	// No resolver account: root's is the owner, which a test's own account is
-	// not (unless it is root, which then passes: nothing to say).
-	f := newResolverFx(t)
-	f.r.Owner = func() (uint32, bool) { return 0, false }
-	if os.Getuid() != 0 {
-		if got := f.r.Judge(); got != ResolverUnsafe {
-			t.Errorf("no account, not root's: %q", got)
-		}
-	}
-}
-
-// A file that is not there restarts the helper, and the marker's mtime says
-// when: the next helpers go ahead until the marker is ten minutes old, then
-// one restarts again and renews it (at most six an hour); the marker goes once
-// both files are there.
-func TestResolverCheckMissingRestartsByTheMarkersAge(t *testing.T) {
-	f := newResolverFx(t)
-	os.Remove(f.r.Files[1])
-	if got := f.r.Judge(); got != ResolverRestart {
-		t.Fatalf("the first: %q", got)
-	}
-	if _, err := os.Lstat(f.r.Marker); err != nil {
-		t.Fatalf("no marker: %v", err)
-	}
-	for i := 0; i < 5; i++ { // the new helpers, and the new requests
-		if got := f.r.Judge(); got != ResolverOK {
-			t.Fatalf("the %dth after: %q", i+2, got)
-		}
-	}
-	base := f.now
-	for _, c := range []struct {
-		age  time.Duration
-		want string
-	}{
-		{ResolverMarkerAge - time.Second, ResolverOK},
-		{ResolverMarkerAge, ResolverRestart},
-		{time.Minute, ResolverOK}, // renewed by the restart just before
-		{ResolverMarkerAge + time.Hour, ResolverRestart},
-	} {
-		f.now = f.now.Add(c.age)
-		if got := f.r.Judge(); got != c.want {
-			t.Errorf("after +%v: %q, want %q", c.age, got, c.want)
-		}
-	}
-	// Renewal: the mtime is now.
-	var st unix.Stat_t
-	if err := unix.Lstat(f.r.Marker, &st); err != nil || st.Mtim.Sec != f.now.Unix() {
-		t.Errorf("the marker's mtime %d is not now %d (%v)", st.Mtim.Sec, f.now.Unix(), err)
-	}
-	_ = base
-	// At most six restarts in an hour of a helper that is asked every minute.
-	n := 0
-	for i := 0; i < 60; i++ {
-		f.now = f.now.Add(time.Minute)
-		if f.r.Judge() == ResolverRestart {
-			n++
-		}
-	}
-	if n > 6 {
-		t.Errorf("%d restarts in an hour", n)
-	}
-	// The file comes: the marker goes, and a later absence is a new case.
-	os.WriteFile(f.r.Files[1], []byte("x\n"), 0o644)
-	if got := f.r.Judge(); got != ResolverOK {
-		t.Errorf("both there: %q", got)
-	}
-	if _, err := os.Lstat(f.r.Marker); err == nil {
-		t.Error("the marker stayed with both files there")
-	}
-	os.Remove(f.r.Files[0])
-	if got := f.r.Judge(); got != ResolverRestart {
-		t.Errorf("missing again: %q", got)
-	}
-}
-
-// The age is ten minutes, as the design says.
-func TestResolverMarkerAgeIsTenMinutes(t *testing.T) {
-	if ResolverMarkerAge != 10*time.Minute {
-		t.Errorf("%v", ResolverMarkerAge)
-	}
-}
-
-// A marker with an mtime in the future counts as old.
-func TestResolverCheckMarkerFromTheFutureIsOld(t *testing.T) {
-	f := newResolverFx(t)
-	os.Remove(f.r.Files[1])
-	if f.r.Judge() != ResolverRestart {
-		t.Fatal("the first")
-	}
-	fut := f.now.Add(48 * time.Hour)
-	if err := os.Chtimes(f.r.Marker, fut, fut); err != nil {
+func (f *copyFx) put(t *testing.T, name, content string, mode os.FileMode) {
+	t.Helper()
+	p := filepath.Join(f.view, name)
+	os.Remove(p)
+	if err := os.WriteFile(p, []byte(content), mode); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.r.Judge(); got != ResolverRestart {
-		t.Errorf("a marker from the future: %q", got)
-	}
-	var st unix.Stat_t
-	_ = unix.Lstat(f.r.Marker, &st)
-	if st.Mtim.Sec > f.now.Unix() {
-		t.Error("the future mtime was not renewed")
+	if err := os.Chmod(p, mode); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// A marker that is not a regular file of the owner it must have is taken away
-// and made again; nothing is written through a link.
-func TestResolverCheckOddMarkerIsReplacedSafely(t *testing.T) {
-	f := newResolverFx(t)
-	os.Remove(f.r.Files[0])
-	target := filepath.Join(f.dir, "target")
-	os.Symlink(target, f.r.Marker)
-	if got := f.r.Judge(); got != ResolverRestart {
-		t.Errorf("a marker that is a link: %q", got)
+func (f *copyFx) got(name string) (string, bool) {
+	b, err := os.ReadFile(filepath.Join(f.dir, name))
+	return string(b), err == nil
+}
+
+func (f *copyFx) nlogs() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.logs) }
+
+// The copy folder is the helper's to make readable: systemd makes it 0700 and
+// the helper makes it 0755 when it starts, before any run exists (the helper
+// starts them, and none before it serves). Until then nothing is copied.
+func TestResolverCopyFolderIs0700UntilPrepareAndNothingIsCopiedBefore(t *testing.T) {
+	f := newCopyFx(t)
+	f.put(t, "resolv.conf", "nameserver 1.1.1.1\n", 0o644)
+	if st, _ := os.Stat(f.dir); st.Mode().Perm() != 0o700 {
+		t.Fatalf("the folder is %v before the helper starts", st.Mode().Perm())
 	}
-	if _, err := os.Lstat(target); err == nil {
-		t.Error("the marker was written through a link")
+	if code := f.r.Refresh(); code != "" {
+		t.Fatal(code)
 	}
-	if st, err := os.Lstat(f.r.Marker); err != nil || !st.Mode().IsRegular() {
-		t.Errorf("the marker was not replaced by a file: %v", err)
+	if _, ok := f.got("resolv.conf"); ok {
+		t.Error("a copy was made before Prepare")
 	}
-	// Another owner's file is old too.
-	f.r.MarkerUID++
-	f.now = f.now.Add(time.Second)
-	if got := f.r.Judge(); got != ResolverRestart {
-		t.Errorf("a marker of another owner: %q", got)
+	if st, _ := os.Stat(f.dir); st.Mode().Perm() != 0o700 {
+		t.Errorf("Refresh changed the mode to %v", st.Mode().Perm())
 	}
-	// A folder that is not empty can't be replaced: no restart, no loop.
-	os.Remove(f.r.Marker)
-	os.Mkdir(f.r.Marker, 0o700)
-	os.WriteFile(filepath.Join(f.r.Marker, "x"), nil, 0o600)
-	if got := f.r.Judge(); got != ResolverOK {
-		t.Errorf("a marker that is a full folder: %q", got)
+	f.r.Prepare()
+	if st, _ := os.Stat(f.dir); st.Mode().Perm() != 0o755 {
+		t.Errorf("the folder is %v after Prepare", st.Mode().Perm())
+	}
+	f.r.Refresh()
+	if c, ok := f.got("resolv.conf"); !ok || c != "nameserver 1.1.1.1\n" {
+		t.Errorf("%q %v", c, ok)
 	}
 }
 
-// A file is missing for the rule only if this computer's /etc/resolv.conf
-// leads to the resolver's files: a plain file, a link elsewhere (or none)
-// means no resolved to wait for (AlmaLinux), and the helper never restarts.
-func TestResolverCheckMissingCountsOnlyWhenResolvConfLeadsHere(t *testing.T) {
-	const stub, res = "/run/systemd/resolve/stub-resolv.conf", "/run/systemd/resolve/resolv.conf"
-	for name, c := range map[string]struct {
-		links map[string]string
-		want  string
-	}{
-		"direct stub":             {map[string]string{"/etc/resolv.conf": stub}, ResolverRestart},
-		"direct resolv":           {map[string]string{"/etc/resolv.conf": res}, ResolverRestart},
-		"relative stub":           {map[string]string{"/etc/resolv.conf": "../run/systemd/resolve/stub-resolv.conf"}, ResolverRestart},
-		"relative resolv":         {map[string]string{"/etc/resolv.conf": "../run/systemd/resolve/resolv.conf"}, ResolverRestart},
-		"through a link":          {map[string]string{"/etc/resolv.conf": "/etc/other", "/etc/other": stub}, ResolverRestart},
-		"through a dot dot":       {map[string]string{"/etc/resolv.conf": "/etc/x/../../run/systemd/resolve/resolv.conf"}, ResolverRestart},
-		"a relative link in /etc": {map[string]string{"/etc/resolv.conf": "resolv.real", "/etc/resolv.real": stub}, ResolverRestart},
-		"a plain file":            {map[string]string{}, ResolverOK},
-		"elsewhere":               {map[string]string{"/etc/resolv.conf": "/run/NetworkManager/resolv.conf"}, ResolverOK},
-		"another file there":      {map[string]string{"/etc/resolv.conf": "/run/systemd/resolve/other.conf"}, ResolverOK},
-		"a loop":                  {map[string]string{"/etc/resolv.conf": "/etc/a", "/etc/a": "/etc/resolv.conf"}, ResolverOK},
-		"a deeper path there":     {map[string]string{"/etc/resolv.conf": "/run/systemd/resolve/x/stub-resolv.conf"}, ResolverOK},
+// A folder that is not a directory of the owner it must have, or is a link, or
+// can't be opened: the copies are left out, the mode stays, it is logged.
+func TestResolverCopyPrepareRefusalsLeaveTheCopiesOut(t *testing.T) {
+	f := newCopyFx(t)
+	f.put(t, "resolv.conf", "x\n", 0o644)
+	f.r.DirUID++
+	f.r.Prepare()
+	f.r.Refresh()
+	if _, ok := f.got("resolv.conf"); ok || f.nlogs() == 0 {
+		t.Errorf("a folder of another owner: copied %v, logs %d", ok, f.nlogs())
+	}
+	if st, _ := os.Stat(f.dir); st.Mode().Perm() != 0o700 {
+		t.Errorf("the mode was changed to %v", st.Mode().Perm())
+	}
+	f.r.DirUID--
+	link := filepath.Join(t.TempDir(), "l")
+	os.Symlink(f.dir, link)
+	f.r.Dir = link
+	n := f.nlogs()
+	f.r.Prepare()
+	f.r.Refresh()
+	if _, ok := f.got("resolv.conf"); ok || f.nlogs() == n {
+		t.Errorf("a link as the folder: copied %v", ok)
+	}
+	f.r.Dir = filepath.Join(f.dir, "nothing")
+	n = f.nlogs()
+	f.r.Prepare()
+	if f.nlogs() == n {
+		t.Error("a folder that is not there was not logged")
+	}
+}
+
+// Both files are copied as they are, 0644 whatever the umask, by a rename of a
+// temporary file of its own; no temporary file stays.
+func TestResolverCopyCopiesBothAsTheyAre(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	f := newCopyFx(t)
+	stub, res := "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch ~.\n", "nameserver 192.168.5.2\n# a comment \x01 and odd bytes \xff\n"
+	f.put(t, "stub-resolv.conf", stub, 0o644)
+	f.put(t, "resolv.conf", res, 0o640)
+	f.r.Prepare()
+	if code := f.r.Refresh(); code != "" {
+		t.Fatal(code)
+	}
+	for name, want := range map[string]string{"stub-resolv.conf": stub, "resolv.conf": res} {
+		if c, ok := f.got(name); !ok || c != want {
+			t.Errorf("%s: %q", name, c)
+		}
+		if st, _ := os.Stat(filepath.Join(f.dir, name)); st.Mode().Perm() != 0o644 {
+			t.Errorf("%s is %v", name, st.Mode().Perm())
+		}
+	}
+	des, _ := os.ReadDir(f.dir)
+	if len(des) != 2 {
+		t.Errorf("%d entries in the copy folder", len(des))
+	}
+	// A new content is copied at the next start; a file that is gone has its
+	// copy removed, and one that appears later is copied.
+	f.put(t, "resolv.conf", "nameserver 9.9.9.9\n", 0o644)
+	os.Remove(filepath.Join(f.view, "stub-resolv.conf"))
+	f.r.Refresh()
+	if c, _ := f.got("resolv.conf"); c != "nameserver 9.9.9.9\n" {
+		t.Errorf("%q", c)
+	}
+	if _, ok := f.got("stub-resolv.conf"); ok {
+		t.Error("the copy of a file that is gone stayed")
+	}
+	f.put(t, "stub-resolv.conf", "nameserver 127.0.0.53\n", 0o644)
+	f.r.Refresh()
+	if c, ok := f.got("stub-resolv.conf"); !ok || c != "nameserver 127.0.0.53\n" {
+		t.Errorf("%q %v", c, ok)
+	}
+}
+
+// The one link: stub-resolv.conf -> resolv.conf, by the exact text of the link;
+// it is copied from resolv.conf. Anything else is not copied.
+func TestResolverCopyTheOneLink(t *testing.T) {
+	f := newCopyFx(t)
+	f.put(t, "resolv.conf", "nameserver 8.8.8.8\n", 0o644)
+	f.r.Prepare()
+	stub := filepath.Join(f.view, "stub-resolv.conf")
+	for target, want := range map[string]bool{
+		"resolv.conf":                            true,
+		"./resolv.conf":                          false,
+		"/run/systemd/resolve/resolv.conf":       false,
+		"../view/resolv.conf":                    false,
+		"other":                                  false,
+		"resolv.conf/":                           false,
+		"resolv.conf ":                           false,
+		"/etc/shadow":                            false,
+		strings.Repeat("a", 100) + "resolv.conf": false,
 	} {
-		t.Run(name, func(t *testing.T) {
-			f := newResolverFx(t)
-			f.r.Files = []string{stub, res}
-			f.r.lstat = func(p string, st *unix.Stat_t) error { return unix.ENOENT }
-			f.links = c.links
-			for i := 0; i < 2; i++ {
-				f.now = f.now.Add(time.Hour)
-				if got := f.r.Judge(); got != c.want {
-					t.Errorf("round %d: %q, want %q", i, got, c.want)
-				}
-			}
-			_, err := os.Lstat(f.r.Marker)
-			if (c.want == ResolverRestart) != (err == nil) {
-				t.Errorf("marker presence %v for %q", err, c.want)
-			}
-		})
+		os.Remove(stub)
+		if err := os.Symlink(target, stub); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(filepath.Join(f.dir, "stub-resolv.conf"), []byte("old"), 0o644)
+		f.r.Refresh()
+		c, ok := f.got("stub-resolv.conf")
+		if want && (!ok || c != "nameserver 8.8.8.8\n") || !want && ok {
+			t.Errorf("link to %q: copied %v %q", target, ok, c)
+		}
+	}
+	// resolv.conf itself as a link is not followed.
+	os.Remove(stub)
+	os.Remove(filepath.Join(f.view, "resolv.conf"))
+	os.WriteFile(filepath.Join(f.view, "real"), []byte("nameserver 6.6.6.6\n"), 0o644)
+	os.Symlink("real", filepath.Join(f.view, "resolv.conf"))
+	f.r.Refresh()
+	if _, ok := f.got("resolv.conf"); ok {
+		t.Error("resolv.conf as a link was copied")
 	}
 }
 
-// With no marker to make, the helper cannot tell it has tried: it does not
-// restart (so it can never loop).
-func TestResolverCheckMissingWithNoMarkerFolderGoesAhead(t *testing.T) {
-	f := newResolverFx(t)
-	os.Remove(f.r.Files[0])
-	f.r.Marker = filepath.Join(f.dir, "nofolder", "marker")
-	if got := f.r.Judge(); got != ResolverOK {
-		t.Errorf("%q", got)
+// Each file is judged on the descriptor it is read from: a regular file of the
+// owner it must have, not writable by group or others, at most 64 KiB. A bad
+// one is not copied and its old copy is taken away; the run goes on (Refresh
+// refuses nothing), and it is logged once.
+func TestResolverCopyJudgesTheDescriptor(t *testing.T) {
+	f := newCopyFx(t)
+	f.r.Prepare()
+	good := "nameserver 1.2.3.4\n"
+	try := func(what string, set func(), wantCopy bool) {
+		t.Helper()
+		f.put(t, "resolv.conf", good, 0o644)
+		f.r.Refresh() // an old copy there
+		set()
+		if code := f.r.Refresh(); code != "" {
+			t.Errorf("%s: refused the run: %s", what, code)
+		}
+		_, ok := f.got("resolv.conf")
+		if ok != wantCopy {
+			t.Errorf("%s: copy there %v, want %v", what, ok, wantCopy)
+		}
+	}
+	p := filepath.Join(f.view, "resolv.conf")
+	try("good", func() {}, true)
+	try("group writable", func() { os.Chmod(p, 0o664) }, false)
+	try("others writable", func() { os.Chmod(p, 0o646) }, false)
+	try("0600 is fine", func() { os.Chmod(p, 0o600) }, true)
+	try("another owner", func() { f.r.Owner = func() (uint32, bool) { return uint32(os.Getuid()) + 1, true } }, false)
+	f.r.Owner = func() (uint32, bool) { return uint32(os.Getuid()), true }
+	if os.Getuid() == 0 {
+		try("no account, root's", func() { f.r.Owner = func() (uint32, bool) { return 0, false } }, true)
+		f.r.Owner = func() (uint32, bool) { return 0, true }
+	}
+	try("a folder", func() { os.Remove(p); os.Mkdir(p, 0o755) }, false)
+	os.Remove(p)
+	try("a fifo", func() { os.Remove(p); unix.Mkfifo(p, 0o644) }, false)
+	os.Remove(p)
+	try("64 KiB", func() { os.WriteFile(p, bytes.Repeat([]byte("#"), ResolverFileMax), 0o644) }, true)
+	try("64 KiB and a byte", func() { os.WriteFile(p, bytes.Repeat([]byte("#"), ResolverFileMax+1), 0o644) }, false)
+	try("a link", func() { os.Remove(p); os.Symlink("/etc/hosts", p) }, false)
+}
+
+// A copy that fails (a full disk here) takes the old copy away, is logged once
+// however often it is asked, and refuses nothing; when it works again the file
+// is copied.
+func TestResolverCopyFailedCopyRemovesTheOldOne(t *testing.T) {
+	f := newCopyFx(t)
+	f.put(t, "resolv.conf", "nameserver 1.1.1.1\n", 0o644)
+	f.r.Prepare()
+	f.r.Refresh()
+	f.r.failWrite = unix.ENOSPC
+	f.put(t, "resolv.conf", "nameserver 2.2.2.2\n", 0o644)
+	n := f.nlogs()
+	for i := 0; i < 3; i++ {
+		if code := f.r.Refresh(); code != "" {
+			t.Fatal(code)
+		}
+	}
+	if _, ok := f.got("resolv.conf"); ok {
+		t.Error("the old copy stayed after a failed copy")
+	}
+	if f.nlogs() != n+1 {
+		t.Errorf("%d lines logged for the failed copy, want 1", f.nlogs()-n)
+	}
+	f.r.failWrite = nil
+	f.r.Refresh()
+	if c, _ := f.got("resolv.conf"); c != "nameserver 2.2.2.2\n" {
+		t.Errorf("%q", c)
 	}
 }
 
-// resolverHelper is a helper with a resolver check that says what the test
-// sets.
-func resolverHelper(t *testing.T, say *string) *Helper {
-	t.Helper()
-	f := newResolverFx(t)
+// Starts at once, in the two slots, and the copiers of two pairings: each
+// write is by a temporary name of its own, then a rename, so every copy read
+// meanwhile is whole, and none is left half-written or behind.
+func TestResolverCopyConcurrentStartsAndTwoPairings(t *testing.T) {
+	a, b := newCopyFx(t), newCopyFx(t)
+	b.r.View = a.view // two pairings read the one folder of resolved
+	a.put(t, "resolv.conf", "nameserver 1.1.1.1\n", 0o644)
+	a.r.Prepare()
+	b.r.Prepare()
+	versions := []string{"nameserver 1.1.1.1\n", "nameserver 2.2.2.2\nsearch example.org\n"}
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for _, r := range []*ResolverCopy{a.r, a.r, b.r, b.r} { // the same copier twice: two slots
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				r.Refresh()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			// As resolved does it: a new file, renamed over the old.
+			tmp := filepath.Join(a.view, ".new")
+			_ = os.WriteFile(tmp, []byte(versions[i%2]), 0o644)
+			_ = os.Chmod(tmp, 0o644)
+			_ = os.Rename(tmp, filepath.Join(a.view, "resolv.conf"))
+		}
+	}()
+	bad := 0
+	for i := 0; i < 2000; i++ {
+		for _, f := range []*copyFx{a, b} {
+			if c, ok := f.got("resolv.conf"); ok && c != versions[0] && c != versions[1] {
+				bad++
+			}
+		}
+	}
+	// Let the writers finish, then stop the file's changes.
+	close(stop)
+	wg.Wait()
+	if bad > 0 {
+		t.Errorf("%d reads of a copy that was not whole", bad)
+	}
+	for _, f := range []*copyFx{a, b} {
+		f.r.Refresh()
+		des, _ := os.ReadDir(f.dir)
+		for _, d := range des {
+			if d.Name() != "resolv.conf" {
+				t.Errorf("%s left in the copy folder", d.Name())
+			}
+		}
+	}
+}
+
+// The kept sockets must be sockets where they are there: a file, a folder or
+// a link of any kind in the place of one refuses the run; a socket or nothing
+// does not. (A socket that resolved made again after the unit's start is dead
+// and is a limit: nothing here can tell.)
+func TestResolverCopyKeptMustBeASocket(t *testing.T) {
+	f := newCopyFx(t)
+	sock := filepath.Join(t.TempDir(), "s")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	reg := filepath.Join(t.TempDir(), "reg")
+	os.WriteFile(reg, nil, 0o600)
+	dir := t.TempDir()
+	lnk := filepath.Join(t.TempDir(), "lnk")
+	os.Symlink(sock, lnk) // a link to a socket is a link, not a socket
+	f.r.Prepare()
+	f.put(t, "resolv.conf", "x\n", 0o644)
+	for _, c := range []struct {
+		kept []string
+		want string
+	}{
+		{[]string{sock}, ""},
+		{[]string{filepath.Join(t.TempDir(), "absent")}, ""},
+		{[]string{reg}, CodeKeptSocket},
+		{[]string{dir}, CodeKeptSocket},
+		{[]string{lnk}, CodeKeptSocket},
+		{[]string{sock, reg}, CodeKeptSocket},
+	} {
+		f.r.Kept = c.kept
+		if got := f.r.Refresh(); got != c.want {
+			t.Errorf("%v: %q, want %q", c.kept, got, c.want)
+		}
+	}
+}
+
+// A start is preceded by the copy: the files are in the copy folder when the
+// helper looks at the request, and a kept socket that is not a socket refuses
+// the start (the connection stays, and a later start goes on).
+func TestStartCopiesTheFilesAndRefusesAKeptThatIsNotASocket(t *testing.T) {
+	beforeSealExec(t)
+	f := newCopyFx(t)
+	f.put(t, "resolv.conf", "nameserver 4.4.4.4\n", 0o644)
+	f.r.Prepare()
+	reg := filepath.Join(t.TempDir(), "kept")
+	os.WriteFile(reg, nil, 0o600)
+	f.r.Kept = []string{reg}
 	h := testHelper(t)
 	h.cfg.Resolver = f.r
-	f.r.Files = []string{filepath.Join(f.dir, "x")}
-	f.r.Owner = func() (uint32, bool) { return 0, false }
-	f.r.lstat = func(p string, st *unix.Stat_t) error {
-		switch *say {
-		case ResolverRestart:
-			*st = unix.Stat_t{Mode: unix.S_IFREG | 0o644}
-		case ResolverUnsafe:
-			*st = unix.Stat_t{Mode: unix.S_IFLNK | 0o777}
-			setNlink(st, 1)
-		default:
-			*st = unix.Stat_t{Mode: unix.S_IFREG | 0o644}
-			setNlink(st, 1)
-		}
-		return nil
-	}
-	return h
-}
-
-// A start that finds a file replaced is answered with helper_restart and
-// `ended` and the connection is closed; nothing of it is admitted, and the
-// helper exits whether its slots are clean or not.
-func TestStartFindingAReplacedResolverFileEndsTheHelper(t *testing.T) {
-	beforeSealExec(t)
-	say := ResolverRestart
-	h := resolverHelper(t, &say)
 	c := serve(t, h)
 	id, _ := NewRunID()
 	startFor(t, c, id)
 	seen := readUntil(t, c, TypeEnded)
-	if len(seen) != 2 || seen[0].Type != TypeError || seen[0].ErrorCode() != CodeHelperRestart || seen[0].Run != id || seen[1].Clean == nil || !*seen[1].Clean {
+	if len(seen) != 2 || seen[0].Type != TypeError || seen[0].ErrorCode() != CodeKeptSocket || seen[0].Run != id || seen[1].Clean == nil || !*seen[1].Clean {
 		t.Fatalf("%+v", seen)
 	}
-	if _, _, err := c.Read(); err == nil {
-		t.Error("the connection stayed open")
-	}
-	if !h.restart.Load() {
-		t.Error("the helper does not exit")
+	if _, ok := f.got("resolv.conf"); ok {
+		t.Error("files were copied for a start that is refused")
 	}
 	if h.slots[0].busy || h.slots[1].busy {
 		t.Error("a slot was taken")
 	}
-}
-
-// Over a Serve loop: the helper exits after the connection, with a slot out
-// of use as well (the restart is not a clean-slots exit).
-func TestServeExitsAfterARestartAnswer(t *testing.T) {
-	beforeSealExec(t)
-	say := ResolverRestart
-	h := resolverHelper(t, &say)
-	h.slots[1].reasons = []string{ReasonKeys}
-	h.cfg.Cleaners[1].Keys = func() bool { return false }
-	h.cfg.Svc.ConnectorUID = uint32(os.Getuid())
-	l := listenUnix(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	done := make(chan error, 1)
-	go func() { done <- h.Serve(ctx, l) }()
-	uc, err := net.DialUnix("unix", nil, l.Addr().(*net.UnixAddr))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer uc.Close()
-	c := NewConn(uc)
-	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-	for i := 0; i < 2; i++ {
-		if _, _, err := c.Read(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	id, _ := NewRunID()
-	startFor(t, c, id)
-	readUntil(t, c, TypeEnded)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Serve: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the helper did not exit")
-	}
-}
-
-// A file that is not what resolved makes refuses the run only: the helper
-// stays, and the connection with it.
-func TestStartFindingAnUnsafeResolverFileRefusesOnly(t *testing.T) {
-	beforeSealExec(t)
-	say := ResolverUnsafe
-	h := resolverHelper(t, &say)
-	c := serve(t, h)
-	id, _ := NewRunID()
-	startFor(t, c, id)
-	seen := readUntil(t, c, TypeEnded)
-	if len(seen) != 2 || seen[0].ErrorCode() != CodeResolverFiles {
-		t.Fatalf("%+v", seen)
-	}
-	if h.restart.Load() {
-		t.Error("the helper exits for an unsafe file")
-	}
-	// And the connection still takes a request.
-	say = ResolverOK
+	os.Remove(reg)
 	id2, _ := NewRunID()
 	startFor(t, c, id2)
-	m, _, err := c.Read()
-	if err != nil || m.Type == TypeError && m.ErrorCode() == CodeResolverFiles {
-		t.Errorf("after the file is fine: %+v %v", m, err)
+	if m, _, err := c.Read(); err != nil || m.Type == TypeError && m.ErrorCode() == CodeKeptSocket {
+		t.Errorf("after the kept socket is gone: %+v %v", m, err)
+	}
+	if got, ok := f.got("resolv.conf"); !ok || got != "nameserver 4.4.4.4\n" {
+		t.Errorf("the copy at the start: %q %v", got, ok)
 	}
 }

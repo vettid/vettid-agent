@@ -283,7 +283,7 @@ func TestRootHelperConnector(t *testing.T) {
 		}
 		return lr.startRun(t.Context(), &fakeHolder{}, runRequest{
 			Argv0: self, Args: []string{"-test.run=^TestRootProgram$", "-test.count=1"}, Pinned: self,
-			Listed: []string{"VT_ROLE", "VT_SECS", "VT_PID", "VT_PERM", "VT_PATH", "VT_VIEW", "VT_NAME", "VT_COUNT"}, Env: env, Timeout: 60 * time.Second,
+			Listed: []string{"VT_ROLE", "VT_SECS", "VT_PID", "VT_PERM", "VT_PATH", "VT_VIEW", "VT_NAME", "VT_COPY"}, Env: env, Timeout: 60 * time.Second,
 		})
 	}
 	scenario := os.Getenv("VETTID_TEST_SCENARIO")
@@ -303,12 +303,12 @@ func TestRootHelperConnector(t *testing.T) {
 		}
 		fmt.Printf("CHECK %s %s %q\n", m.Result, strings.Join(m.Reasons, ","), m.Detail)
 	case "one":
-		printOutcome(step(os.Getenv("VT_FIRST"), "VT_PATH", os.Getenv("VT_PATH"), "VT_VIEW", os.Getenv("VT_VIEW"), "VT_NAME", os.Getenv("VT_NAME")))
+		printOutcome(step(os.Getenv("VT_FIRST"), "VT_PATH", os.Getenv("VT_PATH"), "VT_VIEW", os.Getenv("VT_VIEW"), "VT_NAME", os.Getenv("VT_NAME"), "VT_COPY", os.Getenv("VT_COPY")))
 	case "two":
 		// A long run, and while it goes another one, after the test has
 		// changed the machine.
 		first := make(chan runOutcome, 1)
-		go func() { first <- step("sleep", "VT_SECS", "8") }()
+		go func() { first <- step(os.Getenv("VT_FIRST"), "VT_PATH", os.Getenv("VT_PATH")) }()
 		for i := 0; i < 600; i++ {
 			if _, err := os.Lstat(os.Getenv("VT_GATE")); err == nil {
 				break
@@ -329,7 +329,7 @@ func TestRootHelperConnector(t *testing.T) {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		printOutcome(step(os.Getenv("VT_SECOND"), "VT_PATH", os.Getenv("VT_PATH"), "VT_COUNT", os.Getenv("VT_COUNT")))
+		printOutcome(step(os.Getenv("VT_SECOND"), "VT_PATH", os.Getenv("VT_PATH")))
 	case "hold":
 		o := runRequestWithSecret(t, lr, self, "sleep", []string{"VT_ROLE", "VT_SECS"}, os.Getenv("VT_SECRET"))
 		printOutcome(o)
@@ -553,16 +553,25 @@ func TestRootProgram(t *testing.T) {
 			os.Remove(f.Name())
 		}
 	case "readfile":
-		if c := os.Getenv("VT_COUNT"); c != "" { // one connection for each start of this program
-			if cc, err := net.Dial("unix", c); err == nil {
-				cc.Close()
-			} else {
-				pf("count_err", err)
-			}
-		}
 		b, err := os.ReadFile(os.Getenv("VT_PATH"))
 		pf("content", strings.ReplaceAll(strings.TrimSpace(string(b)), "\n", "|"))
 		pf("read_err", err)
+	case "readloop":
+		// The file as it is when the run starts, and as it is some seconds
+		// later, if it has changed by then.
+		b, _ := os.ReadFile(os.Getenv("VT_PATH"))
+		flat := func(b []byte) string { return strings.ReplaceAll(strings.TrimSpace(string(b)), "\n", "|") }
+		first := flat(b)
+		last := first
+		for i := 0; i < 120; i++ {
+			time.Sleep(100 * time.Millisecond)
+			if b, err := os.ReadFile(os.Getenv("VT_PATH")); err == nil && flat(b) != first {
+				last = flat(b)
+				break
+			}
+		}
+		pf("first", first)
+		pf("last", last)
 	case "viewprobe":
 		// What a run can reach of the helper's private view of the userdb
 		// folder, by path and through the helper's /proc entries.
@@ -573,8 +582,48 @@ func TestRootProgram(t *testing.T) {
 				leaks = append(leaks, what)
 			}
 		}
+		// The runs' folder is read only to them: what it lists, and what a
+		// write, a rename or an unlink in it, the copy folder by its own path
+		// or /run/systemd does.
+		var copies []string
+		if des, err := os.ReadDir("/run/systemd/resolve"); err == nil {
+			for _, d := range des {
+				if strings.HasSuffix(d.Name(), "resolv.conf") {
+					copies = append(copies, d.Name())
+				}
+			}
+		}
+		sort.Strings(copies)
+		pf("copies", strings.Join(copies, ","))
+		for _, d := range []string{"/run/systemd/resolve", "/run/systemd", os.Getenv("VT_COPY")} {
+			if d == "" {
+				continue
+			}
+			if f, err := os.OpenFile(d+"/vt-write", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+				f.Close()
+				os.Remove(d + "/vt-write")
+				try("create in "+d, nil)
+			}
+			for _, n := range []string{"resolv.conf", "stub-resolv.conf"} {
+				if _, err := os.Lstat(d + "/" + n); err != nil {
+					continue
+				}
+				if f, err := os.OpenFile(d+"/"+n, os.O_WRONLY|os.O_APPEND, 0); err == nil {
+					f.Close()
+					try("write "+d+"/"+n, nil)
+				}
+				if os.Rename(d+"/"+n, d+"/vt-moved") == nil {
+					try("rename "+d+"/"+n, nil)
+				}
+				if os.Remove(d+"/"+n) == nil {
+					try("unlink "+d+"/"+n, nil)
+				}
+			}
+		}
 		_, err := os.ReadDir(view)
 		try("readdir "+view, err)
+		_, err = os.ReadDir(view + "/resolve")
+		try("readdir view/resolve", err)
 		_, err = os.ReadDir(view + "/userdb")
 		try("readdir view/userdb", err)
 		_, err = os.Lstat(view + "/userdb/io.systemd.DynamicUser")

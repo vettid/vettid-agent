@@ -9,12 +9,14 @@ package main
 // VETTID_TEST_LINUX_ROOT=1 (see runhelper_root_linux_test.go).
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/vettid/vettid-agent/internal/runhelper"
@@ -78,19 +80,31 @@ func TestRootRunHelperSystemdFolderIsTheTmpfs(t *testing.T) {
 			t.Errorf("%s is not shown: %v", p, err)
 		}
 	}
-	for _, p := range runhelper.ResolverFiles {
-		if _, err := os.Lstat(p); err != nil {
-			continue // not on this machine
-		}
-		if _, err := os.Lstat(root + p); err != nil {
-			t.Errorf("%s is not shown: %v", p, err)
+	// The resolver's folder is the helper's copy folder, shown read only: root's
+	// and 0755 (the helper made it readable when it started), holding only the
+	// two resolver files, which the helper copied before the run it holds
+	// started, with the contents of the machine's own, or nothing where there is
+	// no resolved. The machine's folder is read here, never changed.
+	fi, err := os.Lstat(root + runhelper.ResolveDir)
+	if err != nil {
+		t.Fatalf("the resolver's folder in the helper's view: %v", err)
+	}
+	if fi.Mode().Perm() != 0o755 || fi.Sys().(*syscall.Stat_t).Uid != 0 {
+		t.Errorf("the copy folder is %v of uid %d", fi.Mode().Perm(), fi.Sys().(*syscall.Stat_t).Uid)
+	}
+	for _, n := range namesIn(t, root+runhelper.ResolveDir) {
+		if !slices.Contains(runhelper.ResolverFileNames, n) {
+			t.Errorf("%s/%s is in the helper's view, which shows only the copies of the resolver's two files", runhelper.ResolveDir, n)
 		}
 	}
-	if des, err := os.ReadDir(root + runhelper.ResolveDir); err == nil {
-		for _, d := range des {
-			if !slices.Contains(runhelper.SystemdBound, runhelper.ResolveDir+"/"+d.Name()) {
-				t.Errorf("%s/%s is in the helper's view, which binds only the resolver's files", runhelper.ResolveDir, d.Name())
-			}
+	for _, n := range runhelper.ResolverFileNames {
+		host, err := os.ReadFile(runhelper.ResolveDir + "/" + n)
+		if err != nil {
+			continue // not on this machine
+		}
+		got, err := os.ReadFile(root + runhelper.ResolveDir + "/" + n)
+		if err != nil || !bytes.Equal(got, host) {
+			t.Errorf("the copy of %s: %v (%d bytes, the machine's has %d)", n, err, len(got), len(host))
 		}
 	}
 }

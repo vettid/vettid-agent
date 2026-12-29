@@ -4,20 +4,23 @@ package main
 
 // Root tests of what the run helper does about the resolver's files and the
 // view of the userdb folder in its real unit (AGENT-LINUX-RUNTIME §6, §11.4):
-// a file resolved replaces is picked up by a new helper that serves the same
-// request, a run can't reach the view, a name resolves through the kept
-// socket, and the units of several pairings don't touch each other's view.
-// Run as root with VETTID_TEST_LINUX_ROOT=1.
+// the helper copies the two resolver files from its view of resolved's folder
+// into the folder runs see, before each run start, so a run has the files as
+// they are now with no restart; a run can't reach the view or write the
+// copies, a name resolves through the kept socket that sits beside the
+// copies, and the units of several pairings don't touch each other's view.
+// These tests use a resolver folder of their own, made for the test and bound
+// into the view in place of the machine's (ownResolverDir), and never change
+// the machine's. Run as root with VETTID_TEST_LINUX_ROOT=1.
 
 import (
-	"net"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -25,56 +28,71 @@ import (
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
-// resolverFilesFor makes sure the two resolver files are there for the test:
-// the machine's own (resolved running) or, with none, files of the test's own
-// owned as the helper's check requires, which cleanup removes. It returns
-// their paths.
-func resolverFilesFor(t *testing.T) []string {
+// ownResolverDir is a resolver folder of the test's own, owned as resolved's
+// files are (the systemd-resolve account if there is one, root if not), with
+// the two files in it, and the change that binds it into the helper's view in
+// place of /run/systemd/resolve. The machine's folder is never touched.
+func ownResolverDir(t *testing.T, stub, res string) (dir string, change func([]string) []string) {
 	t.Helper()
-	ensureResolveDir(t)
-	var uid, gid int
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+	dir = "/run/vettid-test-resolve-" + randHex(t, 4)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	_ = exec.Command("restorecon", dir).Run()
+	if stub != "" {
+		writeResolverFile(t, dir, "stub-resolv.conf", stub, 0o644)
+	}
+	if res != "" {
+		writeResolverFile(t, dir, "resolv.conf", res, 0o644)
+	}
+	return dir, func(lines []string) []string {
+		out := slices.Clone(lines)
+		n := 0
+		for i, l := range out {
+			if strings.HasPrefix(l, "BindReadOnlyPaths=-"+runhelper.ResolveDir+":") {
+				out[i] = "BindReadOnlyPaths=-" + dir + ":" + strings.SplitN(l, ":", 2)[1]
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("the unit has %d binds of the resolver's folder into the view", n)
+		}
+		return out
+	}
+}
+
+// writeResolverFile writes name in dir the way resolved does (a new file,
+// renamed over the old), owned by its account (root if none). A content of
+// "link:<target>" makes a link.
+func writeResolverFile(t *testing.T, dir, name, content string, mode os.FileMode) {
+	t.Helper()
+	uid, gid := 0, 0
 	if u, err := user.Lookup("systemd-resolve"); err == nil {
 		uid, _ = strconv.Atoi(u.Uid)
 		gid, _ = strconv.Atoi(u.Gid)
 	}
-	for _, p := range runhelper.ResolverFiles {
-		if _, err := os.Lstat(p); err == nil {
-			continue
-		}
-		if err := os.WriteFile(p, []byte("nameserver 127.0.0.53\nsearch .\n"), 0o644); err != nil {
+	tmp := filepath.Join(dir, ".new-"+name)
+	os.Remove(tmp)
+	if target, ok := strings.CutPrefix(content, "link:"); ok {
+		if err := os.Symlink(target, tmp); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.Chown(p, uid, gid)
-		_ = exec.Command("restorecon", p).Run()
-		p := p
-		t.Cleanup(func() { _ = os.Remove(p) })
+		_ = os.Lchown(tmp, uid, gid)
+	} else {
+		if err := os.WriteFile(tmp, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chown(tmp, uid, gid)
+		_ = os.Chmod(tmp, mode)
+		_ = exec.Command("restorecon", tmp).Run()
 	}
-	return runhelper.ResolverFiles
-}
-
-// replaceFile replaces p the way resolved does, by a rename of a new file
-// with the same owner and mode, and returns what was there.
-func replaceFile(t *testing.T, p, content string) (old string) {
-	t.Helper()
-	b, err := os.ReadFile(p)
-	if err != nil {
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
 		t.Fatal(err)
 	}
-	var st syscall.Stat_t
-	if err := syscall.Stat(p, &st); err != nil {
-		t.Fatal(err)
-	}
-	tmp := p + ".vt-new"
-	if err := os.WriteFile(tmp, []byte(content), os.FileMode(st.Mode&0o777)); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chown(tmp, int(st.Uid), int(st.Gid))
-	_ = os.Chmod(tmp, os.FileMode(st.Mode&0o777))
-	_ = exec.Command("restorecon", tmp).Run()
-	if err := os.Rename(tmp, p); err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
 }
 
 func gateIn(t *testing.T) string {
@@ -88,49 +106,30 @@ func gateIn(t *testing.T) string {
 	return filepath.Join(d, "gate")
 }
 
-// A file resolved replaces while the helper lives is not what a run gets: the
-// run request that finds it is answered by a new helper (the old one ends
-// itself before the request is looked at), and the run reads the new file. The
-// member sees an ordinary run; the old helper's connection is replaced by the
-// connector, which sends the request again.
-func TestRootRunHelperResolverFileReplacedIsServedByANewHelper(t *testing.T) {
-	files := resolverFilesFor(t)
-	for _, p := range files {
-		t.Run(filepath.Base(p), func(t *testing.T) {
-			h := setupHelper(t)
-			gate := gateIn(t)
-			// A run has a /tmp of its own: each start of its program is one
-			// connection to an abstract socket the test listens on (the
-			// network namespace is the machine's).
-			count := "@vtcount-" + randHex(t, 6)
-			starts := 0
-			ln, err := net.Listen("unix", count)
-			if err != nil {
-				t.Fatal(err)
+// What the helper puts in the runs' folder is read by a new run as it is when
+// the run starts: no restart, whatever the files do. The same helper (the
+// same connection) serves two runs, the files are replaced between them, and
+// the second reads the new content; so does a run that was going, which reads
+// the file again after the second one started. The first run saw the old one.
+// Both files, and stub-resolv.conf as the link resolved makes when its stub
+// listener is off.
+func TestRootRunHelperResolverCopiesFollowTheFilesWithNoRestart(t *testing.T) {
+	for _, form := range []string{"files", "link"} {
+		t.Run(form, func(t *testing.T) {
+			stub := "nameserver 127.0.0.53\noptions edns0\n"
+			if form == "link" {
+				stub = "link:resolv.conf"
 			}
-			var mu sync.Mutex
-			go func() {
-				for {
-					c, err := ln.Accept()
-					if err != nil {
-						return
-					}
-					c.Close()
-					mu.Lock()
-					starts++
-					mu.Unlock()
-				}
-			}()
-			t.Cleanup(func() { ln.Close() })
+			dir, change := ownResolverDir(t, stub, "nameserver 127.0.0.53\n# old\n")
+			h := setupHelperWith(t, change)
+			gate := gateIn(t)
 			done := make(chan []outcome, 1)
 			go func() {
-				done <- h.connector("gate", "VT_FIRST=whoami", "VT_SECOND=readfile", "VT_PATH="+p, "VT_GATE="+gate, "VT_COUNT="+count)
+				done <- h.connector("two", "VT_FIRST=readloop", "VT_SECOND=readfile", "VT_PATH="+runhelper.ResolveDir+"/resolv.conf", "VT_GATE="+gate)
 			}()
-			waitFor(t, "the first run to have ended", 60*time.Second, func() bool { _, err := os.Lstat(gate + ".ready"); return err == nil })
-			firstPID := h.mainPID()
-			marker := "# vt-replaced-" + randHex(t, 3)
-			old := replaceFile(t, p, "nameserver 127.0.0.53\n"+marker+"\n")
-			t.Cleanup(func() { replaceFile(t, p, old) })
+			waitFor(t, "a run going", 60*time.Second, func() bool { return h.mainPID() != 0 && h.runProcs() > 0 })
+			pid := h.mainPID()
+			writeResolverFile(t, dir, "resolv.conf", "nameserver 127.0.0.53\n# new\n", 0o644)
 			if err := os.WriteFile(gate, nil, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -143,96 +142,111 @@ func TestRootRunHelperResolverFileReplacedIsServedByANewHelper(t *testing.T) {
 			if len(res) != 2 || res[0].Err != "" || res[1].Err != "" || !res[0].Started || !res[1].Started {
 				t.Fatalf("%+v", res)
 			}
-			if !strings.Contains(res[1].prog()["content"], marker) {
-				t.Errorf("the second run read %q (want the new file)", res[1].prog()["content"])
+			if got := res[1].prog()["content"]; got != "nameserver 127.0.0.53|# new" {
+				t.Errorf("the second run read %q", got)
 			}
-			// `ended` came before anything started, so the request can't have
-			// run twice: the program started once across both helpers, and
-			// the request was sent again exactly once.
-			mu.Lock()
-			n := starts
-			mu.Unlock()
-			if n != 1 {
-				t.Errorf("the run's program started %d times (its own error: %q)", n, res[1].prog()["count_err"])
+			if p := res[0].prog(); p["first"] != "nameserver 127.0.0.53|# old" || p["last"] != "nameserver 127.0.0.53|# new" {
+				t.Errorf("the run that was going read %q, then %q (want the old, then the new one)", p["first"], p["last"])
 			}
-			if n := strings.Count(h.journal(), "was replaced since the unit started"); n != 1 {
-				t.Errorf("the helper exited for the replaced file %d times, want once", n)
+			if h.mainPID() != pid && h.mainPID() != 0 {
+				t.Errorf("the helper was replaced (%d, now %d)", pid, h.mainPID())
 			}
-			if n := strings.Count(h.journal(), "pairing "+h.name+": started"); n != 2 {
-				t.Errorf("%d helper starts, want 2 (the old one and the one that serves the resend)", n)
-			}
-			if j := h.journal(); !strings.Contains(j, "was replaced since the unit started") || firstPID == 0 {
-				t.Errorf("the helper's journal does not say it exited for the replaced file (first pid %d):\n%s", firstPID, j)
+			if n := strings.Count(h.journal(), "pairing "+h.name+": started"); n != 1 {
+				t.Errorf("%d helper starts, want 1:\n%s", n, h.journal())
 			}
 		})
 	}
 }
 
-// A run that is going keeps its servers, and the check is not made while it
-// goes: a second run in the other slot is served by the same helper with the
-// file it has (the old one: the stated limit), and the helper ends itself only
-// at a start with no run going.
-func TestRootRunHelperResolverNotCheckedWhileARunIsGoing(t *testing.T) {
-	files := resolverFilesFor(t)
-	h := setupHelper(t)
+// The copy folder is 0700 as systemd makes it until the helper makes it 0755,
+// before it serves: no run can exist before that. From inside the real unit,
+// as the run's account: the folder (shown as the resolver's) can be read and
+// not written, not by path and not through the helper's /proc entries; the
+// helper's view of resolved's folder, and the copy folder by its own path, are
+// not reachable either way for anything but root. And the unit text makes the
+// folder 0700 (RuntimeDirectoryMode=0700), which the helper's Prepare changes.
+func TestRootRunHelperCopyFolderModeAndWhatRunsCanDoWithIt(t *testing.T) {
+	_, change := ownResolverDir(t, "nameserver 127.0.0.53\n", "nameserver 127.0.0.53\n# old\n")
+	h := setupHelperWith(t, change)
+	text, err := os.ReadFile("/etc/systemd/system/" + h.hService)
+	if err != nil || !strings.Contains(string(text), "\nRuntimeDirectoryMode=0700\n") {
+		t.Fatalf("the unit does not make its runtime folders 0700: %v", err)
+	}
+	res := h.connector("one", "VT_FIRST=viewprobe", "VT_VIEW="+runhelper.ViewDir(h.name), "VT_NAME="+h.name, "VT_COPY="+runhelper.CopyDir(h.name))
+	if len(res) != 1 || res[0].Err != "" || !res[0].Started {
+		t.Fatalf("%+v", res)
+	}
+	p := res[0].prog()
+	if p["leaks"] != "" {
+		t.Errorf("the run reached or wrote: %s", p["leaks"])
+	}
+	if p["copies"] != "resolv.conf,stub-resolv.conf" {
+		t.Errorf("the run lists %q in the resolver's folder", p["copies"])
+	}
+	// The helper made the folder 0755, root's.
+	st, err := os.Lstat(runhelper.CopyDir(h.name))
+	if err != nil && h.helperActive() {
+		t.Fatal(err)
+	}
+	if err == nil {
+		if st.Mode().Perm() != 0o755 || st.Sys().(*syscall.Stat_t).Uid != 0 {
+			t.Errorf("the copy folder is %v of uid %d", st.Mode().Perm(), st.Sys().(*syscall.Stat_t).Uid)
+		}
+	}
+}
+
+// A file that is not safe is not copied, its old copy is taken away, and the
+// run goes on; the helper's journal says so (the production wiring: the real
+// unit, the real helper, the view's folder as the unit binds it).
+func TestRootRunHelperResolverUnsafeFileIsLeftOutAndLogged(t *testing.T) {
+	dir, change := ownResolverDir(t, "nameserver 127.0.0.53\n", "nameserver 127.0.0.53\n# old\n")
+	h := setupHelperWith(t, change)
 	gate := gateIn(t)
 	done := make(chan []outcome, 1)
-	go func() { done <- h.connector("two", "VT_SECOND=readfile", "VT_PATH="+files[0], "VT_GATE="+gate) }()
-	waitFor(t, "a run going", 60*time.Second, func() bool { return h.mainPID() != 0 && h.runProcs() > 0 })
-	pid := h.mainPID()
-	marker := "# vt-while-running-" + randHex(t, 3)
-	old := replaceFile(t, files[0], "nameserver 127.0.0.53\n"+marker+"\n")
-	t.Cleanup(func() { replaceFile(t, files[0], old) })
+	go func() {
+		done <- h.connector("gate", "VT_FIRST=readfile", "VT_SECOND=readfile", "VT_PATH="+runhelper.ResolveDir+"/resolv.conf", "VT_GATE="+gate)
+	}()
+	waitFor(t, "the first run to have ended", 60*time.Second, func() bool { _, err := os.Lstat(gate + ".ready"); return err == nil })
+	writeResolverFile(t, dir, "resolv.conf", "nameserver 127.0.0.53\n# bad\n", 0o666) // group and others can write it
 	if err := os.WriteFile(gate, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	res := <-done
-	if len(res) != 2 || res[0].Err != "" || res[1].Err != "" || !res[0].Started || !res[1].Started {
+	if len(res) != 2 || res[0].Err != "" || res[1].Err != "" || !res[1].Started {
 		t.Fatalf("%+v", res)
 	}
-	if strings.Contains(res[1].prog()["content"], marker) {
-		t.Errorf("the second run, while another went, read the new file: %q", res[1].prog()["content"])
+	if res[0].prog()["content"] != "nameserver 127.0.0.53|# old" {
+		t.Errorf("the first run read %q", res[0].prog()["content"])
 	}
-	if strings.Contains(h.journal(), "was replaced since the unit started") || pid == 0 {
-		t.Errorf("the helper checked the file while a run was going:\n%s", h.journal())
+	if got := res[1].prog(); got["content"] != "" || got["read_err"] == "" {
+		t.Errorf("the second run read %q (%q): the unsafe file was given to it", got["content"], got["read_err"])
+	}
+	if j := h.journal(); !strings.Contains(j, "a resolver file is not copied for runs") || !strings.Contains(j, "resolv.conf") {
+		t.Errorf("the helper's journal does not say it:\n%s", j)
 	}
 }
 
-// With no resolver file on the machine the helper restarts only when this
-// computer's resolv.conf leads to them (resolved is expected), and then not
-// more than once in ten minutes: three runs in a row all succeed, and the
-// journal holds one restart. Where resolv.conf leads elsewhere (no resolved,
-// AlmaLinux), a missing file never restarts the helper.
-func TestRootRunHelperResolverMissingRestartsByTheRule(t *testing.T) {
-	for _, p := range runhelper.ResolverFiles {
-		if _, err := os.Lstat(p); err == nil {
-			t.Skip("this computer has resolver files")
+// With no resolver folder on the machine the unit still starts, the runs go
+// on, and the runs' folder is empty (AlmaLinux has no resolved).
+func TestRootRunHelperNoResolverFolderRunsGoOn(t *testing.T) {
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+	if _, err := os.Lstat(runhelper.ResolveDir); err == nil {
+		t.Skip("this computer has a resolver folder: the unit binds it")
+	}
+	h := setupHelperWith(t, func(lines []string) []string {
+		out := slices.Clone(lines)
+		for i, l := range out {
+			if strings.HasPrefix(l, "BindReadOnlyPaths=-"+runhelper.ResolveDir+":") {
+				out[i] = "BindReadOnlyPaths=-/run/vettid-test-no-such-folder:" + strings.SplitN(l, ":", 2)[1]
+			}
 		}
-	}
-	leads := false
-	if t0, err := os.Readlink("/etc/resolv.conf"); err == nil {
-		t0 = filepath.Clean(filepath.Join("/etc", t0))
-		for _, p := range runhelper.ResolverFiles {
-			leads = leads || t0 == p
-		}
-	}
-	h := setupHelper(t)
-	t.Cleanup(func() { _ = os.Remove(filepath.Join("/run/vettid-checker", h.name, "resolver-restarted")) })
-	for i := 0; i < 3; i++ {
-		res := h.connector("steps", "VT_STEPS=whoami")
-		if len(res) != 1 || res[0].Err != "" || !res[0].Started {
-			t.Fatalf("run %d: %+v", i, res)
-		}
-	}
-	want := 0
-	if leads {
-		want = 1
-	}
-	if n := strings.Count(h.journal(), "is not there: the helper exits and starts again"); n != want {
-		t.Errorf("the helper exited for the missing file %d times, want %d (resolv.conf leads to the resolver: %v):\n%s", n, want, leads, h.journal())
-	}
-	if _, err := os.Lstat(filepath.Join("/run/vettid-checker", h.name, "resolver-restarted")); (err == nil) != leads {
-		t.Errorf("the marker's presence (%v) does not follow the rule (leads: %v)", err, leads)
+		return out
+	})
+	res := h.connector("one", "VT_FIRST=viewprobe", "VT_VIEW="+runhelper.ViewDir(h.name), "VT_NAME="+h.name, "VT_COPY="+runhelper.CopyDir(h.name))
+	if len(res) != 1 || res[0].Err != "" || !res[0].Started || res[0].prog()["copies"] != "" {
+		t.Fatalf("%+v", res)
 	}
 }
 
@@ -241,7 +255,7 @@ func TestRootRunHelperResolverMissingRestartsByTheRule(t *testing.T) {
 // the helper's /proc entries (its root, its descriptors, its namespace).
 func TestRootRunHelperRunCannotReachTheView(t *testing.T) {
 	h := setupHelper(t)
-	res := h.connector("one", "VT_FIRST=viewprobe", "VT_VIEW="+runhelper.ViewDir(h.name), "VT_NAME="+h.name)
+	res := h.connector("one", "VT_FIRST=viewprobe", "VT_VIEW="+runhelper.ViewDir(h.name), "VT_NAME="+h.name, "VT_COPY="+runhelper.CopyDir(h.name))
 	if len(res) != 1 || res[0].Err != "" || !res[0].Started {
 		t.Fatalf("%+v", res)
 	}
@@ -261,9 +275,10 @@ func TestRootRunHelperRunResolvesThroughTheKeptSocket(t *testing.T) {
 	if st, err := os.Lstat(sock); err != nil || st.Mode()&os.ModeSocket == 0 {
 		t.Skip("systemd-resolved is not running here")
 	}
+	dir, own := ownResolverDir(t, "nameserver 127.0.0.53\n", "nameserver 127.0.0.53\n# old\n")
 	h := setupHelperWith(t, func(lines []string) []string {
 		var out []string
-		for _, l := range lines {
+		for _, l := range own(lines) {
 			if strings.HasPrefix(l, "BindReadOnlyPaths=-") && strings.Contains(l, "/journal/dev-log") && !strings.Contains(l, sock) {
 				l += " -" + sock
 			}
@@ -271,13 +286,45 @@ func TestRootRunHelperRunResolvesThroughTheKeptSocket(t *testing.T) {
 		}
 		return out
 	})
-	res := h.connector("steps", "VT_STEPS=varlinkresolve")
-	if len(res) != 1 || res[0].Err != "" || !res[0].Started {
+	// The socket's mount point is a file systemd makes in the copy folder,
+	// and the copies are renamed next to it at each run start.
+	gate := gateIn(t)
+	done := make(chan []outcome, 1)
+	go func() {
+		done <- h.connector("gate", "VT_FIRST=varlinkresolve", "VT_SECOND=varlinkresolve", "VT_GATE="+gate)
+	}()
+	waitFor(t, "the first run to have ended", 60*time.Second, func() bool { _, err := os.Lstat(gate + ".ready"); return err == nil })
+	mp, err := os.Lstat(runhelper.CopyDir(h.name) + "/io.systemd.Resolve")
+	if err != nil {
+		t.Errorf("the socket's mount point is not in the copy folder: %v", err)
+	} else if !mp.Mode().IsRegular() {
+		t.Logf("the mount point is %v", mp.Mode())
+	}
+	// The copies are replaced by a new start's copy (the second run's), and
+	// resolved is restarted once, with the copies in place.
+	writeResolverFile(t, dir, "resolv.conf", "nameserver 127.0.0.53\n# new\n", 0o644)
+	if out, err := exec.Command("systemctl", "restart", "systemd-resolved").CombinedOutput(); err != nil {
+		t.Fatalf("restart of resolved: %v %s", err, out)
+	}
+	waitFor(t, "resolved's socket", 30*time.Second, func() bool {
+		st, err := os.Lstat(sock)
+		return err == nil && st.Mode()&os.ModeSocket != 0
+	})
+	if err := os.WriteFile(gate, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := <-done
+	if len(res) != 2 || res[0].Err != "" || res[1].Err != "" || !res[1].Started {
 		t.Fatalf("%+v", res)
 	}
-	p := res[0].prog()
-	if !strings.Contains(p["reply"], "addresses") || strings.HasPrefix(p["resolve_err"], "dial") {
-		t.Errorf("the run's resolve through %s: %v", sock, p)
+	for i, r := range res {
+		p := r.prog()
+		if !strings.Contains(p["reply"], "addresses") || strings.HasPrefix(p["resolve_err"], "dial") {
+			t.Errorf("run %d's resolve through %s (after resolved was restarted, for the second): %v", i+1, sock, p)
+		}
+	}
+	if _, err := os.Lstat(runhelper.CopyDir(h.name) + "/io.systemd.Resolve"); err != nil {
+		t.Errorf("the mount point is gone after the copies were renamed beside it: %v", err)
 	}
 }
 

@@ -59,33 +59,43 @@ var JournalSockets = []string{
 	"/run/systemd/journal/stdout",
 }
 
-// ResolveDir is the resolver's folder under /run/systemd. The unit does not
-// bind it, but the files in SystemdBound and the sockets in it that install
-// kept (HelperOptions.KeptSockets).
+// ResolveDir is the resolver's folder under /run/systemd. In the helper's unit
+// it is the copy folder (CopyDir), shown read only, and not resolved's own:
+// the sockets in it that install kept (HelperOptions.KeptSockets) are bound
+// onto it by themselves.
 const ResolveDir = "/run/systemd/resolve"
 
-// ResolverFiles are the two files of the resolver's folder that the unit binds
-// back: the libc resolver reads one of them (/etc/resolv.conf links to
-// stub-resolv.conf, or to resolv.conf where the stub is off). Each is bound
-// by itself, so it keeps the inode it had when the unit started: resolved
-// replaces them by a rename, and the old one is then a file with no name
-// (link count 0), which the helper looks for before a run starts
-// (ResolverCheck).
-var ResolverFiles = []string{ResolveDir + "/stub-resolv.conf", ResolveDir + "/resolv.conf"}
+// ResolverFileNames are the two files of the resolver's folder that the libc
+// resolver reads (/etc/resolv.conf links to one of them): the helper copies
+// them from the view (ViewResolve) into the copy folder before each run start
+// (ResolverCopy).
+var ResolverFileNames = []string{"stub-resolv.conf", "resolv.conf"}
 
-// SystemdBound are what the helper's unit always binds back, read only, into
+// ViewResolve is where the unit binds resolved's own folder, read only, into
+// the view (root's, 0700), beside the userdb folder. A folder bind shows the
+// files resolved has written now, which a bind of a single file does not: it
+// keeps the inode it had, and resolved replaces the files by a rename.
+func ViewResolve(n string) string { return path.Join(ViewDir(n), "resolve") }
+
+// CopyDir is pairing n's copy folder: a RuntimeDirectory= of the helper's unit
+// (made by systemd root's and 0700, removed when the unit stops), bound read
+// only at ResolveDir for the helper and the runs. The helper writes the
+// copies of the two resolver files into it through this path, which the runs
+// can read but, as it is root's and 0755, not write (chosen; not in the spec).
+func CopyDir(n string) string { return path.Join("/run", "vettid-runhelper-"+n+"-copy") }
+
+// JournalBound are what the helper's unit always binds back, read only, into
 // the empty tmpfs it puts over /run/systemd (AGENT-LINUX-RUNTIME §6): the
-// journal's three sockets and the resolver's two files. notify is not bound:
-// the helper is Type=simple and the runs have no NOTIFY_SOCKET, so nothing
-// of the helper's or a run's uses it. Everything else under /run/systemd is
-// not there for the helper and the runs, so no list names it. What is bound
-// is each file or socket by itself, not a folder: a socket that is not bound
-// needs no hiding, and the unit can't hide one in a folder it binds when
-// SELinux does not let the manager mount over it (it refuses it for the
-// journal's Varlink socket, labeled syslogd_var_run_t, on every system
-// measured, and for the resolver's on AlmaLinux 10: an AVC on mounton, and
-// the unit fails with 226) (chosen; not in the spec).
-var SystemdBound = append(slices.Clone(JournalSockets), ResolverFiles...)
+// journal's three sockets. notify is not bound: the helper is Type=simple and
+// the runs have no NOTIFY_SOCKET, so nothing of the helper's or a run's uses
+// it. Everything else under /run/systemd is not there for the helper and the
+// runs, so no list names it. What is bound is each socket by itself, not a
+// folder: a socket that is not bound needs no hiding, and the unit can't hide
+// one in a folder it binds when SELinux does not let the manager mount over it
+// (it refuses it for the journal's Varlink socket, labeled syslogd_var_run_t,
+// on every system measured, and for the resolver's on AlmaLinux 10: an AVC on
+// mounton, and the unit fails with 226) (chosen; not in the spec).
+var JournalBound = slices.Clone(JournalSockets)
 
 // ResolverSocketPath says whether p is a name the unit may bind back from the
 // resolver's folder: directly under it, and made only of the characters
