@@ -4,9 +4,11 @@ package runhelper
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -215,5 +217,68 @@ func TestKillFailedOnAClosedCgroupIsNotUnkillable(t *testing.T) {
 	}
 	if h.unkillable.Load() {
 		t.Error("the helper was marked unkillable")
+	}
+}
+
+// errReader fails a read after the given text.
+type errReader struct {
+	text string
+	err  error
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	if e.text != "" {
+		n := copy(p, e.text)
+		e.text = e.text[n:]
+		return n, nil
+	}
+	return 0, e.err
+}
+func (e *errReader) Close() error { return nil }
+
+// A held cgroup folder that has been removed answers ENODEV at the open or
+// at the read of cgroup.events: it is not there, and the run is not marked
+// unkillable. Any other read error, a file without a populated line, and
+// ENODEV for a cgroup that is not held, are "could not be checked".
+func TestVerifyEndedENODEVIsNotThereOtherFailuresAreNot(t *testing.T) {
+	pathErr := func(e error) error { return &os.PathError{Op: "read", Path: "cgroup.events", Err: e} }
+	for _, tc := range []struct {
+		name       string
+		held       bool
+		open       func() (io.ReadCloser, error)
+		unkillable bool
+	}{
+		{"ENODEV at the open", true, func() (io.ReadCloser, error) { return nil, pathErr(unix.ENODEV) }, false},
+		{"ENODEV at the read", true, func() (io.ReadCloser, error) {
+			return &errReader{text: "frozen 0\n", err: pathErr(unix.ENODEV)}, nil
+		}, false},
+		{"EIO at the open", true, func() (io.ReadCloser, error) { return nil, pathErr(unix.EIO) }, true},
+		{"EIO at the read", true, func() (io.ReadCloser, error) {
+			return &errReader{text: "frozen 0\n", err: pathErr(unix.EIO)}, nil
+		}, true},
+		{"no populated line", true, func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("frozen 0\n")), nil
+		}, true},
+		{"ENODEV at the read, not held", false, func() (io.ReadCloser, error) {
+			return &errReader{err: pathErr(unix.ENODEV)}, nil
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testHelper(t)
+			r, _ := fakeCgroup(t, nil)
+			if tc.held {
+				fd, err := unix.Open(r.path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { unix.Close(fd) })
+				r.fd = fd
+			}
+			r.events = tc.open
+			h.verifyEnded(r)
+			if got := h.unkillable.Load(); got != tc.unkillable {
+				t.Errorf("unkillable %v, want %v", got, tc.unkillable)
+			}
+		})
 	}
 }

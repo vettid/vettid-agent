@@ -96,6 +96,7 @@ type RunCgroup struct {
 	procRoot string
 	pidfd    func(pid int) (int, error)
 	signal   func(pidfd int, sig unix.Signal) error
+	events   func() (io.ReadCloser, error) // tests: the open of cgroup.events
 }
 
 // NewRun makes <unit>/run-<slot> fresh, with the run's limits, and opens
@@ -277,11 +278,30 @@ func (r *RunCgroup) killProcs() error {
 	return fmt.Errorf("the run's cgroup still has %d processes", left)
 }
 
-// populated reads cgroup.events.
+// populated reads cgroup.events. A cgroup folder the helper holds that has
+// been removed answers ENODEV at the open or at the read of its files; that
+// is "not there" (os.ErrNotExist), as for a name that is gone. Any other
+// failure, and a file without a populated line, is an error that the cgroup
+// could not be checked.
 func (r *RunCgroup) populated() (bool, error) {
-	f, err := r.file("cgroup.events", os.O_RDONLY)
+	r.mu.Lock()
+	held := !r.closed && r.fd >= 0
+	r.mu.Unlock()
+	gone := func(err error) error {
+		if held && errors.Is(err, unix.ENODEV) {
+			return fmt.Errorf("the run's cgroup is gone (%v): %w", err, os.ErrNotExist)
+		}
+		return err
+	}
+	var f io.ReadCloser
+	var err error
+	if r.events != nil {
+		f, err = r.events()
+	} else {
+		f, err = r.file("cgroup.events", os.O_RDONLY)
+	}
 	if err != nil {
-		return false, err
+		return false, gone(err)
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
@@ -289,6 +309,9 @@ func (r *RunCgroup) populated() (bool, error) {
 		if v, ok := strings.CutPrefix(sc.Text(), "populated "); ok {
 			return v == "1", nil
 		}
+	}
+	if err := sc.Err(); err != nil {
+		return false, gone(err)
 	}
 	return false, errors.New("cgroup.events has no populated line")
 }
