@@ -85,6 +85,15 @@ const (
 	// ended at once (AGENT-LINUX-CHECKER §8; the code is chosen there, not in
 	// the spec).
 	CodeHiddenPath = "hidden_path"
+	// CodeHelperRestart: the helper found a resolver file it binds replaced
+	// (or missing, once), before the run started, and ends itself; nothing
+	// of the run was done, and the connector sends the request again to the
+	// helper the socket unit starts (chosen; not in the spec).
+	CodeHelperRestart = "helper_restart"
+	// CodeResolverFiles: a resolver file the unit binds is not a regular file
+	// of the resolver's account that others can't write; the run is refused
+	// (chosen; not in the spec).
+	CodeResolverFiles = "resolver_files"
 )
 
 // Admin results (§11.3).

@@ -149,7 +149,7 @@ func startWith(name string, l *net.UnixListener, cfg channel.ServiceConfig, log 
 	ac := NewAdminChecker(cfg, unitSystem(cfg.MemberUID), startExternal(name, cfg.MemberUID, log))
 	h := New(Config{
 		Name: name, Svc: cfg, MemberHome: memberHome, RunnerGIDs: gids, Root: root, Cg: cg, CgroupRoot: "/sys/fs/cgroup",
-		LauncherPath: exe, Hidden: guard, Admin: ac.Check, AdminProxy: ac.CheckProxy, CorePattern: read, Log: log,
+		LauncherPath: exe, Hidden: guard, Resolver: NewResolverCheck(name, log.Warn), Admin: ac.Check, AdminProxy: ac.CheckProxy, CorePattern: read, Log: log,
 		Cleaners: [2]*Cleaner{
 			NewCleaner(cfg.RunnerUIDs[0], gids[0], channel.RunnerUser(name, 1), exe),
 			NewCleaner(cfg.RunnerUIDs[1], gids[1], channel.RunnerUser(name, 2), exe),

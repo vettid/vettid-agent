@@ -18,6 +18,7 @@ package main
 // back).
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
@@ -282,7 +283,7 @@ func TestRootHelperConnector(t *testing.T) {
 		}
 		return lr.startRun(t.Context(), &fakeHolder{}, runRequest{
 			Argv0: self, Args: []string{"-test.run=^TestRootProgram$", "-test.count=1"}, Pinned: self,
-			Listed: []string{"VT_ROLE", "VT_SECS", "VT_PID", "VT_PERM"}, Env: env, Timeout: 60 * time.Second,
+			Listed: []string{"VT_ROLE", "VT_SECS", "VT_PID", "VT_PERM", "VT_PATH", "VT_VIEW", "VT_NAME"}, Env: env, Timeout: 60 * time.Second,
 		})
 	}
 	scenario := os.Getenv("VETTID_TEST_SCENARIO")
@@ -301,6 +302,34 @@ func TestRootHelperConnector(t *testing.T) {
 			t.Fatal(err)
 		}
 		fmt.Printf("CHECK %s %s %q\n", m.Result, strings.Join(m.Reasons, ","), m.Detail)
+	case "one":
+		printOutcome(step(os.Getenv("VT_FIRST"), "VT_PATH", os.Getenv("VT_PATH"), "VT_VIEW", os.Getenv("VT_VIEW"), "VT_NAME", os.Getenv("VT_NAME")))
+	case "two":
+		// A long run, and while it goes another one, after the test has
+		// changed the machine.
+		first := make(chan runOutcome, 1)
+		go func() { first <- step("sleep", "VT_SECS", "8") }()
+		for i := 0; i < 600; i++ {
+			if _, err := os.Lstat(os.Getenv("VT_GATE")); err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		second := step(os.Getenv("VT_SECOND"), "VT_PATH", os.Getenv("VT_PATH"))
+		printOutcome(<-first)
+		printOutcome(second)
+	case "gate":
+		// A run, then a wait for the test (which changes the machine), then
+		// another run: both through the connection the first opened.
+		printOutcome(step(os.Getenv("VT_FIRST"), "VT_PATH", os.Getenv("VT_PATH")))
+		_ = os.WriteFile(os.Getenv("VT_GATE")+".ready", nil, 0o644)
+		for i := 0; i < 600; i++ {
+			if _, err := os.Lstat(os.Getenv("VT_GATE")); err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		printOutcome(step(os.Getenv("VT_SECOND"), "VT_PATH", os.Getenv("VT_PATH")))
 	case "hold":
 		o := runRequestWithSecret(t, lr, self, "sleep", []string{"VT_ROLE", "VT_SECS"}, os.Getenv("VT_SECRET"))
 		printOutcome(o)
@@ -523,6 +552,80 @@ func TestRootProgram(t *testing.T) {
 			f.Close()
 			os.Remove(f.Name())
 		}
+	case "readfile":
+		b, err := os.ReadFile(os.Getenv("VT_PATH"))
+		pf("content", strings.ReplaceAll(strings.TrimSpace(string(b)), "\n", "|"))
+		pf("read_err", err)
+	case "viewprobe":
+		// What a run can reach of the helper's private view of the userdb
+		// folder, by path and through the helper's /proc entries.
+		view, name := os.Getenv("VT_VIEW"), os.Getenv("VT_NAME")
+		var leaks []string
+		try := func(what string, err error) {
+			if err == nil {
+				leaks = append(leaks, what)
+			}
+		}
+		_, err := os.ReadDir(view)
+		try("readdir "+view, err)
+		_, err = os.ReadDir(view + "/userdb")
+		try("readdir view/userdb", err)
+		_, err = os.Lstat(view + "/userdb/io.systemd.DynamicUser")
+		try("lstat view DynamicUser", err)
+		_, err = os.ReadDir("/run/systemd/userdb")
+		try("readdir /run/systemd/userdb", err)
+		for _, sock := range []string{"/run/systemd/private", "/run/systemd/io.systemd.Manager", "/run/systemd/userdb/io.systemd.DynamicUser", view + "/userdb/io.systemd.DynamicUser"} {
+			c, err := net.Dial("unix", sock)
+			if err == nil {
+				c.Close()
+			}
+			try("connect "+sock, err)
+		}
+		helpers := 0
+		ents, _ := os.ReadDir("/proc")
+		for _, e := range ents {
+			pid, err := strconv.Atoi(e.Name())
+			if err != nil {
+				continue
+			}
+			cg, err := os.ReadFile("/proc/" + e.Name() + "/cgroup")
+			if err != nil || !strings.Contains(string(cg), "vettid-runhelper-"+name+".service") || strings.Contains(string(cg), "/run-") {
+				continue
+			}
+			helpers++
+			p := "/proc/" + strconv.Itoa(pid)
+			_, err = os.ReadDir(p + "/fd")
+			try("readdir "+p+"/fd", err)
+			_, err = os.ReadDir(p + "/root" + view)
+			try("readdir "+p+"/root"+view, err)
+			_, err = os.ReadDir(p + "/root" + view + "/userdb")
+			try("readdir "+p+"/root view/userdb", err)
+			_, err = os.Lstat(p + "/root" + view + "/userdb/io.systemd.DynamicUser")
+			try("lstat "+p+"/root view DynamicUser", err)
+			_, err = os.ReadDir(p + "/cwd")
+			try("readdir "+p+"/cwd", err)
+			f, err := os.Open(p + "/ns/mnt")
+			if err == nil {
+				f.Close()
+			}
+			try("open "+p+"/ns/mnt", err)
+		}
+		pf("helpers", helpers)
+		pf("leaks", strings.Join(leaks, ";"))
+	case "varlinkresolve":
+		// A name resolved through the resolver's Varlink socket, which the
+		// unit keeps for the runs.
+		c, err := net.Dial("unix", "/run/systemd/resolve/io.systemd.Resolve")
+		if err != nil {
+			pf("resolve_err", err)
+			break
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		_, _ = c.Write([]byte(`{"method":"io.systemd.Resolve.ResolveHostname","parameters":{"name":"_localdnsstub","family":2}}` + "\x00"))
+		b, err := bufio.NewReader(c).ReadBytes(0)
+		pf("reply", strings.TrimSuffix(string(b), "\x00"))
+		pf("resolve_err", err)
 	case "addkeys":
 		// Keys in every keyring that outlives a run, made by raw keyctl.
 		for _, ring := range []int{-4, -5} { // @u, @us

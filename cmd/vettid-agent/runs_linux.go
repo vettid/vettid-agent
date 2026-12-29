@@ -102,6 +102,11 @@ type runOutcome struct {
 	// Err is why the run did not start or why it did not end well; a
 	// helper's `error` is a fixed text here, never its detail.
 	Err error
+	// restart says the helper ended itself before the run started, because
+	// a resolver file it binds was replaced (runhelper.CodeHelperRestart):
+	// nothing of the run was done, and the request goes again to the helper
+	// the socket unit starts.
+	restart bool
 	// Unclean is why the slot is out of use after the run (the helper's
 	// `ended`), "" when it is clean.
 	Unclean string
@@ -397,10 +402,14 @@ func textGroupsDiffer(detail string) string {
 // read). Both texts are a proposal,
 // for approval; the code name's spec text follows in a later AGENT-LINUX-RUNTIME round.
 func textGroupsSource(detail string) string {
-	// The run helper's view of systemd's userdb folder is missing or not
-	// whole (the unit was just started or changed): the same text as for no
-	// source to name, which says to try again.
-	if checker.UserdbViewDetail(detail) {
+	// The run helper's view of systemd's userdb folder is not there, or has no
+	// io.systemd.DynamicUser (the unit was just started or changed): the same
+	// text as for no source to name, which says to try again. A view or a
+	// folder that is not root's or has the wrong mode needs the administrator.
+	switch detail {
+	case checker.DetailUserdbViewUnsafe:
+		return textGroupsSourceViewUnsafe
+	case checker.DetailUserdbViewMissing, checker.DetailUserdbNoDynamicUser:
 		detail = ""
 	}
 	if d := checker.SafeDetail(detail); d != "" {
@@ -408,6 +417,10 @@ func textGroupsSource(detail string) string {
 	}
 	return "The administrator check can't be done because it couldn't be shown that this computer takes group memberships only from the local group file, so this run or proxy is refused. This is not your doing. Try again in a minute. If it stays, tell your administrator."
 }
+
+// textGroupsSourceViewUnsafe is a placeholder: the wording is for the owner
+// to approve (NEW text; chosen; not in the spec).
+const textGroupsSourceViewUnsafe = "The administrator check can't be done because a folder it reads isn't set up safely on this computer, so this run or proxy is refused. This is not your doing. Tell your administrator."
 
 // Texts of the administrator check (NEW; chosen; not in the spec).
 const (
@@ -771,9 +784,17 @@ var textHelperCodes = map[string]string{
 	runhelper.CodeNotSupported:   "the request uses something the run helper does not carry out yet",
 	runhelper.CodeSlotOutOfUse:   "the run slot is out of use",
 	runhelper.CodeCoreHandler:    "this computer's crash handler (core_pattern) is one the run helper refuses",
+	runhelper.CodeHelperRestart:  "the run helper was starting again and could not take the run; try again",
+	runhelper.CodeResolverFiles:  textResolverFiles,
 	runhelper.CodeHiddenPath:     "a path this computer hides from runs showed through, so the run was ended; try again",
 	runhelper.CodeHelperNotReady: "the run helper could not start: something it checks (the accounts, its folders, its program or the cgroups) is not as install makes it",
 }
+
+// textResolverFiles is the text of a run refused because a file of the
+// resolver's folder that the run helper binds is not as resolved makes it. It
+// is a placeholder: the wording is for the owner to approve (NEW text; chosen;
+// not in the spec).
+const textResolverFiles = "a file this computer gives runs for name resolution is not set up safely, so no run is made; tell your administrator"
 
 // textHelperLimit is said when systemd has stopped the helper's units for
 // being started too often (NEW text; chosen; not in the spec).
@@ -915,7 +936,36 @@ func (lr *linuxRuns) giveSlot(s int) {
 
 // startRun runs the request in a free slot: it holds the service from the
 // slot's taking until answerKept after the end.
-func (lr *linuxRuns) startRun(ctx context.Context, h holder, rq runRequest) (o runOutcome) {
+func (lr *linuxRuns) startRun(ctx context.Context, h holder, rq runRequest) runOutcome {
+	o := lr.startRunOnce(ctx, h, rq)
+	if !o.restart {
+		return o
+	}
+	// The helper ended itself before the run: a resolver file it binds was
+	// replaced (or missing, once). Its connection closes a moment after its
+	// `ended`; the request then goes, once, to the helper the socket unit
+	// starts, so the member sees nothing of it (the same way as for a helper
+	// that closed after a hidden path showed through).
+	lr.waitHelperClosed(ctx)
+	return lr.startRunOnce(ctx, h, rq)
+}
+
+// waitHelperClosed waits, for up to a second, until the connection in use is
+// known to be closed, so that the next request opens a new one.
+func (lr *linuxRuns) waitHelperClosed(ctx context.Context) {
+	for i := 0; i < 100; i++ {
+		lr.mu.Lock()
+		c := lr.client
+		lr.mu.Unlock()
+		if c == nil || !c.Alive() || ctx.Err() != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// startRunOnce is one attempt of startRun.
+func (lr *linuxRuns) startRunOnce(ctx context.Context, h holder, rq runRequest) (o runOutcome) {
 	// First of all: a service whose accounts are not kept apart refuses.
 	if err := lr.gate(); err != nil {
 		return runOutcome{Err: err}
@@ -1231,6 +1281,9 @@ func (lr *linuxRuns) converse(ctx context.Context, run helperRun, dir string, ti
 			case runhelper.TypeOutputs:
 				_ = run.Collected()
 			case runhelper.TypeError:
+				if m.ErrorCode() == runhelper.CodeHelperRestart && !o.Started {
+					o.restart = true
+				}
 				if o.Err == nil {
 					text, ok := textHelperCodes[m.ErrorCode()]
 					if !ok {
