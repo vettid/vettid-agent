@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -97,8 +98,17 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f, err := checker.ParseAdmin(b); err != nil || f.Policy.Result == "" {
-		t.Errorf("admin.json does not parse: %v", err)
+	f, err := checker.ParseAdmin(b)
+	if err != nil || f.Policy.Result == "" {
+		t.Fatalf("admin.json does not parse: %v", err)
+	}
+	// The codes of a pass that ran whole on a stock machine: the policy part
+	// is "not checked" only for the one reason this build gives (the polkit
+	// half is later), with no finding. A sandbox fault (an unreadable folder,
+	// a deadline, a lock, a missing package record) has a code of its own and
+	// must not pass for it.
+	if f.Policy.Result != checker.ResultNotChecked || len(f.Policy.Admin) != 0 || !slices.Equal(f.Policy.NotChecked, []string{checker.CodePolicyCheck}) {
+		t.Errorf("the policy part: result %q, admin %v, not checked %v; want not_checked with only %q", f.Policy.Result, f.Policy.Admin, f.Policy.NotChecked, checker.CodePolicyCheck)
 	}
 	// the record has its end, and no marker is left
 	state := &checker.PassState{Chain: checker.StateChain()}
