@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // Group sources (AGENT-LINUX-RUNTIME §11.4, "Group sources"; §13).
@@ -28,6 +30,23 @@ func gsRoot(t *testing.T, nss string, paths ...string) string {
 func gsPut(t *testing.T, root, rel, content string) {
 	t.Helper()
 	p := filepath.Join(root, rel)
+	// An entry of /run/systemd/userdb/ is a socket, and the two links are
+	// links to the Multiplexer, as systemd makes them.
+	if d, n := filepath.Split(rel); d == "/run/systemd/userdb/" && n != "" {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if n == "io.systemd.DropIn" || n == "io.systemd.NameServiceSwitch" {
+			err = os.Symlink("io.systemd.Multiplexer", p)
+		} else {
+			err = unix.Mknod(p, unix.S_IFSOCK|0o644, 0)
+		}
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			t.Fatal(err)
+		}
+		return
+	}
 	if strings.HasSuffix(rel, "/") {
 		if err := os.MkdirAll(p, 0o755); err != nil {
 			t.Fatal(err)
@@ -64,7 +83,9 @@ func TestGroupSourcesPass(t *testing.T) {
 		"ubuntu desktop":         {"passwd: files systemd\ngroup: files systemd sss\n# comment\nshadow: files\n", append([]string{"/etc/userdb/", "/var/lib/sss/mc/", "/etc/sssd/conf.d/"}, stockServices...)},
 		"fedora 44":              {"passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\n", stockServices},
 		"actions on later words": {"passwd: files [NOTFOUND=return] systemd\ngroup: files [NOTFOUND=return] systemd [!UNAVAIL=return]\ninitgroups: files\n", nil},
-		"continued line":         {"passwd: files\ngroup: files \\\n  systemd\n", nil},
+		"uppercase line ignored": {"passwd: files\ngroup: files\nGROUP: ldap\nPasswd: ldap\nInitgroups: ldap\n", nil},
+		"comment with backslash": {"# old \\\npasswd: files\ngroup: files\n", nil},
+		"tab after the name":     {"passwd:\tfiles\ngroup\t:\tfiles systemd\n", nil},
 	} {
 		root := gsRoot(t, c.nss, c.paths...)
 		if gs := ReadGroupSources(root); gs.Refuse || gs.Detail != "" || len(gs.Digest) != 64 {
@@ -117,6 +138,19 @@ func TestGroupSourcesRefuse(t *testing.T) {
 		"nscd run":                        {files + "group: files\n", []string{"/run/nscd/socket"}, "nscd:/run/nscd/socket"},
 		"nscd var run":                    {files + "group: files\n", []string{"/var/run/nscd/socket"}, "nscd:/var/run/nscd/socket"},
 		"nsswitch is a folder":            {"", nil, ""},
+		// glibc never joins lines, and ends the name at a space, a tab or a colon.
+		"hidden group after a comment":      {files + "# old \\\ngroup: files ldap\n", nil, "ldap"},
+		"hidden passwd after a comment":     {"group: files\n# old \\\npasswd: ldap files\n", nil, "ldap"},
+		"hidden initgroups after a comment": {files + "group: files\n# old \\\ninitgroups: files ldap\n", nil, "ldap"},
+		"trailing backslash":                {files + "group: files \\\n  systemd\n", nil, "?"},
+		"group without a colon":             {files + "group files\ngroup ldap\n", nil, ""},
+		"group ldap alone":                  {files + "group: files\ngroup ldap\n", nil, ""},
+		"group ldap:x":                      {files + "group: files\ngroup ldap:x\n", nil, ""},
+		"passwd ldap files":                 {"group: files\npasswd: files\npasswd ldap files\n", nil, ""},
+		"initgroups ldap no colon":          {files + "group: files\ninitgroups ldap\n", nil, "ldap"},
+		"tab then second group":             {files + "group: files\n\tgroup\tldap\n", nil, ""},
+		"colon inside a word":               {files + "group: files ldap:x\n", nil, "ldap:x"},
+		"hidden entry":                      {files + "group: files systemd\n", []string{"/run/systemd/userdb/.foo"}, "systemd:/run/systemd/userdb/.foo"},
 	}
 	for _, d := range userdbFolders {
 		for _, suf := range []string{".group", ".membership", ".user"} {
@@ -354,5 +388,49 @@ func TestGroupSourcesSubgidScan(t *testing.T) {
 	fx.hook = func(int) { gsPut(t, fx.sc.GroupsRoot, "/run/systemd/userdb/io.systemd.Home", "") }
 	if v := fx.verdict(); v.Verdict != ScanClean {
 		t.Errorf("an allowed entry: %+v", v)
+	}
+}
+
+// A listed service must be a socket, except the two links, which may be a link
+// to the Multiplexer in the same folder; anything else can't be identified.
+func TestGroupSourcesEntryKind(t *testing.T) {
+	const nss = "passwd: files\ngroup: files systemd\n"
+	const d = "/run/systemd/userdb/"
+	mk := func(name string, make func(path string)) GroupSources {
+		root := gsRoot(t, nss)
+		os.MkdirAll(filepath.Join(root, d), 0o755)
+		make(filepath.Join(root, d, name))
+		return ReadGroupSources(root)
+	}
+	file := func(p string) { os.WriteFile(p, nil, 0o644) }
+	sock := func(p string) { unix.Mknod(p, unix.S_IFSOCK|0o644, 0) }
+	link := func(to string) func(string) { return func(p string) { os.Symlink(to, p) } }
+	for name, c := range map[string]struct {
+		entry string
+		make  func(string)
+		pass  bool
+	}{
+		"socket":                       {"io.systemd.Home", sock, true},
+		"regular file":                 {"io.systemd.Home", file, false},
+		"folder":                       {"io.systemd.Machine", func(p string) { os.Mkdir(p, 0o755) }, false},
+		"link instead of a socket":     {"io.systemd.Home", link("io.systemd.Multiplexer"), false},
+		"DropIn socket":                {"io.systemd.DropIn", sock, true},
+		"DropIn link":                  {"io.systemd.DropIn", link("io.systemd.Multiplexer"), true},
+		"NSS link absolute":            {"io.systemd.NameServiceSwitch", link("/run/systemd/userdb/io.systemd.Multiplexer"), true},
+		"DropIn link elsewhere":        {"io.systemd.DropIn", link("/tmp/x"), false},
+		"DropIn link to another entry": {"io.systemd.DropIn", link("io.systemd.Home"), false},
+		"DropIn regular file":          {"io.systemd.DropIn", file, false},
+	} {
+		gs := mk(c.entry, c.make)
+		if gs.Refuse == c.pass || !c.pass && gs.Detail != "systemd:/run/systemd/userdb" {
+			t.Errorf("%s: %+v", name, gs)
+		}
+	}
+	// A link whose target can't be read is not identified.
+	root := gsRoot(t, nss, "/run/systemd/userdb/io.systemd.DropIn")
+	defer func(old func(string) (string, error)) { readlinkEntry = old }(readlinkEntry)
+	readlinkEntry = func(string) (string, error) { return "", errors.New("denied") }
+	if gs := ReadGroupSources(root); !gs.Refuse {
+		t.Errorf("unreadable link: %+v", gs)
 	}
 }

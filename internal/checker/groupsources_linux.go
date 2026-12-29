@@ -46,8 +46,16 @@ var (
 	nscdSockets = []string{"/run/nscd/socket", "/var/run/nscd/socket"}
 )
 
-// lstatEntry identifies an entry of /run/systemd/userdb/ (tests change it).
-var lstatEntry = os.Lstat
+// lstatEntry and readlinkEntry identify an entry of /run/systemd/userdb/
+// (tests change them).
+var (
+	lstatEntry    = os.Lstat
+	readlinkEntry = os.Readlink
+)
+
+// multiplexer is the service the links io.systemd.DropIn and
+// io.systemd.NameServiceSwitch point to, in the same folder.
+const multiplexer = "io.systemd.Multiplexer"
 
 // GroupSources is what one reading of the group sources found.
 type GroupSources struct {
@@ -60,8 +68,8 @@ type GroupSources struct {
 	// content; the sorted names of the unlisted entries of
 	// /run/systemd/userdb/ and whether one could not be identified; the
 	// sorted record names of the five userdb folders; and whether each
-	// sssd path and nscd socket is present. The run helper compares it at
-	// each run start. It is made whether or not the rule refuses.
+	// sssd path and nscd socket is present. It is recorded for the run helper's
+	// comparison at each run start, which isn't wired yet. It is made whether or not the rule refuses.
 	Digest string
 }
 
@@ -149,7 +157,7 @@ func ReadGroupSources(root string) GroupSources {
 	var unlisted []string
 	unidentified := err != nil
 	for _, n := range names {
-		if _, err := lstatEntry(root + runUserdbRel + "/" + n); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if !entryIdentified(root+runUserdbRel, n) {
 			unidentified = true
 		}
 		if !userdbServices[n] {
@@ -191,6 +199,26 @@ func ReadGroupSources(root string) GroupSources {
 	sum := sha256.Sum256([]byte(dig.String()))
 	gs.Digest = hex.EncodeToString(sum[:])
 	return gs
+}
+
+// entryIdentified says whether an entry of /run/systemd/userdb/ is what its
+// name says: a listed service is a socket, except the two links, which may
+// be a link to the Multiplexer in the same folder. An entry that is gone
+// (a race) counts as identified; any other error does not. Unlisted entries
+// are refused by name, so only their lstat must work.
+func entryIdentified(dir, n string) bool {
+	fi, err := lstatEntry(dir + "/" + n)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	if !userdbServices[n] || fi.Mode()&fs.ModeSocket != 0 {
+		return true
+	}
+	if n != "io.systemd.DropIn" && n != "io.systemd.NameServiceSwitch" || fi.Mode()&fs.ModeSymlink == 0 {
+		return false
+	}
+	t, err := readlinkEntry(dir + "/" + n)
+	return err == nil && (t == multiplexer || t == runUserdbRel+"/"+multiplexer)
 }
 
 // presence is "-" for a path that does not exist, "+" for one that does and
@@ -303,14 +331,21 @@ func actionGoesOn(act string) (ok, goesOn bool) {
 func judgeNsswitch(b []byte, refuse func(string)) (systemd, sss bool) {
 	lines := map[string][]nssEntry{}
 	bad := false
-	text := strings.ReplaceAll(string(b), "\\\n", " ")
-	for _, l := range strings.Split(text, "\n") {
+	// glibc never joins lines (a trailing backslash is a word, which refuses),
+	// ends the database's name at a space, a tab or a colon, and matches it
+	// case-sensitively (process_line).
+	for _, l := range strings.Split(string(b), "\n") {
 		if i := strings.IndexByte(l, '#'); i >= 0 {
 			l = l[:i]
 		}
-		db, v, ok := strings.Cut(l, ":")
-		db = strings.TrimSpace(db)
-		if !ok || (db != "group" && db != "initgroups" && db != "passwd") {
+		l = strings.TrimLeft(l, " \t")
+		end := strings.IndexAny(l, " \t:")
+		if end < 0 {
+			end = len(l)
+		}
+		db, v := l[:end], strings.TrimLeft(l[end:], " \t")
+		v = strings.TrimPrefix(v, ":")
+		if db != "group" && db != "initgroups" && db != "passwd" {
 			continue
 		}
 		es, ok := parseNssLine(v)

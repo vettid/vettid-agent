@@ -213,12 +213,11 @@ func (r AdminRules) valid() bool {
 // not-checked part may hold.
 type AdminPolicy struct {
 	AdminPart
-	D        string `json:"d"`
-	M        string `json:"m"`
-	Subgid   string `json:"subgid"`
-	Nsswitch string `json:"nsswitch"`
-	// GroupSrc is the digest of what decides the group sources (GroupSources.Digest).
-	GroupSrc string       `json:"groupsrc"`
+	D        string       `json:"d"`
+	M        string       `json:"m"`
+	Subgid   string       `json:"subgid"`
+	Nsswitch string       `json:"nsswitch"`
+	GroupSrc string       `json:"groupsrc"` // GroupSources.Digest
 	Files    []FileDigest `json:"files"`
 	Rules    AdminRules   `json:"rules"`
 	Scan     AdminScan    `json:"subgid_scan"`
