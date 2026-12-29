@@ -11,11 +11,12 @@ type Answer struct {
 	Reasons    []string
 	NotChecked []string
 	Polkit     string
-	// Detail names the process a held-groups code is about (its pid and
-	// program), for the member's text. The scan gives it for groups_differ
-	// and groups_proc (where a process is the cause); it is written and
-	// logged for both, and the helper keeps it only for groups_differ.
-	// Always made by SafeDetail; empty for every other answer.
+	// Detail names what a code is about, for the member's text: the process
+	// of a held-groups code (its pid and program; the scan gives it for
+	// groups_differ and groups_proc, written and logged for both) or the
+	// rules file and line of rule_reaches_process (ReachDetail). The helper
+	// keeps it only for groups_differ and rule_reaches_process. Always made
+	// by SafeDetail; empty for every other answer.
 	Detail string
 	// ManagerPID and ManagerStart are the user manager the scan read, when
 	// it read one (see Result).

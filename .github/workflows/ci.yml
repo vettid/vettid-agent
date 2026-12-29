@@ -48,12 +48,10 @@ jobs:
         run: go mod verify
       - name: go vet
         run: go vet ./...
-      # The build-tagged differential (nssdiff) is vetted here; the job
-      # "nss differential (glibc)" runs it. (Becomes one line with the others'
-      # tags, "-tags pacmandiff,rpmdiff,nssdiff", once they are all on main.)
-      - name: go vet with the nssdiff tag
+      # The differential tests build only behind their tags.
+      - name: go vet with the differential tags
         if: runner.os == 'Linux'
-        run: go vet -tags nssdiff ./internal/checker
+        run: go vet -tags pacmandiff,rpmdiff,nssdiff ./internal/checker
       # The runner's user is an administrator, for whom every folder can be
       # changed, so internal/run's on-disk access checks skip in "go test".
       # Here the package's tests run again as a new standard user, and the
@@ -474,6 +472,12 @@ jobs:
         run: |
           set -o pipefail
           sudo apt-get install -y --no-install-recommends polkitd
+          # The runner's image is built with /usr/share opened to every
+          # account (chmod -R 777), so polkit's stock rules files there are
+          # writable by all and the scan rightly calls them untrusted. On
+          # this runner only, polkit's folder and files are made as a
+          # distribution ships them. Later steps run on the same runner.
+          sudo chmod -R go-w /usr/share/polkit-1
           sudo systemctl start polkit.service
           sudo useradd --create-home --shell /bin/bash vtchk
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/busask.test" ./internal/checker/busask

@@ -64,6 +64,8 @@ func newEnv(t *testing.T) *env {
 		Clock:  e.clock,
 		Wall:   time.Now,
 		Inputs: InputsUnder(e.polk),
+		// the scan of polkit's rules reads files of the test's own account
+		RulesSource: &fileSource{mask: true},
 	}
 	return e
 }

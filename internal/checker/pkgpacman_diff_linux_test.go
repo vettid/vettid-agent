@@ -439,7 +439,7 @@ func (d *diffRun) run(c pacDiffCase) {
 		}
 		return runProgram(ctx, prog, append([]string{"--dbpath", d.db}, args...)...)
 	}}
-	if err := pm.prepare(); err != nil {
+	if err := pm.prepare(context.Background()); err != nil {
 		t.Fatalf("%s: %v", c.name, err)
 	}
 	want := map[string]bool{}
@@ -458,7 +458,7 @@ func (d *diffRun) run(c pacDiffCase) {
 		t.Fatalf("%s: %v", c.name, err)
 	}
 	defer unix.Close(lfd)
-	ix, err := pm.readLocal(lfd, want)
+	ix, err := pm.readLocal(context.Background(), lfd, want)
 	d.stats.cases++
 	refused := err != nil || ix.filesBad != ""
 	if refused {
@@ -541,7 +541,7 @@ func (d *diffRun) run(c pacDiffCase) {
 		}
 	}
 	// And the whole lookup never counts fewer owners than pacman sees.
-	got, lerr := pm.Lookup(created)
+	got, lerr := pm.Lookup(context.Background(), created)
 	if lerr != nil {
 		t.Errorf("%s: the lookup of an accepted database fails: %v", c.name, lerr)
 		return

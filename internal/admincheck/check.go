@@ -104,8 +104,9 @@ type External func(ctx context.Context) ExternalResult
 // ExternalResult is what External gives.
 type ExternalResult struct {
 	Admin, NotChecked, Reported []string
-	// Detail is the process a not-checked code is about (its pid and
-	// program), already made safe; only the held-groups code has one.
+	// Detail is what a not-checked code is about, already made safe: the
+	// process of the held-groups code (its pid and program) or the rules file
+	// and line of rule_reaches_process; no other code has one.
 	Detail string
 	// ManagerPID and ManagerStart are the user manager the checker read
 	// while it scanned the groups the member holds, from a result the helper
