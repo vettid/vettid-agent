@@ -899,7 +899,7 @@ func TestPassPairingsFolderCannotBeOpenedOrListed(t *testing.T) {
 		if got, ok := p.admin("alpha"); !ok || got.Written != 10 {
 			t.Errorf("%v %+v", ok, got)
 		}
-		if !p.logged("nothing is changed") {
+		if !p.logged("no marker is removed and nothing is written") {
 			t.Errorf("not logged: %v", p.logs)
 		}
 	}
@@ -928,6 +928,82 @@ func TestPassPairingsFolderCannotBeOpenedOrListed(t *testing.T) {
 		}
 		eq(t, "markers", p.markers(), nil)
 	})
+}
+
+// A pass that can't list the pairings after one that ended leaves this
+// pass's start with no end, so the old clear isn't taken for checked; an
+// unfinished record stays as it is (its older start counts), and where the
+// start can't be written the record is removed. The markers stay in all of
+// them, and no result is written.
+func TestPassListFailedLeavesAnUnendedRecord(t *testing.T) {
+	cases := []struct {
+		name   string
+		before *PassRecord // nil: no record
+		full   bool        // the record can't be written
+		want   func(t *testing.T, rec PassRecord, err error)
+	}{
+		{name: "ended", before: &PassRecord{BootID: bootA, Start: 1, End: 2}, want: func(t *testing.T, rec PassRecord, err error) {
+			if err != nil || rec.Ended() || rec.Start != 1_000_000_000 || rec.BootID != bootA {
+				t.Errorf("want this pass's start with no end: %+v %v", rec, err)
+			}
+		}},
+		{name: "none", want: func(t *testing.T, rec PassRecord, err error) {
+			if err != nil || rec.Ended() || rec.Start != 1_000_000_000 {
+				t.Errorf("want this pass's start with no end: %+v %v", rec, err)
+			}
+		}},
+		{name: "unfinished", before: &PassRecord{BootID: bootA, Start: 500, End: NoEnd}, want: func(t *testing.T, rec PassRecord, err error) {
+			if err != nil || rec.Ended() || rec.Start != 500 {
+				t.Errorf("want the older start unchanged: %+v %v", rec, err)
+			}
+		}},
+		{name: "full disk", before: &PassRecord{BootID: bootA, Start: 1, End: 2}, full: true, want: func(t *testing.T, rec PassRecord, err error) {
+			if !errors.Is(err, ErrNoRecord) {
+				t.Errorf("want the record removed: %+v %v", rec, err)
+			}
+		}},
+	}
+	for _, how := range []string{"open", "list"} {
+		for _, c := range cases {
+			t.Run(how+"/"+c.name, func(t *testing.T) {
+				p := newPassT(t, "alpha")
+				p.seed("alpha", bootA, 10, 10)
+				if c.before != nil {
+					if err := p.env.State.WriteRecord(*c.before); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := p.env.State.SetMarker("ghost"); err != nil {
+					t.Fatal(err)
+				}
+				if c.full {
+					p.failPut = func(name string) error {
+						if name == RecordName {
+							return unix.ENOSPC
+						}
+						return nil
+					}
+				}
+				if how == "open" {
+					if err := os.Chmod(filepath.Join(p.root, "etc"), 0o777); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					p.env.ListDir = func(int) ([]os.DirEntry, error) { return nil, unix.EIO }
+				}
+				sum := p.run()
+				if !sum.ListFailed || len(sum.Written) != 0 || sum.Ended {
+					t.Errorf("%+v", sum)
+				}
+				rec, err := p.record()
+				c.want(t, rec, err)
+				eq(t, "markers", p.markers(), []string{"ghost"})
+				if got, ok := p.admin("alpha"); !ok || got.Written != 10 {
+					t.Errorf("%v %+v", ok, got)
+				}
+			})
+		}
+	}
 }
 
 // The lock is held to the end and the marker can't be set (the disk is

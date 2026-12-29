@@ -116,6 +116,26 @@ var errConfigRepaired = errors.New("service.json can be read now")
 // its trace stays.
 var errMemberChanged = errors.New("service.json names another member than the one checked")
 
+// startUnended writes the record of this pass's start, with no end. Where
+// that can't be written, or there is no clock or boot id, the record is
+// removed: a missing record counts as one with no end. It says whether the
+// start was written.
+func (e *PassEnv) startUnended(haveClock bool, boot string, startT int64) bool {
+	if haveClock {
+		err := e.State.WriteRecord(PassRecord{BootID: boot, Start: startT, End: NoEnd})
+		if err == nil {
+			return true
+		}
+		e.Logf("the start of the pass can't be written; the record is removed: %v", err)
+	} else {
+		e.Logf("no clock or boot id; the record is removed")
+	}
+	if err := e.State.RemoveRecord(); err != nil {
+		e.Logf("the record can't be removed: %v", err)
+	}
+	return false
+}
+
 // Run makes one pass. root is the process's context (a signal ends it); the
 // pass's own deadline is made here.
 func (e *PassEnv) Run(root context.Context) PassSummary {
@@ -132,10 +152,17 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 
 	pairings, present, listFailed := e.list(&sum)
 	if listFailed {
-		// Not shown to be empty: the markers, the trace of a dead pass and the
-		// record stay as they are, nothing is written, and the record gets
-		// no end (the next pass lists again).
+		// Not shown to be empty: the markers stay, no result is written, and
+		// the record gets no end (the next pass lists again). A record that
+		// ended, or none, gets this pass's start with no end, so that an old
+		// clear is not taken for checked after a pass that changed nothing
+		// (§11.4); a record that already has no end, or can't be read, stays
+		// as it is, so the older start still counts.
 		sum.ListFailed = true
+		rec, recErr := e.State.ReadRecord()
+		if recErr == nil && rec.Ended() || errors.Is(recErr, ErrNoRecord) {
+			e.startUnended(haveClock, boot, startT)
+		}
 		return sum
 	}
 	defer func() {
@@ -190,21 +217,7 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 	}
 	e.dropGoneMarkers(present)
 
-	started := false
-	if haveClock {
-		if err := e.State.WriteRecord(PassRecord{BootID: boot, Start: startT, End: NoEnd}); err != nil {
-			e.Logf("the start of the pass can't be written; the record is removed: %v", err)
-		} else {
-			started = true
-		}
-	} else {
-		e.Logf("no clock or boot id; the record is removed")
-	}
-	if !started {
-		if err := e.State.RemoveRecord(); err != nil {
-			e.Logf("the record can't be removed: %v", err)
-		}
-	}
+	started := e.startUnended(haveClock, boot, startT)
 
 	var late []*Pairing
 	if len(pairings) > 0 { // no pairing, no package check
@@ -240,7 +253,7 @@ func (e *PassEnv) list(sum *PassSummary) (out []*Pairing, present map[string]boo
 		if errors.Is(err, unix.ENOENT) {
 			return nil, present, false
 		}
-		e.Logf("the pairings' folder can't be opened; nothing is changed: %v", err)
+		e.Logf("the pairings' folder can't be opened; no marker is removed and nothing is written: %v", err)
 		return nil, present, true
 	}
 	ls := readDirFD
@@ -250,7 +263,7 @@ func (e *PassEnv) list(sum *PassSummary) (out []*Pairing, present map[string]boo
 	ents, err := ls(rfd)
 	unix.Close(rfd)
 	if err != nil {
-		e.Logf("the pairings can't be listed; nothing is changed: %v", err)
+		e.Logf("the pairings can't be listed; no marker is removed and nothing is written: %v", err)
 		return nil, present, true
 	}
 	for _, ent := range ents {
