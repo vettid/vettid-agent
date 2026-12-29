@@ -506,6 +506,6 @@ func (h *Helper) verifyEnded(cg *RunCgroup) {
 	if err == nil || errors.Is(err, os.ErrClosed) || errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	h.cfg.Log.Warn("a run that was ended at once is still there", "code", CodeHiddenPath)
+	h.cfg.Log.Warn("a run that was ended at once is still there", "code", CodeHiddenPath, "error", err.Error())
 	h.unkillable.Store(true)
 }
