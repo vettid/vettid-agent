@@ -183,9 +183,10 @@ func PolicyCheckWatchText() string {
 //   - CAP_DAC_READ_SEARCH to read polkit's folders where a distribution makes
 //     them polkitd's, and CAP_CHOWN because the write of admin.json sets the
 //     file's group;
-//   - AF_UNIX for nss-systemd's sockets (a module that needs the network is
-//     refused before it is used, so the restriction does not fail closed by
-//     itself);
+//   - RestrictAddressFamilies=none (0.1.15): no address family at all, since
+//     a group source that would need a socket or the network is refused first
+//     (§11.4, "Group sources"), so the pass needs no socket, and the sockets
+//     left in /run/systemd (the userdb folder's) can't be connected to;
 //   - the rpm database folders writable (a "-" says: if present) only because
 //     rpm itself writes its -shm and -wal files and its lock files there; the
 //     pass opens nothing there for writing, and first requires the main file
@@ -230,7 +231,7 @@ func PolicyCheckServiceText() string {
 		"PrivateTmp=yes",
 		"PrivateIPC=yes",
 		"PrivateNetwork=yes",
-		"RestrictAddressFamilies=AF_UNIX",
+		"RestrictAddressFamilies=none",
 		"SystemCallArchitectures=native",
 		"RestrictNamespaces=yes",
 		"ProtectControlGroups=yes",
@@ -245,9 +246,8 @@ func PolicyCheckServiceText() string {
 		// the socket node), so the folder is replaced (chosen; not in the
 		// spec). The unit logs to its standard error, which systemd opened
 		// before the sandbox, so it needs no socket of the journal, which the
-		// tmpfs leaves out; it does have AF_UNIX (§2), so what is left of
-		// /run/systemd is what it can connect to: only the sockets of the
-		// userdb folder below (chosen; not in the spec).
+		// tmpfs leaves out; it has no address family (§2, 0.1.15), so nothing
+		// in what is left of /run/systemd can be connected to.
 		"TemporaryFileSystem=/run/systemd:ro",
 		// It reads the group sources (§11.4, "Group sources"), so it sees the
 		// real folder of systemd's userdb sockets. That brings
