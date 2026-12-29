@@ -953,9 +953,9 @@ func TestConnectorOutwaitsTheHelpersWorstCase(t *testing.T) {
 // A group source other than the local group file (AGENT-LINUX-RUNTIME §11.4,
 // "Group sources"): the first text names the source from the detail, made
 // safe; the second is for a refusal with none to name.
-func TestGroupsDBTexts(t *testing.T) {
+func TestGroupsSourceTexts(t *testing.T) {
 	lr := newAdminRuns()
-	m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsDB)
+	m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsSource)
 	m.Detail = "sss:/var/lib/sss/mc/group"
 	lr.applyAdmin(m)
 	lr.mu.Lock()
@@ -964,11 +964,26 @@ func TestGroupsDBTexts(t *testing.T) {
 	if got != "The administrator check can't be done because this computer may also take group memberships from \"sss:/var/lib/sss/mc/group\". Only the local group file is supported, so this run or proxy is refused. This is not your doing. Tell your administrator." {
 		t.Errorf("%q", got)
 	}
-	lr.applyAdmin(adminMsgGen(2, runhelper.AdminNotChecked, checker.CodeGroupsDB))
+	lr.applyAdmin(adminMsgGen(2, runhelper.AdminNotChecked, checker.CodeGroupsSource))
 	lr.mu.Lock()
 	got = lr.notCheckedText()
 	lr.mu.Unlock()
 	if got != "The administrator check can't be done because it couldn't be shown that this computer takes group memberships only from the local group file, so this run or proxy is refused. This is not your doing. Try again in a minute. If it stays, tell your administrator." {
+		t.Errorf("%q", got)
+	}
+}
+
+// groups_db is back to the account's or root's groups that couldn't be read:
+// its own text, and no detail.
+func TestGroupsDBTextIsItsOwn(t *testing.T) {
+	lr := newAdminRuns()
+	m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsDB)
+	m.Detail = "sss:/x"
+	lr.applyAdmin(m)
+	lr.mu.Lock()
+	got := lr.notCheckedText()
+	lr.mu.Unlock()
+	if got != "The administrator check could not read this account's groups from the group database, so this run or proxy is refused. Tell your administrator." {
 		t.Errorf("%q", got)
 	}
 }

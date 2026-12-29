@@ -149,17 +149,17 @@ const (
 	ScanOverlap   = "overlap"   // a gid of a range resolves to a group
 	ScanUndecided = "undecided" // the scan could not be made or its answer could not be relied on
 
-	ScanReasonOverlap  = "external:subgid_overlap"
-	ScanReasonUnread   = "external:subgid_unread"    // /etc/subgid, or /etc/passwd where it is needed, can't be read
-	ScanReasonSyntax   = "external:subgid_syntax"    // a line of the member's is not name:start:count in plain decimals
-	ScanReasonNoGetent = "external:subgid_no_getent" // getent can't be started
-	ScanReasonGetent   = "external:subgid_getent"    // getent exited other than 0 or 2, or answered against its exit
-	ScanReasonTimeout  = "external:subgid_timeout"   // the time limit of the scan passed
-	ScanReasonCanceled = "external:subgid_canceled"  // the caller's context ended it
-	ScanReasonChanged  = "external:subgid_changed"   // a digest changed between the readings
-	ScanReasonGroupsDB = "external:subgid_groups_db" // a group source other than /etc/group (§11.4, "Group sources")
-	ScanReasonNoDigest = "external:subgid_no_digest"
-	ScanReasonUnset    = "external:subgid_not_run" // the field was not set, or no scan was made
+	ScanReasonOverlap      = "external:subgid_overlap"
+	ScanReasonUnread       = "external:subgid_unread"        // /etc/subgid, or /etc/passwd where it is needed, can't be read
+	ScanReasonSyntax       = "external:subgid_syntax"        // a line of the member's is not name:start:count in plain decimals
+	ScanReasonNoGetent     = "external:subgid_no_getent"     // getent can't be started
+	ScanReasonGetent       = "external:subgid_getent"        // getent exited other than 0 or 2, or answered against its exit
+	ScanReasonTimeout      = "external:subgid_timeout"       // the time limit of the scan passed
+	ScanReasonCanceled     = "external:subgid_canceled"      // the caller's context ended it
+	ScanReasonChanged      = "external:subgid_changed"       // a digest changed between the readings
+	ScanReasonGroupsSource = "external:subgid_groups_source" // a group source other than /etc/group (§11.4, "Group sources")
+	ScanReasonNoDigest     = "external:subgid_no_digest"
+	ScanReasonUnset        = "external:subgid_not_run" // the field was not set, or no scan was made
 )
 
 // AdminScan is the subgid scan's verdict and why: "clean" with an empty

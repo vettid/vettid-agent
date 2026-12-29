@@ -69,14 +69,14 @@ func TestHelperScanDecidesAClearResult(t *testing.T) {
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (a?b) gid 4" || len(r.Admin) != 0 {
 		t.Errorf("differs: %+v", r)
 	}
-	// groups_db names the group source (§11.4, "Group sources"), made safe.
-	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, checker.CodeGroupsDB, "sss:/var/lib/sss/mc/gr\np"))(fullScan())
-	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDB}) || r.Detail != "sss:/var/lib/sss/mc/gr?p" {
-		t.Errorf("groups_db: %+v", r)
+	// groups_source names the group source (§11.4, "Group sources"), made safe.
+	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, checker.CodeGroupsSource, "sss:/var/lib/sss/mc/gr\np"))(fullScan())
+	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsSource}) || r.Detail != "sss:/var/lib/sss/mc/gr?p" {
+		t.Errorf("groups_source: %+v", r)
 	}
 	// What the checker's scan says for /proc or the budget is not
 	// detailed to the member.
-	for _, code := range []string{checker.CodeGroupsProc, checker.CodeBudget} {
+	for _, code := range []string{checker.CodeGroupsProc, checker.CodeGroupsDB, checker.CodeBudget} {
 		r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, code, "pid 7 (x)"))(fullScan())
 		if !slices.Equal(r.NotChecked, []string{code}) || r.Detail != "" {
 			t.Errorf("%s: %+v", code, r)

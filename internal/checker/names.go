@@ -92,6 +92,11 @@ const (
 	CodeGroupsDiffer = "checker:groups_differ" // a process of the member holds groups other than the group database gives
 	CodeGroupsProc   = "checker:groups_proc"   // /proc could not be scanned as §11.4 requires
 	CodeGroupsDB     = "checker:groups_db"     // the member's groups could not be read from the group database
+	// CodeGroupsSource is a group source other than the local group file, a
+	// change in the sources during the scan, or an unreadable nsswitch.conf
+	// (§11.4, "Group sources"). The spec's text for the code name follows in
+	// a later AGENT-LINUX-RUNTIME round.
+	CodeGroupsSource = "checker:groups_source"
 )
 
 // ReasonGrant is the administrator reason of a polkit grant (§11.4): its

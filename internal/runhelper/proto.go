@@ -123,7 +123,7 @@ type Message struct {
 	Reasons  []string `json:"reasons,omitempty"`
 	Reported []string `json:"reported,omitempty"`
 	// Detail goes with an `admin` result that is not checked for the
-	// checker's held-groups code: the process (pid and program), or for groups_db
+	// checker's held-groups code: the process (pid and program), or for groups_source
 	// the group source (§11.4, "Group sources"), made safe (chosen; not in the spec).
 	Detail string `json:"detail,omitempty"`
 
@@ -222,7 +222,7 @@ func Unmarshal(body []byte) (Message, error) {
 		return Message{}, ErrFrame
 	}
 	// A `detail` is the process a held-groups refusal names (or the group source
-	// of groups_db): not empty, at
+	// of groups_source): not empty, at
 	// most MaxDetail bytes, and exactly what checker.SafeDetail gives (so no
 	// byte that is not safe to show the member). Only `admin` may carry one;
 	// the field list refuses it elsewhere.

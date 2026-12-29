@@ -197,16 +197,16 @@ func (g *ProcGroups) ScanSubset(ctx context.Context, uid uint32, subset bool) (c
 //
 // The scan first needs /etc/group to be the only source of memberships, read
 // before and after it (AGENT-LINUX-RUNTIME §11.4, "Group sources"): a source
-// that isn't, or a change in them during the scan, is groups_db.
+// that isn't, or a change in them during the scan, is groups_source.
 func (g *ProcGroups) ScanSubsetManager(ctx context.Context, uid uint32, subset bool) (code, detail string, mgr Manager) {
 	gs, changed := aroundGroupSources(g.GroupsRoot, func() {
 		code, detail, mgr = g.scanSubsetManager(ctx, uid, subset)
 	})
 	if gs.Refuse {
-		return CodeGroupsDB, gs.Detail, Manager{}
+		return CodeGroupsSource, gs.Detail, Manager{}
 	}
 	if changed {
-		return CodeGroupsDB, "", Manager{}
+		return CodeGroupsSource, "", Manager{}
 	}
 	return code, detail, mgr
 }

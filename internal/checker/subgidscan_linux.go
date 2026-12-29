@@ -256,7 +256,7 @@ func (s *SubgidScanner) scan(ctx context.Context, sub, nss string) AdminScan {
 	switch {
 	case gs.Refuse:
 		s.detail = gs.Detail
-		return UndecidedScan(ScanReasonGroupsDB)
+		return UndecidedScan(ScanReasonGroupsSource)
 	case changed:
 		return UndecidedScan(ScanReasonChanged)
 	}

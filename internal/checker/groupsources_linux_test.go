@@ -332,8 +332,8 @@ func TestGroupSourcesAround(t *testing.T) {
 	}
 }
 
-// The held-groups scan: a refusal is groups_db naming the source, with no
-// scan; a change during the scan is groups_db with nothing to name.
+// The held-groups scan: a refusal is groups_source naming the source, with no
+// scan; a change during the scan is groups_source with nothing to name.
 func TestGroupSourcesHeldGroupsScan(t *testing.T) {
 	db := func(calls *int, mid func()) func(uint32) (uint32, []uint32, error) {
 		return func(uint32) (uint32, []uint32, error) {
@@ -350,15 +350,15 @@ func TestGroupSourcesHeldGroupsScan(t *testing.T) {
 	}
 	var calls int
 	root := gsRoot(t, "passwd: files\ngroup: files sss\n", "/var/lib/sss/mc/group")
-	if code, detail := scan(root, db(&calls, nil)); code != CodeGroupsDB || detail != "sss:/var/lib/sss/mc/group" || calls != 0 {
+	if code, detail := scan(root, db(&calls, nil)); code != CodeGroupsSource || detail != "sss:/var/lib/sss/mc/group" || calls != 0 {
 		t.Errorf("refused: %s %q %d", code, detail, calls)
 	}
 	root = gsRoot(t, "passwd: files\ngroup: files\n")
-	if code, detail := scan(root, db(&calls, func() { gsPut(t, root, "/run/nscd/socket", "") })); code != CodeGroupsDB || detail != "nscd:/run/nscd/socket" {
+	if code, detail := scan(root, db(&calls, func() { gsPut(t, root, "/run/nscd/socket", "") })); code != CodeGroupsSource || detail != "nscd:/run/nscd/socket" {
 		t.Errorf("refused after: %s %q", code, detail)
 	}
 	root = gsRoot(t, "passwd: files\ngroup: files\n")
-	if code, detail := scan(root, db(&calls, func() { gsPut(t, root, "/run/systemd/userdb/io.example.A", "") })); code != CodeGroupsDB || detail != "" {
+	if code, detail := scan(root, db(&calls, func() { gsPut(t, root, "/run/systemd/userdb/io.example.A", "") })); code != CodeGroupsSource || detail != "" {
 		t.Errorf("changed: %s %q", code, detail)
 	}
 }
@@ -368,13 +368,13 @@ func TestGroupSourcesHeldGroupsScan(t *testing.T) {
 func TestGroupSourcesSubgidScan(t *testing.T) {
 	fx := newScanFx(t, "alice:100000:10\n")
 	fx.sc.GroupsRoot = gsRoot(t, "passwd: files\ngroup: files sss\n", "/etc/sssd/sssd.conf")
-	if v := fx.verdict(); v.Verdict != ScanUndecided || v.Reason != ScanReasonGroupsDB || fx.sc.Detail() != "sss:/etc/sssd/sssd.conf" || len(fx.calls) != 0 {
+	if v := fx.verdict(); v.Verdict != ScanUndecided || v.Reason != ScanReasonGroupsSource || fx.sc.Detail() != "sss:/etc/sssd/sssd.conf" || len(fx.calls) != 0 {
 		t.Errorf("refused: %+v %q %v", v, fx.sc.Detail(), fx.calls)
 	}
 	fx = newScanFx(t, "alice:100000:10\n")
 	fx.sc.GroupsRoot = gsRoot(t, "passwd: files\ngroup: files\n")
 	fx.hook = func(int) { gsPut(t, fx.sc.GroupsRoot, "/run/nscd/socket", "") }
-	if v := fx.verdict(); v.Verdict != ScanUndecided || v.Reason != ScanReasonGroupsDB || fx.sc.Detail() != "nscd:/run/nscd/socket" {
+	if v := fx.verdict(); v.Verdict != ScanUndecided || v.Reason != ScanReasonGroupsSource || fx.sc.Detail() != "nscd:/run/nscd/socket" {
 		t.Errorf("refused after: %+v %q", v, fx.sc.Detail())
 	}
 	fx = newScanFx(t, "alice:100000:10\n")

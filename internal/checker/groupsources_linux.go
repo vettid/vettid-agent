@@ -59,7 +59,7 @@ const multiplexer = "io.systemd.Multiplexer"
 
 // GroupSources is what one reading of the group sources found.
 type GroupSources struct {
-	// Refuse says the rule refuses (the code is groups_db).
+	// Refuse says the rule refuses (the code is groups_source).
 	Refuse bool
 	// Detail is `<source>` or `<source>:<path>` in SafeDetail's alphabet,
 	// "" when the refusal has nothing to name (and for a pass).

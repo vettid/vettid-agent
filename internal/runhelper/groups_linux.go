@@ -88,8 +88,8 @@ func managerFrom(pid int, start uint64) func(context.Context, uint32) (int, erro
 // withGroupScan makes the helper's own scan the last decision on a clear
 // result of ext (the checker's, accepted for this request): the result stays
 // clear only if the scan is clean too. Otherwise it is not checked with the
-// scan's code (checker:groups_differ, groups_proc, groups_db or budget),
-// and for groups_differ with the process named, and groups_db with the group
+// scan's code (checker:groups_differ, groups_proc, groups_db, groups_source or budget),
+// and for groups_differ with the process named, and groups_source with the group
 // source named (§11.4, "Group sources"), made safe. An admin or
 // not-checked result is not touched, and scans nothing (chosen; not in the
 // spec: the scan can only turn clear into not checked).
@@ -124,7 +124,7 @@ func withGroupScan(ext admincheck.External, member uint32, scan groupScan) admin
 			return r
 		}
 		r.NotChecked = []string{code}
-		if code == checker.CodeGroupsDiffer || code == checker.CodeGroupsDB {
+		if code == checker.CodeGroupsDiffer || code == checker.CodeGroupsSource {
 			r.Detail = checker.SafeDetail(detail)
 		}
 		return r
