@@ -136,10 +136,17 @@ var polkitBases = []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/p
 // missing, which would change what polkitd reads (AGENT-LINUX-CHECKER §2). The
 // trigger limit is written out, as the other path units' is.
 //
-// Not watched yet: the allowed helper programs and the targets of linked
-// .policy files. Watching them needs the package check and the reading of
-// the action files, which a later part builds and adds here.
+// Also watched: each of the allowed helper programs (checker.HelperPrograms,
+// a fixed list). The resolved targets of the linked .policy files are in a
+// drop-in of this unit (SyncPolicyTargets), since the set is found by the
+// package check and changes.
 func PolicyCheckWatchText() string {
+	return policyCheckWatchText(checker.HelperPrograms())
+}
+
+// policyCheckWatchText is PolicyCheckWatchText for the given helper programs
+// (tests give their own).
+func policyCheckWatchText(helpers []string) string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	w("[Unit]")
@@ -150,6 +157,13 @@ func PolicyCheckWatchText() string {
 		for _, e := range []string{"actions", "rules.d", "polkitd.conf"} {
 			w("PathChanged=%s/%s", base, e)
 		}
+	}
+	for _, p := range helpers {
+		v, ok := unitPathValue(p)
+		if !ok {
+			continue
+		}
+		w("PathChanged=%s", v)
 	}
 	w("PathChanged=/etc/subgid")
 	w("PathChanged=/etc/nsswitch.conf")

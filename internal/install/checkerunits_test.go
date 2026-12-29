@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 )
 
 // The goldens are written from AGENT-LINUX-CHECKER §2, §3.5, §3.6 and §7,
@@ -624,11 +625,11 @@ func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 			t.Errorf("%s:\n%s", name, s)
 		}
 	}
-	// The watch has the twelve polkit paths, the two files and the thirteen group
-	// sources (§11.4 "Group sources"), and the
+	// The watch has the twelve polkit paths, the allowed helper programs, the
+	// two files and the thirteen group sources (§11.4 "Group sources"), and the
 	// request watch has its folder and its service.
 	watch := units[PolicyCheckPathUnit]
-	if n := strings.Count(watch, "\nPathChanged="); n != 27 {
+	if n := strings.Count(watch, "\nPathChanged="); n != 27+len(checker.HelperPrograms()) {
 		t.Errorf("%d PathChanged= lines", n)
 	}
 	for _, base := range []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/polkit-1", "/usr/share/polkit-1"} {
