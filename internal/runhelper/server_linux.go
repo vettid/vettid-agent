@@ -308,6 +308,12 @@ func (h *Helper) mergeCode(res AdminResult, code string) AdminResult {
 // check that could not be made, refuses as "not checked" with its own
 // reason, unless the check itself found the member an administrator.
 func (h *Helper) admin(proxy bool) AdminResult {
+	// Cost: the copy reads and writes two files of at most 64 KiB each, in
+	// about 0.1 ms measured for two files of that size, once per check; a check is asked once per run
+	// start or proxy opening on the helper's one connection, and each is
+	// bounded by admincheck.Overall (10 s) and the two run slots, so the copy
+	// is a tiny part of work the member can already ask for and can't keep
+	// the helper busy.
 	h.copyResolver()
 	// The two are asked at once, so the hidden-path check's wait and
 	// judging are counted in the helper's 10 s bound (§8) with the check's

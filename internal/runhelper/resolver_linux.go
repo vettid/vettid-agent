@@ -157,8 +157,17 @@ func (r *ResolverCopy) Refresh() string {
 	defer r.mu.Unlock()
 	for _, k := range r.Kept {
 		var st unix.Stat_t
-		if err := unix.Lstat(k, &st); err == nil && st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		err := unix.Lstat(k, &st)
+		switch {
+		case err == nil && st.Mode&unix.S_IFMT == unix.S_IFSOCK:
+		case err == nil:
 			r.logOnce("kept:"+k, "a socket the unit keeps for runs is not a socket, so no run is made: "+k)
+			return CodeKeptSocket
+		case errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR):
+			// Absent: the unit binds it only where it was.
+		default:
+			// A doubt is not an absence (as the hidden-path check treats it).
+			r.logOnce("kept:"+k, "a socket the unit keeps for runs can't be looked at, so no run is made: "+k+": "+err.Error())
 			return CodeKeptSocket
 		}
 	}

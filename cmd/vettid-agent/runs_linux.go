@@ -785,9 +785,8 @@ var textHelperCodes = map[string]string{
 }
 
 // textKeptSocket is said when a socket the unit keeps for runs, to look up
-// internet addresses, is there and is not a socket (a placeholder: NEW text;
-// chosen; not in the spec; for the owner to approve).
-const textKeptSocket = "A socket runs use to find internet addresses is not set up as expected on this computer, so no run is made. This is not your doing. Tell your administrator."
+// internet addresses, is there and is not a socket.
+const textKeptSocket = "something this computer's runs use to find internet addresses isn't set up safely, so no run is made; tell your administrator"
 
 // textHelperLimit is said when systemd has stopped the helper's units for
 // being started too often (NEW text; chosen; not in the spec).

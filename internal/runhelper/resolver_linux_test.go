@@ -366,6 +366,8 @@ func TestResolverCopyKeptMustBeASocket(t *testing.T) {
 		{[]string{dir}, CodeKeptSocket},
 		{[]string{lnk}, CodeKeptSocket},
 		{[]string{sock, reg}, CodeKeptSocket},
+		{[]string{filepath.Join(t.TempDir(), strings.Repeat("x", 300))}, CodeKeptSocket}, // lstat fails with ENAMETOOLONG: a doubt
+		{[]string{filepath.Join(reg, "below")}, ""},                                      // ENOTDIR: absent
 	} {
 		f.r.Kept = c.kept
 		if got := f.r.Refresh(); got != c.want {
@@ -396,6 +398,12 @@ func TestStartCopiesTheFilesAndRefusesAKeptThatIsNotASocket(t *testing.T) {
 	}
 	if _, ok := f.got("resolv.conf"); ok {
 		t.Error("files were copied for a start that is refused")
+	}
+	f.mu.Lock()
+	named := len(f.logs) == 1 && strings.Contains(f.logs[0], reg)
+	f.mu.Unlock()
+	if !named {
+		t.Errorf("the journal line does not name the path %s: %q", reg, f.logs)
 	}
 	if h.slots[0].busy || h.slots[1].busy {
 		t.Error("a slot was taken")
