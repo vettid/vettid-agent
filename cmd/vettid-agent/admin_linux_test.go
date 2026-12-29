@@ -903,6 +903,57 @@ func TestGroupsDifferTextNamesTheProcess(t *testing.T) {
 	}
 }
 
+// A rule that reaches the process gives its own text with the file and line,
+// made safe again, and no detail gives the text without them.
+func TestRuleReachesTextNamesTheFileAndLine(t *testing.T) {
+	lr := newAdminRuns()
+	m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeRuleReachesProcess)
+	m.Detail = "/usr/share/polkit-1/rules.d/50-a.rules:12"
+	lr.applyAdmin(m)
+	if err := lr.gate(); err != nil {
+		t.Fatalf("the gate waited: %v", err)
+	}
+	lr.mu.Lock()
+	got := lr.notCheckedText()
+	lr.mu.Unlock()
+	if !strings.Contains(got, "A polkit rule in /usr/share/polkit-1/rules.d/50-a.rules:12 keeps the polkit check from being done") ||
+		!strings.Contains(got, "not your doing") || !strings.Contains(got, "report it to VettID") || strings.Contains(got, "in a minute") {
+		t.Errorf("%q", got)
+	}
+	m = adminMsgGen(2, runhelper.AdminNotChecked, checker.CodeRuleReachesProcess)
+	m.Detail = "/etc/a\n\x1b[31m.rules:1"
+	lr.applyAdmin(m)
+	lr.mu.Lock()
+	got = lr.notCheckedText()
+	lr.mu.Unlock()
+	if strings.ContainsAny(got, "\n\x1b") || !strings.Contains(got, "A polkit rule in /etc/a???31m.rules:1 keeps") {
+		t.Errorf("%q", got)
+	}
+	lr.applyAdmin(adminMsgGen(3, runhelper.AdminNotChecked, checker.CodeRuleReachesProcess))
+	lr.mu.Lock()
+	got = lr.notCheckedText()
+	lr.mu.Unlock()
+	if strings.Contains(got, " in /") || !strings.Contains(got, "A polkit rule on this computer keeps the polkit check from being done") {
+		t.Errorf("no file: %q", got)
+	}
+	// across the real framing
+	sent := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeRuleReachesProcess)
+	sent.Detail = "/etc/polkit-1/rules.d/50-a.rules:3"
+	b, err := runhelper.Marshal(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, err = runhelper.Unmarshal(b[4:]); err != nil || m.Detail != sent.Detail {
+		t.Errorf("%+v %v", m, err)
+	}
+	sent.Detail = "/etc/a\nb.rules:3"
+	if b, err = runhelper.Marshal(sent); err == nil {
+		if _, err = runhelper.Unmarshal(b[4:]); err == nil {
+			t.Error("a detail with a line break crossed the framing")
+		}
+	}
+}
+
 // The message the helper sends crosses the real framing and then gives the
 // groups_differ text naming the process.
 func TestGroupsDifferTextAfterTheRealFraming(t *testing.T) {

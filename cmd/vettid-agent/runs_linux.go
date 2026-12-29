@@ -266,6 +266,9 @@ func (lr *linuxRuns) notCheckedText() string {
 	if lr.checkerCode == checker.CodeGroupsDiffer {
 		return textGroupsDiffer(lr.checkerDetail)
 	}
+	if lr.checkerCode == checker.CodeRuleReachesProcess {
+		return textRuleReaches(lr.checkerDetail)
+	}
 	if lr.checkerCode != "" {
 		if t, ok := checkerTexts[lr.checkerCode]; ok {
 			return t
@@ -385,6 +388,22 @@ func textGroupsDiffer(detail string) string {
 		t += " (" + d + ")"
 	}
 	return t + ", so this run or proxy is refused. Sign out and in again, or end that process, and try again."
+}
+
+// textRuleReaches is the refusal for a polkit rule that can tell this
+// account's processes apart (AGENT-LINUX-RUNTIME §11.4, "Rules that reach the
+// process": the text names the rules file and line, says a polkit rule there
+// keeps the check from being done, that it is not the member's doing, and,
+// for a file of the distribution, that reporting it lets it be listed). The
+// detail is the file's path and the line ("<folder>/<name>:<line>", or the
+// path alone), made safe again here. It is never the file's text. A file that
+// can't be read or trusted is named the same way.
+func textRuleReaches(detail string) string {
+	t := "A polkit rule on this computer"
+	if d := checker.SafeDetail(detail); d != "" {
+		t = "A polkit rule in " + d
+	}
+	return t + " keeps the polkit check from being done (it can tell this account's processes apart, or its file can't be read as a rule), so this run or proxy is refused. This is not your doing. If that file comes with your distribution, report it to VettID so it can be listed. Tell your administrator."
 }
 
 // Texts of the administrator check (NEW; chosen; not in the spec).

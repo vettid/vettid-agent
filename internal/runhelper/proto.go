@@ -123,7 +123,8 @@ type Message struct {
 	Reasons  []string `json:"reasons,omitempty"`
 	Reported []string `json:"reported,omitempty"`
 	// Detail goes with an `admin` result that is not checked for the
-	// checker's held-groups code: the process (pid and program), made safe
+	// checker's held-groups code (the process: pid and program) or its
+	// rule_reaches_process code (the rules file and line), made safe
 	// (chosen; not in the spec).
 	Detail string `json:"detail,omitempty"`
 

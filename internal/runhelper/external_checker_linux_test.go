@@ -786,7 +786,7 @@ func TestAClearPassIsClearAtTheCheckerAndStillHeldAtTheHelper(t *testing.T) {
 // A detail comes through only with the held-groups code that names a
 // process: with another code, or on another kind of result, the helper drops
 // it, and one that is not what SafeDetail gives is made safe.
-func TestAcceptKeepsADetailOnlyForGroupsDiffer(t *testing.T) {
+func TestAcceptKeepsADetailOnlyForGroupsDifferAndRuleReaches(t *testing.T) {
 	e := newCenv(t)
 	id := strings.Repeat("a", 32)
 	mk := func(mod func(*checker.Result)) []byte {
@@ -808,6 +808,15 @@ func TestAcceptKeepsADetailOnlyForGroupsDiffer(t *testing.T) {
 		"another code":  {func(r *checker.Result) { r.NotChecked = []string{checker.CodeBus} }, ""},
 		"two codes":     {func(r *checker.Result) { r.NotChecked = []string{checker.CodeGroupsDiffer, checker.CodeBus} }, ""},
 		"made safe":     {func(r *checker.Result) { r.Detail = "pid 7 (a\nb)" }, "pid 7 (a?b)"},
+		"rule_reaches_process": {func(r *checker.Result) {
+			r.NotChecked, r.Detail = []string{checker.CodeRuleReachesProcess}, "/etc/polkit-1/rules.d/50-a.rules:2"
+		}, "/etc/polkit-1/rules.d/50-a.rules:2"},
+		"rule_reaches_process, made safe": {func(r *checker.Result) {
+			r.NotChecked, r.Detail = []string{checker.CodeRuleReachesProcess}, "/etc/a\x1b.rules:2"
+		}, "/etc/a?.rules:2"},
+		"rule_reaches_process and another": {func(r *checker.Result) {
+			r.NotChecked = []string{checker.CodeRuleReachesProcess, checker.CodeBus}
+		}, ""},
 	} {
 		out, ok := e.client.accept(id, testBoot, mk(c.mod))
 		if !ok || out.Detail != c.want {
