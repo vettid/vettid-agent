@@ -16,6 +16,7 @@ package main
 // VETTID_TEST_LINUX_ROOT=1.
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
@@ -257,7 +258,81 @@ func TestRootRunHelperNoResolverFolderRunsGoOn(t *testing.T) {
 	})
 	res := h.connector("one", "VT_FIRST=viewprobe", "VT_VIEW="+runhelper.ViewDir(h.name), "VT_NAME="+h.name, "VT_COPY="+runhelper.CopyDir(h.name))
 	if len(res) != 1 || res[0].Err != "" || !res[0].Started || res[0].prog()["copies"] != "" {
+		t.Logf("the name sudo asks for: %s", hostNameFacts())
 		t.Fatalf("%+v", res)
+	}
+}
+
+// hostNameFacts is what decides whether sudo can resolve this computer's own
+// name: the name, the lines of /etc/hosts that name it, nsswitch's hosts line
+// and where resolv.conf leads (for a failing run's log).
+func hostNameFacts() string {
+	name, _ := os.Hostname()
+	var lines []string
+	if b, err := os.ReadFile("/etc/hosts"); err == nil {
+		for _, l := range strings.Split(string(b), "\n") {
+			if strings.Contains(l, name) {
+				lines = append(lines, strings.TrimSpace(l))
+			}
+		}
+	}
+	hostsLine := ""
+	if b, err := os.ReadFile("/etc/nsswitch.conf"); err == nil {
+		for _, l := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(l, "hosts:") {
+				hostsLine = l
+			}
+		}
+	}
+	link, _ := os.Readlink("/etc/resolv.conf")
+	return fmt.Sprintf("name %q; /etc/hosts lines naming it %q; nsswitch %q; resolv.conf -> %q", name, lines, hostsLine, link)
+}
+
+// sudo prints "unable to resolve host" on standard error when this computer's
+// name does not resolve, and the administrator check treats any output of
+// sudo on standard error as "could not check" (AGENT-LINUX-RUNTIME §11.2,
+// "Failures": chosen: no line is let through). With the name made
+// unresolvable (a hosts file without it bound over /etc/hosts, and no resolver
+// folder) the run is refused, and the helper's journal names the code.
+func TestRootRunHelperUnresolvableOwnNameIsNotChecked(t *testing.T) {
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+	name, err := os.Hostname()
+	if err != nil || name == "" {
+		t.Fatal(err)
+	}
+	host, err := os.ReadFile("/etc/hosts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	for _, l := range strings.Split(string(host), "\n") {
+		if !strings.Contains(l, name) {
+			kept = append(kept, l)
+		}
+	}
+	hosts := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(hosts, []byte(strings.Join(kept, "\n")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = exec.Command("chcon", "--reference=/etc/hosts", hosts).Run()
+	h := setupHelperWith(t, func(lines []string) []string {
+		out := slices.Clone(lines)
+		for i, l := range out {
+			if strings.HasPrefix(l, "BindReadOnlyPaths=-"+runhelper.ResolveDir+":") {
+				out[i] = "BindReadOnlyPaths=-/run/vettid-test-no-such-folder:" + strings.SplitN(l, ":", 2)[1]
+			}
+		}
+		return append(out, "BindReadOnlyPaths="+hosts+":/etc/hosts")
+	})
+	res := h.connector("one", "VT_FIRST=viewprobe", "VT_VIEW="+runhelper.ViewDir(h.name), "VT_NAME="+h.name, "VT_COPY="+runhelper.CopyDir(h.name))
+	if len(res) != 1 || res[0].Started || !strings.Contains(res[0].Err, "could not be completed") {
+		t.Fatalf("a computer whose own name does not resolve was not refused: %+v (%s)", res, hostNameFacts())
+	}
+	j := h.journal()
+	if !strings.Contains(j, "unable to resolve host") && !strings.Contains(j, "could not be completed") || !strings.Contains(j, "sudo:v") {
+		t.Errorf("the journal does not name the code:\n%s", j)
 	}
 }
 

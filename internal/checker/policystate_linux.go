@@ -26,11 +26,10 @@ import (
 
 // The names in the folder.
 const (
-	StatePath     = "/var/lib/vettid-policycheck"
-	RecordName    = "last-pass"
-	PendingPrefix = "pending-"
-	stateTmpName  = ".tmp"
-	maxRecord     = 4096
+	StatePath    = "/var/lib/vettid-policycheck"
+	RecordName   = "last-pass"
+	stateTmpName = ".tmp"
+	maxRecord    = 4096
 )
 
 // StateChain is the folder as production walks it.

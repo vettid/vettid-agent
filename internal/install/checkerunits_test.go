@@ -258,8 +258,10 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 	if err := os.MkdirAll(f.path(PolicyCheckStateDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(f.path(PolicyCheckStateDir+"/pending-two"), nil, 0o600); err != nil {
-		t.Fatal(err)
+	for _, m := range []string{"pending-one", "pending-two"} {
+		if err := os.WriteFile(f.path(PolicyCheckStateDir+"/"+m), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	f.calls = nil
 	if err := RemoveChecker(f.Host, "one"); err != nil {
@@ -267,6 +269,9 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 	}
 	if _, err := os.Stat(f.path(PolicyCheckStateDir + "/pending-two")); err != nil {
 		t.Error("the shared state folder was removed with a pairing that was not the last")
+	}
+	if _, err := os.Stat(f.path(PolicyCheckStateDir + "/pending-one")); err == nil {
+		t.Error("the removed pairing's marker is left")
 	}
 	if got, want := f.names(t), wantFiles("two"); !slices.Equal(got, want) {
 		t.Fatalf("after the first uninstall: %v, want %v", got, want)

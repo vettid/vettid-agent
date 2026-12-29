@@ -143,6 +143,15 @@ func adminMessage(run string, res AdminResult) Message {
 	return Message{Type: TypeAdmin, Run: run, At: now().UTC().Format(time.RFC3339), Gen: res.Gen, Result: res.Result, Reasons: res.Reasons, Reported: res.Reported, Detail: res.Detail}
 }
 
+// logNotChecked puts the codes of a check that could not be completed in the
+// helper's journal, so that a refusal can be traced to the step that gave it
+// (codes are fixed words, never a rule's or a file's text).
+func (h *Helper) logNotChecked(res AdminResult) {
+	if res.Result == AdminNotChecked && h.cfg.Log != nil {
+		h.cfg.Log.Warn("the administrator check could not be completed", "codes", strings.Join(res.Reasons, ","))
+	}
+}
+
 // New makes a helper. Call StartCleanup before Serve.
 func New(cfg Config) *Helper {
 	cfg.defaults()
@@ -796,6 +805,7 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				// blocked in the send.
 				defer outstanding.Add(-1)
 				beforeCheckAnswer()
+				h.logNotChecked(res)
 				_ = conn.Send(adminMessage(run, res))
 				h.answered()
 			}(m.Run)
