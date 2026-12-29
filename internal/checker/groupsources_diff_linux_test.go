@@ -15,11 +15,16 @@ package checker
 // `getent group`, `getent initgroups` and `getent passwd` run with
 // LD_DEBUG=libs, whose log names every libnss_<word>.so.2 glibc looks for.
 //
-// The one property: whenever glibc looks for a probe module (it would take a
-// group or a passwd entry from a module other than files), ReadGroupSources
-// on the same text, under a test root, refuses. A plain form may pass and
-// anything unusual may refuse; the test fails only for a probe module glibc
-// used and the rule passed. With VETTID_TEST_NSS_DIFF_BLIND=1 the rule is
+// Two properties. First: whenever glibc looks for a probe module (it would
+// take a group or a passwd entry from a module other than files),
+// ReadGroupSources on the same text, under a test root, refuses. Second:
+// whenever the rule passes, `getent initgroups`, `getent passwd` and `getent
+// group` for a fixture member (who holds a supplementary group, and whose
+// passwd and group files are bind-mounted too) give exactly what they give
+// with the plainest nsswitch.conf, so a text that passes can't hide the local
+// groups behind another source. A plain form may pass and anything unusual
+// may refuse; the test fails only for a probe module glibc used and the rule
+// passed, or a pass that changed the answer. With VETTID_TEST_NSS_DIFF_BLIND=1 the rule is
 // replaced by one that looks at the `group:` line only (a test-only
 // stand-in), and the test must then fail, which the CI job requires.
 
@@ -89,6 +94,16 @@ var nssDiffHand = []string{
 	"passwd: files\ngroup: files\ninitgroups: files\ninitgroups: {p}\n",
 	"passwd: files\ngroup: files\ninitgroups: {p}\ninitgroups: files\n",
 	"passwd: files\npasswd: {p}\ngroup: files\n",
+	"passwd: files\n\vgroup: files {p}\n",
+	"passwd: files\ngroup\f{p}\n",
+	"passwd: files\ngroup: files\ninitgroups\r: {p}\n",
+	"passwd: files\ngroup: files\r\n",
+	"passwd: files\n\r\f\v group: files {p}\n",
+	"passwd: files\ngroup: {p} [NOTFOUND=return] files\n",
+	"passwd: files\ngroup: systemd [NOTFOUND=return] files\n",
+	"passwd: files\ngroup: files\ninitgroups: systemd [NOTFOUND=return] files\n",
+	"passwd: files\ngroup: files\nhosts: files [FOO=return] dns\n",
+	"\v# c\npasswd: files\ngroup: files\n",
 	"group: files\npasswd: files\n",
 	"group: {p}\n",
 	"passwd: {p}\n",
@@ -100,10 +115,10 @@ var nssDiffHand = []string{
 
 func nssGen(r *rand.Rand) string {
 	names := []string{"group", "group", "group", "passwd", "passwd", "initgroups", "GROUP", "Group", "shadow", "hosts", "gro", "groups"}
-	seps := []string{":", ": ", " :", "\t:", ":\t", " ", "\t", "", ": \t", "::", " : "}
+	seps := []string{":", ": ", " :", "\t:", ":\t", " ", "\t", "", ": \t", "::", " : ", "\v:", ":\f", "\r:", ":\v ", "\f"}
 	words := []string{"files", "files", "{p}", "{p}", "files", "[NOTFOUND=return]", "[SUCCESS=continue]", "[SUCCESS=merge]",
 		"[!SUCCESS=return]", "[SUCCESS=return]", "[", "]", "{p}:x", "\\", "systemdx", "FILES", "files\x00", "[success=continue]"}
-	pre := []string{"", "", "", " ", "\t", "# ", "#", "  \t"}
+	pre := []string{"", "", "", " ", "\t", "# ", "#", "  \t", "\v", "\f", "\r", "\v#", " \f"}
 	post := []string{"", "", "", " # c", "#", " #{p}", "\\"}
 	ends := []string{"\n", "\n", "\n", "\r\n", "\n\n", "\\\n", "\x00\n", "\n#\n"}
 	var b strings.Builder
@@ -117,7 +132,7 @@ func nssGen(r *rand.Rand) string {
 				b.WriteString(strings.Repeat(" ", 4000+r.Intn(2000)))
 			}
 			b.WriteString(words[r.Intn(len(words))])
-			b.WriteString([]string{" ", " ", "\t", "  ", ""}[r.Intn(5)])
+			b.WriteString([]string{" ", " ", "\t", "  ", "", "\v", "\f", "\r"}[r.Intn(8)])
 		}
 		b.WriteString(post[r.Intn(len(post))])
 		if i == n-1 && r.Intn(4) == 0 {
@@ -128,35 +143,91 @@ func nssGen(r *rand.Rand) string {
 	return b.String()
 }
 
-// probesUsed runs the three lookups against text in a private mount
-// namespace and says which probe modules glibc looked for.
-func probesUsed(t *testing.T, dir, text string) map[string]bool {
+const (
+	nssFixturePasswd = "root:x:0:0:r:/root:/bin/sh\nvtmember:x:59001:59001::/:/bin/sh\n"
+	nssFixtureGroup  = "root:x:0:\nvtmember:x:59001:\nvtgrp:x:59002:vtmember\n"
+	nssBaseline      = "passwd: files\ngroup: files\n"
+)
+
+// nssLookup runs the lookups against text in a private mount namespace (the
+// fixture passwd and group files bind-mounted too) and says which probe
+// modules glibc looked for and what the lookups answered. A command that
+// ends other than found (0) or not found (2) is a failure of the test.
+func nssLookup(t *testing.T, dir, text string) (map[string]bool, string) {
 	t.Helper()
 	f := filepath.Join(dir, "nsswitch.case")
-	if err := os.WriteFile(f, []byte(text), 0o644); err != nil {
-		t.Fatal(err)
+	pw, gr := filepath.Join(dir, "passwd"), filepath.Join(dir, "group")
+	errf, outf := filepath.Join(dir, "debug.log"), filepath.Join(dir, "answers.txt")
+	for p, c := range map[string]string{f: text, pw: nssFixturePasswd, gr: nssFixtureGroup, errf: "", outf: ""} {
+		if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	script := `mount --bind "$1" /etc/nsswitch.conf || exit 99
+mount --bind "$2" /etc/passwd || exit 99
+mount --bind "$3" /etc/group || exit 99
 export LD_DEBUG=libs
-for a in "group vtnobody" "group root" "initgroups vtnobody" "initgroups root" "passwd vtnobody" "passwd root"; do getent $a 2>&1 >/dev/null; done`
-	cmd := exec.Command("unshare", "-m", "sh", "-c", script, "sh", f)
+for a in "group vtnobody" "group root" "initgroups vtnobody" "initgroups root" "passwd vtnobody" "passwd root" "initgroups vtmember" "passwd vtmember" "group vtgrp"; do
+  getent $a 2>>"$4" >>"$5"; echo "rc=$? $a" >>"$5"
+done
+exit 0`
+	cmd := exec.Command("unshare", "-m", "sh", "-c", script, "sh", f, pw, gr, errf, outf)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Run(); err != nil {
-		var ee *exec.ExitError
-		if e, ok := err.(*exec.ExitError); ok {
-			ee = e
-		}
-		if ee != nil && ee.ExitCode() == 99 {
-			t.Fatalf("the bind mount failed:\n%s", out.String())
-		}
-		// getent exits 2 for "not found"; the script ignores it.
+		t.Fatalf("the lookups did not run: %v\n%s", err, out.String())
 	}
+	ans, _ := os.ReadFile(outf)
+	for _, l := range strings.Split(string(ans), "\n") {
+		if strings.HasPrefix(l, "rc=") && !strings.HasPrefix(l, "rc=0 ") && !strings.HasPrefix(l, "rc=2 ") {
+			t.Errorf("a lookup ended unexpectedly: %s", l)
+		}
+	}
+	dbg, _ := os.ReadFile(errf)
 	used := map[string]bool{}
-	for _, m := range probeRE.FindAllStringSubmatch(out.String(), -1) {
+	for _, m := range probeRE.FindAllStringSubmatch(string(dbg), -1) {
 		used[m[1]] = true
 	}
-	return used
+	return used, string(ans)
+}
+
+// nssMutate changes a passing text a little: a byte replaced, inserted or
+// deleted, a letter's case, a line repeated, a probe word put in.
+func nssMutate(r *rand.Rand, base string) string {
+	b := []byte(base)
+	for n := 1 + r.Intn(3); n > 0 && len(b) > 0; n-- {
+		i := r.Intn(len(b))
+		switch r.Intn(6) {
+		case 0:
+			b[i] = byte(r.Intn(256))
+		case 1:
+			b = append(b[:i], append([]byte{[]byte(" \t\v\f\r\n:#[]\\!=\x00\x7f\xff")[r.Intn(14)]}, b[i:]...)...)
+		case 2:
+			b = append(b[:i], b[i+1:]...)
+		case 3:
+			if b[i] >= 'a' && b[i] <= 'z' {
+				b[i] -= 32
+			} else if b[i] >= 'A' && b[i] <= 'Z' {
+				b[i] += 32
+			}
+		case 4:
+			ls := strings.SplitAfter(string(b), "\n")
+			k := r.Intn(len(ls))
+			ls = append(ls[:k+1], ls[k:]...)
+			b = []byte(strings.Join(ls, ""))
+		case 5:
+			b = append(b[:i], append([]byte(" vtprobe1 "), b[i:]...)...)
+		}
+	}
+	return string(b)
+}
+
+var nssPassing = []string{
+	"passwd: files\ngroup: files\n",
+	"passwd: files systemd\ngroup: files systemd\n",
+	"passwd: files systemd\ngroup: files systemd sss\ninitgroups: files\nhosts: files dns\n",
+	"passwd: files systemd\ngroup: files [SUCCESS=merge] systemd\nshadow: files\n",
+	"# a comment\npasswd:\tfiles\ngroup:\tfiles\ninitgroups: files [NOTFOUND=return]\nhosts: files mdns4_minimal [NOTFOUND=return] dns\n",
 }
 
 func TestNssDifferential(t *testing.T) {
@@ -170,13 +241,15 @@ func TestNssDifferential(t *testing.T) {
 		t.Fatal(err)
 	}
 	blind := os.Getenv("VETTID_TEST_NSS_DIFF_BLIND") == "1"
-	// A control: a probe in group: is seen by glibc, so the log is read right.
 	dir := t.TempDir()
-	if u := probesUsed(t, dir, "passwd: files\ngroup: files vtprobe1\n"); !u["vtprobe1"] {
+	// Controls: a probe in group: is seen by glibc, so the log is read right;
+	// and the plainest file gives the baseline answers.
+	if u, _ := nssLookup(t, dir, "passwd: files\ngroup: files vtprobe1\n"); !u["vtprobe1"] {
 		t.Fatalf("glibc did not look for the probe module: the observation is blind")
 	}
-	if u := probesUsed(t, dir, "passwd: files\ngroup: files\n"); len(u) != 0 {
-		t.Fatalf("a probe module from nowhere: %v", u)
+	u, baseline := nssLookup(t, dir, nssBaseline)
+	if len(u) != 0 || !regexp.MustCompile(`vtmember\s+59002\s*\nrc=0 initgroups vtmember`).MatchString(baseline) || !strings.Contains(baseline, "vtgrp:x:59002:vtmember") {
+		t.Fatalf("the baseline: %v\n%s", u, baseline)
 	}
 
 	seed := int64(20261228)
@@ -193,9 +266,14 @@ func TestNssDifferential(t *testing.T) {
 	for i := 0; i < 400; i++ {
 		texts = append(texts, strings.ReplaceAll(nssGen(r), "{p}", fmt.Sprintf("vtprobe%d", 1+r.Intn(3))))
 	}
-	var loaded, refused, passed int
+	fuzz := len(texts) - hand
+	for i := 0; i < 400; i++ {
+		texts = append(texts, nssMutate(r, nssPassing[r.Intn(len(nssPassing))]))
+	}
+	mutated := len(texts) - hand - fuzz
+	var loaded, refused, passed, same int
 	for i, text := range texts {
-		used := probesUsed(t, dir, text)
+		used, answers := nssLookup(t, dir, text)
 		root := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
 			t.Fatal(err)
@@ -213,6 +291,11 @@ func TestNssDifferential(t *testing.T) {
 			refused++
 		} else {
 			passed++
+			if answers != baseline {
+				t.Errorf("case %d: the rule passed and the answers changed:\n%q\n%s", i, text, answers)
+			} else {
+				same++
+			}
 		}
 		if len(used) > 0 {
 			loaded++
@@ -227,7 +310,7 @@ func TestNssDifferential(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	fmt.Printf("PASS glibc-differential: hand=%d fuzz=%d loaded=%d passed=%d refused=%d\n", hand, len(texts)-hand, loaded, passed, refused)
+	fmt.Printf("PASS glibc-differential: hand=%d fuzz=%d mutated=%d loaded=%d passed=%d same=%d refused=%d\n", hand, fuzz, mutated, loaded, passed, same, refused)
 }
 
 // blindGroupLineOnly is the test-only stand-in of VETTID_TEST_NSS_DIFF_BLIND:

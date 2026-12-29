@@ -989,7 +989,7 @@ jobs:
           set -o pipefail
           sudo env VETTID_TEST_NSS_DIFF=1 "$RUNNER_TEMP/nss-diff/diff.test" -test.run '^TestNssDifferential$' -test.v | tee "$RUNNER_TEMP/nss-diff.txt"
           grep -q -- '^--- PASS: TestNssDifferential ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::the differential did not pass"; exit 1; }
-          grep -q '^PASS glibc-differential: hand=[1-9][0-9]* fuzz=[1-9][0-9]* loaded=[1-9][0-9]* ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::no PASS line with counts"; exit 1; }
+          grep -q '^PASS glibc-differential: hand=[1-9][0-9]* fuzz=[1-9][0-9]* mutated=[1-9][0-9]* loaded=[1-9][0-9]* passed=[1-9][0-9]* same=[1-9][0-9]* ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::no PASS line with counts"; exit 1; }
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/nss-diff.txt"; then echo "::error::a test skipped"; exit 1; fi
       - name: the differential fails with a rule that reads the group line only
         run: |
@@ -999,6 +999,36 @@ jobs:
           if grep -q '^PASS glibc-differential:' "$RUNNER_TEMP/nss-diff-blind.txt"; then echo "::error::the differential passed with a blind rule"; exit 1; fi
           grep -q -- '^--- FAIL: TestNssDifferential ' "$RUNNER_TEMP/nss-diff-blind.txt" || { echo "::error::the differential did not fail as a test"; exit 1; }
           grep -q 'glibc looked for' "$RUNNER_TEMP/nss-diff-blind.txt" || { echo "::error::it failed for another reason"; exit 1; }
+
+  # The same differential on the glibc of three other distributions, in
+  # privileged containers (the test binds files over /etc/nsswitch.conf,
+  # /etc/passwd and /etc/group in a mount namespace of its own): Debian 13,
+  # Fedora 45 and AlmaLinux 10. Each must print its PASS line with counts, and
+  # a skip fails it.
+  nss-differential-images:
+    name: nss differential (${{ matrix.image }})
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:13", "fedora:45", "almalinux:10"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: build the checker's test binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/nss-diff"
+          CGO_ENABLED=0 go test -tags nssdiff -c -o "$RUNNER_TEMP/nss-diff/diff.test" ./internal/checker
+      - name: differential against glibc
+        run: |
+          set -o pipefail
+          docker run --rm --privileged -v "$RUNNER_TEMP/nss-diff:/work:ro" -e VETTID_TEST_NSS_DIFF=1 \
+            ${{ matrix.image }} /work/diff.test -test.run '^TestNssDifferential$' -test.v | tee "$RUNNER_TEMP/nss-diff.txt"
+          grep -q -- '^--- PASS: TestNssDifferential ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::the differential did not pass"; exit 1; }
+          grep -q '^PASS glibc-differential: hand=[1-9][0-9]* fuzz=[1-9][0-9]* mutated=[1-9][0-9]* loaded=[1-9][0-9]* passed=[1-9][0-9]* same=[1-9][0-9]* ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::no PASS line with counts"; exit 1; }
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/nss-diff.txt"; then echo "::error::a test skipped"; exit 1; fi
 
   # The rpm backend against the real rpm of a throwaway container, on two
   # rpm generations (AGENT-LINUX-RUNTIME §11.4;
