@@ -1,5 +1,7 @@
 package polkitscan
 
+import "strings"
+
 // The strict whitelist. A file is None only if it is, token for token,
 // zero or more of these, nothing else (comments and white space aside):
 //
@@ -85,12 +87,16 @@ func init() {
 type ctx struct{ grp, neg bool }
 
 type parser struct {
-	toks  []token
-	i     int
-	depth int
-	a, s  string
-	admin bool
-	glued bool // a rule is followed on its line by a token, with no ";"
+	toks   []token
+	i      int
+	depth  int
+	a, s   string
+	admin  bool
+	glued  bool // a rule is followed on its line by a token, with no ";"
+	bang   int  // "!" operators the atom at hand stands under
+	su     bool // the condition at hand holds an acceptable subject.system_unit test
+	nonYes int  // returns that are not polkit.Result.YES so far (the reach parse)
+	reach  bool // the parse for "reaching the process": a group predicate in an admin rule doesn't stop it
 
 	// per rule function
 	sawNeg, foundNeg, negGuard, guard, yesAfter bool
@@ -213,7 +219,27 @@ func isCmp(t token) bool {
 // strictScan parses a whole file. Its Found is the first rule's that holds
 // one; a failure in a later rule leaves what was found.
 func strictScan(toks []token) (v Verdict, r Reason) {
-	p := &parser{toks: toks}
+	v, r, _ = strictParse(toks, false)
+	return v, r
+}
+
+// strictReach parses a whole file with the same grammar and says whether it
+// parses to its end: the reason and the line of the first failure, or "" and
+// 0. The group findings are no failure here (AGENT-LINUX-RUNTIME §11.4,
+// "Rules that reach the process"): the parse goes on past each of them, and
+// no earlier finding hides a later failure.
+func strictReach(toks []token) (Reason, int) {
+	_, _, f := strictParse(toks, true)
+	return f.r, f.line
+}
+
+// strictParse is the one parse of the grammar. It returns the group verdict
+// (as strictScan gives it) and the first failure, if any. With reach set, a
+// group predicate in an admin rule is recorded as a group finding of that
+// rule's verdict, as always, but doesn't end the parse; the group verdict
+// of a reach parse is not used.
+func strictParse(toks []token, reach bool) (v Verdict, r Reason, first failure) {
+	p := &parser{toks: toks, reach: reach}
 	v, r = None, ReasonClear
 	defer func() {
 		if e := recover(); e != nil {
@@ -221,6 +247,17 @@ func strictScan(toks []token) (v Verdict, r Reason) {
 			if !ok {
 				panic(e)
 			}
+			if f.line == 0 {
+				switch {
+				case p.i < len(p.toks):
+					f.line = p.toks[p.i].line
+				case len(p.toks) > 0:
+					f.line = p.toks[len(p.toks)-1].line
+				default:
+					f.line = 1
+				}
+			}
+			first = f
 			if v != Found {
 				v, r = Undecided, f.r
 			}
@@ -239,7 +276,7 @@ func strictScan(toks []token) (v Verdict, r Reason) {
 			fail(ReasonParse)
 		}
 	}
-	return v, r
+	return v, r, first
 }
 
 func (p *parser) rule() (Verdict, Reason) {
@@ -316,13 +353,19 @@ func (p *parser) stmt(c ctx) {
 		}
 		p.i++
 	case p.word("if"):
+		ifTok := p.i
 		p.i++
 		p.eat(tPunct, "(")
+		outerSU := p.su
+		p.su = false
 		pos, neg := p.cond()
+		su := p.su
+		p.su = outerSU
 		p.eat(tPunct, ")")
+		nonYes := p.nonYes
 		in, out := c, c
 		if pos || neg {
-			if p.admin {
+			if p.admin && !p.reach {
 				fail(ReasonAdminGroup)
 			}
 			in.grp = true
@@ -335,7 +378,14 @@ func (p *parser) stmt(c ctx) {
 			}
 		}
 		p.stmt(in)
+		if su && p.nonYes != nonYes { // a missing field could then take away a refusal
+			p.i = ifTok // the finding is on the if
+			fail(ReasonSystemUnit)
+		}
 		if p.word("else") {
+			if su {
+				fail(ReasonSystemUnit)
+			}
 			p.i++
 			p.stmt(out)
 		}
@@ -353,6 +403,7 @@ func (p *parser) stmt(c ctx) {
 
 func (p *parser) ret(c ctx) {
 	if p.admin {
+		p.nonYes++ // an administrator rule returns no polkit.Result.YES
 		switch {
 		case p.punct(";"):
 		case p.word("null"):
@@ -374,6 +425,11 @@ func (p *parser) ret(c ctx) {
 		return
 	}
 	yes := false
+	defer func() {
+		if !yes {
+			p.nonYes++
+		}
+	}()
 	if !p.punct(";") {
 		p.eat(tIdent, "polkit")
 		p.eat(tPunct, ".")
@@ -382,6 +438,7 @@ func (p *parser) ret(c ctx) {
 		name := p.ident()
 		y, ok := results[name]
 		if !ok {
+			p.i-- // the finding is on the refused token, not on what follows it
 			fail(ReasonParse)
 		}
 		yes = y
@@ -434,7 +491,9 @@ func (p *parser) unary(neg bool) {
 	switch {
 	case p.punct("!"):
 		p.i++
+		p.bang++
 		p.unary(!neg)
+		p.bang--
 	case p.punct("("):
 		p.i++
 		p.or(neg)
@@ -480,12 +539,24 @@ func (p *parser) atom(neg bool) {
 		p.eat(tPunct, ".")
 		prop := p.ident()
 		switch prop {
-		case "user", "system_unit":
+		case "system_unit":
+			if p.reach {
+				p.systemUnit()
+				break
+			}
+			fallthrough
+		case "user":
 			if isCmp(p.peek()) {
 				p.i++
 				p.str()
 			}
-		case "local", "active", "no_new_privileges":
+		case "no_new_privileges":
+			if p.reach {
+				p.i-- // the finding is on the property
+				fail(ReasonNoNewPriv)
+			}
+			fallthrough
+		case "local", "active":
 			if isCmp(p.peek()) {
 				p.i++
 				if !p.word("true") && !p.word("false") {
@@ -512,4 +583,24 @@ func (p *parser) atom(neg bool) {
 	default:
 		p.unexpected()
 	}
+}
+
+// systemUnit reads subject.system_unit in the reach parse: polkit leaves the
+// field out when a service passes only a pid or the unit's lookup fails, so
+// a rule may use it only as a grant that a missing field can only take away
+// (AGENT-LINUX-RUNTIME §11.4): compared with == or === to a string literal
+// that ends in ".service" and doesn't begin with "user@", under no "!", in
+// the condition of an "if" that has no else and whose body returns only YES
+// (the "if" checks that). Any other use refuses.
+func (p *parser) systemUnit() {
+	p.i-- // a finding is on the property
+	if p.bang > 0 || !(p.peekAt(1).kind == tPunct && (p.peekAt(1).s == "==" || p.peekAt(1).s == "===")) {
+		fail(ReasonSystemUnit)
+	}
+	p.i += 2
+	lit := p.str()
+	if !strings.HasSuffix(lit, ".service") || strings.HasPrefix(lit, "user@") {
+		fail(ReasonSystemUnit)
+	}
+	p.su = true
 }

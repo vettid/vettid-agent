@@ -28,6 +28,26 @@ its sha256). The other
 packages of each distribution that ship a rules file (35 Ubuntu packages in
 all, 41 Fedora packages in all) were measured too, and are not kept.
 
+## Files added for the list (not in a desktop set above)
+
+Three more texts are kept because `listed.go` lists them, each collected from a
+stock install of the distribution in a VM, unmodified, from the package that owns
+the file in `/usr/share/polkit-1/rules.d`:
+
+- `debian-13/gdm3/20-gdm.rules`: gdm3 48.0-2 (Debian 13), sha256 `4b5c4ab8...`.
+- `ubuntu-26.04/gnome-initial-setup/20-gnome-initial-setup.rules`:
+  gnome-initial-setup 50.0-0ubuntu7.1 (Ubuntu 26.04), sha256 `23c73650...`.
+- `fedora-44/gnome-initial-setup/20-gnome-initial-setup.rules`:
+  gnome-initial-setup 50.1-1.fc44 (Fedora 44), sha256 `6241e147...`.
+
+`ubuntu-26.04/libmalcontent-common/com.endlessm.ParentalControls.rules` (sha256 `78a56355...`)
+is kept as a fixture of the reach question: it uses `subject.system_unit` only as a grant. `fedora-45/gdm/20-gdm.rules` (gdm 51.2-1.fc45) and
+`fedora-45/gnome-initial-setup/20-gnome-initial-setup.rules` were already here;
+the first's text is the same as Ubuntu 26.04's gdm3 50.3-0ubuntu0.2 and Fedora 44's
+gdm 50.3-1.fc44 (sha256 `134e91ed...`). The two `gnome-initial-setup` texts of GNOME
+50 and 51 are listed for reaching the process only (they return `auth_admin` under
+a group test); the others are listed for both properties (`listed.go`).
+
 ## How the sets were found
 
 - Ubuntu: `apt-file search --regexp '^/(usr/share|etc|usr/local/share)/polkit-1/rules.d/'`
@@ -119,6 +139,10 @@ tag is a list of the Rust dependencies' licenses and is not repeated.
 | fedora-45/sssd-common/sssd-realmd.rules | sssd-common 2.13.2-2.fc45 | GPL-3.0-or-later | no notice in the file; the package's license metadata (not tied to this file) |
 | fedora-45/systemd/empower.rules | systemd 262.2-1.fc45 | LGPL-2.1-or-later | no notice in the file; systemd's README: LGPL-2.1-or-later for all code but the exceptions of its LICENSES/README.md, none of which names this file |
 | fedora-45/systemd-networkd/systemd-networkd.rules | systemd-networkd 262.2-1.fc45 | LGPL-2.1-or-later | as systemd above (the file says it is part of systemd) |
+| debian-13/gdm3/20-gdm.rules | gdm3 48.0-2 | not recorded here: the package's copyright file | no notice in the file; license metadata not re-read for this entry |
+| ubuntu-26.04/gnome-initial-setup/20-gnome-initial-setup.rules | gnome-initial-setup 50.0-0ubuntu7.1 | as the 24.04 entry above (GPL-2+) | no notice in the file; license metadata not re-read for this entry |
+| fedora-44/gnome-initial-setup/20-gnome-initial-setup.rules | gnome-initial-setup 50.1-1.fc44 | as the Fedora 45 entry (GPL-2.0-or-later) | no notice in the file; license metadata not re-read for this entry |
+| ubuntu-26.04/libmalcontent-common/com.endlessm.ParentalControls.rules | libmalcontent-common 0.14.0-0ubuntu1.2 (Ubuntu 26.04) | LGPL-2.1-or-later | the notice in the file |
 | fedora-45/upower/org.freedesktop.upower.rules | upower 1.91.6-1.fc45 | GPL-2.0-or-later | the notice in the file |
 
 ## sha256sum of each file
@@ -169,5 +193,9 @@ c9c419a58f716c4de1f469a362dbb00745c0d35ae3077857b03168bdd9b06ee0 testdata/stock/
 4e59b69d75db5df9e679b9c6abc7dd9712fa8216cb5c0589a991e70c8ee4f0bf testdata/stock/ubuntu-24.04/sssd-common/sssd-pcsc.rules
 f199e386a9297858331b00df07ed0b0ee5fcf4bea67f6c0bccc8a92b7e310bbd testdata/stock/ubuntu-24.04/systemd/systemd-networkd.rules
 c2f31790da082bd2afc09206a0785ac92fa18437b59476909828fa9c9f9f9a7b testdata/stock/ubuntu-24.04/unity-greeter/01-unity-greeter.rules
+4b5c4ab810923eacab94cefd3bf91661a3ea656e13be9abdc71fc18cdf14fcf9 testdata/stock/debian-13/gdm3/20-gdm.rules
+6241e147d107fbc2f786b7149c26abb75185cf9db5d921401e310f78f4e8bced testdata/stock/fedora-44/gnome-initial-setup/20-gnome-initial-setup.rules
+23c736505b58fa915009a4bb6fe2b80bd72116b16d90e1993326564edf14a78d testdata/stock/ubuntu-26.04/gnome-initial-setup/20-gnome-initial-setup.rules
+78a563551d252afa918f248c46737d40c8049881f997bfb31b7c1a326b63266b testdata/stock/ubuntu-26.04/libmalcontent-common/com.endlessm.ParentalControls.rules
 9f54043fa031fafdee3d66f78154f0be99799b5beebf5b65370cc0212209a016  testdata/stock/fedora-45/firewalld/org.fedoraproject.FirewallD1.desktop.rules.choice
 ```
