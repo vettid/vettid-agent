@@ -324,6 +324,9 @@ func TestResolverCopyConcurrentStartsAndTwoPairings(t *testing.T) {
 		t.Errorf("%d reads of a copy that was not whole", bad)
 	}
 	for _, f := range []*copyFx{a, b} {
+		if f.nlogs() != 0 {
+			t.Errorf("a copy failed while starts were at once: %v", f.logs)
+		}
 		f.r.Refresh()
 		des, _ := os.ReadDir(f.dir)
 		for _, d := range des {
