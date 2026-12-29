@@ -69,6 +69,9 @@ func TestAdminFormatHasTheBootFields(t *testing.T) {
 	for _, bad := range []AdminPolicy{func() AdminPolicy { q := pol; q.BootID = "not a boot id"; return q }(),
 		func() AdminPolicy { q := pol; q.Written = -1; return q }(), func() AdminPolicy { q := pol; q.Order = -1; return q }()} {
 		f := AdminFile{V: 1, Made: 1, Policy: bad}
+		for _, np := range f.Parts.Named() {
+			*np.Part = UnbuiltPart(np.Name, 1)
+		}
 		f.Result = f.Canon().Merge()
 		if _, err := f.Marshal(); err == nil {
 			t.Errorf("%+v was accepted", bad)

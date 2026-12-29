@@ -287,3 +287,32 @@ func TestAgreePolicySealed(t *testing.T) {
 		t.Error("no run settled")
 	}
 }
+
+// A package round whose context ended (or that was made after it ended) is the
+// deadline's result and holds nothing, whatever it read: not pkg_canceled, and
+// not the codes of what it found.
+func TestPkgRoundEndedIsTheDeadline(t *testing.T) {
+	base := func() AdminPolicy {
+		p := clearPolicy(hexD)
+		p.Result, p.NotChecked = ResultNotChecked, []string{CodePolicyCheck}
+		return p
+	}
+	for name, r := range map[string]*PkgRound{
+		"ended with the context's error": {c: &PkgChecker{}, err: context.Canceled, ended: true},
+		"ended with files read":          {c: &PkgChecker{}, files: []PkgFile{{PkgInput: PkgInput{Path: "/usr/bin/x"}, Status: PkgUnowned}}, ended: true},
+	} {
+		got := r.Apply(context.Background(), base())
+		if !slices.Equal(got.NotChecked, []string{CodePolicyDeadline}) || got.D != "" || len(got.Files) != 0 {
+			t.Errorf("%s: %+v", name, got)
+		}
+		if r.Whole() {
+			t.Errorf("%s: a round that ended is no whole-check failure", name)
+		}
+	}
+	// a live round, applied after the pass's context ended
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := (&PkgRound{c: &PkgChecker{}}).Apply(ctx, base()); !slices.Equal(got.NotChecked, []string{CodePolicyDeadline}) {
+		t.Errorf("%+v", got)
+	}
+}
