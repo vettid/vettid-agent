@@ -989,7 +989,7 @@ jobs:
           set -o pipefail
           sudo env VETTID_TEST_NSS_DIFF=1 "$RUNNER_TEMP/nss-diff/diff.test" -test.run '^TestNssDifferential$' -test.v | tee "$RUNNER_TEMP/nss-diff.txt"
           grep -q -- '^--- PASS: TestNssDifferential ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::the differential did not pass"; exit 1; }
-          grep -q '^PASS glibc-differential: hand=[1-9][0-9]* fuzz=[1-9][0-9]* mutated=[1-9][0-9]* loaded=[1-9][0-9]* passed=[1-9][0-9]* same=[1-9][0-9]* ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::no PASS line with counts"; exit 1; }
+          grep -q '^PASS glibc-differential: hand=[1-9][0-9]* fuzz=[1-9][0-9]* mutated=[1-9][0-9]* loaded=[1-9][0-9]* passed=[1-9][0-9]* same=[1-9][0-9]* .*crashed=[0-9][0-9]*' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::no PASS line with counts"; exit 1; }
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/nss-diff.txt"; then echo "::error::a test skipped"; exit 1; fi
       - name: the differential fails with a rule that reads the group line only
         run: |
@@ -1029,7 +1029,7 @@ jobs:
           docker run --rm --privileged -v "$RUNNER_TEMP/nss-diff:/work:ro" -e VETTID_TEST_NSS_DIFF=1 \
             ${{ matrix.image }} sh -c 'command -v unshare >/dev/null || { if command -v dnf >/dev/null; then dnf -y -q install util-linux-core; else apt-get -qq update && apt-get -qq install -y util-linux; fi; } >&2 && exec /work/diff.test -test.run "^TestNssDifferential$" -test.v' | tee "$RUNNER_TEMP/nss-diff.txt"
           grep -q -- '^--- PASS: TestNssDifferential ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::the differential did not pass"; exit 1; }
-          grep -q '^PASS glibc-differential: hand=[1-9][0-9]* fuzz=[1-9][0-9]* mutated=[1-9][0-9]* loaded=[1-9][0-9]* passed=[1-9][0-9]* same=[1-9][0-9]* ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::no PASS line with counts"; exit 1; }
+          grep -q '^PASS glibc-differential: hand=[1-9][0-9]* fuzz=[1-9][0-9]* mutated=[1-9][0-9]* loaded=[1-9][0-9]* passed=[1-9][0-9]* same=[1-9][0-9]* .*crashed=[0-9][0-9]*' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::no PASS line with counts"; exit 1; }
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/nss-diff.txt"; then echo "::error::a test skipped"; exit 1; fi
 
   # The rpm backend against the real rpm of a throwaway container, on two

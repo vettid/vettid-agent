@@ -44,6 +44,10 @@ var probeRE = regexp.MustCompile(`libnss_(vtprobe[0-9]+)\.so`)
 
 // nssDiffHand are the hand-made texts. "{p}" is a probe word.
 var nssDiffHand = []string{
+	// A text that crashes getent on glibc 2.44-2 (Fedora 45), minimized: a long
+	// run of blanks, a NUL, a bracket and a name without a colon. The rule
+	// refuses it (a NUL), and a crash on a text it refuses is only counted.
+	strings.Repeat(" ", 99) + "files\x00  vtprobe3:x  \ngroup:] \\\ngroup\n",
 	"passwd: files\ngroup: files\n",
 	"passwd: files\ngroup: files {p}\n",
 	"passwd: files\ngroup: {p}\n",
@@ -153,7 +157,7 @@ const (
 // fixture passwd and group files bind-mounted too) and says which probe
 // modules glibc looked for and what the lookups answered. A command that
 // ends other than found (0) or not found (2) is a failure of the test.
-func nssLookup(t *testing.T, dir, text string) (map[string]bool, string) {
+func nssLookup(t *testing.T, dir, text string) (used map[string]bool, answers string, crashed bool) {
 	t.Helper()
 	f := filepath.Join(dir, "nsswitch.case")
 	pw, gr := filepath.Join(dir, "passwd"), filepath.Join(dir, "group")
@@ -179,16 +183,24 @@ exit 0`
 	}
 	ans, _ := os.ReadFile(outf)
 	for _, l := range strings.Split(string(ans), "\n") {
-		if strings.HasPrefix(l, "rc=") && !strings.HasPrefix(l, "rc=0 ") && !strings.HasPrefix(l, "rc=2 ") {
-			t.Errorf("a lookup ended unexpectedly: %s", l)
+		if !strings.HasPrefix(l, "rc=") || strings.HasPrefix(l, "rc=0 ") || strings.HasPrefix(l, "rc=2 ") {
+			continue
 		}
+		// A getent that dies of a signal (rc 128+n) is a crash of glibc on
+		// this text; the caller decides whether that is allowed.
+		if rc, _, _ := strings.Cut(strings.TrimPrefix(l, "rc="), " "); len(rc) == 3 && rc >= "129" && rc <= "159" {
+			crashed = true
+			t.Logf("getent crashed (%s) on %q", l, text)
+			continue
+		}
+		t.Errorf("a lookup ended unexpectedly: %s on %q", l, text)
 	}
 	dbg, _ := os.ReadFile(errf)
-	used := map[string]bool{}
+	used = map[string]bool{}
 	for _, m := range probeRE.FindAllStringSubmatch(string(dbg), -1) {
 		used[m[1]] = true
 	}
-	return used, string(ans)
+	return used, string(ans), crashed
 }
 
 // nssMutate changes a passing text a little: a byte replaced, inserted or
@@ -244,10 +256,14 @@ func TestNssDifferential(t *testing.T) {
 	dir := t.TempDir()
 	// Controls: a probe in group: is seen by glibc, so the log is read right;
 	// and the plainest file gives the baseline answers.
-	if u, _ := nssLookup(t, dir, "passwd: files\ngroup: files vtprobe1\n"); !u["vtprobe1"] {
+	nssEnsureFiles(t)
+	if u, _, _ := nssLookup(t, dir, "passwd: files\ngroup: files vtprobe1\n"); !u["vtprobe1"] {
 		t.Fatalf("glibc did not look for the probe module: the observation is blind")
 	}
-	u, baseline := nssLookup(t, dir, nssBaseline)
+	u, baseline, bcrash := nssLookup(t, dir, nssBaseline)
+	if bcrash {
+		t.Fatalf("getent crashed on the baseline")
+	}
 	if len(u) != 0 || !regexp.MustCompile(`vtmember\s+59002\s*\nrc=0 initgroups vtmember`).MatchString(baseline) || !strings.Contains(baseline, "vtgrp:x:59002:vtmember") {
 		t.Fatalf("the baseline: %v\n%s", u, baseline)
 	}
@@ -271,9 +287,9 @@ func TestNssDifferential(t *testing.T) {
 		texts = append(texts, nssMutate(r, nssPassing[r.Intn(len(nssPassing))]))
 	}
 	mutated := len(texts) - hand - fuzz
-	var loaded, refused, passed, same int
+	var loaded, refused, passed, same, crashes int
 	for i, text := range texts {
-		used, answers := nssLookup(t, dir, text)
+		used, answers, crashed := nssLookup(t, dir, text)
 		root := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
 			t.Fatal(err)
@@ -291,11 +307,17 @@ func TestNssDifferential(t *testing.T) {
 			refused++
 		} else {
 			passed++
-			if answers != baseline {
+			if crashed {
+				// glibc crashed on a text the rule passed: the rule must refuse it.
+				t.Errorf("case %d: getent crashed and the rule passed:\n%q", i, text)
+			} else if answers != baseline {
 				t.Errorf("case %d: the rule passed and the answers changed:\n%q\n%s", i, text, answers)
 			} else {
 				same++
 			}
+		}
+		if crashed {
+			crashes++
 		}
 		if len(used) > 0 {
 			loaded++
@@ -310,7 +332,7 @@ func TestNssDifferential(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	fmt.Printf("PASS glibc-differential: hand=%d fuzz=%d mutated=%d loaded=%d passed=%d same=%d refused=%d\n", hand, fuzz, mutated, loaded, passed, same, refused)
+	fmt.Printf("PASS glibc-differential: hand=%d fuzz=%d mutated=%d loaded=%d passed=%d same=%d refused=%d crashed=%d\n", hand, fuzz, mutated, loaded, passed, same, refused, crashes)
 }
 
 // blindGroupLineOnly is the test-only stand-in of VETTID_TEST_NSS_DIFF_BLIND:
@@ -327,4 +349,24 @@ func blindGroupLineOnly(text string) bool {
 		}
 	}
 	return false
+}
+
+// nssEnsureFiles writes the plainest /etc/nsswitch.conf, passwd and group
+// where the image has none (AlmaLinux's has no nsswitch.conf), since the
+// files are bind-mounted over. It says so in the log.
+func nssEnsureFiles(t *testing.T) {
+	t.Helper()
+	for p, c := range map[string]string{
+		"/etc/nsswitch.conf": nssBaseline,
+		"/etc/passwd":        "root:x:0:0:root:/root:/bin/sh\n",
+		"/etc/group":         "root:x:0:\n",
+	} {
+		if _, err := os.Lstat(p); err == nil {
+			continue
+		}
+		t.Logf("%s is missing: writing a plain one to bind over", p)
+		if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

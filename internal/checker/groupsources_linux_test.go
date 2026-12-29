@@ -157,6 +157,7 @@ func TestGroupSourcesRefuse(t *testing.T) {
 		"hidden entry":                      {files + "group: files systemd\n", []string{"/run/systemd/userdb/.foo"}, "systemd:/run/systemd/userdb/.foo"},
 		"comment in the middle is a word":   {files + "group: files # x\n", nil, "?"},
 		"comment hiding a module":           {files + "group: files # ldap\n", nil, "?"},
+		"a text that crashes glibc 2.44":    {strings.Repeat(" ", 99) + "files\x00  vtprobe3:x  \ngroup:] \\\ngroup\n", nil, ""},
 		// White space: any byte but a tab and 0x20-0x7e refuses outside a comment.
 		"vertical tab before the name":   {files + "group: files\n\vgroup: files ldap\n", nil, ""},
 		"form feed in the name":          {files + "group: files\ngroup\fldap\n", nil, ""},
