@@ -148,7 +148,7 @@ func adminMessage(run string, res AdminResult) Message {
 // (codes are fixed words, never a rule's or a file's text).
 func (h *Helper) logNotChecked(res AdminResult) {
 	if res.Result == AdminNotChecked && h.cfg.Log != nil {
-		h.cfg.Log.Warn("the administrator check could not be completed", "codes", strings.Join(res.Reasons, ","))
+		h.cfg.Log.Warn("the administrator check could not be completed", "code", strings.Join(res.Reasons, ","))
 	}
 }
 
