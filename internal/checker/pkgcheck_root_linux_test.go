@@ -29,7 +29,7 @@ func realDpkg(t *testing.T) *PkgChecker {
 
 func TestRootPkgManagerIsDpkg(t *testing.T) {
 	c := realDpkg(t)
-	b, err := c.Manager()
+	b, err := c.Manager(context.Background())
 	if err != nil || b.Name() != "dpkg" {
 		t.Fatalf("%v %v", b, err)
 	}

@@ -304,8 +304,9 @@ func targetSum(t string) string {
 
 // Manager picks the package manager whose database owns polkitd's program:
 // none, or more than one, is an error (§11.4). A manager whose database is
-// there and can't be read is that error too.
-func (c *PkgChecker) Manager() (PkgBackend, error) {
+// there and can't be read is that error too. The wait for a lock held during
+// the first look ends when ctx does.
+func (c *PkgChecker) Manager(ctx context.Context) (PkgBackend, error) {
 	prog := ""
 	for _, p := range c.Polkitd {
 		_, final, gone, err := c.resolve(p)
@@ -323,6 +324,14 @@ func (c *PkgChecker) Manager() (PkgBackend, error) {
 	var owner PkgBackend
 	for _, b := range c.Backends {
 		m, err := b.Lookup([]string{prog})
+		if errors.Is(err, ErrPkgLocked) {
+			// a change of the database during this first look is waited for
+			// like a lock held: the lock is waited for, and asked once more
+			if werr := b.WaitLock(ctx); werr != nil {
+				return nil, werr
+			}
+			m, err = b.Lookup([]string{prog})
+		}
 		switch {
 		case errors.Is(err, ErrPkgNone):
 			continue
@@ -348,7 +357,7 @@ func (c *PkgChecker) Manager() (PkgBackend, error) {
 // many managers, a database that can't be read); a verdict of one input
 // that can't be made is in its Status.
 func (c *PkgChecker) Check(ctx context.Context, inputs []PkgInput) (PkgBackend, []PkgFile, error) {
-	b, err := c.Manager()
+	b, err := c.Manager(ctx)
 	if err != nil {
 		return nil, nil, err
 	}

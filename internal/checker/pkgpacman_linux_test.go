@@ -826,7 +826,7 @@ func TestPacmanManagerChoice(t *testing.T) {
 	a.install("polkit", polkitdPath, "polkitd")
 	dpkg := &Dpkg{Root: a.fs.root, Owner: uint32(os.Getuid()), LockWait: time.Second, Poll: 20 * time.Millisecond, Now: Boottime, Sleep: sleepCtx}
 	c := &PkgChecker{Root: a.fs.root, Backends: []PkgBackend{dpkg, a.pacman()}, Polkitd: []string{polkitdPath}}
-	b, err := c.Manager()
+	b, err := c.Manager(context.Background())
 	if err != nil || b.Name() != "pacman" {
 		t.Fatalf("%v %v", b, err)
 	}
@@ -836,14 +836,14 @@ func TestPacmanManagerChoice(t *testing.T) {
 	a2 := newFakeArchOn(t, d) // the same root for both
 	a2.install("polkit", polkitdPath, "polkitd")
 	c = &PkgChecker{Root: d.root, Backends: []PkgBackend{d.dpkg(), a2.pacman()}, Polkitd: []string{polkitdPath}}
-	if _, err := c.Manager(); !errors.Is(err, ErrPkgManyManager) {
+	if _, err := c.Manager(context.Background()); !errors.Is(err, ErrPkgManyManager) {
 		t.Fatalf("%v", err)
 	}
 	// a dpkg system with pacman's program missing
 	e := newFakeSys(t)
 	c = e.checker()
 	c.Backends = append(c.Backends, &Pacman{Root: e.root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx})
-	b, err = c.Manager()
+	b, err = c.Manager(context.Background())
 	if err != nil || b.Name() != "dpkg" {
 		t.Fatalf("%v %v", b, err)
 	}
@@ -1209,10 +1209,15 @@ func TestPacmanEntryVanishingDuringTheScan(t *testing.T) {
 	b.install("foo", "/usr/lib/f", "F")
 	b.extraLocal["foo-3.0-1"] = descFiles("foo", "3.0-1")
 	c := b.checker()
+	scans := 0
 	c.Backends[0].(*Pacman).scanHook = func(n string) {
+		// the first scan is the choice of the manager, whose change is waited
+		// out and looked at again; the second is the check's own
 		if n == "foo-3.0-1" {
-			time.Sleep(30 * time.Millisecond)
-			os.RemoveAll(filepath.Join(b.fs.root, b.dbRel, "local", n))
+			if scans++; scans == 2 {
+				time.Sleep(30 * time.Millisecond)
+				os.RemoveAll(filepath.Join(b.fs.root, b.dbRel, "local", n))
+			}
 		}
 	}
 	if _, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/f"}}); !errors.Is(err, ErrPkgLocked) {

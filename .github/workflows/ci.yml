@@ -955,6 +955,61 @@ jobs:
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/pacman-real-polkit.txt"; then echo "::error::a test skipped"; exit 1; fi
           grep '^WALK\|^READER\|^REFUSED\|^IMAGE' "$RUNNER_TEMP/pacman-real-polkit.txt"
 
+  # The rpm backend against the real rpm of a throwaway container, on two
+  # rpm generations (AGENT-LINUX-RUNTIME §11.4;
+  # internal/checker/pkgrpm_real_linux_test.go, build tag rpmdiff): Fedora 45
+  # (rpm 6.1) and AlmaLinux 10.3 (rpm 4.19, as RHEL 10 and its rebuilds have;
+  # no :json there). The images are pinned by version, and the job fails if
+  # the rpm in one is not the generation named. The test binary runs as root
+  # with firewalld installed (whose .policy path is a link: a %ghost one in
+  # some packagings, an ordinary one in others) and rpm-build: a file changed after install is "changed", a %ghost
+  # file is not checked, FirewallD's link counts as listed by its package, a
+  # `.policy` file no package owns is unowned, a sample of the image agrees
+  # with `rpm -Va` on size and digest (and at least 95 percent of the sampled
+  # files that have a digest are "ok", so a run that is mostly "not checked"
+  # fails; files with %verify(not filedigest), %ghost files and files with no
+  # digest are counted apart, as "excluded", and are not in that share), and a package whose
+  # file names hold a space, a quote, a backslash and the like is read as it
+  # is. Each step fails unless it prints its PASS line, and a skip fails it.
+  rpm-real:
+    name: rpm real (${{ matrix.image }})
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: "fedora:45"
+            rpm: "6"
+          - image: "almalinux:10.3"
+            rpm: "4.19"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: build the checker's test binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/rpm-real"
+          CGO_ENABLED=0 go test -tags rpmdiff -c -o "$RUNNER_TEMP/rpm-real/real.test" ./internal/checker
+      - name: the real rpm database
+        run: |
+          set -o pipefail
+          docker run --rm -v "$RUNNER_TEMP/rpm-real:/work:ro" -e VETTID_TEST_RPM_REAL=1 -e VETTID_TEST_RPM_REAL_FIREWALLD=1 -e VETTID_TEST_RPM_REAL_BUILD=1 \
+            "${{ matrix.image }}" sh -c 'dnf -y install --setopt=install_weak_deps=False firewalld polkit rpm-build >/dev/null && /work/real.test -test.run "^(TestRpmRealDatabase|TestRpmRealOddNames)$" -test.v -test.timeout 30m' | tee "$RUNNER_TEMP/rpm-real.txt"
+          f="$RUNNER_TEMP/rpm-real.txt"
+          grep -q -- '^--- PASS: TestRpmRealDatabase ' "$f" || { echo "::error::the real-database test did not pass"; exit 1; }
+          grep -q -- '^--- PASS: TestRpmRealOddNames ' "$f" || { echo "::error::the odd-names test did not pass"; exit 1; }
+          grep -q '^RPM RPM version ${{ matrix.rpm }}\.' "$f" || { echo "::error::the image's rpm is not the generation ${{ matrix.rpm }}"; grep '^RPM ' "$f"; exit 1; }
+          line="$(grep '^PASS rpm-real: ' "$f" | tail -n 1)"
+          re='^PASS rpm-real: firewalld=true sample=([0-9]+) withdigest=([0-9]+) excluded=([0-9]+) agree=([0-9]+) changed=([0-9]+) ok=([0-9]+)$'
+          [[ "$line" =~ $re ]] || { echo "::error::no PASS line with counts"; exit 1; }
+          sample="${BASH_REMATCH[1]}" withdigest="${BASH_REMATCH[2]}" excluded="${BASH_REMATCH[3]}" agree="${BASH_REMATCH[4]}" changed="${BASH_REMATCH[5]}" ok="${BASH_REMATCH[6]}"
+          (( sample >= 100 && withdigest >= 100 && withdigest + excluded == sample && agree >= 1 && changed >= 3 )) || { echo "::error::the counts are too small: $line"; exit 1; }
+          (( ok * 100 >= withdigest * 95 )) || { echo "::error::fewer than 95 percent of the sampled files with a digest are ok: $line"; exit 1; }
+          grep -q '^PASS rpm-real-names: names=[1-9][0-9]*$' "$f" || { echo "::error::no PASS line for the names"; exit 1; }
+          if grep -q -- '--- SKIP' "$f"; then echo "::error::a test skipped"; exit 1; fi
+          grep '^RPM \|^CASE \|^IMAGE ' "$f"
+
   # The subgid reader against the real newgidmap and getent
   # (AGENT-LINUX-RUNTIME §11.4; internal/checker/subgid_diff_linux_test.go):
   # a corpus and generated /etc/subgid and /etc/passwd contents are judged by
