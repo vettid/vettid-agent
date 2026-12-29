@@ -23,8 +23,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
+	"maps"
 	"slices"
 	"sort"
 	"time"
@@ -95,11 +94,16 @@ type PassSummary struct {
 	Ended    bool     // the record got its end
 }
 
-// ErrConfigRepaired is a service.json that could be read at the write after
+// errConfigRepaired is a service.json that could be read at the write after
 // it could not be at the listing (§11.4: a reason that ends by itself): the
 // part written would not be for what was checked, so none is, and the next
 // pass checks it.
 var errConfigRepaired = errors.New("service.json can be read now")
+
+// errMemberChanged is a service.json that now names another member: the
+// folder is the same one (device and inode), so the pairing is not gone and
+// its trace stays.
+var errMemberChanged = errors.New("service.json names another member than the one checked")
 
 // Run makes one pass. root is the process's context (a signal ends it); the
 // pass's own deadline is made here.
@@ -130,16 +134,24 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 		e.Logf("the record of the last pass can't be read; it counts as one with no end")
 	}
 	if recErr == nil && !rec.Ended() || recErr != nil && !errors.Is(recErr, ErrNoRecord) {
+		// every folder with a valid name has the trace (§11.4), a skipped one
+		// too: its group or folder could not be resolved, so nothing lifts it
+		listed := map[string]*Pairing{}
 		for _, p := range pairings {
-			if p.curFound && recErr == nil && rec.Lifts(p.cur, boot) {
+			listed[p.Name] = p
+		}
+		for _, n := range slices.Sorted(maps.Keys(present)) {
+			if p := listed[n]; p != nil && p.curFound && recErr == nil && rec.Lifts(p.cur, boot) {
 				continue
 			}
-			if err := e.State.SetMarker(p.Name); err != nil {
-				e.Logf("the marker of pairing %s can't be set: %v", p.Name, err)
+			if err := e.State.SetMarker(n); err != nil {
+				e.Logf("the marker of pairing %s can't be set: %v", n, err)
 				failed = true
 			}
 		}
 	}
+	// a pairing that was skipped was not checked: the pass has no end
+	failed = failed || len(sum.Skipped) > 0
 	e.dropGoneMarkers(present)
 
 	started := false
@@ -189,8 +201,8 @@ func (e *PassEnv) list(sum *PassSummary) (out []*Pairing, present map[string]boo
 		e.Logf("the pairings' folder can't be opened: %v", err)
 		return nil, present
 	}
+	ents, err := readDirFD(rfd)
 	unix.Close(rfd)
-	ents, err := os.ReadDir(filepath.Join(append([]string{e.Root.Start}, e.Root.Rel...)...))
 	if err != nil {
 		e.Logf("the pairings can't be listed: %v", err)
 		return nil, present
@@ -314,7 +326,7 @@ func (e *PassEnv) check(p *Pairing) error {
 	case err != nil:
 		return fmt.Errorf("service.json can't be read again: %w", err)
 	case uid != p.Member:
-		return ErrPairingChanged
+		return errMemberChanged
 	}
 	return nil
 }
@@ -358,6 +370,15 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 		case roundB == nil || ctx.Err() != nil:
 			*late = append(*late, p)
 			continue
+		case roundB.Whole():
+			// the second look found the package check as a whole not made
+			// (the lock held): that is the result, not a change between the two
+			base := e.Base(p)
+			b := RunCheck(ctx, func(c context.Context) AdminPolicy { return roundB.Apply(c, base(c)) })
+			var ok bool
+			if g, ok = SettledPolicy(b); !ok {
+				g = NotCheckedAgreed(CodePolicyDeadline)
+			}
 		default:
 			base := e.Base(p)
 			b := RunCheck(ctx, func(c context.Context) AdminPolicy { return roundB.Apply(c, base(c)) })
@@ -463,6 +484,12 @@ func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait ti
 		e.Logf("pairing %s: gone or changed since it was listed; nothing written", p.Name)
 		sum.Gone = append(sum.Gone, p.Name)
 		return outGone
+	case errors.Is(err, errMemberChanged):
+		// the same folder with another member: nothing written, and the
+		// marker stays for the next pass to check it again
+		e.Logf("pairing %s: service.json changed since it was read; nothing written", p.Name)
+		sum.Failed = append(sum.Failed, p.Name)
+		return outFailed
 	case wait == 0 && errors.Is(err, ErrLockWait):
 		return outBusy
 	case ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, ErrLockWait)):

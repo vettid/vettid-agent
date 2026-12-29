@@ -16,8 +16,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -178,8 +176,8 @@ func (s *PassState) Markers() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	unix.Close(dirfd)
-	ents, err := os.ReadDir(filepath.Join(append([]string{s.Chain.Start}, s.Chain.Rel...)...))
+	defer unix.Close(dirfd)
+	ents, err := readDirFD(dirfd)
 	if err != nil {
 		return nil, err
 	}

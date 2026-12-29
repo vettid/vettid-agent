@@ -123,7 +123,8 @@ func (h Host) writeFile(dir, name, text string) (wasLink bool, err error) {
 // watches (§2: "install runs systemd-tmpfiles --create on its own file
 // once", and the folders exist before the path units start) and starts one
 // pass of the policy-check service without waiting for it. The timer is
-// enabled for the boot and not started. A failure leaves what was written; RemoveChecker takes it away.
+// enabled for the boot and not started. A failure leaves what was written;
+// RemoveChecker takes it away.
 //
 // A destination that is a link (an administrator's mask of a unit, a link
 // to /dev/null) is replaced by the file of the spec's text, and its path is
@@ -159,6 +160,11 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 		return replaced, fmt.Errorf("making the folders: %w", err)
 	}
 	if err := h.run("systemctl", "daemon-reload"); err != nil {
+		return replaced, err
+	}
+	// A host that ran an earlier build has the service in multi-user.target.wants;
+	// the service is started by the timer and the paths, never enabled.
+	if err := h.disablePath(PolicyCheckServiceUnit, "multi-user.target"); err != nil {
 		return replaced, err
 	}
 	if err := h.run("systemctl", "enable", "--", CheckerPathUnit(n)); err != nil {
@@ -256,6 +262,7 @@ func (h Host) stopAndDisablePolicyCheck() error {
 	}
 	for _, u := range []struct{ name, wants string }{
 		{PolicyCheckTimerUnit, "timers.target"}, {PolicyCheckReqPathUnit, "paths.target"}, {PolicyCheckPathUnit, "paths.target"},
+		{PolicyCheckServiceUnit, "multi-user.target"}, // an earlier build enabled the service
 	} {
 		if err := h.disablePath(u.name, u.wants); err != nil {
 			return err

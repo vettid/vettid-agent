@@ -319,11 +319,12 @@ func (c CheckedPolicy) Policy() AdminPolicy { return c.p.canonPolicy() }
 // Result is the part's result.
 func (c CheckedPolicy) Result() string { return c.p.Result }
 
-// AgreePolicy compares two runs of the check made a few seconds apart (their
-// times aside) and gives the policy to record: b's if they agree (true), and
-// "not checked" with CodePolicyChanged and b's digests if they do not
-// (false). a must be an earlier run than b: the same run twice, a later run
-// first, or a result that no run made, is no agreement (false).
+// AgreePolicy compares two results of RunCheck (their times aside) and gives
+// the policy to record: b's if they agree (true), and "not checked" with
+// CodePolicyChanged and b's digests if they do not (false). The seal enforces
+// only that a is an earlier run than b: the same run twice, a later run first,
+// or a result that no RunCheck made, is no agreement (false). That the two
+// runs were a gap apart, and of the same pairing, is for the caller.
 func AgreePolicy(a, b CheckedPolicy) (AgreedPolicy, bool) {
 	if a.run != 0 && a.run < b.run && agree(a.p, b.p) {
 		return AgreedPolicy{b.p}, true
@@ -483,7 +484,7 @@ func (w *AdminWriter) RemoveFile() error {
 	if err := del(w.Pin.FD, AdminName); err != nil && !errors.Is(err, unix.ENOENT) {
 		return err
 	}
-	return nil
+	return unix.Fsync(w.Pin.FD) // the removal is on disk
 }
 
 // stamp sets the three fields of §11.4 on p, written now over prev: the boot's

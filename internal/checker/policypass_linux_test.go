@@ -846,11 +846,109 @@ func TestPassMemberReadAgainUnderTheLock(t *testing.T) {
 		}
 	}
 	sum := p.run()
-	eq(t, "gone", sum.Gone, []string{"alpha"})
-	eq(t, "failed (repaired)", sum.Failed, []string{"bravo"})
-	eq(t, "the repaired one keeps its marker", p.markers(), []string{"bravo"})
+	// a member changed in place is the same folder: not gone, and its marker stays
+	eq(t, "gone", sum.Gone, nil)
+	eq(t, "failed (member changed, repaired)", sum.Failed, []string{"alpha", "bravo"})
+	eq(t, "both keep their marker", p.markers(), []string{"alpha", "bravo"})
+	if _, ok := p.admin("alpha"); ok {
+		t.Error("written for another member")
+	}
 	if rec, _ := p.record(); rec.Ended() {
 		t.Errorf("%+v", rec)
+	}
+}
+
+// After a dead pass, service.json rewritten between the listing and the write
+// keeps the trace: the marker stays and the record has no end. Only a folder
+// or lock really gone or replaced clears it.
+func TestPassMemberChangedInPlaceKeepsTheTrace(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 50, End: NoEnd})
+	p.onRound = func(n int) {
+		if n == 2 {
+			p.mu.Lock()
+			p.members["alpha"] = 4242
+			p.mu.Unlock()
+		}
+	}
+	sum := p.run()
+	eq(t, "written", sum.Written, []string{"bravo"})
+	eq(t, "failed", sum.Failed, []string{"alpha"})
+	eq(t, "markers", p.markers(), []string{"alpha"})
+	if rec, _ := p.record(); rec.Ended() || sum.Ended {
+		t.Errorf("ended: %+v", rec)
+	}
+}
+
+// The trace of a dead pass is set for every folder with a valid name, before
+// anything is resolved: one whose group can't be resolved has its marker, and
+// the pass has no end.
+func TestPassDeadRecordMarksASkippedPairing(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	p.noGID["alpha"] = true
+	_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 50, End: NoEnd})
+	var at []string
+	p.onRound = func(n int) {
+		if n == 1 {
+			at = p.markers()
+		}
+	}
+	sum := p.run()
+	eq(t, "skipped", sum.Skipped, []string{"alpha"})
+	eq(t, "markers when the first check began", at, []string{"alpha", "bravo"})
+	eq(t, "markers at the end", p.markers(), []string{"alpha"})
+	if rec, _ := p.record(); rec.Ended() || sum.Ended {
+		t.Errorf("a skipped pairing gave an end: %+v", rec)
+	}
+	// with no dead record a skipped pairing has no marker, and still no end
+	q := newPassT(t, "alpha", "bravo")
+	q.noGID["alpha"] = true
+	qs := q.run()
+	eq(t, "markers", q.markers(), nil)
+	if qs.Ended {
+		t.Error("a skipped pairing gave an end")
+	}
+}
+
+// Round A fine and round B finding the package manager's lock held is the
+// result pkg_locked, not a change between two checks.
+func TestPassSecondRoundWholeIsItsOwnResult(t *testing.T) {
+	p := newPassT(t, "alpha")
+	base := p.env.Base
+	p.env.Base = func(pr *Pairing) func(context.Context) AdminPolicy {
+		return func(ctx context.Context) AdminPolicy {
+			q := base(pr)(ctx)
+			q.Result, q.NotChecked = ResultNotChecked, []string{CodePolicyCheck}
+			return q
+		}
+	}
+	p.round = func(context.Context) *PkgRound {
+		if p.rounds == 1 {
+			return &PkgRound{c: &PkgChecker{}}
+		}
+		return &PkgRound{c: &PkgChecker{}, err: fmt.Errorf("%w: /var/lib/dpkg/lock is held", ErrPkgLocked)}
+	}
+	sum := p.run()
+	eq(t, "written", sum.Written, []string{"alpha"})
+	got, _ := p.admin("alpha")
+	if got.Result != ResultNotChecked || !slices.Contains(got.NotChecked, CodePkgLocked) || slices.Contains(got.NotChecked, CodePolicyChanged) {
+		t.Errorf("%+v", got)
+	}
+}
+
+// A lock that is a file with another link (or of another owner) is no lock of
+// the pairing's: the pass writes nothing for it, and its marker stays.
+func TestPassLockWithAnotherLinkIsRefused(t *testing.T) {
+	p := newPassT(t, "alpha")
+	l := filepath.Join(p.dir("alpha"), "lock")
+	if err := os.Link(l, filepath.Join(p.dir("alpha"), "lock2")); err != nil {
+		t.Fatal(err)
+	}
+	sum := p.run()
+	eq(t, "written", sum.Written, nil)
+	eq(t, "failed", sum.Failed, []string{"alpha"})
+	if _, ok := p.admin("alpha"); ok {
+		t.Error("written under a lock with two links")
 	}
 }
 

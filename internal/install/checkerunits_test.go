@@ -204,6 +204,7 @@ func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 	want := []string{
 		"systemd-tmpfiles --create -- /etc/tmpfiles.d/vettid-checker.conf /etc/tmpfiles.d/vettid-policycheck.conf /etc/tmpfiles.d/vettid-checker-work.conf",
 		"systemctl daemon-reload",
+		"systemctl disable -- vettid-policycheck.service", // an earlier build's enabling of the service
 		"systemctl enable -- vettid-checker-work.path",
 		"systemctl enable -- vettid-policycheck.timer vettid-policycheck.path vettid-policycheck-req.path",
 		"systemctl start -- vettid-checker-work.path",
@@ -301,6 +302,7 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 		"systemctl stop -- vettid-checker-two.path", "systemctl stop -- vettid-checker-two.service", "systemctl disable -- vettid-checker-two.path",
 		"systemctl stop -- vettid-policycheck.timer", "systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service", "systemctl reset-failed -- vettid-policycheck.service",
 		"systemctl disable -- vettid-policycheck.timer", "systemctl disable -- vettid-policycheck-req.path", "systemctl disable -- vettid-policycheck.path",
+		"systemctl disable -- vettid-policycheck.service",
 		"systemctl daemon-reload",
 	}; !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%v", f.calls)
@@ -885,5 +887,32 @@ func TestAddCheckerReportsTheLinkOfAWriteThatFailsAfterTheRename(t *testing.T) {
 	}
 	if want := []string{UnitDir + "/" + CheckerServiceUnit("work")}; !slices.Equal(replaced, want) {
 		t.Errorf("replaced %v, want %v", replaced, want)
+	}
+}
+
+// A host that ran an earlier build has the service in multi-user.target.wants
+// (a link, here a plain file): the last uninstall removes it even when the
+// unit file is already gone.
+func TestRemoveCheckerRemovesAnEarlierBuildsServiceLink(t *testing.T) {
+	f := newFakeHost(t)
+	if _, err := AddChecker(f.Host, "work"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(f.path(UnitDir + "/" + PolicyCheckServiceUnit)); err != nil {
+		t.Fatal(err)
+	}
+	wants := f.path(UnitDir + "/multi-user.target.wants")
+	if err := os.MkdirAll(wants, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(wants, PolicyCheckServiceUnit)
+	if err := os.WriteFile(link, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveChecker(f.Host, "work"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(link); err == nil {
+		t.Error("the link of the earlier build is left")
 	}
 }

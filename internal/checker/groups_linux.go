@@ -435,6 +435,18 @@ func dirNames(fd int, name string) ([]string, error) {
 	return f.Readdirnames(-1)
 }
 
+// readDirFD lists the folder an open descriptor names (the descriptor stays
+// the caller's), so a folder that was checked is the one that is read.
+func readDirFD(fd int) ([]os.DirEntry, error) {
+	d, err := openAt(fd, ".")
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(d), "")
+	defer f.Close()
+	return f.ReadDir(-1)
+}
+
 // readAt reads a file of a folder given by a descriptor, at most limit
 // bytes.
 func readAt(fd int, name string, limit int64) ([]byte, error) {
