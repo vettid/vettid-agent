@@ -220,6 +220,14 @@ type AdminPolicy struct {
 	Files    []FileDigest `json:"files"`
 	Rules    AdminRules   `json:"rules"`
 	Scan     AdminScan    `json:"subgid_scan"`
+	// Where and when the part was written (§11.4, "What an old clear stands
+	// for"; chosen; not in the spec's format): the boot's id, the time of the
+	// writing in CLOCK_BOOTTIME (nanoseconds), and the time of the last part
+	// that wasn't policycheck:deadline, which the pass's order goes by. "" and
+	// 0 where the writer had no clock.
+	BootID  string `json:"boot_id"`
+	Written int64  `json:"written_boottime"`
+	Order   int64  `json:"order_boottime"`
 }
 
 // AdminParts are the findings of the other checks, which the policy-check
@@ -257,6 +265,7 @@ func (p *AdminParts) Named() []struct {
 var (
 	codeRE   = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}(:[a-z0-9_.-]{1,40})?$`)
 	digestRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	bootIDRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
 func sortedUnique(l []string) []string {
@@ -421,6 +430,9 @@ func (f AdminFile) Validate() error {
 	// a policy that says clear says it only over a clean scan.
 	if !f.Policy.Scan.valid() || f.Policy.Scan.Verdict != ScanUndecided && (f.Policy.Subgid == "" || f.Policy.Nsswitch == "") ||
 		f.Policy.Result == ResultClear && f.Policy.Scan.Verdict != ScanClean {
+		return bad()
+	}
+	if f.Policy.BootID != "" && !bootIDRE.MatchString(f.Policy.BootID) || f.Policy.Written < 0 || f.Policy.Order < 0 {
 		return bad()
 	}
 	if len(f.Policy.Files) > maxAdminFiles {

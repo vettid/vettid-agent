@@ -46,12 +46,12 @@ func TestPolicyCodesAreValid(t *testing.T) {
 func TestAgreePolicy(t *testing.T) {
 	a, b := clearPolicy(hexD), clearPolicy(hexD)
 	a.Made, b.Made = 5, 9
-	if got, ok := AgreePolicy(a, b); !ok || got.Policy().Result != ResultClear || got.Policy().Made != 9 {
+	if got, ok := AgreePolicy(ran(a), ran(b)); !ok || got.Policy().Result != ResultClear || got.Policy().Made != 9 {
 		t.Fatalf("%v %+v", ok, got)
 	}
 	c := clearPolicy(hexD)
 	c.Files = []FileDigest{{Path: "/usr/bin/y", Digest: hexD}}
-	g, ok := AgreePolicy(a, c)
+	g, ok := AgreePolicy(ran(a), ran(c))
 	got := g.Policy()
 	if ok || got.Result != ResultNotChecked || !slices.Equal(got.NotChecked, []string{CodePolicyChanged}) ||
 		got.D != c.D || got.Files[0].Path != "/usr/bin/y" || got.Rules.Reason != RulesReasonChanged || got.Scan.Reason != ScanReasonChanged {
@@ -246,8 +246,44 @@ func TestManagerUnbuiltOverAForeignFile(t *testing.T) {
 	}
 }
 
-// agreed is what AgreePolicy makes of one check that agrees with itself.
+// ran is one run of a check that gives p.
+func ran(p AdminPolicy) CheckedPolicy {
+	return RunCheck(context.Background(), func(context.Context) AdminPolicy { return p })
+}
+
+// agreed is what AgreePolicy makes of two runs that agree.
 func agreed(p AdminPolicy) AgreedPolicy {
-	g, _ := AgreePolicy(p, p)
+	g, _ := AgreePolicy(ran(p), ran(p))
 	return g
+}
+
+// One run handed over twice is not two checks (§11.4): never agreed, never
+// clear, whatever the part says. The reverse order and a result no run made
+// are no agreement either, and a "not checked" one run is recorded as it is.
+func TestAgreePolicySealed(t *testing.T) {
+	one := ran(clearPolicy(hexD))
+	g, ok := AgreePolicy(one, one)
+	if ok || g.Policy().Result != ResultNotChecked || !slices.Equal(g.Policy().NotChecked, []string{CodePolicyChanged}) {
+		t.Fatalf("the same run twice: %v %+v", ok, g.Policy())
+	}
+	a, b := ran(clearPolicy(hexD)), ran(clearPolicy(hexD))
+	if _, ok := AgreePolicy(b, a); ok {
+		t.Error("a later run first agreed")
+	}
+	if _, ok := AgreePolicy(CheckedPolicy{}, CheckedPolicy{}); ok {
+		t.Error("no run agreed with no run")
+	}
+	if _, ok := AgreePolicy(a, b); !ok {
+		t.Error("two runs did not agree")
+	}
+	if _, ok := SettledPolicy(one); ok {
+		t.Error("a clear result settled without a second run")
+	}
+	nc := ran(NotCheckedPolicy(CodePolicyConfig))
+	if g, ok := SettledPolicy(nc); !ok || g.Policy().NotChecked[0] != CodePolicyConfig {
+		t.Errorf("a not-checked result did not settle: %v", ok)
+	}
+	if _, ok := SettledPolicy(CheckedPolicy{}); ok {
+		t.Error("no run settled")
+	}
 }
