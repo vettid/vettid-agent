@@ -42,7 +42,7 @@ func TestRootPkgManagerIsDpkg(t *testing.T) {
 // A `.policy` file that is a link into /etc/alternatives (Debian's firewalld,
 // once installed) is judged by the file it leads to, not by the link, which
 // update-alternatives makes and no package lists: the path unit is taken to
-// watch /etc/alternatives, as install writes it where the folder exists.
+// watch /etc/alternatives, as install always writes it.
 func TestRootPkgStockFilesCheckClean(t *testing.T) {
 	c := realDpkg(t)
 	c.AltWatched = func() bool { return true }

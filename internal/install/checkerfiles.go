@@ -135,14 +135,6 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 	if !channel.ValidName(n) {
 		return nil, errors.New("not a valid pairing name")
 	}
-	// The watch of /etc/alternatives is in the unit only where the folder is
-	// there now; a folder that appears later is in the unit at the next
-	// install (and the package check does not count a link through it until
-	// then).
-	alt := false
-	if st, err := os.Lstat(h.path(checker.AlternativesDir)); err == nil && st.IsDir() {
-		alt = true
-	}
 	for _, f := range []struct{ dir, name, text string }{
 		{TmpfilesDir, CheckerSharedTmpfiles, CheckerSharedTmpfilesText()},
 		{TmpfilesDir, PolicyCheckTmpfiles, PolicyCheckTmpfilesText()},
@@ -150,7 +142,7 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 		{UnitDir, CheckerServiceUnit(n), CheckerServiceText(n)},
 		{UnitDir, CheckerPathUnit(n), CheckerPathText(n)},
 		{UnitDir, PolicyCheckServiceUnit, PolicyCheckServiceText()},
-		{UnitDir, PolicyCheckPathUnit, PolicyCheckWatchText(alt)},
+		{UnitDir, PolicyCheckPathUnit, PolicyCheckWatchText()},
 		{UnitDir, PolicyCheckReqPathUnit, PolicyCheckReqPathText()},
 		{UnitDir, PolicyCheckTimerUnit, PolicyCheckTimerText()},
 	} {

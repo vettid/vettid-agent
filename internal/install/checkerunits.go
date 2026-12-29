@@ -140,21 +140,22 @@ var polkitBases = []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/p
 // Also watched: each of the allowed helper programs (checker.HelperPrograms,
 // a fixed list).
 //
-// With alternatives the unit also watches /etc/alternatives
-// (checker.AlternativesDir): a link in an actions folder may lead through one
-// link there (Debian's firewalld does), and update-alternatives retargets it
-// without touching a polkit folder. Install gives true only where the folder
-// is there (AddChecker): systemd would watch /etc, the nearest parent, for a
-// folder that is absent, and /etc changes often (measured: useradd starts the
-// unit). The package check counts such a link only when the unit it runs under
-// has this line (chosen; not in the spec).
-func PolicyCheckWatchText(alternatives bool) string {
-	return policyCheckWatchText(checker.HelperPrograms(), alternatives)
+// The unit also watches /etc/alternatives (checker.AlternativesDir), always:
+// a link in an actions folder may lead through one link there (Debian's
+// firewalld does), and update-alternatives retargets it without touching a
+// polkit folder. Where the folder is absent systemd watches /etc, the nearest
+// parent, but starts the unit only when the path itself appears (measured:
+// seven other changes in /etc started no pass, and creating the folder started
+// one), so the line costs nothing there and a folder that appears later is
+// watched at once. The package check counts such a link only when the unit it
+// runs under has this line (chosen; not in the spec).
+func PolicyCheckWatchText() string {
+	return policyCheckWatchText(checker.HelperPrograms())
 }
 
 // policyCheckWatchText is PolicyCheckWatchText for the given helper programs
 // (tests give their own).
-func policyCheckWatchText(helpers []string, alternatives bool) string {
+func policyCheckWatchText(helpers []string) string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	w("[Unit]")
@@ -173,9 +174,7 @@ func policyCheckWatchText(helpers []string, alternatives bool) string {
 		}
 		w("PathChanged=%s", v)
 	}
-	if alternatives {
-		w("PathChanged=%s", checker.AlternativesDir)
-	}
+	w("PathChanged=%s", checker.AlternativesDir)
 	w("PathChanged=/etc/subgid")
 	w("PathChanged=/etc/nsswitch.conf")
 	// The group sources (§11.4, "Group sources"): the five userdb folders,
