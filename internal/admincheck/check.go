@@ -150,7 +150,7 @@ type Config struct {
 // "/run/systemd" is all of it: the unit puts an empty tmpfs over the folder
 // (systemd's private socket and Manager socket, the userdb sockets and every
 // other entry are not there), and binds back only the journal's three sockets,
-// notify, the resolver's folder and the empty nodes, none of which the check
+// notify, the resolver's two files and kept sockets, and the empty nodes, none of which the check
 // reads; the whole folder counts as unread, which only errs towards "could not
 // check". A path under it that is not there is hidden, so the absence of
 // /run/systemd/private is no sign of anything.
