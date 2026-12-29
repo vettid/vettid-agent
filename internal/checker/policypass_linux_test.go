@@ -46,6 +46,7 @@ type passT struct {
 	failPut  func(name string) error
 	failDel  func(name string) error
 	failAdm  func() error
+	onWait   func() // runs in each wait of the pass
 }
 
 func newPassT(t *testing.T, names ...string) *passT {
@@ -114,7 +115,11 @@ func newPassT(t *testing.T, names ...string) *passT {
 			p.mu.Lock()
 			p.waits = append(p.waits, d)
 			p.now += int64(d)
+			hook := p.onWait
 			p.mu.Unlock()
+			if hook != nil {
+				hook()
+			}
 			time.Sleep(time.Millisecond)
 			return ctx.Err()
 		},
@@ -417,27 +422,53 @@ func TestPassDeadlineLateWritesOneEndAndKeepsTheOrder(t *testing.T) {
 	eq(t, "order of the next pass", p.order, []string{"alpha", "bravo", "charlie"})
 }
 
+// The marker is set again after the lock is taken: one taken away while the
+// pass waited for the lock (as install's good write does) is there when the
+// write is made, and gone after it.
+func TestPassMarkerSetAgainAfterTheLock(t *testing.T) {
+	p := newPassT(t, "alpha")
+	p.env.LockWait = time.Second
+	rel := p.hold("alpha")
+	p.onWait = func() {
+		if len(p.markers()) == 1 { // during the wait for the lock: the marker is taken away
+			if err := p.env.State.ClearMarker("alpha"); err != nil {
+				t.Error(err)
+			}
+			rel()
+			p.onWait = nil
+		}
+	}
+	var atWrite []string
+	p.failAdm = func() error { atWrite = p.markers(); return nil }
+	sum := p.run()
+	eq(t, "written", sum.Written, []string{"alpha"})
+	eq(t, "markers at the write", atWrite, []string{"alpha"})
+	eq(t, "markers after", p.markers(), nil)
+}
+
 // The late end is one absolute end: a lock that stays held is given up at it
 // (admin.json as it was, the marker stays, the record has no end), however
 // many pairings are waiting.
 func TestPassLateEndIsAbsolute(t *testing.T) {
-	p := newPassT(t, "alpha", "bravo")
+	p := newPassT(t, "alpha", "bravo", "charlie", "delta")
 	p.seed("alpha", bootA, 100, 100)
 	p.env.PassTime = 20 * time.Millisecond
-	p.env.LateTime = 150 * time.Millisecond
+	p.env.LateTime = 300 * time.Millisecond
 	p.round = func(ctx context.Context) *PkgRound {
 		<-ctx.Done()
 		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
 	}
-	p.hold("alpha")
-	p.hold("bravo")
+	for _, n := range []string{"alpha", "bravo", "charlie", "delta"} {
+		p.hold(n)
+	}
 	start := time.Now()
 	sum := p.run()
-	if d := time.Since(start); d > 2*time.Second {
-		t.Errorf("took %v", d)
+	// one end for all four: not LateTime for each
+	if d := time.Since(start); d > 700*time.Millisecond {
+		t.Errorf("took %v, more than one end of %v", d, p.env.LateTime)
 	}
-	eq(t, "failed", sum.Failed, []string{"bravo", "alpha"}) // bravo has no part: oldest
-	eq(t, "markers", p.markers(), []string{"alpha", "bravo"})
+	eq(t, "failed", sum.Failed, []string{"bravo", "charlie", "delta", "alpha"}) // the others have no part: oldest, by name
+	eq(t, "markers", p.markers(), []string{"alpha", "bravo", "charlie", "delta"})
 	got, _ := p.admin("alpha")
 	if got.Result != ResultClear {
 		t.Errorf("admin.json changed: %+v", got)
