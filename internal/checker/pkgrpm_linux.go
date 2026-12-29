@@ -288,6 +288,12 @@ func (r *Rpm) WaitLock(ctx context.Context) error {
 	if err != nil {
 		return clockErr(err)
 	}
+	limit := lockLimit(ctx, r.LockWait)
+	defer func() { // the pass's one wait for the lock is spent as it is waited
+		if now, err := r.Now(); err == nil {
+			lockCharge(ctx, time.Duration(now-start))
+		}
+	}()
 	for {
 		held, err := r.lockHeld(ctx)
 		if err != nil {
@@ -300,7 +306,7 @@ func (r *Rpm) WaitLock(ctx context.Context) error {
 		if err != nil {
 			return clockErr(err)
 		}
-		if now-start >= int64(r.LockWait) {
+		if now-start >= int64(limit) {
 			return fmt.Errorf("%w: %s is held", ErrPkgLocked, r.lockText())
 		}
 		if err := r.Sleep(ctx, r.Poll); err != nil {

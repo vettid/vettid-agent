@@ -97,6 +97,12 @@ func (d *Dpkg) WaitLock(ctx context.Context) error {
 	if err != nil {
 		return clockErr(err)
 	}
+	limit := lockLimit(ctx, d.LockWait)
+	defer func() { // the pass's one wait for the lock is spent as it is waited
+		if now, err := d.Now(); err == nil {
+			lockCharge(ctx, time.Duration(now-start))
+		}
+	}()
 	for {
 		held, err := d.lockHeld()
 		if err != nil {
@@ -109,7 +115,7 @@ func (d *Dpkg) WaitLock(ctx context.Context) error {
 		if err != nil {
 			return clockErr(err)
 		}
-		if now-start >= int64(d.LockWait) {
+		if now-start >= int64(limit) {
 			return ErrPkgLocked
 		}
 		if err := d.Sleep(ctx, d.Poll); err != nil {
