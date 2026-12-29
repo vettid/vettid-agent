@@ -805,9 +805,14 @@ func TestAcceptKeepsADetailOnlyForGroupsDifferAndRuleReaches(t *testing.T) {
 	}{
 		"groups_differ": {func(*checker.Result) {}, "pid 7 (sleep)"},
 		"groups_proc":   {func(r *checker.Result) { r.NotChecked = []string{checker.CodeGroupsProc} }, ""},
-		"another code":  {func(r *checker.Result) { r.NotChecked = []string{checker.CodeBus} }, ""},
-		"two codes":     {func(r *checker.Result) { r.NotChecked = []string{checker.CodeGroupsDiffer, checker.CodeBus} }, ""},
-		"made safe":     {func(r *checker.Result) { r.Detail = "pid 7 (a\nb)" }, "pid 7 (a?b)"},
+		"groups_source": {func(r *checker.Result) {
+			r.NotChecked = []string{checker.CodeGroupsSource}
+			r.Detail = "sss:/var/lib/sss/mc/group"
+		}, "sss:/var/lib/sss/mc/group"},
+		"groups_db":    {func(r *checker.Result) { r.NotChecked = []string{checker.CodeGroupsDB} }, ""},
+		"another code": {func(r *checker.Result) { r.NotChecked = []string{checker.CodeBus} }, ""},
+		"two codes":    {func(r *checker.Result) { r.NotChecked = []string{checker.CodeGroupsDiffer, checker.CodeBus} }, ""},
+		"made safe":    {func(r *checker.Result) { r.Detail = "pid 7 (a\nb)" }, "pid 7 (a?b)"},
 		"rule_reaches_process": {func(r *checker.Result) {
 			r.NotChecked, r.Detail = []string{checker.CodeRuleReachesProcess}, "/etc/polkit-1/rules.d/50-a.rules:2"
 		}, "/etc/polkit-1/rules.d/50-a.rules:2"},

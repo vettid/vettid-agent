@@ -20,6 +20,7 @@ func TestUnbuiltPolicyScanVerdicts(t *testing.T) {
 		polk := filepath.Join(fx.dir, "polk")
 		os.MkdirAll(filepath.Join(polk, "etc/polkit-1/rules.d"), 0o755)
 		in := InputsUnder(polk)
+		in.Root = fx.sc.GroupsRoot // the sources the scan reads
 		return fx, func() AdminPolicy {
 			return UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)(context.Background())
 		}
@@ -105,6 +106,7 @@ func TestRecordPolicyScansOnce(t *testing.T) {
 	fx := newScanFx(t, "alice:100:5\n")
 	fx.resolved[101] = "grp"
 	in := InputsUnder(filepath.Join(fx.dir, "polk"))
+	in.Root = fx.sc.GroupsRoot
 	check := UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)
 	if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
 		t.Fatal(err)
@@ -125,6 +127,7 @@ func TestRecordPolicyScanFileChangesBetweenChecks(t *testing.T) {
 	e := newAdminEnv(t)
 	fx := newScanFx(t, "alice:100:5\n")
 	in := InputsUnder(filepath.Join(fx.dir, "polk"))
+	in.Root = fx.sc.GroupsRoot
 	check := UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)
 	e.w.Wait = func(context.Context, time.Duration) error {
 		fx.write("subgid", "alice:100:5\nalice:900:5\n")

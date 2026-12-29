@@ -267,6 +267,9 @@ func (lr *linuxRuns) notCheckedText() string {
 	if lr.checkerCode == checker.CodeGroupsDiffer {
 		return textGroupsDiffer(lr.checkerDetail)
 	}
+	if lr.checkerCode == checker.CodeGroupsSource {
+		return textGroupsSource(lr.checkerDetail)
+	}
 	if lr.checkerCode == checker.CodeRuleReachesProcess {
 		return textRuleReaches(lr.checkerDetail)
 	}
@@ -389,6 +392,19 @@ func textGroupsDiffer(detail string) string {
 		t += " (" + d + ")"
 	}
 	return t + ", so this run or proxy is refused. Sign out and in again, or end that process, and try again."
+}
+
+// textGroupsSource is the refusal for a group source other than the local group
+// file (AGENT-LINUX-RUNTIME §11.4, "Group sources"): the first names the
+// source from the detail, the second is for a refusal with none to name (no
+// group: line, an unreadable file, an unknown action, a change during the
+// read). Both texts are a proposal,
+// for approval; the code name's spec text follows in a later AGENT-LINUX-RUNTIME round.
+func textGroupsSource(detail string) string {
+	if d := checker.SafeDetail(detail); d != "" {
+		return "The administrator check can't be done because this computer may also take group memberships from \"" + d + "\". Only the local group file is supported, so this run or proxy is refused. This is not your doing. Tell your administrator."
+	}
+	return "The administrator check can't be done because it couldn't be shown that this computer takes group memberships only from the local group file, so this run or proxy is refused. This is not your doing. Try again in a minute. If it stays, tell your administrator."
 }
 
 // textRuleReaches is the refusal for polkit rules that can't be shown to

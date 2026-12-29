@@ -18,7 +18,7 @@ func sampleAdmin() AdminFile {
 	f := AdminFile{V: 1, Made: 9, Result: ResultAdmin}
 	f.Policy = AdminPolicy{
 		AdminPart: AdminPart{Made: 9, Result: ResultNotChecked, NotChecked: []string{"external:policycheck", "checker:no_digest"}, Reported: []string{"x"}},
-		D:         hexD, M: hexD, Subgid: hexD, Nsswitch: hexD,
+		D:         hexD, M: hexD, Subgid: hexD, Nsswitch: hexD, GroupSrc: hexD,
 		Files: []FileDigest{{Path: "/usr/bin/a", Digest: hexD}, {Path: "/usr/share/polkit-1/actions/b.policy", Digest: hexD, Link: "../x/b.policy"}},
 	}
 	f.Parts = AdminParts{

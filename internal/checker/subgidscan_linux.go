@@ -143,11 +143,15 @@ type SubgidScanner struct {
 	Getent GetentFunc
 	// Limit is the time for the whole scan; 0 is SubgidScanLimit.
 	Limit time.Duration
+	// GroupsRoot is the folder the group sources are read under ("" is the
+	// system's: tests give another).
+	GroupsRoot string
 
 	mu     sync.Mutex
 	done   bool
 	sub    string // the digests the answer was read under
 	nss    string
+	gsrc   string // and the group sources' digest the caller read
 	res    AdminScan
 	detail string
 	group  string
@@ -158,7 +162,8 @@ func NewSubgidScanner(uid uint32) *SubgidScanner {
 	return &SubgidScanner{UID: uid, Passwd: "/etc/passwd", Subgid: SubgidPath, Nsswitch: NsswitchPath}
 }
 
-// Detail names the range and the group of an overlap, and is empty for any
+// Detail names the range and the group of an overlap, or the group source
+// that refused the scan (§11.4, "Group sources"), and is empty for any
 // other answer. It is for a log or the member's status, never for the file
 // (a group's name is a file's text).
 func (s *SubgidScanner) Detail() string {
@@ -179,17 +184,34 @@ func (s *SubgidScanner) Group() string {
 // scan. A later call gives the kept answer if it is given the same digests
 // and "undecided: changed" if not (the files changed between the checks), so
 // a verdict never stands for files it did not read.
+//
+// The answer is also bound to the group sources (§11.4, "Group sources"):
+// Verdict reads them as it is called, and VerdictWith takes the reading the
+// caller made, so a call that finds them changed gets "changed" too.
 func (s *SubgidScanner) Verdict(ctx context.Context, sub, nss string) AdminScan {
+	return s.VerdictWith(ctx, sub, nss, ReadGroupSources(s.GroupsRoot))
+}
+
+// VerdictWith is Verdict with the group sources the caller read before the
+// scan. A refusal in that reading is the answer (undecided, the source in
+// Detail) and nothing is kept; otherwise the answer is clean only if the
+// caller's digest, the scan's reading before and its reading after all agree,
+// so the digest recorded is always the state the scan stood on.
+func (s *SubgidScanner) VerdictWith(ctx context.Context, sub, nss string, gs GroupSources) AdminScan {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if gs.Refuse {
+		s.detail = gs.Detail
+		return UndecidedScan(ScanReasonGroupsSource)
+	}
 	if s.done {
-		if sub != s.sub || nss != s.nss {
+		if sub != s.sub || nss != s.nss || gs.Digest != s.gsrc {
 			return UndecidedScan(ScanReasonChanged)
 		}
 		return s.res
 	}
-	s.done, s.sub, s.nss = true, sub, nss
-	s.res = s.scan(ctx, sub, nss)
+	s.done, s.sub, s.nss, s.gsrc = true, sub, nss, gs.Digest
+	s.res = s.scan(ctx, sub, nss, gs.Digest)
 	return s.res
 }
 
@@ -242,7 +264,24 @@ func LoadSubgid(subgid, passwd string, uid uint32) (SubgidState, error) {
 	return SubgidState{Sum: sum, Ranges: r}, nil
 }
 
-func (s *SubgidScanner) scan(ctx context.Context, sub, nss string) AdminScan {
+// scan is scanFiles between two readings of the group sources (§11.4, "Group
+// sources"): getent asks every source, so /etc/group must be the only one. A
+// source that isn't is undecided (its name goes to Detail), and so is a change
+// in them during the scan.
+func (s *SubgidScanner) scan(ctx context.Context, sub, nss, gsrc string) AdminScan {
+	var res AdminScan
+	gs, changed := aroundGroupSources(s.GroupsRoot, func() { res = s.scanFiles(ctx, sub, nss) })
+	switch {
+	case gs.Refuse:
+		s.detail = gs.Detail
+		return UndecidedScan(ScanReasonGroupsSource)
+	case changed || gs.Digest != gsrc:
+		return UndecidedScan(ScanReasonChanged)
+	}
+	return res
+}
+
+func (s *SubgidScanner) scanFiles(ctx context.Context, sub, nss string) AdminScan {
 	if sub == "" || nss == "" {
 		return UndecidedScan(ScanReasonNoDigest)
 	}

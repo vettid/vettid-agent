@@ -16,7 +16,7 @@ import (
 
 func (f *fakeProc) scanSubgid(accept SubgidAccept, subset bool) (string, string) {
 	db := func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }
-	return (&ProcGroups{Proc: f.root, DB: db, statOwner: f.statOwner, fstatOwner: f.fstatOwner, Subgid: accept}).ScanSubset(context.Background(), 1000, subset)
+	return (&ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, DB: db, statOwner: f.statOwner, fstatOwner: f.fstatOwner, Subgid: accept}).ScanSubset(context.Background(), 1000, subset)
 }
 
 const containerMap = "         0       1000          1\n         1     100000      65536\n"

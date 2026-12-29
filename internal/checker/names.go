@@ -93,6 +93,11 @@ const (
 	CodeGroupsDiffer = "checker:groups_differ" // a process of the member holds groups other than the group database gives
 	CodeGroupsProc   = "checker:groups_proc"   // /proc could not be scanned as §11.4 requires
 	CodeGroupsDB     = "checker:groups_db"     // the member's groups could not be read from the group database
+	// CodeGroupsSource is a group source other than the local group file, a
+	// change in the sources during the scan, or an unreadable nsswitch.conf
+	// (§11.4, "Group sources"). The spec's text for the code name follows in
+	// a later AGENT-LINUX-RUNTIME round.
+	CodeGroupsSource = "checker:groups_source"
 )
 
 // CodeRuleReachesProcess is a rules file polkitd may load that is not our
@@ -393,3 +398,20 @@ func SafeName(s string) string {
 	}
 	return string(b)
 }
+
+// userdbFolders hold the drop-in records systemd's userdb reads (§11.4,
+// "Group sources").
+var userdbFolders = []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/lib/userdb", "/usr/local/lib/userdb"}
+
+// GroupSourceWatch are the folders the policy check's path unit watches for
+// the group sources (§2, §11.4 "Group sources"): the five userdb folders,
+// the services of systemd's userdb, nscd's folders and sssd's.
+var GroupSourceWatch = append(append([]string{}, userdbFolders...),
+	homedFolder, "/run/systemd/userdb", "/run/nscd", "/var/run/nscd", "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss/mc", "/var/lib/sss/pipes")
+
+// homedFolder holds systemd-homed's identities: a record there with the
+// member's own name adds its memberOf (§11.4, "Group sources").
+const (
+	homedFolder       = "/var/lib/systemd/home"
+	homedRecordSuffix = ".identity"
+)

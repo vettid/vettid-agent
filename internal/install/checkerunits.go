@@ -147,6 +147,12 @@ func PolicyCheckWatchText() string {
 	}
 	w("PathChanged=/etc/subgid")
 	w("PathChanged=/etc/nsswitch.conf")
+	// The group sources (§11.4, "Group sources"): the five userdb folders,
+	// the services of systemd's userdb, nscd's and sssd's folders. systemd
+	// watches the nearest existing parent of one that is absent.
+	for _, p := range checker.GroupSourceWatch {
+		w("PathChanged=%s", p)
+	}
 	w("TriggerLimitIntervalSec=2s")
 	w("TriggerLimitBurst=200")
 	w("")

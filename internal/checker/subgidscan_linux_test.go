@@ -42,7 +42,7 @@ func newScanFx(t *testing.T, subgid string) *scanFx {
 	if subgid != "" {
 		fx.write("subgid", subgid)
 	}
-	fx.sc = &SubgidScanner{UID: 1000, Passwd: fx.path("passwd"), Subgid: fx.path("subgid"), Nsswitch: fx.path("nsswitch.conf"), Getent: fx.getent}
+	fx.sc = &SubgidScanner{UID: 1000, Passwd: fx.path("passwd"), Subgid: fx.path("subgid"), Nsswitch: fx.path("nsswitch.conf"), Getent: fx.getent, GroupsRoot: passRoot(t)}
 	return fx
 }
 

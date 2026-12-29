@@ -69,7 +69,12 @@ func TestHelperScanDecidesAClearResult(t *testing.T) {
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (a?b) gid 4" || len(r.Admin) != 0 {
 		t.Errorf("differs: %+v", r)
 	}
-	// What the checker's scan says for /proc or the database is not
+	// groups_source names the group source (§11.4, "Group sources"), made safe.
+	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, checker.CodeGroupsSource, "sss:/var/lib/sss/mc/gr\np"))(fullScan())
+	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsSource}) || r.Detail != "sss:/var/lib/sss/mc/gr?p" {
+		t.Errorf("groups_source: %+v", r)
+	}
+	// What the checker's scan says for /proc or the budget is not
 	// detailed to the member.
 	for _, code := range []string{checker.CodeGroupsProc, checker.CodeGroupsDB, checker.CodeBudget} {
 		r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, code, "pid 7 (x)"))(fullScan())
@@ -122,7 +127,14 @@ func TestHelperScanOverrunIsBudget(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the scan was given no time limit")
 	}
-	// The real scan, with a context that has ended, says the same.
+	// The real scan, with a context that has ended, says the same. It reads
+	// the group sources under a root of its own (an ordinary user can't read
+	// every folder of a stock install).
+	root := t.TempDir()
+	os.MkdirAll(root+"/etc", 0o755)
+	os.WriteFile(root+"/etc/nsswitch.conf", []byte("passwd: files\ngroup: files\n"), 0o644)
+	groupsRoot = root
+	defer func() { groupsRoot = "" }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if code, _ := scanGroups(ctx, uint32(os.Getuid()), managerFrom(0, 0), 0); code != checker.CodeBudget && code != checker.CodeGroupsDB && code != checker.CodeGroupsProc {

@@ -10,7 +10,7 @@ package checker
 //
 //	{"v":1,"made":<unix seconds>,"result":"clear"|"admin"|"not_checked",
 //	 "policy":{"made":..,"result":..,"admin":[..],"not_checked":[..],"reported":[..],
-//	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>",
+//	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>","groupsrc":"<sha-256>",
 //	           "files":[{"path":"/..","digest":"<sha-256>","link":"<target>"},..]},
 //	 "parts":{"groups":{..},"kubernetes":{..},"pam":{..},"snapd":{..},"sudo":{..}}}
 //
@@ -151,16 +151,17 @@ const (
 	ScanOverlap   = "overlap"   // a gid of a range resolves to a group
 	ScanUndecided = "undecided" // the scan could not be made or its answer could not be relied on
 
-	ScanReasonOverlap  = "external:subgid_overlap"
-	ScanReasonUnread   = "external:subgid_unread"    // /etc/subgid, or /etc/passwd where it is needed, can't be read
-	ScanReasonSyntax   = "external:subgid_syntax"    // a line of the member's is not name:start:count in plain decimals
-	ScanReasonNoGetent = "external:subgid_no_getent" // getent can't be started
-	ScanReasonGetent   = "external:subgid_getent"    // getent exited other than 0 or 2, or answered against its exit
-	ScanReasonTimeout  = "external:subgid_timeout"   // the time limit of the scan passed
-	ScanReasonCanceled = "external:subgid_canceled"  // the caller's context ended it
-	ScanReasonChanged  = "external:subgid_changed"   // a digest changed between the readings
-	ScanReasonNoDigest = "external:subgid_no_digest"
-	ScanReasonUnset    = "external:subgid_not_run" // the field was not set, or no scan was made
+	ScanReasonOverlap      = "external:subgid_overlap"
+	ScanReasonUnread       = "external:subgid_unread"        // /etc/subgid, or /etc/passwd where it is needed, can't be read
+	ScanReasonSyntax       = "external:subgid_syntax"        // a line of the member's is not name:start:count in plain decimals
+	ScanReasonNoGetent     = "external:subgid_no_getent"     // getent can't be started
+	ScanReasonGetent       = "external:subgid_getent"        // getent exited other than 0 or 2, or answered against its exit
+	ScanReasonTimeout      = "external:subgid_timeout"       // the time limit of the scan passed
+	ScanReasonCanceled     = "external:subgid_canceled"      // the caller's context ended it
+	ScanReasonChanged      = "external:subgid_changed"       // a digest changed between the readings
+	ScanReasonGroupsSource = "external:subgid_groups_source" // a group source other than /etc/group (§11.4, "Group sources")
+	ScanReasonNoDigest     = "external:subgid_no_digest"
+	ScanReasonUnset        = "external:subgid_not_run" // the field was not set, or no scan was made
 )
 
 // AdminScan is the subgid scan's verdict and why: "clean" with an empty
@@ -218,6 +219,7 @@ type AdminPolicy struct {
 	M        string       `json:"m"`
 	Subgid   string       `json:"subgid"`
 	Nsswitch string       `json:"nsswitch"`
+	GroupSrc string       `json:"groupsrc"` // GroupSources.Digest
 	Files    []FileDigest `json:"files"`
 	Rules    AdminRules   `json:"rules"`
 	Scan     AdminScan    `json:"subgid_scan"`
@@ -423,7 +425,7 @@ func (f AdminFile) Validate() error {
 	}
 	// A digest that could not be made is "": only a part that says it could
 	// not check holds one.
-	for _, d := range []string{f.Policy.D, f.Policy.M, f.Policy.Subgid, f.Policy.Nsswitch} {
+	for _, d := range []string{f.Policy.D, f.Policy.M, f.Policy.Subgid, f.Policy.Nsswitch, f.Policy.GroupSrc} {
 		if d == "" && f.Policy.Result != ResultNotChecked || d != "" && !digestRE.MatchString(d) {
 			return bad()
 		}

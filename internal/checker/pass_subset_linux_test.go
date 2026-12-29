@@ -91,7 +91,7 @@ func subsetEnv(t *testing.T, rule string) (*env, *fileSource, *int) {
 	f.proc(10, statusText("a", 1, 1000, 1000, 1000))
 	db := func(uint32) (uint32, []uint32, error) { return 1000, []uint32{1000, 4, 27}, nil }
 	e.cfg.Member = func() (uint32, error) { return 1000, nil }
-	e.cfg.Groups = &ProcGroups{Proc: f.root, DB: db, statOwner: f.statOwner, fstatOwner: f.fstatOwner}
+	e.cfg.Groups = &ProcGroups{GroupsRoot: passRoot(f.t), Proc: f.root, DB: db, statOwner: f.statOwner, fstatOwner: f.fstatOwner}
 	src := &fileSource{}
 	e.cfg.RulesSource = src
 	asks := new(int)

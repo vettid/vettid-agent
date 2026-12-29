@@ -175,11 +175,16 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 		if p.Nsswitch, err = FileSum(nsswitch, now, int64(time.Second)); err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoNsswitch)
 		}
+		// The digest of what decides in the group sources (§11.4, "Group
+		// sources"), recorded for the run-start comparison, which isn't wired
+		// yet; made whether they pass.
+		gsr := ReadGroupSources(in.Root)
+		p.GroupSrc = gsr.Digest
 		if ctx.Err() != nil {
 			return NotCheckedPolicy(CodePolicyDeadline)
 		}
 		if sc != nil {
-			p.Scan = sc.Verdict(ctx, p.Subgid, p.Nsswitch)
+			p.Scan = sc.VerdictWith(ctx, p.Subgid, p.Nsswitch, gsr)
 			if ctx.Err() != nil { // a cut-short scan is the deadline's, whatever it says
 				return NotCheckedPolicy(CodePolicyDeadline)
 			}
