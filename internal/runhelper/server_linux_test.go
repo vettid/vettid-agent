@@ -379,12 +379,12 @@ func TestServeStaysForAConnectionAcceptedBeforeTheEnd(t *testing.T) {
 	t.Cleanup(cancel)
 	hold := make(chan struct{})
 	entered := make(chan struct{})
-	old := beforeEnded
-	t.Cleanup(func() { beforeEnded = old })
+	t.Cleanup(func() { beforeEnded.Store(nil) })
 	var first sync.Once
-	beforeEnded = func() {
+	holdEnd := func() {
 		first.Do(func() { close(entered); <-hold })
 	}
+	beforeEnded.Store(&holdEnd)
 	done := make(chan error, 1)
 	go func() { done <- h.Serve(ctx, l) }()
 	dial := func() *Conn {

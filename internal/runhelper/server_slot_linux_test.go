@@ -4,6 +4,7 @@ package runhelper
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"sync"
@@ -257,5 +258,172 @@ func TestPlaceIsFreeBeforeTheCloseOnEveryExit(t *testing.T) {
 				t.Fatalf("holder %d at the end", h.holder)
 			}
 		})
+	}
+}
+
+// holderFreeWithin polls the helper's place until it is free, up to d.
+func holderFreeWithin(h *Helper, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for {
+		h.mu.Lock()
+		free := h.holder == 0
+		h.mu.Unlock()
+		if free {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// slowRetryHelper is a helper whose slot 1 is out of use (a stuck key) and
+// whose idle retry blocks in the cleanup until the returned func is called.
+func slowRetryHelper(t *testing.T) (h *Helper, entered chan struct{}, unblock func()) {
+	t.Helper()
+	h = testHelper(t)
+	h.cfg.RetryEvery = 10 * time.Millisecond
+	h.slots[0].reasons = []string{ReasonKeys}
+	entered = make(chan struct{})
+	block := make(chan struct{})
+	var once, once2 sync.Once
+	h.cfg.Cleaners[0].Keys = func() bool {
+		once.Do(func() { close(entered) })
+		<-block
+		return false
+	}
+	unblock = func() { once2.Do(func() { close(block) }) }
+	t.Cleanup(unblock)
+	return h, entered, unblock
+}
+
+// A slot's idle retry that is slow does not keep the place: a connector
+// that closed and dials again is served at once.
+func TestSlowIdleRetryDoesNotRefuseTheNextConnection(t *testing.T) {
+	h, entered, unblock := slowRetryHelper(t)
+	dial, _ := slotServer(t, h)
+	c1 := dial()
+	if err := served(c1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the idle retry did not start")
+	}
+	c1.Close()
+	if !holderFreeWithin(h, 2*time.Second) {
+		t.Fatal("the place was not given back while the idle retry was slow")
+	}
+	c2 := dial()
+	_ = c2.SetDeadline(time.Now().Add(2 * time.Second))
+	if err := served(c2); err != nil {
+		t.Fatalf("the next connection was refused: %v", err)
+	}
+	unblock()
+}
+
+// A request sent after a hidden path, while the idle retry is slow, fails
+// at once (the connection is closed) and is not left unanswered.
+func TestRequestAfterAHiddenPathFailsAtOnceWhileTheIdleRetryIsSlow(t *testing.T) {
+	h, entered, unblock := slowRetryHelper(t)
+	dial, _ := slotServer(t, h)
+	c1 := dial()
+	if err := served(c1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the idle retry did not start")
+	}
+	h.onHidden("test")
+	// The connection ends by the hidden path; a request after that finds it
+	// closed.
+	time.Sleep(200 * time.Millisecond)
+	id, _ := NewRunID()
+	_ = c1.Send(Message{Type: TypeCheck, Run: id})
+	start := time.Now()
+	_ = c1.SetDeadline(time.Now().Add(3 * time.Second))
+	for {
+		if _, _, err := c1.Read(); err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatal("the request was left unanswered")
+			}
+			break
+		}
+	}
+	if d := time.Since(start); d > 1500*time.Millisecond {
+		t.Errorf("the failure took %v", d)
+	}
+	unblock()
+}
+
+// The place is not given back while a goroutine of the connection that the
+// teardown waits for (here the hidden-path watcher, held in the wait for a
+// run's end) is still going.
+func TestPlaceIsKeptWhileTheConnectionsWatcherGoes(t *testing.T) {
+	h := testHelper(t)
+	h.live.Add(1) // a run that has not ended
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			h.live.Done()
+		}
+	})
+	dial, _ := slotServer(t, h)
+	c1 := dial()
+	if err := served(c1); err != nil {
+		t.Fatal(err)
+	}
+	h.onHidden("test") // the watcher waits in h.live.Wait()
+	time.Sleep(100 * time.Millisecond)
+	c1.Close()
+	if holderFreeWithin(h, 300*time.Millisecond) {
+		t.Fatal("the place was given back with the connection's watcher still going")
+	}
+	released = true
+	h.live.Done()
+	if !holderFreeWithin(h, 5*time.Second) {
+		t.Fatal("the place was not given back after the watcher ended")
+	}
+}
+
+// The place is given back only after the connection's runs and checks have
+// ended.
+func TestPlaceIsFreeOnlyAfterTheRunsHaveEnded(t *testing.T) {
+	h := testHelper(t)
+	release := make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free)
+	started := make(chan struct{})
+	h.cfg.Admin = func(uint32) AdminResult {
+		close(started)
+		<-release
+		return AdminResult{Result: AdminClear, Gen: 1}
+	}
+	dial, _ := slotServer(t, h)
+	c1 := dial()
+	if err := served(c1); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := NewRunID()
+	if err := c1.Send(Message{Type: TypeCheck, Run: id}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the check did not start")
+	}
+	c1.Close()
+	if holderFreeWithin(h, 300*time.Millisecond) {
+		t.Fatal("the place was given back while a check was still going")
+	}
+	free()
+	if !holderFreeWithin(h, 5*time.Second) {
+		t.Fatal("the place was not given back after the check ended")
 	}
 }

@@ -27,8 +27,8 @@ import (
 )
 
 // beforeEnded is a test seam: between a connection's end and the signal
-// that tells Serve of it.
-var beforeEnded = func() {}
+// that tells Serve of it. Atomic, like the seams below.
+var beforeEnded atomic.Pointer[func()]
 
 // afterSlotFreed is a test seam: after a connection has given back its
 // place and before it closes the socket. afterConnClosed is another: after
@@ -436,7 +436,7 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 			// socket is closed: a connector that sees the close may open
 			// its next connection at once.
 			h.serveConnHolding(ctx, conn, token)
-			beforeEnded()
+			runSeam(&beforeEnded)
 			ended <- struct{}{}
 		}()
 	}
@@ -637,9 +637,12 @@ func (h *Helper) freeSlot(token uint64) {
 // serveConnHolding is one connection's life. The connection with a token
 // holds the helper's place (token 0: none). Whatever way it ends (the
 // connector's close, an error, a panic, the cancel of ctx), the deferred
-// teardown ends its runs and its goroutines, gives the place back, and only
-// then closes the socket, so nothing of it touches the helper's state once
-// the next connection can be accepted.
+// teardown ends its runs, checks and watcher goroutines, gives the place
+// back, and only then closes the socket. The idle-retry goroutine is not
+// waited for: a retry can take seconds (a slot's cgroup or keys), and the
+// next connection must not be refused for it. A retry still going when the
+// place is free touches only the helper's slot state, which retrySlot marks
+// busy and changes under h.mu, as it does beside any connection.
 func (h *Helper) serveConnHolding(ctx context.Context, conn *Conn, token uint64) {
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup // the runs and checks of the connection
@@ -727,9 +730,7 @@ func (h *Helper) serveConnHolding(ctx context.Context, conn *Conn, token uint64)
 	// Idle points: a slot that is out of use is tried again every so often
 	// while the connection is open, not only at its start and when the
 	// other slot's run ends (chosen; not in the spec).
-	bg.Add(1)
 	go func() {
-		defer bg.Done()
 		t := time.NewTicker(h.cfg.RetryEvery)
 		defer t.Stop()
 		for {
@@ -738,6 +739,9 @@ func (h *Helper) serveConnHolding(ctx context.Context, conn *Conn, token uint64)
 				return
 			case <-t.C:
 				h.retrySlot(1)
+				if ctx.Err() != nil {
+					return
+				}
 				h.retrySlot(2)
 			}
 		}
