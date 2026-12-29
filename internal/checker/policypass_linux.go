@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"sort"
 	"time"
@@ -68,8 +69,14 @@ type PassEnv struct {
 	Put func(tmpfd int, tmpName string, dstfd int, dstName string, data []byte, mode uint32, gid int) error
 	// Unlink removes admin.json (tests); nil is unlinkat.
 	Unlink func(dirfd int, name string) error
+	// ListDir lists the pairings' folder (tests); nil is readDirFD.
+	ListDir func(fd int) ([]os.DirEntry, error)
 
 	markerFailed bool // a marker could not be set in this pass: its record gets no end
+	// onDisk is, by pairing name, whether its marker is known to be on disk
+	// (found there at the start, or set and not removed): a pairing whose
+	// write is given up on without one has its admin.json removed (§11.4).
+	onDisk map[string]bool
 }
 
 func (e *PassEnv) passTime() time.Duration { return orDur(e.PassTime, PolicyPassDeadline) }
@@ -92,6 +99,10 @@ type PassSummary struct {
 	Failed   []string // not written: the lock, the folder or the disk
 	Gone     []string // removed, or replaced, after the listing: nothing written
 	Ended    bool     // the record got its end
+	// ListFailed: the pairings' folder could not be opened or listed (it is
+	// not simply absent), so the pass did nothing: no marker, no record, no
+	// write (§11.4: only a folder that is not there means no pairings).
+	ListFailed bool
 }
 
 // errConfigRepaired is a service.json that could be read at the write after
@@ -110,6 +121,7 @@ var errMemberChanged = errors.New("service.json names another member than the on
 func (e *PassEnv) Run(root context.Context) PassSummary {
 	var sum PassSummary
 	e.markerFailed = false
+	e.onDisk = map[string]bool{}
 	pass, cancel := context.WithTimeout(root, e.passTime())
 	defer cancel()
 	ctx := WithLockBudget(pass, NewLockBudget(orDur(e.PkgLockWait, PassLockWait)))
@@ -118,13 +130,25 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 	startT, clkErr := e.BootNow()
 	haveClock := bootErr == nil && clkErr == nil
 
-	pairings, present := e.list(&sum)
+	pairings, present, listFailed := e.list(&sum)
+	if listFailed {
+		// Not shown to be empty: the markers, the trace of a dead pass and the
+		// record stay as they are, nothing is written, and the record gets
+		// no end (the next pass lists again).
+		sum.ListFailed = true
+		return sum
+	}
 	defer func() {
 		for _, p := range pairings {
 			unix.Close(p.FD)
 		}
 	}()
 	e.order(pairings, boot)
+	if names, err := e.State.Markers(); err == nil {
+		for _, n := range names {
+			e.onDisk[n] = true
+		}
+	}
 
 	failed := false // a marker or a write that failed: the record gets no end
 
@@ -147,6 +171,8 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 			if err := e.State.SetMarker(n); err != nil {
 				e.Logf("the marker of pairing %s can't be set: %v", n, err)
 				failed = true
+			} else {
+				e.onDisk[n] = true
 			}
 		}
 	}
@@ -158,6 +184,8 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 		if err := e.State.SetMarker(n); err != nil {
 			e.Logf("the marker of skipped pairing %s can't be set: %v", n, err)
 			failed = true
+		} else {
+			e.onDisk[n] = true
 		}
 	}
 	e.dropGoneMarkers(present)
@@ -202,18 +230,28 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 // open. A folder that can't be opened, or whose group can't be resolved, is
 // skipped and logged (no guessed group). present is every valid name there,
 // for the markers of the pairings that are gone.
-func (e *PassEnv) list(sum *PassSummary) (out []*Pairing, present map[string]bool) {
+//
+// failed says the folder of the pairings could not be opened or listed; only
+// its not being there (ENOENT) means that there are no pairings.
+func (e *PassEnv) list(sum *PassSummary) (out []*Pairing, present map[string]bool, failed bool) {
 	present = map[string]bool{}
 	rfd, err := e.Root.Open()
 	if err != nil {
-		e.Logf("the pairings' folder can't be opened: %v", err)
-		return nil, present
+		if errors.Is(err, unix.ENOENT) {
+			return nil, present, false
+		}
+		e.Logf("the pairings' folder can't be opened; nothing is changed: %v", err)
+		return nil, present, true
 	}
-	ents, err := readDirFD(rfd)
+	ls := readDirFD
+	if e.ListDir != nil {
+		ls = e.ListDir
+	}
+	ents, err := ls(rfd)
 	unix.Close(rfd)
 	if err != nil {
-		e.Logf("the pairings can't be listed: %v", err)
-		return nil, present
+		e.Logf("the pairings can't be listed; nothing is changed: %v", err)
+		return nil, present, true
 	}
 	for _, ent := range ents {
 		n := ent.Name()
@@ -248,7 +286,7 @@ func (e *PassEnv) list(sum *PassSummary) (out []*Pairing, present map[string]boo
 		}
 		out = append(out, p)
 	}
-	return out, present
+	return out, present, false
 }
 
 // order puts the pairings oldest first by the order_boottime of their
@@ -315,14 +353,23 @@ func (e *PassEnv) writer(p *Pairing) *AdminWriter {
 // listed (device and inode), and service.json still says the member that
 // was checked.
 func (e *PassEnv) check(p *Pairing) error {
+	// Gone only where it is shown: the path is not there, or names another
+	// folder (device and inode). Any other failure is not that, and the
+	// pairing's trace stays.
 	fd, err := e.PairingChain(p.Name).Open()
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrPairingChanged, err)
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+			return fmt.Errorf("%w: %v", ErrPairingChanged, err)
+		}
+		return fmt.Errorf("the pairing's folder can't be opened again: %w", err)
 	}
 	var st unix.Stat_t
 	err = unix.Fstat(fd, &st)
 	unix.Close(fd)
-	if err != nil || uint64(st.Dev) != p.Dev || st.Ino != p.Ino {
+	if err != nil {
+		return fmt.Errorf("the pairing's folder can't be looked at again: %w", err)
+	}
+	if uint64(st.Dev) != p.Dev || st.Ino != p.Ino {
 		return ErrPairingChanged
 	}
 	uid, err := e.Member(p.Name)
@@ -428,10 +475,20 @@ func (e *PassEnv) lateRound(root context.Context, late []*Pairing, sum *PassSumm
 			break
 		}
 	}
-	for _, p := range late { // the lock never came: admin.json stays as it was, its marker stays
-		e.Logf("pairing %s: the lock was not free in time; admin.json is as it was", p.Name)
+	for _, p := range late { // the lock never came: its marker stays
 		sum.Failed = append(sum.Failed, p.Name)
 		failed = true
+		if e.onDisk[p.Name] {
+			e.Logf("pairing %s: the lock was not free in time; admin.json is as it was, and its marker is on disk", p.Name)
+			continue
+		}
+		// no marker on disk (the disk is full, say) and no write: an old
+		// clear must not stand (§11.4, "When nothing can be written")
+		if rerr := e.writer(p).RemoveFile(); rerr != nil {
+			e.Logf("pairing %s: the lock was not free in time and admin.json could not be removed (%v), so it is not known to be gone", p.Name, rerr)
+		} else {
+			e.Logf("pairing %s: the lock was not free in time, and it has no marker: admin.json removed", p.Name)
+		}
 	}
 	return failed
 }
@@ -452,6 +509,9 @@ const (
 // written has its admin.json removed (§11.4, "When nothing can be written").
 func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait time.Duration, sum *PassSummary) outcome {
 	marked := e.State.SetMarker(p.Name) == nil
+	if marked {
+		e.onDisk[p.Name] = true
+	}
 	if !marked {
 		e.Logf("pairing %s: the marker can't be set; the write is still tried", p.Name)
 	}
@@ -471,10 +531,17 @@ func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait ti
 			e.markerFailed = true
 		} else {
 			marked = true
+			e.onDisk[p.Name] = true
 		}
 		return rel, nil
 	}
 	_, err := w.WritePolicy(ctx, g)
+	// A lock file that is missing or was replaced is "gone" only if the folder
+	// is shown gone too (the path, device and inode); in the same folder it is
+	// a failure, and the marker stays.
+	if errors.Is(err, errLockGone) && errors.Is(e.check(p), ErrPairingChanged) {
+		err = ErrPairingChanged
+	}
 	switch {
 	case err == nil:
 		if cerr := e.State.ClearMarker(p.Name); cerr != nil {
@@ -536,6 +603,12 @@ func (e *PassEnv) lockPinned(ctx context.Context, p *Pairing, wait time.Duration
 	}
 }
 
+// errLockGone is a lock file that is not there, or that is no longer the file
+// that was locked, in the pinned folder: it says nothing of whether the folder
+// is gone (the path decides that), so it is a failure unless the folder is
+// shown gone too.
+var errLockGone = errors.New("the lock file is missing, or was replaced after it was locked")
+
 // lockRaceHook runs between the flock and the look at the lock's path (tests
 // put a new lock file there, as an uninstall and an install would).
 var lockRaceHook func()
@@ -544,7 +617,7 @@ func takePinnedLock(dirfd int, owner uint32) (func(), error) {
 	fd, err := unix.Openat(dirfd, "lock", unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0) // no O_CREAT
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return nil, ErrPairingChanged
+			return nil, errLockGone
 		}
 		return nil, fmt.Errorf("the lock can't be opened: %w", err)
 	}
@@ -566,7 +639,7 @@ func takePinnedLock(dirfd int, owner uint32) (func(), error) {
 	var now unix.Stat_t
 	if err := unix.Fstatat(dirfd, "lock", &now, unix.AT_SYMLINK_NOFOLLOW); err != nil || now.Dev != st.Dev || now.Ino != st.Ino {
 		unix.Close(fd)
-		return nil, ErrPairingChanged
+		return nil, errLockGone
 	}
 	return func() { unix.Close(fd) }, nil
 }

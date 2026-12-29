@@ -118,7 +118,7 @@ func (d *Dpkg) WaitLock(ctx context.Context) error {
 		if now-start >= int64(limit) {
 			return ErrPkgLocked
 		}
-		if err := d.Sleep(ctx, d.Poll); err != nil {
+		if err := d.Sleep(ctx, min(d.Poll, time.Duration(int64(limit)-(now-start)))); err != nil {
 			return err
 		}
 	}

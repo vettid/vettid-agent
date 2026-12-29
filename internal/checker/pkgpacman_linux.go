@@ -402,7 +402,7 @@ func (p *Pacman) WaitLock(ctx context.Context) error {
 		if now-start >= int64(limit) {
 			return fmt.Errorf("%w: %s is there", ErrPkgLocked, p.lockText())
 		}
-		if err := p.Sleep(ctx, p.Poll); err != nil {
+		if err := p.Sleep(ctx, min(p.Poll, time.Duration(int64(limit)-(now-start)))); err != nil {
 			return err
 		}
 	}

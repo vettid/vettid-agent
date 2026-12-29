@@ -790,9 +790,11 @@ func TestPassRenamedAwayAndInstalledAgain(t *testing.T) {
 
 // The path of lock is looked at after the flock: a lock file replaced between
 // the two (so that the lock is on a file that is no longer the pairing's) gives
-// no write.
+// no write. In the same folder this is not "gone": the old clear stays, the
+// marker stays, and the pairing counts as failed.
 func TestPassLockFileReplacedUnderTheFlock(t *testing.T) {
 	p := newPassT(t, "alpha")
+	p.seed("alpha", bootA, 10, 10)
 	lockRaceHook = func() {
 		lockRaceHook = nil
 		l := filepath.Join(p.dir("alpha"), "lock")
@@ -805,16 +807,23 @@ func TestPassLockFileReplacedUnderTheFlock(t *testing.T) {
 	}
 	t.Cleanup(func() { lockRaceHook = nil })
 	sum := p.run()
-	eq(t, "gone", sum.Gone, []string{"alpha"})
-	if _, ok := p.admin("alpha"); ok {
-		t.Error("written under a lock that was not the pairing's")
+	eq(t, "failed", sum.Failed, []string{"alpha"})
+	eq(t, "gone", sum.Gone, nil)
+	eq(t, "marker stays", p.markers(), []string{"alpha"})
+	if got, ok := p.admin("alpha"); !ok || got.Written != 10 {
+		t.Errorf("written under a lock that was not the pairing's, or removed: %v %+v", ok, got)
+	}
+	if rec, _ := p.record(); rec.Ended() || sum.Ended {
+		t.Errorf("a pass with a failed write has an end: %+v", rec)
 	}
 }
 
-// A folder that has gone gives no new lock: the lock file is opened, never
-// made, and a folder without one is not written.
+// A folder that has no lock file gives no new lock: the lock file is opened,
+// never made. In the same folder, the missing file is not "gone": the old
+// clear and the marker stay, and the pairing counts as failed.
 func TestPassNeverCreatesLock(t *testing.T) {
 	p := newPassT(t, "alpha")
+	p.seed("alpha", bootA, 10, 10)
 	p.onRound = func(n int) {
 		if n == 2 {
 			if err := os.Remove(filepath.Join(p.dir("alpha"), "lock")); err != nil {
@@ -823,13 +832,142 @@ func TestPassNeverCreatesLock(t *testing.T) {
 		}
 	}
 	sum := p.run()
-	eq(t, "gone", sum.Gone, []string{"alpha"})
+	eq(t, "failed", sum.Failed, []string{"alpha"})
+	eq(t, "gone", sum.Gone, nil)
+	eq(t, "marker stays", p.markers(), []string{"alpha"})
 	if _, err := os.Lstat(filepath.Join(p.dir("alpha"), "lock")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a lock was made: %v", err)
 	}
-	if _, ok := p.admin("alpha"); ok {
-		t.Error("written")
+	if got, ok := p.admin("alpha"); !ok || got.Written != 10 {
+		t.Errorf("written or removed: %v %+v", ok, got)
 	}
+}
+
+// "Gone" is shown only by the path (not there, or another device and inode):
+// a folder that can't be opened again for another reason is a failure, and
+// its marker and its old clear stay.
+func TestPassFolderThatCannotBeOpenedAgainIsNotGone(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	p.seed("alpha", bootA, 10, 10)
+	p.seed("bravo", bootA, 20, 20)
+	p.onRound = func(n int) {
+		if n == 2 { // after the listing: group and others can write it now
+			if err := os.Chmod(p.dir("alpha"), 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sum := p.run()
+	eq(t, "gone", sum.Gone, nil)
+	eq(t, "failed", sum.Failed, []string{"alpha"})
+	eq(t, "written", sum.Written, []string{"bravo"})
+	eq(t, "marker stays", p.markers(), []string{"alpha"})
+	if got, ok := p.admin("alpha"); !ok || got.Written != 10 {
+		t.Errorf("%v %+v", ok, got)
+	}
+	if rec, _ := p.record(); rec.Ended() {
+		t.Errorf("the record has an end: %+v", rec)
+	}
+}
+
+// The pairings' folder that can't be opened (or listed) is not "no
+// pairings": no marker is removed, no record is written, and the trace of an
+// earlier pass that did not end stays.
+func TestPassPairingsFolderCannotBeOpenedOrListed(t *testing.T) {
+	setup := func() *passT {
+		p := newPassT(t, "alpha")
+		p.seed("alpha", bootA, 10, 10)
+		if err := p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 500, End: NoEnd}); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range []string{"alpha", "ghost"} {
+			if err := p.env.State.SetMarker(n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p
+	}
+	check := func(t *testing.T, p *passT, sum PassSummary) {
+		t.Helper()
+		if !sum.ListFailed || len(sum.Written) != 0 || sum.Ended {
+			t.Errorf("%+v", sum)
+		}
+		eq(t, "markers", p.markers(), []string{"alpha", "ghost"})
+		if rec, err := p.record(); err != nil || rec.Ended() || rec.Start != 500 {
+			t.Errorf("the record changed: %+v %v", rec, err)
+		}
+		if got, ok := p.admin("alpha"); !ok || got.Written != 10 {
+			t.Errorf("%v %+v", ok, got)
+		}
+		if !p.logged("nothing is changed") {
+			t.Errorf("not logged: %v", p.logs)
+		}
+	}
+	t.Run("open", func(t *testing.T) {
+		p := setup()
+		if err := os.Chmod(filepath.Join(p.root, "etc"), 0o777); err != nil { // not safe: the chain refuses it
+			t.Fatal(err)
+		}
+		check(t, p, p.run())
+	})
+	t.Run("list", func(t *testing.T) {
+		p := setup()
+		p.env.ListDir = func(int) ([]os.DirEntry, error) { return nil, unix.EIO }
+		check(t, p, p.run())
+	})
+	// Only the folder's not being there means that there are no pairings: the
+	// markers go and the record ends.
+	t.Run("absent", func(t *testing.T) {
+		p := setup()
+		if err := os.RemoveAll(filepath.Join(p.root, "etc")); err != nil {
+			t.Fatal(err)
+		}
+		sum := p.run()
+		if sum.ListFailed || !sum.Ended {
+			t.Errorf("%+v", sum)
+		}
+		eq(t, "markers", p.markers(), nil)
+	})
+}
+
+// The lock is held to the end and the marker can't be set (the disk is
+// full): the old clear is neither marked nor removed by anything else, so the
+// late round removes it when it gives up (§11.4). With a marker on disk it
+// stays.
+func TestPassLateRoundGivesUpWithNoMarkerRemovesTheOldClear(t *testing.T) {
+	run := func(markerOK bool) (*passT, PassSummary) {
+		p := newPassT(t, "alpha")
+		p.seed("alpha", bootA, 10, 10)
+		p.env.PassTime = 30 * time.Millisecond
+		p.round = func(ctx context.Context) *PkgRound {
+			<-ctx.Done()
+			return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+		}
+		if !markerOK {
+			p.failPut = func(name string) error {
+				if strings.HasPrefix(name, PendingPrefix) {
+					return unix.ENOSPC
+				}
+				return nil
+			}
+		}
+		p.hold("alpha") // to the end of the late round
+		return p, p.run()
+	}
+	p, sum := run(false)
+	eq(t, "failed", sum.Failed, []string{"alpha"})
+	if _, ok := p.admin("alpha"); ok {
+		t.Error("the old clear stands, with no marker and no write")
+	}
+	if !p.logged("admin.json removed") {
+		t.Errorf("%v", p.logs)
+	}
+	p, sum = run(true)
+	eq(t, "failed", sum.Failed, []string{"alpha"})
+	if got, ok := p.admin("alpha"); !ok || got.Written != 10 {
+		t.Errorf("the old clear was removed although its marker is on disk: %v %+v", ok, got)
+	}
+	eq(t, "marker", p.markers(), []string{"alpha"})
 }
 
 // The member read again under the lock: a different uid is no write for what
@@ -1027,4 +1165,31 @@ func mustOpen(t *testing.T, p *passT) int {
 	}
 	t.Cleanup(func() { unix.Close(fd) })
 	return fd
+}
+
+// At the pass: the package lock is held all through, and the whole wait of
+// the pass (PkgLockWait, with a poll that does not divide it) is spent to the
+// limit and no further, though the package check asks for the lock in both
+// rounds.
+func TestPassLockAllowanceIsNeverSleptPast(t *testing.T) {
+	p := newPassT(t, "alpha")
+	f := newFakeSys(t)
+	d := f.dpkg()
+	var clock int64
+	d.LockWait, d.Poll = time.Hour, time.Second
+	d.Now = func() (int64, error) { return clock, nil }
+	d.Sleep = func(_ context.Context, dur time.Duration) error { clock += int64(dur); return nil }
+	holdLock(t, f)
+	f.install("polkitd", polkitdPath, "polkitd")
+	c := &PkgChecker{Root: f.root, Backends: []PkgBackend{d}, Polkitd: []string{polkitdPath}}
+	p.env.Round = func(ctx context.Context) *PkgRound { return c.PackageRound(ctx, InputsUnder(""), nil) }
+	p.env.PkgLockWait = 2500 * time.Millisecond
+	sum := p.run()
+	if time.Duration(clock) != 2500*time.Millisecond {
+		t.Errorf("the pass waited %v for the lock, not 2.5s", time.Duration(clock))
+	}
+	eq(t, "written", sum.Written, []string{"alpha"})
+	if got, ok := p.admin("alpha"); !ok || got.Result != ResultNotChecked {
+		t.Errorf("%v %+v", ok, got)
+	}
 }
