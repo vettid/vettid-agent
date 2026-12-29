@@ -95,6 +95,10 @@ const (
 	PkgMultiple   PkgStatus = "multiple"   // more than one package lists it
 	PkgUnreadable PkgStatus = "unreadable" // it, or a folder, link or record on the way, can't be read, or is not a regular file
 	PkgLoop       PkgStatus = "loop"       // more links than the limit
+	// PkgLinkOutside: a link chain of a `.policy` file leaves the folders the
+	// policy check's path unit watches (see judgeLinks), so a change to it
+	// would not be seen; PkgFile.Detail names the place.
+	PkgLinkOutside PkgStatus = "link_outside"
 )
 
 // The statuses a package's state can give, spelled out (no state word of the
@@ -140,6 +144,11 @@ type PkgInput struct {
 	// Keep asks for the file's content (up to MaxPkgKeep bytes) in the
 	// result.
 	Keep bool
+	// LinkDirs, when set, are the folders the policy check's path unit
+	// watches (the actions and rules.d folders): a `.policy` file that is a
+	// link counts only if every step of its chain is in one of them, or
+	// passes under judgeLinks' rule for /etc/alternatives. Nil: not judged.
+	LinkDirs []string
 }
 
 // PkgFile is the verdict on one input, with the records it adds to
@@ -154,6 +163,9 @@ type PkgFile struct {
 	Final   string // where the links lead
 	Records []FileDigest
 	Content []byte // when Keep was asked and the file was read
+	// Detail is, for PkgLinkOutside, the first place on the chain that is
+	// outside (a path, not yet made safe).
+	Detail string
 }
 
 // Limits (chosen; not in the spec).
@@ -171,6 +183,12 @@ type PkgChecker struct {
 	// Polkitd lists where polkitd's program may be; the first that is there
 	// decides which manager is the system's.
 	Polkitd []string
+	// AltWatched says whether the policy check's path unit watches
+	// /etc/alternatives. Nil: the unit's file is read (PolicyWatchUnit).
+	AltWatched func() bool
+	// AltOwner is the uid that must own /etc, /etc/alternatives and the link
+	// in it: 0 in production, the test's own uid in a test.
+	AltOwner uint32
 
 	stageHook func(stage string) // called by PackagePolicy between its steps (tests)
 }
@@ -409,6 +427,8 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		steps []linkStep
 		final string
 		stat  PkgStatus
+		alt   string // the link in /etc/alternatives that counts, if any
+		bad   string
 	}
 	plans := make([]plan, len(inputs))
 	want := map[string]bool{}
@@ -427,6 +447,13 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 			// A link met on the way is judged even when what it leads to
 			// is not there: a dangling link no package lists is unowned.
 			pl.steps, pl.final = steps, final
+			if in.Kind == PkgPolicy && len(in.LinkDirs) > 0 {
+				if pl.alt, pl.bad = c.judgeLinks(in, steps, final, gone); pl.bad != "" {
+					pl.stat = PkgLinkOutside
+					plans[i] = pl
+					continue
+				}
+			}
 			for _, s := range steps {
 				want[s.path] = true
 			}
@@ -454,7 +481,8 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		if err := ctx.Err(); err != nil {
 			return b, nil, err
 		}
-		out[i] = c.judge(ctx, b, db, pl.in, pl.steps, pl.final, pl.stat)
+		out[i] = c.judge(ctx, b, db, pl.in, pl.steps, pl.final, pl.stat, pl.alt)
+		out[i].Detail = pl.bad
 	}
 	// A file that stopped on a canceled ctx is not a verdict.
 	if err := ctx.Err(); err != nil {
@@ -469,7 +497,11 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 }
 
 // judge applies §11.4's rules to one path.
-func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final string, stat PkgStatus) PkgFile {
+//
+// altStep is the link in /etc/alternatives that judgeLinks let count: the
+// update-alternatives program makes it, and no package lists it, so it is not
+// asked for an owner; its target is recorded and compared like any link's.
+func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final string, stat PkgStatus, altStep string) PkgFile {
 	f := PkgFile{PkgInput: in, Status: stat, Final: final}
 	if stat != "" && stat != PkgAbsent {
 		return f
@@ -494,6 +526,7 @@ func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgE
 			worse(PkgUnreadable)
 		}
 		switch {
+		case s.path == altStep:
 		case e.State != "":
 			worse(stateStatus(e.State))
 		case len(e.Owners) == 0:

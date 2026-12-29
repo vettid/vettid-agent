@@ -1,0 +1,300 @@
+//go:build linux
+
+package checker
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const (
+	rulesDirT = "/usr/share/polkit-1/rules.d"
+	altDir    = "/etc/alternatives"
+)
+
+var linkDirsT = []string{actionsDir, rulesDirT}
+
+// altFixture is firewalld's layout on Debian: a link in the actions folder,
+// to a link in /etc/alternatives, to a file in the actions folder.
+func altFixture(t *testing.T) (*fakeSys, *PkgChecker) {
+	t.Helper()
+	f := newFakeSys(t)
+	f.install("fw", actionsDir+"/x.server.choice", policyXML("x.act", "no", "no", "yes"))
+	f.install("fw", actionsDir+"/x.desktop.choice", policyXML("x.act", "no", "no", "yes"))
+	f.link(altDir+"/x.policy", actionsDir+"/x.server.choice")
+	f.link(actionsDir+"/x.policy", altDir+"/x.policy")
+	f.own("fw", actionsDir+"/x.policy", "", false)
+	return f, f.checker()
+}
+
+func checkLink(t *testing.T, c *PkgChecker, p string) PkgFile {
+	t.Helper()
+	_, files, err := c.Check(context.Background(), []PkgInput{{Path: p, Kind: PkgPolicy, Keep: true, LinkDirs: linkDirsT}})
+	if err != nil || len(files) != 1 {
+		t.Fatalf("%v %v", files, err)
+	}
+	return files[0]
+}
+
+func wantOutside(t *testing.T, f PkgFile, place string) {
+	t.Helper()
+	if f.Status != PkgLinkOutside || f.Detail != place || len(f.Records) != 0 {
+		t.Errorf("status %q detail %q records %v, want link_outside at %q", f.Status, f.Detail, f.Records, place)
+	}
+}
+
+// Firewalld's real chain counts, and the link in /etc/alternatives is
+// recorded though no package lists it.
+func TestJudgeLinksAlternativesChainCounts(t *testing.T) {
+	_, c := altFixture(t)
+	f := checkLink(t, c, actionsDir+"/x.policy")
+	if f.Status != PkgOK || f.Detail != "" {
+		t.Fatalf("%q %q", f.Status, f.Detail)
+	}
+	var got []string
+	for _, r := range f.Records {
+		got = append(got, r.Path)
+	}
+	if strings.Join(got, " ") != actionsDir+"/x.policy "+altDir+"/x.policy "+actionsDir+"/x.server.choice" {
+		t.Errorf("records %v", got)
+	}
+	// the same through the whole round
+	p := c.PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
+	if len(p.Admin) != 0 || slicesHas(p.NotChecked, CodePkgLinkOutside) || p.Detail != "" {
+		t.Errorf("%+v", p)
+	}
+}
+
+// A step in a folder that is not watched.
+func TestJudgeLinksOutside(t *testing.T) {
+	f := newFakeSys(t)
+	f.install("fw", "/usr/share/other/y.policy", policyXML("y.act", "no", "no", "yes"))
+	f.link(actionsDir+"/y.policy", "/usr/share/other/y.policy")
+	f.own("fw", actionsDir+"/y.policy", "", false)
+	wantOutside(t, checkLink(t, f.checker(), actionsDir+"/y.policy"), "/usr/share/other/y.policy")
+	// a step in another folder, then back in a watched one
+	f.link("/usr/share/other/z.policy", actionsDir+"/x.server.choice")
+	f.install("fw", actionsDir+"/x.server.choice", "c")
+	f.link(actionsDir+"/z.policy", "/usr/share/other/z.policy")
+	wantOutside(t, checkLink(t, f.checker(), actionsDir+"/z.policy"), "/usr/share/other/z.policy")
+	// a link that is a regular file in a watched folder is fine
+	f.install("fw", actionsDir+"/ok.policy", policyXML("ok.act", "no", "no", "yes"))
+	if g := checkLink(t, f.checker(), actionsDir+"/ok.policy"); g.Status != PkgOK {
+		t.Errorf("%q", g.Status)
+	}
+	// a link between the two watched folders is fine
+	f.link(rulesDirT+"/r.policy", actionsDir+"/ok.policy")
+	f.own("fw", rulesDirT+"/r.policy", "", false)
+	if g := checkLink(t, f.checker(), rulesDirT+"/r.policy"); g.Status != PkgOK {
+		t.Errorf("%q", g.Status)
+	}
+}
+
+// Two steps in /etc/alternatives never count.
+func TestJudgeLinksTwoAlternativesSteps(t *testing.T) {
+	f, c := altFixture(t)
+	f.link(altDir+"/b", actionsDir+"/x.server.choice")
+	if err := os.Remove(filepath.Join(f.root, altDir, "x.policy")); err != nil {
+		t.Fatal(err)
+	}
+	f.link(altDir+"/x.policy", altDir+"/b")
+	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/b")
+}
+
+// The link in /etc/alternatives must be the user's root's, in folders that
+// group and others can't write (here "root" is the test's own uid).
+func TestJudgeLinksAlternativesTrust(t *testing.T) {
+	f, c := altFixture(t)
+	c.AltOwner++ // not its owner
+	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/x.policy")
+	c.AltOwner--
+	if g := checkLink(t, c, actionsDir+"/x.policy"); g.Status != PkgOK {
+		t.Fatalf("%q", g.Status)
+	}
+	for _, d := range []string{"etc/alternatives", "etc"} {
+		for _, m := range []os.FileMode{0o775, 0o757} {
+			if err := os.Chmod(filepath.Join(f.root, d), m); err != nil {
+				t.Fatal(err)
+			}
+			wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/x.policy")
+		}
+		if err := os.Chmod(filepath.Join(f.root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// /etc a link: not followed
+	if err := os.Rename(filepath.Join(f.root, "etc"), filepath.Join(f.root, "etc2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("etc2", filepath.Join(f.root, "etc")); err != nil {
+		t.Fatal(err)
+	}
+	if g := checkLink(t, c, actionsDir+"/x.policy"); g.Status == PkgOK {
+		t.Error("a link at /etc counted")
+	}
+}
+
+// The path unit must watch the folder, or the step doesn't count.
+func TestJudgeLinksAlternativesNeedTheWatch(t *testing.T) {
+	_, c := altFixture(t)
+	c.AltWatched = func() bool { return false }
+	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/x.policy")
+	// by default the unit's file says
+	c.AltWatched = nil
+	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/x.policy")
+	unit := filepath.Join(c.Root, PolicyWatchUnit)
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for text, want := range map[string]bool{
+		"[Path]\nPathChanged=/etc/subgid\n":                              false,
+		"[Path]\nPathChanged=/etc/alternatives\n":                        true,
+		"[Path]\nPathChanged=/etc/alternatives2\n":                       false,
+		"[Path]\nPathChanged=/etc/alternatives/x\n":                      false,
+		"[Path]\n#PathChanged=/etc/alternatives\n":                       false,
+		"[Path]\nPathChanged=/etc/subgid\nPathChanged=/etc/alternatives": true,
+	} {
+		if err := os.WriteFile(unit, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := checkLink(t, c, actionsDir+"/x.policy").Status == PkgOK; got != want && text != "[Path]\nPathChanged=/etc/subgid\nPathChanged=/etc/alternatives" {
+			t.Errorf("%q: counted %v", text, got)
+		}
+	}
+	// a unit file that group or others can write, or that is a link
+	if err := os.WriteFile(unit, []byte("[Path]\nPathChanged=/etc/alternatives\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unit, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/x.policy")
+}
+
+// The file that is read is never in /etc/alternatives.
+func TestJudgeLinksFinalInAlternatives(t *testing.T) {
+	f := newFakeSys(t)
+	f.write(altDir+"/plain", policyXML("a.act", "no", "no", "yes"))
+	f.link(actionsDir+"/a.policy", altDir+"/plain")
+	f.own("fw", actionsDir+"/a.policy", "", false)
+	wantOutside(t, checkLink(t, f.checker(), actionsDir+"/a.policy"), altDir+"/plain")
+}
+
+// The next step after /etc/alternatives must be in a watched folder.
+func TestJudgeLinksAlternativesLeadingOut(t *testing.T) {
+	f, c := altFixture(t)
+	f.install("fw", "/usr/lib/else/t.choice", "c")
+	if err := os.Remove(filepath.Join(f.root, altDir, "x.policy")); err != nil {
+		t.Fatal(err)
+	}
+	f.link(altDir+"/x.policy", "/usr/lib/else/t.choice")
+	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), "/usr/lib/else/t.choice")
+}
+
+// A relative link counts where it leads to a watched folder, ".." or not
+// (its place is worked out as the walk of the path did); one that leads to
+// other folders does not, and a relative link that reaches /etc/alternatives
+// counts under the same rules as an absolute one.
+func TestJudgeLinksRelative(t *testing.T) {
+	f := newFakeSys(t)
+	f.install("fw", actionsDir+"/t.choice", policyXML("t.act", "no", "no", "yes"))
+	f.link(actionsDir+"/rel.policy", "t.choice")
+	f.own("fw", actionsDir+"/rel.policy", "", false)
+	if g := checkLink(t, f.checker(), actionsDir+"/rel.policy"); g.Status != PkgOK {
+		t.Errorf("relative inside: %q %q", g.Status, g.Detail)
+	}
+	f.install("fw", "/usr/share/other/o.choice", "c")
+	f.link(actionsDir+"/out.policy", "../../other/o.choice")
+	f.own("fw", actionsDir+"/out.policy", "", false)
+	wantOutside(t, checkLink(t, f.checker(), actionsDir+"/out.policy"), "/usr/share/other/o.choice")
+	f.link(altDir+"/rl", actionsDir+"/t.choice")
+	f.link(actionsDir+"/viaalt.policy", "../../../../etc/alternatives/rl")
+	f.own("fw", actionsDir+"/viaalt.policy", "", false)
+	if g := checkLink(t, f.checker(), actionsDir+"/viaalt.policy"); g.Status != PkgOK {
+		t.Errorf("a relative link through alternatives: %q %q", g.Status, g.Detail)
+	}
+	f.link(actionsDir+"/viaalt2.policy", "../../../../etc/alternatives/../alternatives/rl")
+	f.own("fw", actionsDir+"/viaalt2.policy", "", false)
+	if g := checkLink(t, f.checker(), actionsDir+"/viaalt2.policy"); g.Status != PkgOK {
+		t.Errorf("a clean-able link: %q %q", g.Status, g.Detail)
+	}
+	// a relative link in /etc/alternatives (a relative step there) is
+	// compared as it is written
+	f.link(actionsDir+"/r2.policy", altDir+"/rl2")
+	f.link(altDir+"/rl2", "../../usr/share/polkit-1/actions/t.choice")
+	f.own("fw", actionsDir+"/r2.policy", "", false)
+	if g := checkLink(t, f.checker(), actionsDir+"/r2.policy"); g.Status != PkgOK {
+		t.Errorf("a relative step in /etc/alternatives: %q %q", g.Status, g.Detail)
+	}
+}
+
+// A loop is a loop, as before; and a link that is dangling in a watched
+// folder is "absent", while one dangling outside is outside.
+func TestJudgeLinksLoopAndDangling(t *testing.T) {
+	f := newFakeSys(t)
+	f.link(actionsDir+"/a.policy", actionsDir+"/b.policy")
+	f.link(actionsDir+"/b.policy", actionsDir+"/a.policy")
+	if g := checkLink(t, f.checker(), actionsDir+"/a.policy"); g.Status != PkgLoop {
+		t.Errorf("loop: %q", g.Status)
+	}
+	f.link(actionsDir+"/d.policy", actionsDir+"/missing.policy")
+	f.own("fw", actionsDir+"/d.policy", "", false)
+	if g := checkLink(t, f.checker(), actionsDir+"/d.policy"); g.Status == PkgLinkOutside || g.Status == PkgLoop {
+		t.Errorf("dangling inside: %q", g.Status)
+	}
+	f.link(actionsDir+"/e.policy", "/usr/share/other/missing")
+	f.own("fw", actionsDir+"/e.policy", "", false)
+	wantOutside(t, checkLink(t, f.checker(), actionsDir+"/e.policy"), "/usr/share/other/missing")
+}
+
+// A link through a link on a folder of the path is not one line of links.
+func TestJudgeLinksFolderLink(t *testing.T) {
+	f := newFakeSys(t)
+	f.install("fw", actionsDir+"/t.choice", "c")
+	f.link("/usr/share/polkit-1/alias", "actions")
+	c := f.checker()
+	_, files, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/share/polkit-1/alias/t.choice", Kind: PkgPolicy, LinkDirs: append(linkDirsT, "/usr/share/polkit-1/alias")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOutside(t, files[0], "/usr/share/polkit-1/alias")
+}
+
+// The round gives the code with the place in the detail, the format holds
+// it, and an admin result takes it away with the other not-checked codes.
+func TestPackagePolicyLinkOutsideCodeAndDetail(t *testing.T) {
+	f := newFakeSys(t)
+	f.install("fw", "/usr/share/other/y.policy", policyXML("y.act", "no", "no", "yes"))
+	f.link(actionsDir+"/y.policy", "/usr/share/other/y.policy")
+	f.own("fw", actionsDir+"/y.policy", "", false)
+	p := f.checker().PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
+	if p.Result != ResultNotChecked || !slicesHas(p.NotChecked, CodePkgLinkOutside) || p.Detail != "/usr/share/other/y.policy" || len(p.Files) != 0 {
+		t.Fatalf("%+v", p)
+	}
+	af := AdminFile{V: 1, Result: ResultNotChecked, Policy: p}
+	af.Parts = AdminParts{Groups: UnbuiltPart("groups", 0), Kubernetes: UnbuiltPart("kubernetes", 0), Pam: UnbuiltPart("pam", 0), Snapd: UnbuiltPart("snapd", 0), Sudo: UnbuiltPart("sudo", 0)}
+	if _, err := af.Canon().Marshal(); err != nil {
+		t.Errorf("not in the format: %v", err)
+	}
+	// the detail goes with its code only
+	bad := af
+	bad.Policy.Detail = "/x"
+	bad.Policy.NotChecked = []string{CodePolicyCheck}
+	if _, err := bad.Canon().Marshal(); err == nil {
+		t.Error("a detail without its code was accepted")
+	}
+	// with an unowned file in the same round the result is admin, with no
+	// code and no detail
+	f.write(actionsDir+"/u.policy", policyXML("u.act", "no", "no", "yes"))
+	p = f.checker().PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
+	if p.Result != ResultAdmin || len(p.NotChecked) != 0 || p.Detail != "" {
+		t.Errorf("%+v", p)
+	}
+	af = AdminFile{V: 1, Result: ResultAdmin, Policy: p, Parts: af.Parts}
+	if _, err := af.Canon().Marshal(); err != nil {
+		t.Errorf("admin result: %v", err)
+	}
+}

@@ -139,13 +139,22 @@ var polkitBases = []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/p
 //
 // Also watched: each of the allowed helper programs (checker.HelperPrograms,
 // a fixed list).
-func PolicyCheckWatchText() string {
-	return policyCheckWatchText(checker.HelperPrograms())
+//
+// With alternatives the unit also watches /etc/alternatives
+// (checker.AlternativesDir): a link in an actions folder may lead through one
+// link there (Debian's firewalld does), and update-alternatives retargets it
+// without touching a polkit folder. Install gives true only where the folder
+// is there (AddChecker): systemd would watch /etc, the nearest parent, for a
+// folder that is absent, and /etc changes often (measured: useradd starts the
+// unit). The package check counts such a link only when the unit it runs under
+// has this line (chosen; not in the spec).
+func PolicyCheckWatchText(alternatives bool) string {
+	return policyCheckWatchText(checker.HelperPrograms(), alternatives)
 }
 
 // policyCheckWatchText is PolicyCheckWatchText for the given helper programs
 // (tests give their own).
-func policyCheckWatchText(helpers []string) string {
+func policyCheckWatchText(helpers []string, alternatives bool) string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	w("[Unit]")
@@ -163,6 +172,9 @@ func policyCheckWatchText(helpers []string) string {
 			continue
 		}
 		w("PathChanged=%s", v)
+	}
+	if alternatives {
+		w("PathChanged=%s", checker.AlternativesDir)
 	}
 	w("PathChanged=/etc/subgid")
 	w("PathChanged=/etc/nsswitch.conf")

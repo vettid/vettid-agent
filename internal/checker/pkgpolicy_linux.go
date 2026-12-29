@@ -321,6 +321,7 @@ func (c *PkgChecker) PackageRound(ctx context.Context, in Inputs, helpers []stri
 		}
 	}
 	var inputs []PkgInput
+	linkDirs := append(actionsDirs(in), in.RulesDirs()...)
 	for _, dir := range actionsDirs(in) {
 		stage("folder")
 		if ended() {
@@ -338,7 +339,7 @@ func (c *PkgChecker) PackageRound(ctx context.Context, in Inputs, helpers []stri
 		}
 		for _, e := range ents {
 			if strings.HasSuffix(e.Name(), ".policy") && !e.IsDir() {
-				inputs = append(inputs, PkgInput{Path: path.Join(dir, e.Name()), Kind: PkgPolicy, Keep: true})
+				inputs = append(inputs, PkgInput{Path: path.Join(dir, e.Name()), Kind: PkgPolicy, Keep: true, LinkDirs: linkDirs})
 			}
 		}
 	}
@@ -405,6 +406,11 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 				p.Admin = append(p.Admin, CodePkgUnowned+":"+name)
 			case PkgChanged:
 				p.Admin = append(p.Admin, CodePkgChanged+":"+name)
+			case PkgLinkOutside:
+				p.NotChecked = append(p.NotChecked, CodePkgLinkOutside)
+				if p.Detail == "" {
+					p.Detail = SafeDetail(f.Detail)
+				}
 			default:
 				p.NotChecked = append(p.NotChecked, CodePkgFilePrefix+string(f.Status)+":"+name)
 			}
@@ -429,7 +435,7 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 	// and the result stays not checked.
 	if len(p.Admin) > 0 {
 		if p.D != "" && p.M != "" && p.Subgid != "" && p.Nsswitch != "" {
-			p.Result, p.NotChecked = ResultAdmin, nil
+			p.Result, p.NotChecked, p.Detail = ResultAdmin, nil, ""
 		} else {
 			p.Admin = nil
 			p.NotChecked = append(p.NotChecked, CodePolicyUnrecordable)

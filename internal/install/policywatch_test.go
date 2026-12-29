@@ -12,7 +12,7 @@ import (
 // Every allowed helper program is watched by the path unit, written as the
 // unit file needs.
 func TestPolicyCheckWatchHasTheHelpers(t *testing.T) {
-	text := PolicyCheckWatchText()
+	text := PolicyCheckWatchText(true)
 	helpers := checker.HelperPrograms()
 	if len(helpers) == 0 {
 		t.Fatal("no helper programs")
@@ -22,7 +22,7 @@ func TestPolicyCheckWatchHasTheHelpers(t *testing.T) {
 			t.Errorf("helper %s is not watched", p)
 		}
 	}
-	if got := policyCheckWatchText([]string{"/a b/h%x", `/c\d`, "/bad\\"}); !strings.Contains(got, "PathChanged=/a b/h%%x\n") || !strings.Contains(got, `PathChanged=/c\d`+"\n") || strings.Contains(got, "/bad") {
+	if got := policyCheckWatchText([]string{"/a b/h%x", `/c\d`, "/bad\\"}, false); !strings.Contains(got, "PathChanged=/a b/h%%x\n") || !strings.Contains(got, `PathChanged=/c\d`+"\n") || strings.Contains(got, "/bad") {
 		t.Errorf("escaping:\n%s", got)
 	}
 }

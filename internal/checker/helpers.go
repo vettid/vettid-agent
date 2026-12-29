@@ -27,3 +27,13 @@ func HelperPrograms() []string {
 	sort.Strings(out)
 	return out
 }
+
+// AlternativesDir is the folder of Debian's update-alternatives links. A link
+// in a polkit folder may lead through one link there (see judgeLinks), and the
+// policy check's path unit watches the folder where it is present.
+const AlternativesDir = "/etc/alternatives"
+
+// PolicyWatchUnit is the path unit's file, which the package check reads to
+// know that the unit watches AlternativesDir (install's UnitDir and
+// PolicyCheckPathUnit; a test keeps the two equal).
+const PolicyWatchUnit = "/etc/systemd/system/vettid-policycheck.path"

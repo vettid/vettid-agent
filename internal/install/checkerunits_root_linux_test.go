@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
@@ -162,7 +163,7 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 	dir := t.TempDir()
 	for name, text := range map[string]string{
 		CheckerServiceUnit("vtca"): CheckerServiceText("vtca"), CheckerPathUnit("vtca"): CheckerPathText("vtca"),
-		PolicyCheckServiceUnit: PolicyCheckServiceText(), PolicyCheckPathUnit: PolicyCheckWatchText(), PolicyCheckReqPathUnit: PolicyCheckReqPathText(), PolicyCheckTimerUnit: PolicyCheckTimerText(),
+		PolicyCheckServiceUnit: PolicyCheckServiceText(), PolicyCheckPathUnit: PolicyCheckWatchText(altHere()), PolicyCheckReqPathUnit: PolicyCheckReqPathText(), PolicyCheckTimerUnit: PolicyCheckTimerText(),
 	} {
 		text = strings.ReplaceAll(text, ProgramPath, "/usr/bin/true")
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
@@ -212,7 +213,7 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 	// waiting, the timer enabled for the boot and not started, the service
 	// with no [Install] ("static") and not running (install's own pass has
 	// run, and ended, or failed with the program not there).
-	for u, text := range map[string]string{PolicyCheckServiceUnit: PolicyCheckServiceText(), PolicyCheckPathUnit: PolicyCheckWatchText(), PolicyCheckReqPathUnit: PolicyCheckReqPathText(), PolicyCheckTimerUnit: PolicyCheckTimerText()} {
+	for u, text := range map[string]string{PolicyCheckServiceUnit: PolicyCheckServiceText(), PolicyCheckPathUnit: PolicyCheckWatchText(altHere()), PolicyCheckReqPathUnit: PolicyCheckReqPathText(), PolicyCheckTimerUnit: PolicyCheckTimerText()} {
 		if got := show(t, u, "LoadState"); got != "loaded" {
 			t.Errorf("%s: LoadState %s", u, got)
 		}
@@ -536,4 +537,11 @@ func TestRootCheckerRemoveAfterThePathUnitFileIsGone(t *testing.T) {
 			t.Errorf("%s: %s, %s", u, l, a)
 		}
 	}
+}
+
+// altHere says whether /etc/alternatives is on this computer, as AddChecker
+// asks.
+func altHere() bool {
+	st, err := os.Lstat(checker.AlternativesDir)
+	return err == nil && st.IsDir()
 }

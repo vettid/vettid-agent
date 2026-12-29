@@ -170,7 +170,7 @@ func (f *fakeSys) checker() *PkgChecker {
 	if _, err := os.Lstat(filepath.Join(f.root, polkitdPath)); err != nil {
 		f.install("polkitd", polkitdPath, "polkitd")
 	}
-	return &PkgChecker{Root: f.root, Backends: []PkgBackend{f.dpkg()}, Polkitd: []string{polkitdPath}}
+	return &PkgChecker{Root: f.root, Backends: []PkgBackend{f.dpkg()}, Polkitd: []string{polkitdPath}, AltOwner: uint32(os.Getuid()), AltWatched: func() bool { return true }}
 }
 
 func (f *fakeSys) check(in ...PkgInput) []PkgFile {

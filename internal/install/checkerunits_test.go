@@ -36,7 +36,7 @@ func TestCheckerTextGoldens(t *testing.T) {
 		{"vettid-checker.conf", CheckerSharedTmpfilesText()},
 		{"vettid-policycheck.conf", PolicyCheckTmpfilesText()},
 		{"vettid-policycheck.service", PolicyCheckServiceText()},
-		{"vettid-policycheck.path", PolicyCheckWatchText()},
+		{"vettid-policycheck.path", PolicyCheckWatchText(true)},
 		{"vettid-policycheck.timer", PolicyCheckTimerText()},
 		{"vettid-policycheck-req.path", PolicyCheckReqPathText()},
 	} {
@@ -121,6 +121,14 @@ func newFakeHost(t *testing.T) *fakeHost {
 	return f
 }
 
+// makeAlternatives makes /etc/alternatives, so that the path unit watches it.
+func (f *fakeHost) makeAlternatives(t *testing.T) {
+	t.Helper()
+	if err := os.MkdirAll(f.path(checker.AlternativesDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // makeRun makes pairing n's /run folders, as systemd-tmpfiles would.
 func (f *fakeHost) makeRun(t *testing.T, n string) {
 	t.Helper()
@@ -176,6 +184,7 @@ func wantFiles(n string) []string {
 
 func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 	f := newFakeHost(t)
+	f.makeAlternatives(t)
 	if _, err := AddChecker(f.Host, "work"); err != nil {
 		t.Fatal(err)
 	}
@@ -595,7 +604,7 @@ func TestAddAndRemoveCheckerFailedSteps(t *testing.T) {
 func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 	units := map[string]string{
 		PolicyCheckServiceUnit:  PolicyCheckServiceText(),
-		PolicyCheckPathUnit:     PolicyCheckWatchText(),
+		PolicyCheckPathUnit:     PolicyCheckWatchText(true),
 		PolicyCheckReqPathUnit:  PolicyCheckReqPathText(),
 		PolicyCheckTimerUnit:    PolicyCheckTimerText(),
 		CheckerPathUnit("work"): CheckerPathText("work"), CheckerServiceUnit("work"): CheckerServiceText("work"),
@@ -626,10 +635,10 @@ func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 		}
 	}
 	// The watch has the twelve polkit paths, the allowed helper programs, the
-	// two files and the thirteen group sources (§11.4 "Group sources"), and the
+	// alternatives folder, the two files and the thirteen group sources (§11.4 "Group sources"), and the
 	// request watch has its folder and its service.
 	watch := units[PolicyCheckPathUnit]
-	if n := strings.Count(watch, "\nPathChanged="); n != 27+len(checker.HelperPrograms()) {
+	if n := strings.Count(watch, "\nPathChanged="); n != 28+len(checker.HelperPrograms()) {
 		t.Errorf("%d PathChanged= lines", n)
 	}
 	for _, base := range []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/polkit-1", "/usr/share/polkit-1"} {
@@ -720,6 +729,7 @@ func TestRemoveCheckerLastPairingFailedSharedStopKeepsFiles(t *testing.T) {
 // there, touches no shared unit.
 func TestSharedPolicyCheckUnitsAreTheSameForEveryPairing(t *testing.T) {
 	f := newFakeHost(t)
+	f.makeAlternatives(t)
 	for _, n := range []string{"one", "two"} {
 		if _, err := AddChecker(f.Host, n); err != nil {
 			t.Fatal(err)
@@ -922,11 +932,45 @@ func TestRemoveCheckerRemovesAnEarlierBuildsServiceLink(t *testing.T) {
 // The policy check's path unit watches the group sources' folders (§2, §11.4
 // "Group sources"), whatever the golden file says.
 func TestPolicyCheckWatchesTheGroupSources(t *testing.T) {
-	text := PolicyCheckWatchText()
+	text := PolicyCheckWatchText(true)
 	for _, p := range []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/lib/userdb", "/usr/local/lib/userdb", "/var/lib/systemd/home",
 		"/run/systemd/userdb", "/run/nscd", "/var/run/nscd", "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss/mc", "/var/lib/sss/pipes"} {
 		if !strings.Contains(text, "\nPathChanged="+p+"\n") {
 			t.Errorf("%s is not watched", p)
 		}
+	}
+}
+
+// The path unit watches /etc/alternatives only where the folder is there at
+// install; one that appears later is in the unit at the next install.
+func TestPolicyWatchAlternativesFollowsTheFolder(t *testing.T) {
+	f := newFakeHost(t)
+	unit := func() string {
+		b, err := os.ReadFile(f.path(UnitDir + "/" + PolicyCheckPathUnit))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	line := "\nPathChanged=" + checker.AlternativesDir + "\n"
+	if _, err := AddChecker(f.Host, "one"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(unit(), line) || unit() != PolicyCheckWatchText(false) {
+		t.Error("the line is in the unit although the folder is not there")
+	}
+	f.makeAlternatives(t)
+	if _, err := AddChecker(f.Host, "one"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(unit(), line) || unit() != PolicyCheckWatchText(true) || unit() != read(t, "vettid-policycheck.path") {
+		t.Error("the line is not in the unit although the folder is there")
+	}
+	if strings.Replace(PolicyCheckWatchText(true), line, "\n", 1) != PolicyCheckWatchText(false) {
+		t.Error("the two texts differ by more than the one line")
+	}
+	// the package check reads this unit by this path
+	if checker.PolicyWatchUnit != UnitDir+"/"+PolicyCheckPathUnit {
+		t.Errorf("%s", checker.PolicyWatchUnit)
 	}
 }

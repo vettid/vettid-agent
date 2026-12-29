@@ -25,6 +25,7 @@ PathChanged=/usr/libexec/gsd-wacom-led-helper
 PathChanged=/usr/libexec/gsd-wacom-oled-helper
 PathChanged=/usr/libexec/gvfsd-admin
 PathChanged=/usr/libexec/mutter-backlight-helper
+PathChanged=/etc/alternatives
 PathChanged=/etc/subgid
 PathChanged=/etc/nsswitch.conf
 PathChanged=/etc/userdb
