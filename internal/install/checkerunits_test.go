@@ -36,6 +36,7 @@ func TestCheckerTextGoldens(t *testing.T) {
 		{"vettid-policycheck.conf", PolicyCheckTmpfilesText()},
 		{"vettid-policycheck.service", PolicyCheckServiceText()},
 		{"vettid-policycheck.path", PolicyCheckWatchText()},
+		{"vettid-policycheck.timer", PolicyCheckTimerText()},
 		{"vettid-policycheck-req.path", PolicyCheckReqPathText()},
 	} {
 		if want := read(t, c.file); c.got != want {
@@ -91,7 +92,7 @@ func TestCheckerTextKeepsItsRules(t *testing.T) {
 	}
 	for _, s := range []string{CheckerTmpfilesText("work"), CheckerSharedTmpfilesText(), PolicyCheckTmpfilesText()} {
 		for _, l := range strings.Split(strings.TrimSpace(s), "\n") {
-			if !strings.HasPrefix(l, "d /run/vettid-") || !strings.HasSuffix(l, " 0700 root root -") {
+			if !strings.HasPrefix(l, "d /run/vettid-") && l != "d "+PolicyCheckStateDir+" 0700 root root -" || !strings.HasSuffix(l, " 0700 root root -") {
 				t.Errorf("tmpfiles line %q", l)
 			}
 		}
@@ -165,6 +166,7 @@ func wantFiles(n string) []string {
 		"etc/systemd/system/vettid-policycheck-req.path",
 		"etc/systemd/system/vettid-policycheck.path",
 		"etc/systemd/system/vettid-policycheck.service",
+		"etc/systemd/system/vettid-policycheck.timer",
 		"etc/tmpfiles.d/vettid-checker-" + n + ".conf",
 		"etc/tmpfiles.d/vettid-checker.conf",
 		"etc/tmpfiles.d/vettid-policycheck.conf",
@@ -186,6 +188,7 @@ func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 		"etc/tmpfiles.d/vettid-checker.conf":             read(t, "vettid-checker.conf"),
 		"etc/tmpfiles.d/vettid-policycheck.conf":         read(t, "vettid-policycheck.conf"),
 		"etc/systemd/system/vettid-policycheck.service":  read(t, "vettid-policycheck.service"),
+		"etc/systemd/system/vettid-policycheck.timer":    read(t, "vettid-policycheck.timer"),
 		"etc/systemd/system/vettid-policycheck.path":     read(t, "vettid-policycheck.path"),
 		"etc/systemd/system/vettid-policycheck-req.path": read(t, "vettid-policycheck-req.path"),
 	} {
@@ -202,9 +205,10 @@ func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 		"systemd-tmpfiles --create -- /etc/tmpfiles.d/vettid-checker.conf /etc/tmpfiles.d/vettid-policycheck.conf /etc/tmpfiles.d/vettid-checker-work.conf",
 		"systemctl daemon-reload",
 		"systemctl enable -- vettid-checker-work.path",
-		"systemctl enable -- vettid-policycheck.service vettid-policycheck.path vettid-policycheck-req.path",
+		"systemctl enable -- vettid-policycheck.timer vettid-policycheck.path vettid-policycheck-req.path",
 		"systemctl start -- vettid-checker-work.path",
 		"systemctl start -- vettid-policycheck.path vettid-policycheck-req.path",
+		"systemctl start --no-block -- vettid-policycheck.service", // install's own one pass; the timer is only enabled
 	}
 	if !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%s\nwant:\n%s", strings.Join(f.calls, "\n"), strings.Join(want, "\n"))
@@ -249,9 +253,19 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 		}
 		f.makeRun(t, n)
 	}
+	// the pass's record and a marker, which go with the last pairing only
+	if err := os.MkdirAll(f.path(PolicyCheckStateDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.path(PolicyCheckStateDir+"/pending-two"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	f.calls = nil
 	if err := RemoveChecker(f.Host, "one"); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(f.path(PolicyCheckStateDir + "/pending-two")); err != nil {
+		t.Error("the shared state folder was removed with a pairing that was not the last")
 	}
 	if got, want := f.names(t), wantFiles("two"); !slices.Equal(got, want) {
 		t.Fatalf("after the first uninstall: %v, want %v", got, want)
@@ -275,6 +289,9 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 	if got := f.names(t); len(got) != 0 {
 		t.Errorf("after the last uninstall: %v", got)
 	}
+	if _, err := os.Stat(f.path(PolicyCheckStateDir)); err == nil {
+		t.Error("the record and the markers are left after the last uninstall")
+	}
 	for _, d := range f.dirs(t) {
 		if strings.Contains(d, "vettid") {
 			t.Errorf("a folder is left: %s", d)
@@ -282,8 +299,8 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 	}
 	if want := []string{
 		"systemctl stop -- vettid-checker-two.path", "systemctl stop -- vettid-checker-two.service", "systemctl disable -- vettid-checker-two.path",
-		"systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service",
-		"systemctl disable -- vettid-policycheck-req.path", "systemctl disable -- vettid-policycheck.path", "systemctl disable -- vettid-policycheck.service",
+		"systemctl stop -- vettid-policycheck.timer", "systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service",
+		"systemctl disable -- vettid-policycheck.timer", "systemctl disable -- vettid-policycheck-req.path", "systemctl disable -- vettid-policycheck.path",
 		"systemctl daemon-reload",
 	}; !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%v", f.calls)
@@ -469,12 +486,12 @@ func TestRemoveCheckerStopsBothUnitsAlways(t *testing.T) {
 	if err := os.Symlink("x", f.path(UnitDir+"/paths.target.wants/"+CheckerPathUnit("work"))); err != nil {
 		t.Fatal(err)
 	}
-	// The shared service's file is gone too, with its link in
-	// multi-user.target.wants (a unit that is wanted by that target).
-	if err := os.MkdirAll(f.path(UnitDir+"/multi-user.target.wants"), 0o755); err != nil {
+	// The shared timer's file is gone too, with its link in
+	// timers.target.wants (a unit that is wanted by that target).
+	if err := os.MkdirAll(f.path(UnitDir+"/timers.target.wants"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("x", f.path(UnitDir+"/multi-user.target.wants/"+PolicyCheckServiceUnit)); err != nil {
+	if err := os.Symlink("x", f.path(UnitDir+"/timers.target.wants/"+PolicyCheckTimerUnit)); err != nil {
 		t.Fatal(err)
 	}
 	f.Host.Run = func(name string, args ...string) error {
@@ -490,12 +507,12 @@ func TestRemoveCheckerStopsBothUnitsAlways(t *testing.T) {
 	}
 	if want := []string{
 		"systemctl stop -- vettid-checker-work.path", "systemctl stop -- vettid-checker-work.service",
-		"systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service",
+		"systemctl stop -- vettid-policycheck.timer", "systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service",
 		"systemctl daemon-reload",
 	}; !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%s", strings.Join(f.calls, "\n"))
 	}
-	for _, p := range []string{UnitDir + "/paths.target.wants/" + CheckerPathUnit("work"), UnitDir + "/" + CheckerServiceUnit("work"), UnitDir + "/multi-user.target.wants/" + PolicyCheckServiceUnit} {
+	for _, p := range []string{UnitDir + "/paths.target.wants/" + CheckerPathUnit("work"), UnitDir + "/" + CheckerServiceUnit("work"), UnitDir + "/timers.target.wants/" + PolicyCheckTimerUnit} {
 		if _, err := os.Lstat(f.path(p)); err == nil {
 			t.Errorf("%s is left", p)
 		}
@@ -577,6 +594,7 @@ func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 		PolicyCheckServiceUnit:  PolicyCheckServiceText(),
 		PolicyCheckPathUnit:     PolicyCheckWatchText(),
 		PolicyCheckReqPathUnit:  PolicyCheckReqPathText(),
+		PolicyCheckTimerUnit:    PolicyCheckTimerText(),
 		CheckerPathUnit("work"): CheckerPathText("work"), CheckerServiceUnit("work"): CheckerServiceText("work"),
 	}
 	files := map[string]string{
@@ -622,6 +640,18 @@ func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 			t.Errorf("no PathChanged= for %s", p)
 		}
 	}
+	// The timer starts the service once, 2 minutes after boot, with no repeat.
+	timer := units[PolicyCheckTimerUnit]
+	for _, l := range []string{"OnBootSec=2min", "WantedBy=timers.target"} {
+		if !strings.Contains(timer, "\n"+l+"\n") {
+			t.Errorf("the timer has no %s", l)
+		}
+	}
+	for _, bad := range []string{"OnUnitActiveSec", "OnUnitInactiveSec", "OnCalendar", "Persistent", "OnActiveSec", "OnStartupSec"} {
+		if strings.Contains(timer, bad) {
+			t.Errorf("the timer repeats: %s", bad)
+		}
+	}
 	req := units[PolicyCheckReqPathUnit]
 	for _, l := range []string{"DirectoryNotEmpty=/run/vettid-policycheck/req", "Unit=vettid-policycheck.service", "After=systemd-tmpfiles-setup.service"} {
 		if !strings.Contains(req, "\n"+l+"\n") {
@@ -630,17 +660,18 @@ func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 	}
 	svc := units[PolicyCheckServiceUnit]
 	for _, l := range []string{
-		"Type=oneshot", "StartLimitIntervalSec=0", "WantedBy=multi-user.target",
+		"Type=oneshot", "StartLimitIntervalSec=0", "TimeoutStartSec=720",
 		"After=nss-user-lookup.target sssd.service systemd-tmpfiles-setup.service",
-		"ReadWritePaths=/etc/vettid-agent /run/vettid-policycheck",
-		"ReadOnlyPaths=/run", "RestrictAddressFamilies=none", "SystemCallArchitectures=native", "RestrictNamespaces=yes", "ProtectControlGroups=yes",
+		"ReadWritePaths=/etc/vettid-agent /run/vettid-policycheck /var/lib/vettid-policycheck -/var/lib/rpm -/usr/lib/sysimage/rpm",
+		"CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_CHOWN",
+		"ReadOnlyPaths=/run", "RestrictAddressFamilies=AF_UNIX", "SystemCallArchitectures=native", "RestrictNamespaces=yes", "ProtectControlGroups=yes",
 		"ExecStart=" + ProgramPath + " policycheck",
 	} {
 		if !strings.Contains(svc, "\n"+l+"\n") {
 			t.Errorf("the service has no %s", l)
 		}
 	}
-	for _, bad := range []string{"RemainAfterExit", "User=", "RestrictAddressFamilies=AF_"} {
+	for _, bad := range []string{"RemainAfterExit", "User=", "[Install]", "WantedBy", "AF_INET", "AF_NETLINK"} {
 		if strings.Contains(svc, bad) {
 			t.Errorf("the service has %s", bad)
 		}
@@ -654,7 +685,7 @@ func TestRemoveCheckerLastPairingFailedSharedStopKeepsFiles(t *testing.T) {
 	if _, err := AddChecker(f.Host, "work"); err != nil {
 		t.Fatal(err)
 	}
-	for _, u := range []string{PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit} {
+	for _, u := range []string{PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit, PolicyCheckTimerUnit} {
 		f.fail = "systemctl stop -- " + u
 		if RemoveChecker(f.Host, "work") == nil {
 			t.Errorf("a failed stop of %s passed", u)
@@ -682,7 +713,7 @@ func TestSharedPolicyCheckUnitsAreTheSameForEveryPairing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, u := range []string{PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit} {
+	for _, u := range []string{PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit, PolicyCheckTimerUnit} {
 		if b, err := os.ReadFile(f.path(UnitDir + "/" + u)); err != nil || string(b) != read(t, u) {
 			t.Errorf("%s: %v", u, err)
 		}
@@ -713,7 +744,7 @@ func TestSharedPolicyCheckUnitsAreTheSameForEveryPairing(t *testing.T) {
 // to the end. A table of edge names, and every name of one or two
 // characters, check it by building the names.
 func TestNoPairingNameMakesASharedUnitName(t *testing.T) {
-	shared := []string{PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit, PolicyCheckTmpfiles, CheckerSharedTmpfiles}
+	shared := []string{PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit, PolicyCheckTimerUnit, PolicyCheckTmpfiles, CheckerSharedTmpfiles}
 	prefixes := []string{"vettid-agent-", "vettid-runhelper-", "vettid-checker-"}
 	for _, s := range shared {
 		for _, p := range prefixes {

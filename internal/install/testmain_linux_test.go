@@ -27,7 +27,7 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	if len(os.Args) == 2 && os.Args[1] == "policycheck-probe" {
-		os.Exit(probeSandbox("/run/vettid-policycheck/tmp", "/etc/vettid-agent"))
+		os.Exit(probeSandbox("/run/vettid-policycheck/tmp", "/etc/vettid-agent", "/var/lib/vettid-policycheck"))
 	}
 	if len(os.Args) == 3 && os.Args[1] == "checker-probe" {
 		os.Exit(probeSandbox("/run/vettid-checker/" + os.Args[2]))
