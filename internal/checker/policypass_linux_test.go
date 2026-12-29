@@ -709,7 +709,7 @@ func TestPassNothingCanBeWritten(t *testing.T) {
 			t.Errorf("%v %+v", ok, got)
 		}
 		eq(t, "failed", sum.Failed, []string{"alpha"})
-		if !p.logged("can't be removed either") || sum.Ended {
+		if !p.logged("admin.json could not be removed (the unlink failed") || sum.Ended {
 			t.Errorf("%v", p.logs)
 		}
 	}
@@ -897,16 +897,35 @@ func TestPassDeadRecordMarksASkippedPairing(t *testing.T) {
 	eq(t, "skipped", sum.Skipped, []string{"alpha"})
 	eq(t, "markers when the first check began", at, []string{"alpha", "bravo"})
 	eq(t, "markers at the end", p.markers(), []string{"alpha"})
-	if rec, _ := p.record(); rec.Ended() || sum.Ended {
-		t.Errorf("a skipped pairing gave an end: %+v", rec)
+	// the skipped pairing's marker is there, and the record ends
+	if rec, _ := p.record(); !rec.Ended() || !sum.Ended {
+		t.Errorf("a skipped pairing stopped the end: %+v", rec)
 	}
-	// with no dead record a skipped pairing has no marker, and still no end
+}
+
+// With no dead record, a skipped pairing keeps its own marker, the pairing
+// that was written has none, and the record ends: one bad pairing doesn't stop
+// the others.
+func TestPassSkippedPairingKeepsItsMarkerAndTheRecordEnds(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	p.noGID["alpha"] = true
+	sum := p.run()
+	eq(t, "written", sum.Written, []string{"bravo"})
+	eq(t, "markers", p.markers(), []string{"alpha"})
+	if rec, _ := p.record(); !rec.Ended() || !sum.Ended {
+		t.Errorf("the record has no end: %+v", rec)
+	}
+	// its marker can't be set: no end
 	q := newPassT(t, "alpha", "bravo")
 	q.noGID["alpha"] = true
-	qs := q.run()
-	eq(t, "markers", q.markers(), nil)
-	if qs.Ended {
-		t.Error("a skipped pairing gave an end")
+	q.failPut = func(name string) error {
+		if name == PendingPrefix+"alpha" {
+			return errors.New("disk")
+		}
+		return nil
+	}
+	if qs := q.run(); qs.Ended {
+		t.Error("an end with a skipped pairing that has no marker")
 	}
 }
 

@@ -19,6 +19,7 @@ package checker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"sync/atomic"
@@ -482,9 +483,12 @@ func (w *AdminWriter) RemoveFile() error {
 		del = w.Unlink
 	}
 	if err := del(w.Pin.FD, AdminName); err != nil && !errors.Is(err, unix.ENOENT) {
-		return err
+		return fmt.Errorf("the unlink failed: %w", err)
 	}
-	return unix.Fsync(w.Pin.FD) // the removal is on disk
+	if err := unix.Fsync(w.Pin.FD); err != nil { // the removal is on disk
+		return fmt.Errorf("it was unlinked but the folder could not be synced: %w", err)
+	}
+	return nil
 }
 
 // stamp sets the three fields of §11.4 on p, written now over prev: the boot's

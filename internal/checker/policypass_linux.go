@@ -150,8 +150,16 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 			}
 		}
 	}
-	// a pairing that was skipped was not checked: the pass has no end
-	failed = failed || len(sum.Skipped) > 0
+	// A pairing that was skipped is not checked in any pass: its own marker is
+	// set (durably) before the end, and the pass still ends, so that one bad
+	// pairing doesn't make the others "not checked". Only a later pass that
+	// writes the pairing's result clears it.
+	for _, n := range sum.Skipped {
+		if err := e.State.SetMarker(n); err != nil {
+			e.Logf("the marker of skipped pairing %s can't be set: %v", n, err)
+			failed = true
+		}
+	}
 	e.dropGoneMarkers(present)
 
 	started := false
@@ -498,7 +506,7 @@ func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait ti
 	e.Logf("pairing %s: admin.json not written: %v", p.Name, err)
 	if g.Policy().Result != ResultClear && !marked && markFailed {
 		if rerr := w.RemoveFile(); rerr != nil {
-			e.Logf("pairing %s: admin.json can't be removed either: %v", p.Name, rerr)
+			e.Logf("pairing %s: admin.json could not be removed (%v), so it is not known to be gone", p.Name, rerr)
 		} else {
 			e.Logf("pairing %s: admin.json removed: it can be neither marked nor written", p.Name)
 		}
