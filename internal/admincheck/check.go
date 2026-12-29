@@ -1165,7 +1165,7 @@ var ownNameRE = regexp.MustCompile(`^sudo: unable to resolve host [^ :]+: .*\n?$
 // of its own, so the member is told what to ask for (§11.2, "Failures").
 // Another line besides it, a near miss, or a failing exit is the other codes.
 func OwnNameWarning(er ExecResult) bool {
-	return er.Code == 0 && !er.TimedOut && !er.TooLong && ownNameRE.MatchString(er.Stderr) && strings.Count(strings.TrimSuffix(er.Stderr, "\n"), "\n") == 0
+	return er.Code == 0 && !er.TimedOut && !er.TooLong && ownNameRE.MatchString(er.Stderr)
 }
 
 // sudoFailWhy is the why of a sudo call that gave standard error or a failing

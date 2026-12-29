@@ -400,6 +400,7 @@ func TestSudoFailuresAreNotChecked(t *testing.T) {
 		"own name and another line on -ll":    {ownNameOn("-ll", ownLine+"sudo: another\n", 0), []string{"sudo:stderr"}},
 		"own name twice on -ll":               {ownNameOn("-ll", ownLine+ownLine, 0), []string{"sudo:stderr"}},
 		"own name after another line on -ll":  {ownNameOn("-ll", "sudo: another\n"+ownLine, 0), []string{"sudo:stderr"}},
+		"text before it on the line on -ll":   {ownNameOn("-ll", "x "+ownLine, 0), []string{"sudo:stderr"}},
 		"a near miss on -ll":                  {ownNameOn("-ll", "sudo: unable to resolve host x y: Name\n", 0), []string{"sudo:stderr"}},
 		"a near miss without a reason on -ll": {ownNameOn("-ll", "sudo: unable to resolve host x\n", 0), []string{"sudo:stderr"}},
 		"a near miss: other program on -ll":   {ownNameOn("-ll", "doas: unable to resolve host x: y\n", 0), []string{"sudo:stderr"}},
