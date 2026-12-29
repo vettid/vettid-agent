@@ -248,6 +248,12 @@ func (h Host) stopAndDisablePolicyCheck() error {
 			return err
 		}
 	}
+	// A pass that ended failed (systemd's kill at 720 seconds, or a program
+	// that could not start) leaves the unit "failed", which outlives its file;
+	// a unit that is not loaded has nothing to reset.
+	if err := h.run("systemctl", "reset-failed", "--", PolicyCheckServiceUnit); err != nil && !strings.Contains(err.Error(), "not loaded") {
+		return err
+	}
 	for _, u := range []struct{ name, wants string }{
 		{PolicyCheckTimerUnit, "timers.target"}, {PolicyCheckReqPathUnit, "paths.target"}, {PolicyCheckPathUnit, "paths.target"},
 	} {

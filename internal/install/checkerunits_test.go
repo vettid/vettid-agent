@@ -299,7 +299,7 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 	}
 	if want := []string{
 		"systemctl stop -- vettid-checker-two.path", "systemctl stop -- vettid-checker-two.service", "systemctl disable -- vettid-checker-two.path",
-		"systemctl stop -- vettid-policycheck.timer", "systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service",
+		"systemctl stop -- vettid-policycheck.timer", "systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service", "systemctl reset-failed -- vettid-policycheck.service",
 		"systemctl disable -- vettid-policycheck.timer", "systemctl disable -- vettid-policycheck-req.path", "systemctl disable -- vettid-policycheck.path",
 		"systemctl daemon-reload",
 	}; !slices.Equal(f.calls, want) {
@@ -507,7 +507,7 @@ func TestRemoveCheckerStopsBothUnitsAlways(t *testing.T) {
 	}
 	if want := []string{
 		"systemctl stop -- vettid-checker-work.path", "systemctl stop -- vettid-checker-work.service",
-		"systemctl stop -- vettid-policycheck.timer", "systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service",
+		"systemctl stop -- vettid-policycheck.timer", "systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service", "systemctl reset-failed -- vettid-policycheck.service",
 		"systemctl daemon-reload",
 	}; !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%s", strings.Join(f.calls, "\n"))
@@ -693,6 +693,14 @@ func TestRemoveCheckerLastPairingFailedSharedStopKeepsFiles(t *testing.T) {
 		if got, want := f.names(t), wantFiles("work"); !slices.Equal(got, want) {
 			t.Errorf("a failed stop of %s removed files: %v", u, got)
 		}
+	}
+	// a reset of a failed state that fails, too
+	f.fail = "systemctl reset-failed"
+	if RemoveChecker(f.Host, "work") == nil {
+		t.Error("a failed reset-failed passed")
+	}
+	if got, want := f.names(t), wantFiles("work"); !slices.Equal(got, want) {
+		t.Errorf("a failed reset-failed removed files: %v", got)
 	}
 	f.fail = ""
 	if err := RemoveChecker(f.Host, "work"); err != nil {
