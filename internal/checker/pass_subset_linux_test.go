@@ -7,6 +7,7 @@ package checker
 // thread hold fewer groups than the database gives.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -20,7 +21,10 @@ import (
 
 // fileSource reads the folders as they are, whoever owns the files (the
 // tests don't run as root), and calls afterRead after each file.
-type fileSource struct{ afterRead func() }
+type fileSource struct {
+	afterRead func()
+	mask      bool // a text that holds no rule is read as a comment (asRules)
+}
 
 type fileFolder struct {
 	dir string
@@ -51,7 +55,20 @@ func (f fileFolder) ReadFile(name string, max int) ([]byte, error) {
 	if f.s.afterRead != nil {
 		f.s.afterRead()
 	}
+	if f.s.mask {
+		b = asRules(b)
+	}
 	return b, nil
+}
+
+// asRules is what the scan reads of a file the tests wrote: a text that holds
+// no rule stands for a rules file that only changes the digests, and is read as
+// a comment, which the strict grammar passes.
+func asRules(b []byte) []byte {
+	if bytes.Contains(b, []byte("polkit.")) {
+		return b
+	}
+	return []byte("// " + strings.ReplaceAll(string(b), "\n", " ") + "\n")
 }
 
 func (f fileFolder) Check() error { return nil }
@@ -230,9 +247,10 @@ func TestPassSubsetRulesChangeAfterTheScanIsNotChecked(t *testing.T) {
 	}
 }
 
-// A scan that has no subset rule (a fake) is run as before, and the rules are
-// not read for it.
-func TestPassWithAnExactScanDoesNotReadTheRules(t *testing.T) {
+// A scan that has no subset rule (a fake) is run as before; the rules are
+// read for the answer on whether a rule can reach the process, and a clean
+// file leaves the answer clear.
+func TestPassWithAnExactScanReadsTheRulesOnlyForReach(t *testing.T) {
 	e := newEnv(t)
 	e.rule("50-a.rules", plainRule)
 	e.settle()
@@ -242,7 +260,7 @@ func TestPassWithAnExactScanDoesNotReadTheRules(t *testing.T) {
 	e.cfg.Asker = askerFunc2(func(context.Context) Answer { return Answer{Result: ResultClear} })
 	id := e.request()
 	Run(e.cfg)
-	if r, ok := e.result(id); !ok || r.Result != ResultClear || read {
+	if r, ok := e.result(id); !ok || r.Result != ResultClear || !read {
 		t.Errorf("%+v read=%v", r, read)
 	}
 }

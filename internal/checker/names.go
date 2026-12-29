@@ -11,6 +11,7 @@ import (
 	"errors"
 	"path"
 	"regexp"
+	"strconv"
 )
 
 // BaseDir is the folder of the pairings' checker folders (§2).
@@ -93,6 +94,15 @@ const (
 	CodeGroupsProc   = "checker:groups_proc"   // /proc could not be scanned as §11.4 requires
 	CodeGroupsDB     = "checker:groups_db"     // the member's groups could not be read from the group database
 )
+
+// CodeRuleReachesProcess is a rules file polkitd may load that is not our
+// own, not listed for that property and not parsed to its end by the strict
+// grammar, or whose name begins with "." or "#": a polkit rule that can tell
+// the member's processes, or two moments, apart (AGENT-LINUX-RUNTIME §11.4,
+// "Rules that reach the process"; AGENT-LINUX-CHECKER §3.2 step 3). The
+// result's detail is ReachDetail's text. Chosen; not in the spec's list of
+// codes beyond this name.
+const CodeRuleReachesProcess = "checker:rule_reaches_process"
 
 // ReasonGrant is the administrator reason of a polkit grant (§11.4): its
 // name is the action's id, its last 40 bytes when longer (chosen; not in the
@@ -325,9 +335,12 @@ const MaxDetail = 96
 // letters, digits, space and ._()-:/ , every other byte a "?", at most
 // MaxDetail bytes. A program's name comes from the member's own process, so
 // it is never taken as it is.
-func SafeDetail(s string) string {
+func SafeDetail(s string) string { return safeBytes(s, MaxDetail) }
+
+// safeBytes is SafeDetail with the bound max.
+func safeBytes(s string, max int) string {
 	b := make([]byte, 0, len(s))
-	for i := 0; i < len(s) && len(b) < MaxDetail; i++ {
+	for i := 0; i < len(s) && len(b) < max; i++ {
 		c := s[i]
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
@@ -338,6 +351,24 @@ func SafeDetail(s string) string {
 		}
 	}
 	return string(b)
+}
+
+// ReachDetail is the detail of rule_reaches_process: <path>:<line> of the
+// first failing rules file, or <path> alone for a failure of the file as a
+// whole (line 0), in SafeDetail's alphabet, at most MaxDetail bytes with the
+// line, the path cut from the left first (AGENT-LINUX-RUNTIME §11.4).
+func ReachDetail(path string, line int) string {
+	suffix := ""
+	if line > 0 {
+		suffix = ":" + strconv.Itoa(line)
+	}
+	p := safeBytes(path, len(path))
+	if keep := MaxDetail - len(suffix); keep <= 0 {
+		p = ""
+	} else if len(p) > keep {
+		p = p[len(p)-keep:]
+	}
+	return p + suffix
 }
 
 // SafeName makes a program's name safe for a detail: SafeDetail's alphabet

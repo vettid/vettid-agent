@@ -242,3 +242,49 @@ func TestResultManager(t *testing.T) {
 		}
 	}
 }
+
+// The detail of rule_reaches_process: <path>:<line>, or <path>, in the
+// alphabet of SafeDetail, at most MaxDetail bytes with the line, the path cut
+// from the left first.
+func TestReachDetail(t *testing.T) {
+	if CodeRuleReachesProcess != "checker:rule_reaches_process" {
+		t.Errorf("%s", CodeRuleReachesProcess)
+	}
+	long := "/" + strings.Repeat("d", 120) + "/50-a.rules"
+	for _, tc := range []struct {
+		path string
+		line int
+		want string
+	}{
+		{"/usr/share/polkit-1/rules.d/50-a.rules", 12, "/usr/share/polkit-1/rules.d/50-a.rules:12"},
+		{"/etc/polkit-1/rules.d/.hidden.rules", 0, "/etc/polkit-1/rules.d/.hidden.rules"},
+		{"/etc/a b(c)-d_e.rules", 3, "/etc/a b(c)-d_e.rules:3"},
+		{"/etc/a\n\x1b[31m\xc3\xa9\"'$;|.rules", 1, "/etc/a???31m???????.rules:1"},
+		{"", 0, ""},
+		{long, 7, long[len(long)-94:] + ":7"},
+		{long, 0, long[len(long)-96:]},
+		{long, 123456, long[len(long)-89:] + ":123456"},
+		{"/e/x.rules", 1, "/e/x.rules:1"},
+	} {
+		got := ReachDetail(tc.path, tc.line)
+		if len(got) > MaxDetail || got != SafeDetail(got) {
+			t.Errorf("%q: %q is not safe or too long", tc.path, got)
+		}
+		if tc.want != "" && got != tc.want {
+			t.Errorf("%q:%d = %q, want %q", tc.path, tc.line, got, tc.want)
+		}
+	}
+	// exactly 96 with the line, the end of the path kept
+	got := ReachDetail(strings.Repeat("a", 200)+"/z.rules", 99)
+	if len(got) != MaxDetail || !strings.HasSuffix(got, "/z.rules:99") {
+		t.Errorf("%q", got)
+	}
+	// a result that carries it is accepted as canonical
+	out, err := Result{ID: "i", UID: 1, Boot: "b", Result: ResultNotChecked, NotChecked: []string{CodeRuleReachesProcess}, Detail: ReachDetail("/etc/polkit-1/rules.d/50-a.rules", 2)}.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := ParseResult(out); err != nil || r.Detail != "/etc/polkit-1/rules.d/50-a.rules:2" {
+		t.Errorf("%+v %v", r, err)
+	}
+}
