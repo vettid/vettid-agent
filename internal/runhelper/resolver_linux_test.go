@@ -11,6 +11,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -405,7 +406,10 @@ func TestStartCopiesTheFilesAndRefusesAKeptThatIsNotASocket(t *testing.T) {
 	if !named {
 		t.Errorf("the journal line does not name the path %s: %q", reg, f.logs)
 	}
-	if h.slots[0].busy || h.slots[1].busy {
+	h.mu.Lock()
+	taken := h.slots[0].busy || h.slots[1].busy
+	h.mu.Unlock()
+	if taken {
 		t.Error("a slot was taken")
 	}
 	os.Remove(reg)
@@ -446,5 +450,49 @@ func TestResolverCopyIsThereWhenTheAdministratorCheckIsAsked(t *testing.T) {
 		if !seen {
 			t.Errorf("askMerged proxy=%v: no copy when the check was asked", proxy)
 		}
+	}
+}
+
+// A start refused for a kept socket that is not one goes the way of every
+// refusal of `admit`: with the id of a run that is going it is refused with
+// `error` only, so the going run's own `ended` is the only one; with a new id
+// it is refused with `error` and `ended`.
+func TestKeptSocketRefusalDoesNotEndAGoingID(t *testing.T) {
+	beforeSealExec(t)
+	f := newCopyFx(t)
+	f.r.Prepare()
+	reg := filepath.Join(t.TempDir(), "kept")
+	os.WriteFile(reg, nil, 0o600)
+	f.r.Kept = []string{reg}
+	h := testHelper(t)
+	h.cfg.Resolver = f.r
+	release := make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	defer free()
+	h.cfg.Admin = func(uint32) AdminResult { <-release; return AdminResult{Result: AdminClear, Gen: 1} }
+	c := serve(t, h)
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	going, _ := NewRunID()
+	if err := c.Send(Message{Type: TypeCheck, Run: going}); err != nil {
+		t.Fatal(err)
+	}
+	startFor(t, c, going)
+	if m, _, err := c.Read(); err != nil || m.Type != TypeError || m.Run != going {
+		t.Fatalf("a start with the going id: %+v %v", m, err)
+	}
+	free()
+	// The next message is the going check's own answer: no `ended` came
+	// before it for the id that is going.
+	if m, _, err := c.Read(); err != nil || m.Type != TypeAdmin || m.Run != going {
+		t.Fatalf("the going check's answer: %+v %v", m, err)
+	}
+	fresh, _ := NewRunID()
+	startFor(t, c, fresh)
+	m1, _, e1 := c.Read()
+	m2, _, e2 := c.Read()
+	if e1 != nil || e2 != nil || m1.Type != TypeError || m1.ErrorCode() != CodeKeptSocket || m1.Run != fresh ||
+		m2.Type != TypeEnded || m2.Run != fresh || m2.Clean == nil || !*m2.Clean {
+		t.Fatalf("a new id: %+v %v / %+v %v", m1, e1, m2, e2)
 	}
 }

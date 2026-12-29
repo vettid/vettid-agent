@@ -232,11 +232,13 @@ func TestRootRunHelperNoResolverFolderRunsGoOn(t *testing.T) {
 	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
 		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
 	}
-	// Where /etc/resolv.conf leads into resolved's folder the helper's own
-	// programs (sudo) need the files, and without a folder to copy there is
-	// no name resolution: that is a computer with resolved, not this case.
+	// With no folder to copy, the helper's own programs (sudo looks up this
+	// computer's name) have no resolver files to read. Where /etc/resolv.conf
+	// leads into resolved's folder the name must then come from /etc/hosts:
+	// the test puts it there for its own time if it is not, and puts the file
+	// back as it was.
 	if l, err := os.Readlink("/etc/resolv.conf"); err == nil && strings.Contains(l, "systemd/resolve") {
-		t.Skip("this computer's resolv.conf leads into resolved's folder")
+		nameInHosts(t)
 	}
 	h := setupHelperWith(t, func(lines []string) []string {
 		out := slices.Clone(lines)
@@ -395,4 +397,40 @@ func TestRootRunHelperKilledAndStartedAgainServes(t *testing.T) {
 	if _, err := os.Lstat(runhelper.ViewDir(h.name)); err != nil && h.helperActive() {
 		t.Errorf("the view of the new helper: %v", err)
 	}
+}
+
+// nameInHosts makes sure /etc/hosts has this computer's name, for the time of
+// the test: a line added at the end if it has none, and the file's bytes and
+// mode put back in cleanup (only if the test added the line).
+func nameInHosts(t *testing.T) {
+	t.Helper()
+	name, err := os.Hostname()
+	if err != nil || name == "" {
+		t.Fatal(err)
+	}
+	const p = "/etc/hosts"
+	before, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(string(before), "\n") {
+		if i := strings.Index(l, "#"); i >= 0 {
+			l = l[:i]
+		}
+		if f := strings.Fields(l); len(f) > 1 && slices.Contains(f[1:], name) {
+			return
+		}
+	}
+	if err := os.WriteFile(p, append(slices.Clone(before), []byte("\n127.0.0.1 "+name+"\n")...), st.Mode().Perm()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.WriteFile(p, before, st.Mode().Perm()); err != nil {
+			t.Errorf("/etc/hosts could not be put back: %v", err)
+		}
+	})
 }

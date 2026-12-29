@@ -694,20 +694,6 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 		}
 		switch m.Type {
 		case TypeStart:
-			// The resolver's files as they are now, for the run about to
-			// start (and the kept sockets, which must be sockets).
-			if h.cfg.Resolver != nil {
-				if code := h.cfg.Resolver.Refresh(); code != "" {
-					closeAll(files)
-					rid := runIfValid(m.Run)
-					_ = conn.Send(Message{Type: TypeError, Run: rid, Code: CodeWord(code)})
-					if rid != "" {
-						clean := true
-						_ = conn.Send(Message{Type: TypeEnded, Run: rid, Clean: &clean})
-					}
-					continue
-				}
-			}
 			rs, serr := h.admit(m, files, used)
 			if serr != nil {
 				closeAll(files)
@@ -875,6 +861,14 @@ func (h *Helper) admit(m Message, files []*os.File, used *idSet) (*runState, err
 	}
 	if known {
 		return nil, refuse(bad(CodeBadRun, "the run id was used"))
+	}
+	// The resolver's files as they are now, for the run about to start, and
+	// the kept sockets, which must be sockets: a refusal here goes the way of
+	// every other, so an id that is going is not ended by it.
+	if h.cfg.Resolver != nil {
+		if code := h.cfg.Resolver.Refresh(); code != "" {
+			return nil, refuse(bad(code, "a socket the unit keeps for runs is not as expected"))
+		}
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()

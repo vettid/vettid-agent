@@ -316,6 +316,9 @@ func TestNssDifferential(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "etc/nsswitch.conf"), []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		// PID 1 always serves io.systemd.DynamicUser, and the rule asks for
+		// it as a socket when systemd is named; this is the only entry.
+		gsPut(t, root, "/run/systemd/userdb/"+dynamicUserService, "")
 		var refuse bool
 		if blind {
 			refuse = !blindGroupLineOnly(text)
