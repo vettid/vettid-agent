@@ -14,23 +14,34 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
 // setupSeamed is setupHiddenHelper with seams in the unit's environment.
 func setupSeamed(t *testing.T, seams ...string) *hEnv {
 	t.Helper()
+	ensureResolveDir(t)
 	vf := machineFile(t)
 	var hide []string
 	for _, h := range vf.Hidden {
 		hide = append(hide, h.Path)
 	}
 	env := "Environment=VETTID_TEST_HIDDEN=" + strings.Join(seams, ",")
+	byMount := hideByMount()
 	h := setupHelperWith(t, func(lines []string) []string {
 		var out []string
 		for _, l := range lines {
+			if byMount && strings.HasPrefix(l, "ExecStart=") {
+				l = gatedExecStart(l)
+			}
 			out = append(out, l)
-			if strings.HasPrefix(l, "InaccessiblePaths=-/run/dbus") && len(hide) > 0 {
-				out = append(out, "InaccessiblePaths=-"+strings.Join(hide, " -"))
+			if strings.HasPrefix(l, "InaccessiblePaths=-/run/dbus") {
+				if byMount {
+					out = append(out, "BindReadOnlyPaths=-"+runhelper.ResolveDir)
+				} else {
+					out = append(out, hiddenUnitLines(hide)...)
+				}
 			}
 			if l == "[Service]" {
 				out = append(out, env)
@@ -38,6 +49,9 @@ func setupSeamed(t *testing.T, seams ...string) *hEnv {
 		}
 		return out
 	})
+	if byMount {
+		hideByMountWatcher(t, h, hide)
+	}
 	writeVarlink(t, h, vf)
 	return h
 }
@@ -48,7 +62,7 @@ func TestRootRunHelperHiddenKillFailsAndPidsEndTheRun(t *testing.T) {
 	h := setupSeamed(t, "failkill")
 	done := holdRun(t, h)
 	t0 := time.Now()
-	bindHidden(t, "/run/systemd/vt-"+randHex(t, 3)+".sock", "io.systemd.Manager")
+	bindHidden(t, vtSockPath(t), "io.systemd.Manager")
 	o := endedAtOnce(t, done, t0)
 	if o.Signal != "KILL" || !strings.Contains(o.Err, textShown) {
 		t.Errorf("%+v", o)
@@ -67,7 +81,7 @@ func TestRootRunHelperHiddenUnkillableRunMakesTheHelperFail(t *testing.T) {
 	h := setupSeamed(t, "failkill", "failpids")
 	done := holdRun(t, h, "VT_HOLD_SECS=50")
 	t0 := time.Now()
-	bindHidden(t, "/run/systemd/vt-"+randHex(t, 3)+".sock", "io.systemd.Manager")
+	bindHidden(t, vtSockPath(t), "io.systemd.Manager")
 	var res []outcome
 	select {
 	case res = <-done:
@@ -107,7 +121,7 @@ func TestRootRunHelperHiddenRunEndingAtTheMomentIsTold(t *testing.T) {
 			return err == nil
 		})
 		time.Sleep(time.Second) // the program is gone by now
-		bad := bindHidden(t, "/run/systemd/vt-"+randHex(t, 3)+".sock", "io.systemd.Manager")
+		bad := bindHidden(t, vtSockPath(t), "io.systemd.Manager")
 		// The watch and the judging latch the helper; the run is still held.
 		time.Sleep(2 * time.Second)
 		if err := os.WriteFile(gate+".go", nil, 0o600); err != nil {

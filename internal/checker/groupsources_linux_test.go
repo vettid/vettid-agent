@@ -23,6 +23,20 @@ func gsRoot(t *testing.T, nss string, paths ...string) string {
 	t.Helper()
 	root := t.TempDir()
 	gsPut(t, root, "/etc/nsswitch.conf", nss)
+	// PID 1 serves io.systemd.DynamicUser from early boot, so the folder
+	// always lists it (gsRootBare is without).
+	gsPut(t, root, "/run/systemd/userdb/"+dynamicUserService, "")
+	for _, p := range paths {
+		gsPut(t, root, p, "")
+	}
+	return root
+}
+
+// gsRootBare is gsRoot without the entry PID 1 always serves.
+func gsRootBare(t *testing.T, nss string, paths ...string) string {
+	t.Helper()
+	root := t.TempDir()
+	gsPut(t, root, "/etc/nsswitch.conf", nss)
 	for _, p := range paths {
 		gsPut(t, root, p, "")
 	}
@@ -95,7 +109,7 @@ func TestGroupSourcesPass(t *testing.T) {
 		"tab after the name":              {"passwd:\tfiles\ngroup\t:\tfiles systemd\n", nil},
 	} {
 		root := gsRoot(t, c.nss, c.paths...)
-		if gs := ReadGroupSources(root); gs.Refuse || gs.Detail != "" || len(gs.Digest) != 64 {
+		if gs := ReadGroupSources(root, ""); gs.Refuse || gs.Detail != "" || len(gs.Digest) != 64 {
 			t.Errorf("%s: %+v", name, gs)
 		}
 	}
@@ -124,7 +138,7 @@ func TestGroupSourcesStockForms(t *testing.T) {
 		{"authselect winbind", "files winbind systemd", "files winbind systemd", false},
 	} {
 		nss := "passwd: " + c.passwd + "\ngroup: " + c.group + "\n"
-		gs := ReadGroupSources(gsRoot(t, nss, stockServices...))
+		gs := ReadGroupSources(gsRoot(t, nss, stockServices...), "")
 		if gs.Refuse == c.pass {
 			t.Errorf("%s: %+v, pass=%v", c.name, gs, c.pass)
 		}
@@ -260,7 +274,7 @@ func TestGroupSourcesRefuse(t *testing.T) {
 			os.Remove(filepath.Join(root, "etc/nsswitch.conf"))
 			gsPut(t, root, "/etc/nsswitch.conf/", "")
 		}
-		gs := ReadGroupSources(root)
+		gs := ReadGroupSources(root, "")
 		if !gs.Refuse || gs.Detail != c.detail {
 			t.Errorf("%s: %+v, want a refusal with %q", name, gs, c.detail)
 		}
@@ -270,7 +284,7 @@ func TestGroupSourcesRefuse(t *testing.T) {
 	}
 	// A file that is not there.
 	root := t.TempDir()
-	if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "" {
+	if gs := ReadGroupSources(root, ""); !gs.Refuse || gs.Detail != "" {
 		t.Errorf("no nsswitch.conf: %+v", gs)
 	}
 }
@@ -280,7 +294,7 @@ func TestGroupSourcesRefuse(t *testing.T) {
 func TestGroupSourcesOnlyWhatIsNamedRefuses(t *testing.T) {
 	root := gsRoot(t, "passwd: files\ngroup: files\n", "/etc/userdb/a.group", "/run/systemd/userdb/io.example.A",
 		"/var/lib/sss/mc/group", "/etc/sssd/sssd.conf")
-	if gs := ReadGroupSources(root); gs.Refuse {
+	if gs := ReadGroupSources(root, ""); gs.Refuse {
 		t.Errorf("%+v", gs)
 	}
 }
@@ -298,9 +312,9 @@ func TestGroupSourcesErrorsRefuse(t *testing.T) {
 		"sss pipes parent": {"passwd: files\ngroup: files sss\n", "/var/lib/sss/pipes", "sss:/var/lib/sss/pipes/nss"},
 		"nscd":             {"passwd: files\ngroup: files\n", "/run/nscd", "nscd:/run/nscd/socket"},
 	} {
-		root := gsRoot(t, c.nss)
+		root := gsRootBare(t, c.nss)
 		gsPut(t, root, c.file, "x")
-		if gs := ReadGroupSources(root); !gs.Refuse || !strings.HasPrefix(gs.Detail, strings.Split(c.detail, "/")[0]) {
+		if gs := ReadGroupSources(root, ""); !gs.Refuse || !strings.HasPrefix(gs.Detail, strings.Split(c.detail, "/")[0]) {
 			t.Errorf("%s: %+v", name, gs)
 		}
 	}
@@ -313,7 +327,7 @@ func TestGroupSourcesErrorsRefuse(t *testing.T) {
 		}
 		return os.Lstat(p)
 	}
-	if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "systemd:/run/systemd/userdb" {
+	if gs := ReadGroupSources(root, ""); !gs.Refuse || gs.Detail != "systemd:/run/systemd/userdb" {
 		t.Errorf("unidentified: %+v", gs)
 	}
 	// An unreadable folder, where the account is not root.
@@ -321,7 +335,7 @@ func TestGroupSourcesErrorsRefuse(t *testing.T) {
 		root = gsRoot(t, "passwd: files\ngroup: files systemd\n", "/etc/userdb/")
 		os.Chmod(filepath.Join(root, "etc/userdb"), 0)
 		defer os.Chmod(filepath.Join(root, "etc/userdb"), 0o755)
-		if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "systemd:/etc/userdb" {
+		if gs := ReadGroupSources(root, ""); !gs.Refuse || gs.Detail != "systemd:/etc/userdb" {
 			t.Errorf("unreadable folder: %+v", gs)
 		}
 	}
@@ -330,7 +344,7 @@ func TestGroupSourcesErrorsRefuse(t *testing.T) {
 func TestGroupSourcesDetailAlphabet(t *testing.T) {
 	long := strings.Repeat("a", 120)
 	root := gsRoot(t, "passwd: files\ngroup: files systemd\n", "/etc/userdb/"+long+".group", "/etc/userdb/b\x01c.group")
-	gs := ReadGroupSources(root)
+	gs := ReadGroupSources(root, "")
 	if !gs.Refuse || len(gs.Detail) != MaxDetail || gs.Detail != SafeDetail(gs.Detail) {
 		t.Errorf("%q", gs.Detail)
 	}
@@ -341,17 +355,17 @@ func TestGroupSourcesDetailAlphabet(t *testing.T) {
 // the presence of an sssd path or a nscd socket change it.
 func TestGroupSourcesDigest(t *testing.T) {
 	const nss = "passwd: files\ngroup: files systemd\n"
-	base := ReadGroupSources(gsRoot(t, nss, stockServices...)).Digest
+	base := ReadGroupSources(gsRoot(t, nss, stockServices...), "").Digest
 	mk := func(extra ...string) string {
-		return ReadGroupSources(gsRoot(t, nss, append(append([]string{}, stockServices...), extra...)...)).Digest
+		return ReadGroupSources(gsRoot(t, nss, append(append([]string{}, stockServices...), extra...)...), "").Digest
 	}
-	if got := ReadGroupSources(gsRoot(t, nss)).Digest; got != base {
+	if got := ReadGroupSources(gsRoot(t, nss), "").Digest; got != base {
 		t.Error("the passing entries change the digest")
 	}
 	for _, s := range stockServices {
 		root := gsRoot(t, nss, stockServices...)
 		os.Remove(filepath.Join(root, s))
-		if got := ReadGroupSources(root).Digest; got != base {
+		if got := ReadGroupSources(root, "").Digest; got != base {
 			t.Errorf("a passing entry gone: %s", s)
 		}
 	}
@@ -378,14 +392,14 @@ func TestGroupSourcesDigest(t *testing.T) {
 		t.Error("an empty folder or another suffix changes the digest")
 	}
 	// nsswitch.conf's content, a comment included.
-	if ReadGroupSources(gsRoot(t, nss+"# x\n", stockServices...)).Digest == base {
+	if ReadGroupSources(gsRoot(t, nss+"# x\n", stockServices...), "").Digest == base {
 		t.Error("the content of nsswitch.conf")
 	}
 	// An entry that can't be identified.
 	root := gsRoot(t, nss, stockServices...)
 	defer func(old func(string) (os.FileInfo, error)) { lstatEntry = old }(lstatEntry)
 	lstatEntry = func(p string) (os.FileInfo, error) { return nil, errors.New("denied") }
-	if ReadGroupSources(root).Digest == base {
+	if ReadGroupSources(root, "").Digest == base {
 		t.Error("an entry that can't be identified")
 	}
 }
@@ -395,35 +409,35 @@ func TestGroupSourcesDigest(t *testing.T) {
 func TestGroupSourcesAround(t *testing.T) {
 	root := gsRoot(t, "passwd: files\ngroup: files systemd\n")
 	ran := 0
-	gs, changed := aroundGroupSources(root, func() { ran++ })
+	gs, changed := aroundGroupSources(root, "", func() { ran++ })
 	if gs.Refuse || changed || ran != 1 {
 		t.Errorf("quiet: %+v %v %d", gs, changed, ran)
 	}
 	// An allowed entry appears: no change.
-	gs, changed = aroundGroupSources(root, func() { gsPut(t, root, "/run/systemd/userdb/io.systemd.Home", "") })
+	gs, changed = aroundGroupSources(root, "", func() { gsPut(t, root, "/run/systemd/userdb/io.systemd.Home", "") })
 	if gs.Refuse || changed {
 		t.Errorf("an allowed entry: %+v %v", gs, changed)
 	}
 	// An unlisted entry appears while systemd is named: refused after.
-	gs, changed = aroundGroupSources(root, func() { gsPut(t, root, "/run/systemd/userdb/io.example.A", "") })
+	gs, changed = aroundGroupSources(root, "", func() { gsPut(t, root, "/run/systemd/userdb/io.example.A", "") })
 	if !gs.Refuse || gs.Detail != "systemd:/run/systemd/userdb/io.example.A" {
 		t.Errorf("an unlisted entry: %+v %v", gs, changed)
 	}
 	// Something that decides nothing appears: a change.
 	root = gsRoot(t, "passwd: files\ngroup: files\n")
-	gs, changed = aroundGroupSources(root, func() { gsPut(t, root, "/run/systemd/userdb/io.example.A", "") })
+	gs, changed = aroundGroupSources(root, "", func() { gsPut(t, root, "/run/systemd/userdb/io.example.A", "") })
 	if gs.Refuse || !changed {
 		t.Errorf("an unlisted entry, systemd not named: %+v %v", gs, changed)
 	}
 	// nsswitch.conf rewritten to the same words with another comment.
-	gs, changed = aroundGroupSources(root, func() { gsPut(t, root, "/etc/nsswitch.conf", "passwd: files\ngroup: files\n# x\n") })
+	gs, changed = aroundGroupSources(root, "", func() { gsPut(t, root, "/etc/nsswitch.conf", "passwd: files\ngroup: files\n# x\n") })
 	if gs.Refuse || !changed {
 		t.Errorf("a rewrite: %+v %v", gs, changed)
 	}
 	// A refusal before: the scan does not run.
 	root = gsRoot(t, "passwd: files\ngroup: ldap\n")
 	ran = 0
-	gs, _ = aroundGroupSources(root, func() { ran++ })
+	gs, _ = aroundGroupSources(root, "", func() { ran++ })
 	if !gs.Refuse || ran != 0 {
 		t.Errorf("refused before: %+v %d", gs, ran)
 	}
@@ -500,7 +514,7 @@ func TestGroupSourcesEntryKind(t *testing.T) {
 		root := gsRoot(t, nss)
 		os.MkdirAll(filepath.Join(root, d), 0o755)
 		make(filepath.Join(root, d, name))
-		return ReadGroupSources(root)
+		return ReadGroupSources(root, "")
 	}
 	file := func(p string) { os.WriteFile(p, nil, 0o644) }
 	sock := func(p string) { unix.Mknod(p, unix.S_IFSOCK|0o644, 0) }
@@ -530,7 +544,7 @@ func TestGroupSourcesEntryKind(t *testing.T) {
 	root := gsRoot(t, nss, "/run/systemd/userdb/io.systemd.DropIn")
 	defer func(old func(string) (string, error)) { readlinkEntry = old }(readlinkEntry)
 	readlinkEntry = func(string) (string, error) { return "", errors.New("denied") }
-	if gs := ReadGroupSources(root); !gs.Refuse {
+	if gs := ReadGroupSources(root, ""); !gs.Refuse {
 		t.Errorf("unreadable link: %+v", gs)
 	}
 }
@@ -542,7 +556,7 @@ func TestGroupSourcesRealRoot(t *testing.T) {
 	if os.Getenv("VETTID_TEST_REAL_ROOT") != "1" {
 		t.Skip("set VETTID_TEST_REAL_ROOT=1 (as root, on a real system)")
 	}
-	gs := ReadGroupSources("")
+	gs := ReadGroupSources("", "")
 	if gs.Refuse {
 		t.Fatalf("REAL-ROOT refuse detail=%q", gs.Detail)
 	}
@@ -552,7 +566,7 @@ func TestGroupSourcesRealRoot(t *testing.T) {
 // A file over the limit is not read: it refuses.
 func TestGroupSourcesNsswitchTooLong(t *testing.T) {
 	root := gsRoot(t, "passwd: files\ngroup: files\n# "+strings.Repeat("x", maxNsswitch))
-	if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "" {
+	if gs := ReadGroupSources(root, ""); !gs.Refuse || gs.Detail != "" {
 		t.Errorf("%+v", gs)
 	}
 }
@@ -561,10 +575,10 @@ func TestGroupSourcesNsswitchTooLong(t *testing.T) {
 // (the "?" of the record lines), whatever nsswitch.conf names.
 func TestGroupSourcesDigestOfAnError(t *testing.T) {
 	const nss = "passwd: files\ngroup: files\n"
-	a := ReadGroupSources(gsRoot(t, nss)).Digest
+	a := ReadGroupSources(gsRoot(t, nss), "").Digest
 	b := gsRoot(t, nss)
 	gsPut(t, b, "/etc/userdb", "x") // a file where a folder is read
-	if got := ReadGroupSources(b); got.Refuse || got.Digest == a {
+	if got := ReadGroupSources(b, ""); got.Refuse || got.Digest == a {
 		t.Errorf("%+v", got)
 	}
 }
@@ -580,7 +594,7 @@ func TestGroupSourcesFifoDoesNotHang(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "" {
+		if gs := ReadGroupSources(root, ""); !gs.Refuse || gs.Detail != "" {
 			t.Errorf("nsswitch.conf as a FIFO: %+v", gs)
 		}
 		root = gsRoot(t, "passwd: files\ngroup: files systemd\n")
@@ -588,7 +602,7 @@ func TestGroupSourcesFifoDoesNotHang(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "systemd:/etc/userdb" {
+		if gs := ReadGroupSources(root, ""); !gs.Refuse || gs.Detail != "systemd:/etc/userdb" {
 			t.Errorf("a folder as a FIFO: %+v", gs)
 		}
 	}()
@@ -607,11 +621,11 @@ func TestGroupSourcesTooManyEntries(t *testing.T) {
 	for i := 0; i < 600; i++ {
 		gsPut(t, root, fmt.Sprintf("/etc/userdb/n%d.txt", i), "")
 	}
-	if gs := ReadGroupSources(root); gs.Refuse {
+	if gs := ReadGroupSources(root, ""); gs.Refuse {
 		t.Errorf("at the limit: %+v", gs)
 	}
 	gsPut(t, root, "/etc/userdb/last.txt", "")
-	if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "systemd:/etc/userdb" {
+	if gs := ReadGroupSources(root, ""); !gs.Refuse || gs.Detail != "systemd:/etc/userdb" {
 		t.Errorf("over the limit: %+v", gs)
 	}
 }
@@ -621,21 +635,21 @@ func TestGroupSourcesTooManyEntries(t *testing.T) {
 func TestGroupSourcesHomed(t *testing.T) {
 	const nss = "passwd: files\ngroup: files systemd\n"
 	root := gsRoot(t, nss, "/var/lib/systemd/home/")
-	base := ReadGroupSources(root)
+	base := ReadGroupSources(root, "")
 	if base.Refuse {
 		t.Errorf("empty: %+v", base)
 	}
 	gsPut(t, root, "/var/lib/systemd/home/alice.home", "")
 	gsPut(t, root, "/var/lib/systemd/home/alice.identity.bak", "")
-	if gs := ReadGroupSources(root); gs.Refuse || gs.Digest != base.Digest {
+	if gs := ReadGroupSources(root, ""); gs.Refuse || gs.Digest != base.Digest {
 		t.Errorf("another name: %+v", gs)
 	}
 	gsPut(t, root, "/var/lib/systemd/home/alice.identity", "")
-	if gs := ReadGroupSources(root); !gs.Refuse || gs.Detail != "systemd:/var/lib/systemd/home/alice.identity" {
+	if gs := ReadGroupSources(root, ""); !gs.Refuse || gs.Detail != "systemd:/var/lib/systemd/home/alice.identity" {
 		t.Errorf("an identity: %+v", gs)
 	}
 	root = gsRoot(t, "passwd: files\ngroup: files\n", "/var/lib/systemd/home/alice.identity")
-	if gs := ReadGroupSources(root); gs.Refuse || gs.Digest == ReadGroupSources(gsRoot(t, "passwd: files\ngroup: files\n")).Digest {
+	if gs := ReadGroupSources(root, ""); gs.Refuse || gs.Digest == ReadGroupSources(gsRoot(t, "passwd: files\ngroup: files\n"), "").Digest {
 		t.Errorf("not named, but in the digest: %+v", gs)
 	}
 }
@@ -668,8 +682,8 @@ func TestGroupSourcesKeptSubgidAnswer(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(root, "etc/nsswitch.conf"), []byte("passwd: files\ngroup: files ldap\n"), 0o644)
 	p := check(context.Background())
-	if p.Scan.Verdict == ScanClean || p.GroupSrc == "" {
-		t.Errorf("a clean answer over a refusal: %+v", p.Scan)
+	if p.Scan.Verdict == ScanClean || p.GroupSrc != "" {
+		t.Errorf("a clean answer over a refusal, or a digest recorded from one: %+v", p.Scan)
 	}
 }
 
@@ -696,12 +710,12 @@ func TestGroupSourcesSubgidCallerReading(t *testing.T) {
 	ctx := context.Background()
 	// A refusal in the caller's reading: groups_source, the source in Detail,
 	// no scan, nothing kept.
-	refusing := ReadGroupSources(gsRoot(t, "passwd: files\ngroup: files ldap\n"))
+	refusing := ReadGroupSources(gsRoot(t, "passwd: files\ngroup: files ldap\n"), "")
 	if v := fx.sc.VerdictWith(ctx, a, b, refusing); v != UndecidedScan(ScanReasonGroupsSource) || len(fx.calls) != 0 {
 		t.Fatalf("refused: %+v %v", v, fx.calls)
 	}
 	// A first call whose digest is not the one the scan reads: changed.
-	other := ReadGroupSources(gsRoot(t, "passwd: files\ngroup: files\n# another\n"))
+	other := ReadGroupSources(gsRoot(t, "passwd: files\ngroup: files\n# another\n"), "")
 	if v := fx.sc.VerdictWith(ctx, a, b, other); v != UndecidedScan(ScanReasonChanged) {
 		t.Fatalf("a caller's digest that differs from the scan's: %+v", v)
 	}
@@ -710,7 +724,7 @@ func TestGroupSourcesSubgidCallerReading(t *testing.T) {
 	fx = newScanFx(t, "alice:100000:10\n")
 	fx.sc.GroupsRoot = root
 	a, b = fx.digests()
-	mine := ReadGroupSources(root)
+	mine := ReadGroupSources(root, "")
 	if v := fx.sc.VerdictWith(ctx, a, b, mine); v.Verdict != ScanClean {
 		t.Fatalf("all agree: %+v", v)
 	}

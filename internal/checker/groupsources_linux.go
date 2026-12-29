@@ -18,6 +18,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,6 +59,62 @@ var (
 	readlinkEntry = os.Readlink
 )
 
+// The details of a refusal that is about the folder of systemd's userdb
+// sockets and not about a source (AGENT-LINUX-RUNTIME §11.4, "Group
+// sources"): the run helper reads a view of the folder, and the member's text
+// for these says to try again.
+const (
+	// DetailUserdbViewMissing: the view's folder, or the folder the unit
+	// binds into it, is not there.
+	DetailUserdbViewMissing = "systemd:userdb_view_missing"
+	// DetailUserdbViewUnsafe: the view's folder is not a folder, is not
+	// root's with mode 0700, or holds a userdb folder that is not root's or
+	// that others can write, or it could not be looked at.
+	DetailUserdbViewUnsafe = "systemd:userdb_view_unsafe"
+	// DetailUserdbNoDynamicUser: the userdb folder does not list
+	// io.systemd.DynamicUser, which PID 1 always serves, so what was read is
+	// not the folder as it is (an empty or partial view).
+	DetailUserdbNoDynamicUser = "systemd:userdb_no_dynamicuser"
+)
+
+// dynamicUserService is the service PID 1 serves from early boot on.
+const dynamicUserService = "io.systemd.DynamicUser"
+
+// UserdbViewDetail says whether a refusal's detail is one of the three
+// above.
+func UserdbViewDetail(d string) bool {
+	return d == DetailUserdbViewMissing || d == DetailUserdbViewUnsafe || d == DetailUserdbNoDynamicUser
+}
+
+// viewRootUID is the owner a view must have (a test changes it).
+var viewRootUID uint32
+
+// checkUserdbView judges the view of /run/systemd/userdb the run helper's
+// unit makes (§11.4): userdb is <view folder>/userdb, a bind of the real
+// folder. The view folder must be root's and 0700, and the bind a folder that
+// is root's and not writable by others. It reads by lstat only, opens
+// nothing, and never falls back to the real folder.
+func checkUserdbView(userdb string) string {
+	for _, c := range []struct {
+		p    string
+		mode uint32 // exact permission bits, or 0 for "no group or other write"
+	}{{path.Dir(userdb), 0o700}, {userdb, 0}} {
+		var st unix.Stat_t
+		if err := unix.Lstat(c.p, &st); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return DetailUserdbViewMissing
+			}
+			return DetailUserdbViewUnsafe
+		}
+		perm := st.Mode & 0o7777
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != viewRootUID ||
+			(c.mode != 0 && perm != c.mode) || (c.mode == 0 && perm&0o022 != 0) {
+			return DetailUserdbViewUnsafe
+		}
+	}
+	return ""
+}
+
 // multiplexer is the service the links io.systemd.DropIn and
 // io.systemd.NameServiceSwitch point to, in the same folder.
 const multiplexer = "io.systemd.Multiplexer"
@@ -81,13 +139,13 @@ type GroupSources struct {
 // them again: the second reading refusing is a refusal, and a different
 // digest is changed (the caller says "could not check"). A refusal means
 // scan did not run (first reading) or its answer is not to be used.
-func aroundGroupSources(root string, scan func()) (gs GroupSources, changed bool) {
-	first := ReadGroupSources(root)
+func aroundGroupSources(root, userdb string, scan func()) (gs GroupSources, changed bool) {
+	first := ReadGroupSources(root, userdb)
 	if first.Refuse {
 		return first, false
 	}
 	scan()
-	second := ReadGroupSources(root)
+	second := ReadGroupSources(root, userdb)
 	if second.Refuse {
 		return second, false
 	}
@@ -95,7 +153,18 @@ func aroundGroupSources(root string, scan func()) (gs GroupSources, changed bool
 }
 
 // ReadGroupSources reads the system under root ("" is the real one).
-func ReadGroupSources(root string) GroupSources {
+//
+// userdb is the folder of systemd's userdb sockets: "" is the real one,
+// root + /run/systemd/userdb, which the checker and the policy check read.
+// The run helper's unit hides /run/systemd and binds the real folder, read
+// only, into a view only the helper can read, <view>/userdb, and gives that
+// path. The folder is read by names, lstat and readlink only (nothing in it
+// is connected to), and with a view that is not there, or not root's and
+// 0700, the reading refuses when systemd is named, with no fall back to the
+// real folder. Whatever the folder, the paths in Detail are the real ones
+// and the digest holds names only, so the readings of the three callers agree
+// when the folders hold the same entries.
+func ReadGroupSources(root, userdb string) GroupSources {
 	var gs GroupSources
 	var dig strings.Builder
 	refuse := func(detail string) {
@@ -105,6 +174,19 @@ func ReadGroupSources(root string) GroupSources {
 	}
 	line := func(k, v string) { dig.WriteString(k + "=" + v + "\n") }
 	dig.WriteString("vettid-agent group sources 1\n")
+
+	// A view that is given is judged before anything else, and a bad one
+	// refuses whatever nsswitch.conf names: the helper's unit makes it, so a
+	// view that is not there, or not root's and 0700, means the unit is not
+	// the one the helper expects (the same refusal with no systemd in the
+	// file as with it). The first detail is kept, so it is this one.
+	dir, viewBad := root+runUserdbRel, ""
+	if userdb != "" {
+		dir, viewBad = userdb, checkUserdbView(userdb)
+		if viewBad != "" {
+			refuse(viewBad)
+		}
+	}
 
 	// nsswitch.conf: the three lines, and what they name.
 	var systemd, sss bool
@@ -163,11 +245,15 @@ func ReadGroupSources(root string) GroupSources {
 	}
 
 	// The services listening for systemd's userdb.
-	names, err := groupDirNames(root + runUserdbRel)
+	var names []string
+	err = nil
+	if viewBad == "" {
+		names, err = groupDirNames(dir)
+	}
 	var unlisted []string
 	unidentified := err != nil
 	for _, n := range names {
-		if !entryIdentified(root+runUserdbRel, n) {
+		if !entryIdentified(dir, n) {
 			unidentified = true
 		}
 		if !userdbServices[n] {
@@ -182,6 +268,8 @@ func ReadGroupSources(root string) GroupSources {
 			refuse("systemd:" + runUserdbRel + "/" + unlisted[0])
 		case unidentified:
 			refuse("systemd:" + runUserdbRel)
+		case !sawSocket(dir, dynamicUserService, names):
+			refuse(DetailUserdbNoDynamicUser)
 		}
 	}
 
@@ -209,6 +297,17 @@ func ReadGroupSources(root string) GroupSources {
 	sum := sha256.Sum256([]byte(dig.String()))
 	gs.Digest = hex.EncodeToString(sum[:])
 	return gs
+}
+
+// sawSocket says whether name is listed in names and was a socket when it was
+// looked at: an entry that is listed but gone, or not a socket, at the lstat
+// does not count as there (PID 1's io.systemd.DynamicUser is always a socket).
+func sawSocket(dir, name string, names []string) bool {
+	if !slices.Contains(names, name) {
+		return false
+	}
+	fi, err := lstatEntry(dir + "/" + name)
+	return err == nil && fi.Mode()&fs.ModeSocket != 0
 }
 
 // entryIdentified says whether an entry of /run/systemd/userdb/ is what its

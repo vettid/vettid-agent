@@ -85,6 +85,9 @@ const (
 	// ended at once (AGENT-LINUX-CHECKER §8; the code is chosen there, not in
 	// the spec).
 	CodeHiddenPath = "hidden_path"
+	// CodeKeptSocket: a resolver socket install kept is there and is not a
+	// socket; the run is refused (chosen; not in the spec).
+	CodeKeptSocket = "kept_socket"
 )
 
 // Admin results (§11.3).

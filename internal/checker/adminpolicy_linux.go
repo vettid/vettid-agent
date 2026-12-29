@@ -177,9 +177,13 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 		}
 		// The digest of what decides in the group sources (§11.4, "Group
 		// sources"), recorded for the run-start comparison, which isn't wired
-		// yet; made whether they pass.
-		gsr := ReadGroupSources(in.Root)
-		p.GroupSrc = gsr.Digest
+		// yet. A reading that refuses comes first: it records no digest (a
+		// part that says it could not check holds none), so a digest is never
+		// kept from a reading the rule did not accept.
+		gsr := ReadGroupSources(in.Root, "")
+		if !gsr.Refuse {
+			p.GroupSrc = gsr.Digest // a refusal is the scan's answer below (not checked)
+		}
 		if ctx.Err() != nil {
 			return NotCheckedPolicy(CodePolicyDeadline)
 		}

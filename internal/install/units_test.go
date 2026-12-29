@@ -96,7 +96,10 @@ func TestRunHelperUnitOptions(t *testing.T) {
 			t.Errorf("the helper's unit has %s: runs inherit it", bad)
 		}
 	}
-	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes", "ReadOnlyPaths=/run", "ReadWritePaths=/run/vettid-checker/work /run/vettid-policycheck", "After=vettid-runhelper-work.socket systemd-tmpfiles-setup.service", "InaccessiblePaths=-/run/dbus -/run/systemd/private"} {
+	for _, l := range []string{"Delegate=yes", "NoNewPrivileges=yes", "KillMode=control-group", "PrivateTmp=yes", "PrivateIPC=yes", "PrivateDevices=yes", "LimitCORE=1", "KeyringMode=private", "ProtectSystem=strict", "ProtectHome=yes", "ReadOnlyPaths=/run", "ReadWritePaths=/run/vettid-checker/work /run/vettid-policycheck", "After=vettid-runhelper-work.socket systemd-tmpfiles-setup.service systemd-resolved.service", "InaccessiblePaths=-/run/dbus",
+		"TemporaryFileSystem=/run/systemd:ro", "BindReadOnlyPaths=/run/systemd/inaccessible", "BindReadOnlyPaths=-/run/systemd/journal/dev-log -/run/systemd/journal/socket -/run/systemd/journal/stdout",
+		"RuntimeDirectory=vettid-runhelper-work-view vettid-runhelper-work-copy", "RuntimeDirectoryMode=0700", "BindReadOnlyPaths=/run/systemd/userdb:/run/vettid-runhelper-work-view/userdb",
+		"BindReadOnlyPaths=-/run/systemd/resolve:/run/vettid-runhelper-work-view/resolve", "BindReadOnlyPaths=/run/vettid-runhelper-work-copy:/run/systemd/resolve"} {
 		if !strings.Contains(s, "\n"+l+"\n") {
 			t.Errorf("the helper's unit has no %s", l)
 		}
@@ -128,6 +131,11 @@ var unitOptionsThatHideNothing = map[string]bool{
 	"RestartSec": true, "RestrictRealtime": true, "RestrictSUIDSGID": true, "StartLimitBurst": true,
 	"StartLimitIntervalSec": true, "SyslogIdentifier": true, "SystemCallErrorNumber": true,
 	"SystemCallFilter": true, "Type": true, "UMask": true,
+	// The binds show again what the tmpfs over /run/systemd hides (the
+	// journal, notify, resolve and the view of the userdb sockets, and the
+	// empty nodes); the check's list keeps all of /run/systemd as hidden, which
+	// only leaves more unread. The view's folder is root's alone.
+	"BindReadOnlyPaths": true, "RuntimeDirectory": true, "RuntimeDirectoryMode": true,
 }
 
 // hiddenByUnit derives the paths a unit text hides, and the problems it
@@ -184,6 +192,40 @@ func TestHiddenByUnitFailsOnAnUnknownOption(t *testing.T) {
 	}
 	if _, problems := hiddenByUnit("[Service]\nType=simple\nUMask=0077\n"); len(problems) != 0 {
 		t.Errorf("%v", problems)
+	}
+}
+
+// A socket under /run/systemd is out of reach in the unit's tmpfs unless it is
+// bound back, and only the resolver's kept sockets are: one elsewhere is an
+// error, and one under the resolver's folder is bound after the fixed paths,
+// by itself and not as a folder.
+func TestRunHelperUnitKeptSocketsAreBound(t *testing.T) {
+	for _, p := range []string{"/run/systemd/io.systemd.Manager", "/run/systemd/userdb/io.systemd.DynamicUser", "/run/systemd/journal/io.systemd.journal", "/run/systemd/private", "/run/systemd/resolved", "/run/systemd/resolve"} {
+		if _, err := RunHelperServiceText("work", HelperOptions{KeptSockets: []string{p}}); err == nil {
+			t.Errorf("%s accepted", p)
+		}
+	}
+	s, err := RunHelperServiceText("work", HelperOptions{KeptSockets: []string{"/run/systemd/resolve/io.systemd.Resolve", "/run/systemd/resolve/io.systemd.Foo"}})
+	if err != nil || !strings.Contains(s, "-/run/systemd/journal/stdout -/run/systemd/resolve/io.systemd.Resolve -/run/systemd/resolve/io.systemd.Foo\n") ||
+		strings.Contains(s, "-/run/systemd/resolve ") || strings.Contains(s, "-/run/systemd/journal ") || strings.Count(s, "InaccessiblePaths") != 1 {
+		t.Errorf("%v\n%s", err, s)
+	}
+}
+
+// A kept resolver socket is a plain name directly under the resolver's folder:
+// A-Z a-z 0-9 . _ - only. A colon in a name would be read as the separator of
+// BindReadOnlyPaths= (source and destination), a "/" is a deeper path, and
+// the rest is not a name resolved makes; each is refused before any text.
+func TestRunHelperUnitKeptSocketNamesAreAClosedList(t *testing.T) {
+	for _, n := range []string{"a:b", "a:/etc/shadow", "a b", "a,b", "a;b", "a\tb", "a*", "a?b", "a[b]", "a=b", "a@b", "a+b", "a~b", "a#b", "a&b", "a|b", "a(b)", "a<b>", "é", "a\x00b", "..", ".", "", "x/y", "a:b/c"} {
+		if _, err := RunHelperServiceText("work", HelperOptions{KeptSockets: []string{"/run/systemd/resolve/" + n}}); err == nil {
+			t.Errorf("%q accepted", n)
+		}
+	}
+	for _, n := range []string{"io.systemd.Resolve", "a_b-C.9", "A", "..a", "a.."} {
+		if _, err := RunHelperServiceText("work", HelperOptions{KeptSockets: []string{"/run/systemd/resolve/" + n}}); err != nil {
+			t.Errorf("%q refused: %v", n, err)
+		}
 	}
 }
 

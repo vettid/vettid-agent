@@ -68,6 +68,9 @@ type Config struct {
 	// Hidden checks what the unit hides (AGENT-LINUX-CHECKER §8); nil: no
 	// check is made (the helper's tests that are not about it).
 	Hidden *HiddenGuard
+	// Resolver copies the resolver's two files into the runs' folder before
+	// each run starts; nil: none (the helper's tests that are not about it).
+	Resolver *ResolverCopy
 
 	// Waits; zero means the default.
 	LaunchWait  time.Duration // the launcher's answer (30 s; chosen)
@@ -261,9 +264,20 @@ func refusalCode(res AdminResult) string {
 	return CodeMemberIsAdmin
 }
 
+// copyResolver puts the resolver's files as they are now in the runs' folder:
+// before a run start, and before the administrator check, whose own
+// programs (sudo looks up this computer's name) read them too. The answer of
+// the kept-socket look is the start's (TypeStart), not this one's.
+func (h *Helper) copyResolver() {
+	if h.cfg.Resolver != nil {
+		h.cfg.Resolver.Refresh()
+	}
+}
+
 // askMerged asks the administrator check and merges code, if any, into its
 // answer.
 func (h *Helper) askMerged(proxy bool, code string) AdminResult {
+	h.copyResolver()
 	ask := h.cfg.Admin
 	if proxy && h.cfg.AdminProxy != nil {
 		ask = h.cfg.AdminProxy
@@ -294,6 +308,13 @@ func (h *Helper) mergeCode(res AdminResult, code string) AdminResult {
 // check that could not be made, refuses as "not checked" with its own
 // reason, unless the check itself found the member an administrator.
 func (h *Helper) admin(proxy bool) AdminResult {
+	// Cost: the copy reads and writes two files of at most 64 KiB each, in
+	// about 0.1 ms measured for two files of that size, once per check; a check is asked once per run
+	// start or proxy opening on the helper's one connection, and each is
+	// bounded by admincheck.Overall (10 s) and the two run slots, so the copy
+	// is a tiny part of work the member can already ask for and can't keep
+	// the helper busy.
+	h.copyResolver()
 	// The two are asked at once, so the hidden-path check's wait and
 	// judging are counted in the helper's 10 s bound (§8) with the check's
 	// own (admincheck.Overall), not after it: with the checker's wait the
@@ -840,6 +861,14 @@ func (h *Helper) admit(m Message, files []*os.File, used *idSet) (*runState, err
 	}
 	if known {
 		return nil, refuse(bad(CodeBadRun, "the run id was used"))
+	}
+	// The resolver's files as they are now, for the run about to start, and
+	// the kept sockets, which must be sockets: a refusal here goes the way of
+	// every other, so an id that is going is not ended by it.
+	if h.cfg.Resolver != nil {
+		if code := h.cfg.Resolver.Refresh(); code != "" {
+			return nil, refuse(bad(code, "a socket the unit keeps for runs is not as expected"))
+		}
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()

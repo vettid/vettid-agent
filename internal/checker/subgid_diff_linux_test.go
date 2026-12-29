@@ -543,6 +543,11 @@ func TestSubgidGetentDifferential(t *testing.T) {
 	e.write(diffSubgid, e.expand("{U}:5000000:10\n"))
 	scan := func() (AdminScan, string) {
 		sc := NewSubgidScanner(e.uid)
+		// The group sources rule reads this machine's nsswitch.conf; the
+		// container has no systemd to serve userdb, so the folder it asks
+		// for (a socket for io.systemd.DynamicUser, when systemd is named) is
+		// a fixture's, and the rule judges the real file's text.
+		sc.GroupsRoot = gsRoot(t, e.read(NsswitchPath))
 		now := bootNow()
 		a, err1 := FileSum(diffSubgid, now, int64(time.Second))
 		b, err2 := FileSum(NsswitchPath, now, int64(time.Second))

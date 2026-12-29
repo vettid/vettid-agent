@@ -401,11 +401,25 @@ func textGroupsDiffer(detail string) string {
 // read). Both texts are a proposal,
 // for approval; the code name's spec text follows in a later AGENT-LINUX-RUNTIME round.
 func textGroupsSource(detail string) string {
+	// The run helper's view of systemd's userdb folder is not there, or has no
+	// io.systemd.DynamicUser (the unit was just started or changed): the same
+	// text as for no source to name, which says to try again. A view or a
+	// folder that is not root's or has the wrong mode needs the administrator.
+	switch detail {
+	case checker.DetailUserdbViewUnsafe:
+		return textGroupsSourceViewUnsafe
+	case checker.DetailUserdbViewMissing, checker.DetailUserdbNoDynamicUser:
+		detail = ""
+	}
 	if d := checker.SafeDetail(detail); d != "" {
 		return "The administrator check can't be done because this computer may also take group memberships from \"" + d + "\". Only the local group file is supported, so this run or proxy is refused. This is not your doing. Tell your administrator."
 	}
 	return "The administrator check can't be done because it couldn't be shown that this computer takes group memberships only from the local group file, so this run or proxy is refused. This is not your doing. Try again in a minute. If it stays, tell your administrator."
 }
+
+// textGroupsSourceViewUnsafe is the refusal for a view of the userdb folder
+// that isn't set up safely (NEW text; chosen; not in the spec).
+const textGroupsSourceViewUnsafe = "The administrator check can't be done because a folder it reads isn't set up safely on this computer, so this run or proxy is refused. This is not your doing. Tell your administrator."
 
 // textRuleReaches is the refusal for polkit rules that can't be shown to
 // treat all of this account's programs alike (AGENT-LINUX-RUNTIME §11.4,
@@ -785,9 +799,14 @@ var textHelperCodes = map[string]string{
 	runhelper.CodeNotSupported:   "the request uses something the run helper does not carry out yet",
 	runhelper.CodeSlotOutOfUse:   "the run slot is out of use",
 	runhelper.CodeCoreHandler:    "this computer's crash handler (core_pattern) is one the run helper refuses",
+	runhelper.CodeKeptSocket:     textKeptSocket,
 	runhelper.CodeHiddenPath:     "a path this computer hides from runs showed through, so the run was ended; try again",
 	runhelper.CodeHelperNotReady: "the run helper could not start: something it checks (the accounts, its folders, its program or the cgroups) is not as install makes it",
 }
+
+// textKeptSocket is said when a socket the unit keeps for runs, to look up
+// internet addresses, is there and is not a socket.
+const textKeptSocket = "something this computer's runs use to find internet addresses isn't set up safely, so no run is made; tell your administrator"
 
 // textHelperLimit is said when systemd has stopped the helper's units for
 // being started too often (NEW text; chosen; not in the spec).

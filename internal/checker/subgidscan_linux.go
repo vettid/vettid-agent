@@ -146,6 +146,10 @@ type SubgidScanner struct {
 	// GroupsRoot is the folder the group sources are read under ("" is the
 	// system's: tests give another).
 	GroupsRoot string
+	// GroupsUserdb is the folder of systemd's userdb sockets ("" is the real
+	// one under GroupsRoot; the run helper gives its view of it,
+	// ReadGroupSources).
+	GroupsUserdb string
 
 	mu     sync.Mutex
 	done   bool
@@ -189,7 +193,7 @@ func (s *SubgidScanner) Group() string {
 // Verdict reads them as it is called, and VerdictWith takes the reading the
 // caller made, so a call that finds them changed gets "changed" too.
 func (s *SubgidScanner) Verdict(ctx context.Context, sub, nss string) AdminScan {
-	return s.VerdictWith(ctx, sub, nss, ReadGroupSources(s.GroupsRoot))
+	return s.VerdictWith(ctx, sub, nss, ReadGroupSources(s.GroupsRoot, s.GroupsUserdb))
 }
 
 // VerdictWith is Verdict with the group sources the caller read before the
@@ -270,7 +274,7 @@ func LoadSubgid(subgid, passwd string, uid uint32) (SubgidState, error) {
 // in them during the scan.
 func (s *SubgidScanner) scan(ctx context.Context, sub, nss, gsrc string) AdminScan {
 	var res AdminScan
-	gs, changed := aroundGroupSources(s.GroupsRoot, func() { res = s.scanFiles(ctx, sub, nss) })
+	gs, changed := aroundGroupSources(s.GroupsRoot, s.GroupsUserdb, func() { res = s.scanFiles(ctx, sub, nss) })
 	switch {
 	case gs.Refuse:
 		s.detail = gs.Detail

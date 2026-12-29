@@ -1024,6 +1024,28 @@ func TestGroupsSourceTexts(t *testing.T) {
 	}
 }
 
+// The run helper's view of the userdb folder missing, or without
+// io.systemd.DynamicUser, is not a source to name: the text says to try again.
+// A view or folder that is not root's or has the wrong mode needs the
+// administrator, and says so (a placeholder text, for approval).
+func TestGroupsSourceViewTextsSayTryAgain(t *testing.T) {
+	if got := textGroupsSource(checker.DetailUserdbViewUnsafe); got != textGroupsSourceViewUnsafe || strings.Contains(got, "Try again") || !strings.Contains(got, "Tell your administrator") {
+		t.Errorf("the unsafe view: %q", got)
+	}
+	for _, d := range []string{checker.DetailUserdbViewMissing, checker.DetailUserdbNoDynamicUser} {
+		lr := newAdminRuns()
+		m := adminMsgGen(1, runhelper.AdminNotChecked, checker.CodeGroupsSource)
+		m.Detail = d
+		lr.applyAdmin(m)
+		lr.mu.Lock()
+		got := lr.notCheckedText()
+		lr.mu.Unlock()
+		if got != textGroupsSource("") || !strings.Contains(got, "Try again in a minute") || strings.Contains(got, "userdb") {
+			t.Errorf("%s: %q", d, got)
+		}
+	}
+}
+
 // groups_db is back to the account's or root's groups that couldn't be read:
 // its own text, and no detail.
 func TestGroupsDBTextIsItsOwn(t *testing.T) {

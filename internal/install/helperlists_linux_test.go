@@ -22,8 +22,8 @@ func listsFile() runhelper.VarlinkFile {
 	return runhelper.VarlinkFile{V: 1,
 		Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/resolve/io.systemd.Resolve", Interfaces: []string{"io.systemd", "io.systemd.Resolve", "io.systemd.service", "org.varlink.service"}}},
 		Hidden: []runhelper.VarlinkHidden{
-			{Path: "/run/systemd/io.systemd.Manager", Reason: runhelper.VarlinkReasonInterface},
-			{Path: "/run/systemd/userdb/io.systemd.DynamicUser", Reason: runhelper.VarlinkReasonNoAnswer},
+			{Path: "/run/systemd/resolve/io.systemd.Resolve.Monitor", Reason: runhelper.VarlinkReasonInterface},
+			{Path: "/run/systemd/resolve/io.systemd.Resolve.Test", Reason: runhelper.VarlinkReasonNoAnswer},
 		}}
 }
 
@@ -167,11 +167,12 @@ func TestWriteHelperListsRefusesAPartialJudging(t *testing.T) {
 // anything is written.
 func TestWriteHelperListsRefusesWhatCannotBeWritten(t *testing.T) {
 	bad := map[string]runhelper.VarlinkFile{
-		"a path with a space": {V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/a b", Reason: runhelper.VarlinkReasonInterface}}},
-		"a path with a %":     {V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/a%h", Reason: runhelper.VarlinkReasonInterface}}},
+		"a path with a space": {V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/resolve/a b", Interfaces: []string{"io.systemd.Resolve"}}}},
+		"a name with a colon": {V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/resolve/a:b", Interfaces: []string{"io.systemd.Resolve", "org.varlink.service"}}}},
+		"a path with a %":     {V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/resolve/a%h", Interfaces: []string{"io.systemd.Resolve"}}}},
 		"lists out of order": {V: 1, Hidden: []runhelper.VarlinkHidden{
-			{Path: "/run/systemd/b", Reason: runhelper.VarlinkReasonInterface}, {Path: "/run/systemd/a", Reason: runhelper.VarlinkReasonInterface}}},
-		"a kept interface outside the five": {V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/a", Interfaces: []string{"io.systemd.Manager", "org.varlink.service"}}}},
+			{Path: "/run/systemd/resolve/b", Reason: runhelper.VarlinkReasonInterface}, {Path: "/run/systemd/resolve/a", Reason: runhelper.VarlinkReasonInterface}}},
+		"a kept interface outside the five": {V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/resolve/a", Interfaces: []string{"io.systemd.Manager", "org.varlink.service"}}}},
 		"a path outside /run/systemd":       {V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/other/a", Reason: runhelper.VarlinkReasonInterface}}},
 		"another version":                   {V: 2},
 	}
@@ -212,34 +213,37 @@ func TestWriteHelperListsUpgradeRewrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := runhelper.VarlinkFile{V: 1,
-		Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/io.systemd.Manager", Interfaces: []string{"io.systemd", "org.varlink.service"}}},
+		Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/resolve/io.systemd.Resolve", Interfaces: []string{"io.systemd", "org.varlink.service"}}},
 		Hidden: []runhelper.VarlinkHidden{
 			{Path: "/run/systemd/resolve/io.systemd.Resolve.Monitor", Reason: runhelper.VarlinkReasonInterface},
-			{Path: "/run/systemd/userdb/io.systemd.DynamicUser", Reason: runhelper.VarlinkReasonInterface},
+			{Path: "/run/systemd/resolve/io.systemd.Resolve.Zzz", Reason: runhelper.VarlinkReasonInterface},
 		}}
 	// The member's home moved too: the list is made again whole.
-	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{NoSwap: true, MemberHome: "/srv/alice", HiddenSockets: []string{"/run/systemd/stale"}}, judgeWith(second)); err != nil {
+	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{NoSwap: true, MemberHome: "/srv/alice", KeptSockets: []string{"/run/systemd/resolve/stale"}}, judgeWith(second)); err != nil {
 		t.Fatal(err)
 	}
 	u, _ := os.ReadFile(h.path(filepath.Join(UnitDir, RunHelperServiceUnit("work"))))
 	var lines []string
 	for _, l := range strings.Split(string(u), "\n") {
-		if strings.HasPrefix(l, "InaccessiblePaths=") {
+		if strings.HasPrefix(l, "InaccessiblePaths=") || strings.HasPrefix(l, "BindReadOnlyPaths=-") {
 			lines = append(lines, l)
 		}
 	}
+	// The hidden sockets have no line (they are not bound, so not there for the
+	// helper), the kept one is bound back, and the stale one of the old call is
+	// replaced.
 	want := []string{
-		"InaccessiblePaths=-/run/dbus -/run/systemd/private",
+		"InaccessiblePaths=-/run/dbus",
+		"BindReadOnlyPaths=-/run/systemd/journal/dev-log -/run/systemd/journal/socket -/run/systemd/journal/stdout -/run/systemd/resolve/io.systemd.Resolve",
+		"BindReadOnlyPaths=-/run/systemd/resolve:/run/vettid-runhelper-work-view/resolve",
 		"InaccessiblePaths=-/srv/alice",
-		"InaccessiblePaths=-/run/systemd/resolve/io.systemd.Resolve.Monitor",
-		"InaccessiblePaths=-/run/systemd/userdb/io.systemd.DynamicUser",
 	}
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
-		t.Errorf("lists:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+		t.Errorf("lines:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
 	b, _ := os.ReadFile(h.VarlinkFilePath("work"))
 	f, err := runhelper.ParseVarlinkFile(b)
-	if err != nil || len(f.Hidden) != 2 || f.Hidden[0].Path != second.Hidden[0].Path || len(f.Kept) != 1 || f.Kept[0].Path != "/run/systemd/io.systemd.Manager" {
+	if err != nil || len(f.Hidden) != 2 || f.Hidden[0].Path != second.Hidden[0].Path || len(f.Kept) != 1 || f.Kept[0].Path != "/run/systemd/resolve/io.systemd.Resolve" {
 		t.Errorf("file %s: %v", b, err)
 	}
 	if got := h.files(t); len(got) != 2 {
@@ -289,14 +293,14 @@ func TestWriteHelperListsReportsReplacedLinks(t *testing.T) {
 // path either.
 func TestWriteHelperListsRefusesListsJSONChanges(t *testing.T) {
 	h := newListsHost(t, "work")
-	f := runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/a\xffb", Reason: runhelper.VarlinkReasonInterface}}}
+	f := runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/resolve/a\xffb", Reason: runhelper.VarlinkReasonInterface}}}
 	if _, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(f)); err == nil {
 		t.Error("no error")
 	}
 	if got := h.files(t); len(got) != 0 || len(*h.ran) != 0 {
 		t.Errorf("written: %v %v", got, *h.ran)
 	}
-	if _, err := RunHelperServiceText("work", HelperOptions{HiddenSockets: []string{"/run/systemd/a\xffb"}}); err == nil {
+	if _, err := RunHelperServiceText("work", HelperOptions{KeptSockets: []string{"/run/systemd/resolve/a\xffb"}}); err == nil {
 		t.Error("a unit was made with a path that is not UTF-8")
 	}
 }
@@ -339,7 +343,7 @@ func sizedLists(t *testing.T, size int) runhelper.VarlinkFile {
 			if i < extra%entries {
 				pad++
 			}
-			f.Hidden = append(f.Hidden, runhelper.VarlinkHidden{Path: fmt.Sprintf("/run/systemd/x%04d", i) + strings.Repeat("a", pad), Reason: runhelper.VarlinkReasonInterface})
+			f.Hidden = append(f.Hidden, runhelper.VarlinkHidden{Path: fmt.Sprintf("/run/systemd/resolve/x%04d", i) + strings.Repeat("a", pad), Reason: runhelper.VarlinkReasonInterface})
 		}
 		b, err := f.Marshal()
 		if err != nil {
@@ -397,10 +401,10 @@ func TestWriteHelperListsErrorsNameTheSocket(t *testing.T) {
 		opt  HelperOptions
 		want string
 	}{
-		"not UTF-8":     {runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/a\xffb", Reason: runhelper.VarlinkReasonInterface}}}, HelperOptions{}, `/run/systemd/a\xffb`},
-		"outside":       {runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/a", Reason: runhelper.VarlinkReasonInterface}, {Path: "/run/other/b", Reason: runhelper.VarlinkReasonInterface}}}, HelperOptions{}, "/run/other/b"},
-		"no service":    {runhelper.VarlinkFile{V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/k", Interfaces: []string{"io.systemd"}}}}, HelperOptions{}, "/run/systemd/k"},
-		"not in a unit": {runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/a b", Reason: runhelper.VarlinkReasonInterface}}}, HelperOptions{}, "/run/systemd/a b"},
+		"not UTF-8":     {runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/resolve/a\xffb", Reason: runhelper.VarlinkReasonInterface}}}, HelperOptions{}, `/run/systemd/resolve/a\xffb`},
+		"outside":       {runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/resolve/a", Reason: runhelper.VarlinkReasonInterface}, {Path: "/run/other/b", Reason: runhelper.VarlinkReasonInterface}}}, HelperOptions{}, "/run/other/b"},
+		"no service":    {runhelper.VarlinkFile{V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/resolve/k", Interfaces: []string{"io.systemd"}}}}, HelperOptions{}, "/run/systemd/resolve/k"},
+		"not in a unit": {runhelper.VarlinkFile{V: 1, Kept: []runhelper.VarlinkKept{{Path: "/run/systemd/resolve/a b", Interfaces: []string{"io.systemd.Resolve"}}}}, HelperOptions{}, "/run/systemd/resolve/a b"},
 	} {
 		h := newListsHost(t, "work")
 		_, err := WriteHelperLists(h.Host, "work", c.opt, judgeWith(c.f))
@@ -442,13 +446,13 @@ func TestWriteHelperListsStopBetweenFileAndUnit(t *testing.T) {
 	if err := os.Mkdir(unitPath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	second := runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/other", Reason: runhelper.VarlinkReasonNoAnswer}}}
+	second := runhelper.VarlinkFile{V: 1, Hidden: []runhelper.VarlinkHidden{{Path: "/run/systemd/resolve/other", Reason: runhelper.VarlinkReasonNoAnswer}}}
 	_, err := WriteHelperLists(h.Host, "work", HelperOptions{}, judgeWith(second))
 	if err == nil || !strings.Contains(err.Error(), RunHelperServiceUnit("work")) {
 		t.Fatalf("the error does not name the unit: %v", err)
 	}
 	b, _ := os.ReadFile(h.VarlinkFilePath("work"))
-	if f, perr := runhelper.ParseVarlinkFile(b); perr != nil || len(f.Hidden) != 1 || f.Hidden[0].Path != "/run/systemd/other" {
+	if f, perr := runhelper.ParseVarlinkFile(b); perr != nil || len(f.Hidden) != 1 || f.Hidden[0].Path != "/run/systemd/resolve/other" {
 		t.Errorf("the file after the stop: %s %v", b, perr)
 	}
 	if got, _ := os.ReadFile(aside); string(got) != string(oldUnit) {
@@ -465,8 +469,8 @@ func TestWriteHelperListsStopBetweenFileAndUnit(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := os.ReadFile(unitPath)
-	if !strings.Contains(string(u), "InaccessiblePaths=-/run/systemd/other") {
-		t.Errorf("the unit after the retry:\n%s", u)
+	if strings.Contains(string(u), "resolve/other") {
+		t.Errorf("the unit after the retry binds a hidden socket:\n%s", u)
 	}
 }
 

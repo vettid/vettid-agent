@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -159,13 +160,14 @@ type HelperOptions struct {
 	// character, or the text is not made (HelperServiceText returns an
 	// error).
 	MemberHome string
-	// HiddenSockets are the Varlink sockets under /run/systemd that install
-	// judged and found to hide (AGENT-LINUX-CHECKER §8): each is made
-	// inaccessible, one InaccessiblePaths= line each, with the "-" so that a
-	// socket that is gone when the helper starts doesn't stop it. Each must
-	// be a clean absolute path with no space or control character, or the text
-	// is not made.
-	HiddenSockets []string
+	// KeptSockets are the Varlink sockets under /run/systemd/resolve that
+	// install judged and found to keep (AGENT-LINUX-CHECKER §8): each is bound
+	// back, read only, onto the resolver's folder the unit shows (the copy folder), with the "-" so
+	// that a socket that is gone when the helper starts doesn't stop it. A
+	// socket that is not kept is not bound, and so is not there for the helper
+	// or the runs. Each must be a clean absolute path under the resolver's
+	// folder, with no space or control character, or the text is not made.
+	KeptSockets []string
 }
 
 // unitPathOK says whether p can be written into a unit's path list as it is.
@@ -173,6 +175,17 @@ func unitPathOK(p string) bool {
 	return utf8.ValidString(p) && path.IsAbs(p) && path.Clean(p) == p && p != "/" && !strings.ContainsFunc(p, func(r rune) bool {
 		return r <= ' ' || r == 0x7f || r == '%' || r == '$' || r == '\\' || r == '"' || r == '\''
 	})
+}
+
+// boundPaths is the value of the line that binds back, with "-" so that a path
+// that is not there (no resolved, no journald) does not stop the helper, what
+// the unit shows of /run/systemd: the fixed ones, then the kept sockets.
+func boundPaths(kept []string) string {
+	var l []string
+	for _, p := range append(slices.Clone(runhelper.JournalBound), kept...) {
+		l = append(l, "-"+p)
+	}
+	return strings.Join(l, " ")
 }
 
 // homeHidden says whether ProtectHome=yes already hides home.
@@ -197,9 +210,18 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	if home != "" && !unitPathOK(home) {
 		return "", errors.New("the member's home folder can't be written into a unit")
 	}
-	for _, s := range opt.HiddenSockets {
+	for _, s := range opt.KeptSockets {
 		if !unitPathOK(s) {
-			return "", fmt.Errorf("the socket %q to hide can't be written into a unit", s)
+			return "", fmt.Errorf("the socket %q to keep can't be written into a unit", s)
+		}
+		// Every other socket under /run/systemd is out of reach in the unit's
+		// tmpfs already, so a kept one is a direct child of the resolver's
+		// folder, whose name is a closed list of characters: a colon in a
+		// name would be read as the separator of BindReadOnlyPaths= (source
+		// and destination), and a name with more than the plain
+		// characters is not one resolved makes.
+		if !runhelper.ResolverSocketPath(s) {
+			return "", fmt.Errorf("the socket %q is not a plain name (A-Z a-z 0-9 . _ -) directly under %s, where the unit binds back what install keeps", s, runhelper.ResolveDir)
 		}
 	}
 	noswap := ""
@@ -211,7 +233,10 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 	w("Requires=%s", RunHelperSocketUnit(n))
 	// After the folders of the checker and the policy check exist
 	// (AGENT-LINUX-CHECKER §3.4).
-	w("After=%s systemd-tmpfiles-setup.service", RunHelperSocketUnit(n))
+	// And after resolved, if there is one, so that its folder is there when
+	// the unit binds it (no Wants=: a computer without resolved is no
+	// different, and a restart of resolved does not restart the helper).
+	w("After=%s systemd-tmpfiles-setup.service systemd-resolved.service", RunHelperSocketUnit(n))
 	// The helper exits after each connection, so every run is a start:
 	// thirty in a minute (systemd's default is five in ten seconds). Past
 	// that systemd stops the units, and the connector says so (chosen; not
@@ -263,21 +288,53 @@ func RunHelperServiceText(n string, opt HelperOptions) (string, error) {
 		// line makes /run read only; the folders in ReadWritePaths= above
 		// stay writable (chosen; not in the spec).
 		"ReadOnlyPaths=/run",
-		// The system bus and systemd's private socket are out of reach of
-		// runs (and of the helper, which needs neither): systemd's polkit
-		// lets any account set linger for itself over the bus, and a
-		// lingering account gets a user manager outside the run's cgroup
-		// and sandbox that can keep the secret past the run (chosen; not in
-		// the spec).
-		"InaccessiblePaths=-/run/dbus -/run/systemd/private",
+		// The system bus is out of reach of runs (and of the helper, which
+		// needs none): systemd's polkit lets any account set linger for
+		// itself over the bus, and a lingering account gets a user manager
+		// outside the run's cgroup and sandbox that can keep the secret
+		// past the run (chosen; not in the spec).
+		"InaccessiblePaths=-/run/dbus",
+		// systemd's own sockets are out of reach the same way, and so is
+		// every other socket under /run/systemd (the Manager's Varlink
+		// socket, the userdb services): /run/systemd is an empty read-only
+		// tmpfs, with no "-": a unit that can't build it does not run.
+		// InaccessiblePaths=-/run/systemd/private made systemd fail with 226
+		// under SELinux (an AVC on mounting over the socket node), so the
+		// folder is replaced instead of its entries hidden one by one
+		// (chosen; not in the spec). The nodes the paths above are made
+		// inaccessible with are bound back so that the helper can still
+		// compare what shows at a hidden path with them (AGENT-LINUX-CHECKER
+		// §8), with what runs need (AGENT-LINUX-RUNTIME §6): the journal's
+		// three sockets and the resolver's
+		// sockets that install kept, each by itself (runhelper.JournalBound).
+		"TemporaryFileSystem=/run/systemd:ro",
+		"BindReadOnlyPaths=/run/systemd/inaccessible",
+		"BindReadOnlyPaths=" + boundPaths(opt.KeptSockets),
+		// The helper, and only the helper, reads the group sources of
+		// systemd's userdb: a view of the real folder in a folder of its own
+		// (root's, 0700; the runs it starts are other accounts' and can't
+		// enter), one per pairing, since systemd removes a RuntimeDirectory=
+		// when its unit stops. No "-": a missing source fails the start. The
+		// helper's reading of the view, and its refusal when the view is not
+		// whole (checker.ReadGroupSources, with ViewUserdb), is in the same
+		// change; runs see no userdb socket at all.
+		// The same view holds resolved's own folder, which the helper copies
+		// the two resolver files from before each run start, into a folder of
+		// its own that is shown to runs, read only, as /run/systemd/resolve
+		// (runhelper.ResolverCopy). The copy folder is made 0700 here and
+		// 0755 by the helper at its start, before any run can exist; the
+		// resolver's sockets that install kept are bound onto it by themselves
+		// (above). "-": a computer without systemd-resolved has no folder.
+		"RuntimeDirectory=" + strings.TrimPrefix(runhelper.ViewDir(n), "/run/") + " " + strings.TrimPrefix(runhelper.CopyDir(n), "/run/"),
+		"RuntimeDirectoryMode=0700",
+		"BindReadOnlyPaths=/run/systemd/userdb:" + runhelper.ViewUserdb(n),
+		"BindReadOnlyPaths=-" + runhelper.ResolveDir + ":" + runhelper.ViewResolve(n),
+		"BindReadOnlyPaths=" + runhelper.CopyDir(n) + ":" + runhelper.ResolveDir,
 	} {
 		w("%s", l)
 	}
 	if home != "" && !homeHidden(home) {
 		w("InaccessiblePaths=-%s", home)
-	}
-	for _, s := range opt.HiddenSockets {
-		w("InaccessiblePaths=-%s", s)
 	}
 	w("CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL")
 	w("SyslogIdentifier=vettid-runhelper-%s", n)

@@ -137,8 +137,24 @@ func TestHelperScanOverrunIsBudget(t *testing.T) {
 	defer func() { groupsRoot = "" }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if code, _ := scanGroups(ctx, uint32(os.Getuid()), managerFrom(0, 0), 0); code != checker.CodeBudget && code != checker.CodeGroupsDB && code != checker.CodeGroupsProc {
+	// (The view of the userdb folder is judged first, and there is none here.)
+	if code, _ := scanGroups("work")(ctx, uint32(os.Getuid()), managerFrom(0, 0), 0); code != checker.CodeBudget && code != checker.CodeGroupsDB && code != checker.CodeGroupsProc && code != checker.CodeGroupsSource {
 		t.Errorf("the real scan with no time: %q", code)
+	}
+}
+
+// The helper's scan reads its own view, never the real folder: with no view
+// the answer is groups_source with the view's detail, whatever nsswitch.conf
+// says (here the files only) and whatever the real /run/systemd/userdb holds.
+func TestHelperScanIsGivenItsViewNotTheRealFolder(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(root+"/etc", 0o755)
+	os.WriteFile(root+"/etc/nsswitch.conf", []byte("passwd: files\ngroup: files\n"), 0o644)
+	groupsRoot = root
+	defer func() { groupsRoot = "" }()
+	code, detail := scanGroups("vtnoview")(withScanLeft(context.Background(), time.Second), uint32(os.Getuid()), managerFrom(0, 0), 0)
+	if code != checker.CodeGroupsSource || detail != checker.DetailUserdbViewMissing {
+		t.Errorf("a helper with no view: %q %q", code, detail)
 	}
 }
 

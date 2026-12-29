@@ -218,7 +218,22 @@ func PolicyCheckServiceText() string {
 		"ProtectHome=yes",
 		"ReadOnlyPaths=/run",
 		"ReadWritePaths=/etc/vettid-agent " + PolicyCheckDir,
-		"InaccessiblePaths=-/run/dbus -/run/systemd/private",
+		"InaccessiblePaths=-/run/dbus",
+		// /run/systemd is an empty read-only tmpfs, with no "-": a unit that
+		// can't build it does not run. InaccessiblePaths=-/run/systemd/private
+		// made systemd fail with 226 under SELinux (an AVC on mounting over
+		// the socket node), so the folder is replaced (chosen; not in the
+		// spec). The unit logs to its standard error, which systemd opened
+		// before the sandbox, and has no address family, so it needs no
+		// socket of the journal.
+		"TemporaryFileSystem=/run/systemd:ro",
+		// It reads the group sources (§11.4, "Group sources"), so it sees the
+		// real folder of systemd's userdb sockets. That brings
+		// io.systemd.DynamicUser back for this unit, which is only the
+		// program's own code as root (chosen; not in the spec). The "-" keeps
+		// the unit running where the folder is not there; the rule then
+		// refuses, since PID 1 always serves io.systemd.DynamicUser.
+		"BindReadOnlyPaths=-/run/systemd/userdb",
 		"CapabilityBoundingSet=CAP_DAC_READ_SEARCH",
 	} {
 		w("%s", l)

@@ -68,12 +68,7 @@ var allowedInterfaces = []string{"io.systemd", "io.systemd.Resolve", "io.systemd
 
 // exemptSockets are the four sockets under /run/systemd that are not
 // Varlink and are never judged (§8).
-var exemptSockets = []string{
-	"/run/systemd/journal/dev-log",
-	"/run/systemd/journal/socket",
-	"/run/systemd/journal/stdout",
-	"/run/systemd/notify",
-}
+var exemptSockets = SystemdSockets
 
 // VarlinkKept is a socket that stays reachable, with the interfaces it
 // answered.
@@ -276,6 +271,12 @@ func JudgeVarlink(dir string, exempt []string, wait time.Duration) (VarlinkFile,
 			return VarlinkFile{}, fmt.Errorf("the socket %q: %w", p, errBadSocketName)
 		}
 		if !listedPathUnder(dir, p) {
+			continue
+		}
+		// What the unit's tmpfs covers is not there for the helper, so it is
+		// on no list: only the resolver's folder is judged (a kept socket is
+		// bound back, a hidden one is left out).
+		if !underResolve(dir, p) {
 			continue
 		}
 		ifs, _, err := varlinkInterfaces(p, wait)

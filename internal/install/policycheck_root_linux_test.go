@@ -317,6 +317,26 @@ func TestRootCheckerPolicyCheckSandboxUnderRun(t *testing.T) {
 			t.Errorf("no %q in the probe's output", want)
 		}
 	}
+	// What the unit sees of /run/systemd: the empty tmpfs with the userdb
+	// folder it reads, and nothing of systemd's private or Manager sockets
+	// (systemd 257 adds an empty "incoming" mount point).
+	var sysNames, dbNames string
+	for _, l := range strings.Split(string(logs), "\n") {
+		if v, ok := strings.CutPrefix(l, "probe: systemd names="); ok {
+			sysNames = v
+		}
+		if v, ok := strings.CutPrefix(l, "probe: userdb names="); ok {
+			dbNames = v
+		}
+	}
+	for _, n := range strings.Split(sysNames, ",") {
+		if n != "" && n != "userdb" && n != "incoming" {
+			t.Errorf("/run/systemd in the policy check's view holds %q (all: %s)", n, sysNames)
+		}
+	}
+	if _, err := os.Lstat("/run/systemd/userdb"); err == nil && (!strings.Contains(sysNames, "userdb") || !strings.Contains(dbNames, "io.systemd.DynamicUser")) {
+		t.Errorf("the policy check does not see the userdb folder: %q, %q", sysNames, dbNames)
+	}
 }
 
 // The per-pairing checker's unit, from inside it: all of /run outside its
