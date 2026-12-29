@@ -601,3 +601,15 @@ func TestGroupSourcesKeptSubgidAnswer(t *testing.T) {
 		t.Errorf("a clean answer over a refusal: %+v", p.Scan)
 	}
 }
+
+// The policy part's own reading of the group sources decides over a clean
+// scan: whatever the scanner read, a refusal at the policy part is carried on.
+func TestGroupSourcesRefusalCarriedOnByThePolicyPart(t *testing.T) {
+	fx := newScanFx(t, "alice:100000:10\n") // the scanner reads a passing root
+	in := InputsUnder(t.TempDir())
+	in.Root = gsRoot(t, "passwd: files\ngroup: files ldap\n")
+	p := UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)(context.Background())
+	if p.Scan != UndecidedScan(ScanReasonGroupsSource) || !slicesHas(p.NotChecked, "subgid_groups_source") {
+		t.Errorf("%+v %v", p.Scan, p.NotChecked)
+	}
+}
