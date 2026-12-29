@@ -91,6 +91,7 @@ type parser struct {
 	a, s  string
 	admin bool
 	glued bool // a rule is followed on its line by a token, with no ";"
+	reach bool // the parse for "reaching the process": a group predicate in an admin rule doesn't stop it
 
 	// per rule function
 	sawNeg, foundNeg, negGuard, guard, yesAfter bool
@@ -213,7 +214,27 @@ func isCmp(t token) bool {
 // strictScan parses a whole file. Its Found is the first rule's that holds
 // one; a failure in a later rule leaves what was found.
 func strictScan(toks []token) (v Verdict, r Reason) {
-	p := &parser{toks: toks}
+	v, r, _ = strictParse(toks, false)
+	return v, r
+}
+
+// strictReach parses a whole file with the same grammar and says whether it
+// parses to its end: the reason and the line of the first failure, or "" and
+// 0. The group findings are no failure here (AGENT-LINUX-RUNTIME §11.4,
+// "Rules that reach the process"): the parse goes on past each of them, and
+// no earlier finding hides a later failure.
+func strictReach(toks []token) (Reason, int) {
+	_, _, f := strictParse(toks, true)
+	return f.r, f.line
+}
+
+// strictParse is the one parse of the grammar. It returns the group verdict
+// (as strictScan gives it) and the first failure, if any. With reach set, a
+// group predicate in an admin rule is recorded as a group finding of that
+// rule's verdict, as always, but doesn't end the parse; the group verdict
+// of a reach parse is not used.
+func strictParse(toks []token, reach bool) (v Verdict, r Reason, first failure) {
+	p := &parser{toks: toks, reach: reach}
 	v, r = None, ReasonClear
 	defer func() {
 		if e := recover(); e != nil {
@@ -221,6 +242,17 @@ func strictScan(toks []token) (v Verdict, r Reason) {
 			if !ok {
 				panic(e)
 			}
+			if f.line == 0 {
+				switch {
+				case p.i < len(p.toks):
+					f.line = p.toks[p.i].line
+				case len(p.toks) > 0:
+					f.line = p.toks[len(p.toks)-1].line
+				default:
+					f.line = 1
+				}
+			}
+			first = f
 			if v != Found {
 				v, r = Undecided, f.r
 			}
@@ -239,7 +271,7 @@ func strictScan(toks []token) (v Verdict, r Reason) {
 			fail(ReasonParse)
 		}
 	}
-	return v, r
+	return v, r, first
 }
 
 func (p *parser) rule() (Verdict, Reason) {
@@ -322,7 +354,7 @@ func (p *parser) stmt(c ctx) {
 		p.eat(tPunct, ")")
 		in, out := c, c
 		if pos || neg {
-			if p.admin {
+			if p.admin && !p.reach {
 				fail(ReasonAdminGroup)
 			}
 			in.grp = true

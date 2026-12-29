@@ -75,6 +75,7 @@ const (
 	ReasonSymlink      Reason = "polkitscan:symlink"        // Undecided: a link where a folder or file should be
 	ReasonRead         Reason = "polkitscan:read"           // Undecided: a folder or file could not be read
 	ReasonInternal     Reason = "polkitscan:internal"       // Undecided: the scan itself failed
+	ReasonHiddenName   Reason = "polkitscan:hidden_name"    // Undecided: a rules file whose name begins with "." or "#" (polkitd loads it at a start but doesn't watch it)
 )
 
 // The bounds: past them the answer is Undecided.
@@ -96,6 +97,14 @@ func ScanFile(name string, src []byte) (v Verdict, r Reason) {
 	if !strings.HasSuffix(name, ".rules") {
 		return None, ReasonNotLoaded
 	}
+	// A name beginning with "." or "#" is read like any other, but is never
+	// None: polkitd loads such a file at a start or a reload and doesn't
+	// watch it (AGENT-LINUX-RUNTIME §11.4, "Loaded rules against files").
+	defer func() {
+		if v == None && hiddenName(name) {
+			v, r = Undecided, ReasonHiddenName
+		}
+	}()
 	if len(src) > MaxFileSize {
 		return Undecided, ReasonTooLarge
 	}
@@ -106,7 +115,9 @@ func ScanFile(name string, src []byte) (v Verdict, r Reason) {
 	if _, err := admincheck.ParseRulesFile(string(src)); err == nil {
 		return None, ReasonOwnFile
 	}
-	if e := listedEntry(src); e != nil {
+	// an entry listed for reach only doesn't vouch for group absence: the
+	// file is then read as if unlisted
+	if e := listedEntry(src); e != nil && e.Vouches(PropAbsence) {
 		return None, ListedReason(e)
 	}
 	// polkit's duktape backend reads the bytes unchecked, and duktape (built
@@ -131,16 +142,82 @@ func ScanFile(name string, src []byte) (v Verdict, r Reason) {
 }
 
 func tokenizeSafe(src []byte) (toks []token, r Reason) {
+	toks, r, _ = tokenizeLine(src)
+	return toks, r
+}
+
+// tokenizeLine is tokenize with the failure, if any, as a reason and a line.
+func tokenizeLine(src []byte) (toks []token, r Reason, line int) {
 	defer func() {
 		if e := recover(); e != nil {
 			f, ok := e.(failure)
 			if !ok {
 				panic(e)
 			}
-			toks, r = nil, f.r
+			toks, r, line = nil, f.r, f.line
 		}
 	}()
-	return tokenize(src), ""
+	return tokenize(src), "", 0
+}
+
+// hiddenName says that polkitd loads a file of this name at a start or a
+// reload but doesn't watch it: a name beginning with "." or "#".
+func hiddenName(name string) bool {
+	return strings.HasPrefix(name, ".") || strings.HasPrefix(name, "#")
+}
+
+// ReachResult is the answer to "can a rule reach the process?" for the
+// rules of polkitd (AGENT-LINUX-RUNTIME §11.4, "Rules that reach the
+// process"): OK when every rules file is this tool's own, listed for that
+// property, or parsed to its end by the strict grammar. Otherwise Reason
+// is the first failing file's, in polkit's order, Path its path, and Line
+// the line of the failure (counting LF from 1; 0 for a failure of the file
+// as a whole: unreadable, untrusted, too large, a hidden name and the like,
+// or of a folder).
+type ReachResult struct {
+	OK     bool
+	Reason Reason
+	Path   string
+	Line   int
+}
+
+// ReachFile judges one rules file for that property, with the grammar of
+// ScanFile and no other: the five group reasons (neg_group, nonyes_group,
+// admin_group, absence_grant, early_return) don't refuse, everything else
+// does. A name that doesn't end in ".rules" is not loaded by polkit and is
+// not judged (ok).
+func ReachFile(name string, src []byte) (ok bool, r Reason, line int) {
+	if !strings.HasSuffix(name, ".rules") {
+		return true, ReasonNotLoaded, 0
+	}
+	if hiddenName(name) {
+		return false, ReasonHiddenName, 0
+	}
+	if len(src) > MaxFileSize {
+		return false, ReasonTooLarge, 0
+	}
+	if _, err := admincheck.ParseRulesFile(string(src)); err == nil {
+		return true, ReasonOwnFile, 0
+	}
+	if e := listedEntry(src); e != nil && e.Vouches(PropReach) {
+		return true, ListedReason(e), 0
+	}
+	if !utf8.Valid(src) {
+		return false, ReasonEncoding, 0
+	}
+	defer func() {
+		if e := recover(); e != nil {
+			ok, r, line = false, ReasonInternal, 0
+		}
+	}()
+	toks, ferr, fline := tokenizeLine(src)
+	if ferr != "" {
+		return false, ferr, fline
+	}
+	if fr, fl := strictReach(toks); fr != "" {
+		return false, fr, fl
+	}
+	return true, ReasonClear, 0
 }
 
 // ScanRules judges the rules polkitd would read from dirs (DefaultDirs for
@@ -156,6 +233,26 @@ func tokenizeSafe(src []byte) (toks []token, r Reason) {
 // is clear by the whitelist, and the first listed entry's (ListedReason)
 // when every file is clear or listed and at least one is listed.
 func ScanRules(src Source, dirs []string) (Verdict, Reason) {
+	v, r, _ := scanRules(src, dirs, false)
+	return v, r
+}
+
+// ScanRulesBoth is one walk over the files that gives both answers: the
+// group verdict and reason of ScanRules, unchanged, and the result for
+// reaching the process. The first failing file of the reach result is the
+// first in polkit's order (by name, then by path), a folder's own failure
+// after the files'.
+func ScanRulesBoth(src Source, dirs []string) (Verdict, Reason, ReachResult) {
+	return scanRules(src, dirs, true)
+}
+
+func scanRules(src Source, dirs []string, both bool) (Verdict, Reason, ReachResult) {
+	reach := ReachResult{OK: true}
+	refuse := func(r Reason, path string, line int) {
+		if reach.OK {
+			reach = ReachResult{Reason: r, Path: path, Line: line}
+		}
+	}
 	var files []ruleFile
 	worst, why, listed := None, ReasonClear, Reason("")
 	note := func(v Verdict, r Reason) {
@@ -164,6 +261,7 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 		}
 	}
 	var folders []Folder
+	var folderDirs []string // the path each opened folder was opened by
 	defer func() {
 		for _, f := range folders {
 			f.Close()
@@ -174,6 +272,7 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 		var names []string
 		if err == nil {
 			folders = append(folders, fol)
+			folderDirs = append(folderDirs, d)
 			names, err = fol.Names()
 		}
 		switch {
@@ -181,11 +280,14 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 		case isErr(err, ErrAbsent):
 			continue
 		case isErr(err, ErrSymlink):
-			return Undecided, ReasonSymlink
+			refuse(ReasonSymlink, d, 0)
+			return Undecided, ReasonSymlink, reach
 		case isErr(err, ErrTooLarge):
-			return Undecided, ReasonTooMany
+			refuse(ReasonTooMany, d, 0)
+			return Undecided, ReasonTooMany, reach
 		default:
-			return Undecided, ReasonRead
+			refuse(ReasonRead, d, 0)
+			return Undecided, ReasonRead, reach
 		}
 		for _, n := range names {
 			if strings.HasSuffix(n, ".rules") {
@@ -193,7 +295,8 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 			}
 		}
 		if len(files) > MaxFiles {
-			return Undecided, ReasonTooMany
+			refuse(ReasonTooMany, d, 0)
+			return Undecided, ReasonTooMany, reach
 		}
 	}
 	// polkit's order: by file name, then by full path.
@@ -205,54 +308,70 @@ func ScanRules(src Source, dirs []string) (Verdict, Reason) {
 	})
 	total := 0
 	for _, f := range files {
+		path := f.dir + "/" + f.name
 		b, err := f.folder.ReadFile(f.name, MaxFileSize)
 		switch {
 		case err == nil:
 		case isErr(err, ErrAbsent):
 			note(Undecided, ReasonGone) // gone since the listing: polkitd may still hold its rules
+			refuse(ReasonGone, path, 0)
 			continue
 		case isErr(err, ErrUntrusted):
 			note(Undecided, ReasonUntrusted)
+			refuse(ReasonUntrusted, path, 0)
 			continue
 		case isErr(err, ErrTooLarge):
 			note(Undecided, ReasonTooLarge)
+			refuse(ReasonTooLarge, path, 0)
 			continue
 		case isErr(err, ErrNotRegular):
 			note(Undecided, ReasonNotRegular)
+			refuse(ReasonNotRegular, path, 0)
 			continue
 		case isErr(err, ErrSymlink):
 			note(Undecided, ReasonSymlink)
+			refuse(ReasonSymlink, path, 0)
 			continue
 		default:
 			note(Undecided, ReasonRead)
+			refuse(ReasonRead, path, 0)
 			continue
 		}
 		if total += len(b); total > MaxTotal {
-			return Undecided, ReasonTooLarge
+			refuse(ReasonTooLarge, path, 0)
+			return Undecided, ReasonTooLarge, reach
 		}
 		v, r := ScanFile(f.name, b)
 		if v == None && listed == "" && strings.HasPrefix(string(r), listedPrefix) {
 			listed = r
 		}
 		note(v, r)
+		if both && reach.OK {
+			if ok, rr, line := ReachFile(f.name, b); !ok {
+				refuse(rr, path, line)
+			}
+		}
 	}
 	// every folder, those without a .rules name too, must still be what its
 	// path names: one swapped since the listing is not what polkitd reads
-	for _, f := range folders {
+	for i, f := range folders {
 		switch err := f.Check(); {
 		case err == nil:
 		case isErr(err, ErrSymlink):
 			note(Undecided, ReasonSymlink)
+			refuse(ReasonSymlink, folderDirs[i], 0)
 		case isErr(err, ErrAbsent):
 			note(Undecided, ReasonGone)
+			refuse(ReasonGone, folderDirs[i], 0)
 		default:
 			note(Undecided, ReasonRead)
+			refuse(ReasonRead, folderDirs[i], 0)
 		}
 	}
 	if worst == None && listed != "" {
-		return None, listed
+		return None, listed, reach
 	}
-	return worst, why
+	return worst, why, reach
 }
 
 type ruleFile struct {
