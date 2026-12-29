@@ -500,7 +500,9 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 //
 // altStep is the link in /etc/alternatives that judgeLinks let count: the
 // update-alternatives program makes it, and no package lists it, so it is not
-// asked for an owner; its target is recorded and compared like any link's.
+// asked for an owner, nor is the link that leads into it (update-alternatives
+// made it too); their targets are recorded and compared like any link's, and
+// the file the chain ends at is the one whose owner is judged.
 func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final string, stat PkgStatus, altStep string) PkgFile {
 	f := PkgFile{PkgInput: in, Status: stat, Final: final}
 	if stat != "" && stat != PkgAbsent {
@@ -520,13 +522,18 @@ func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgE
 	// package claims" is said of a regular file, §11.4; chosen); dpkg records no
 	// target, so the target string is recorded here, and a manager that
 	// does record it has it compared.
-	for _, s := range steps {
+	for i, s := range steps {
 		e := db[s.path]
+		// update-alternatives makes both the link in /etc/alternatives and
+		// the link that leads into it (Debian's firewalld: the .policy file
+		// in the actions folder): no package lists either, and the file the
+		// chain ends at is the one whose owner is judged.
+		viaAlt := altStep != "" && i+1 < len(steps) && steps[i+1].path == altStep
 		if !plainText(s.path) || !plainText(s.target) { // admin.json can't hold it
 			worse(PkgUnreadable)
 		}
 		switch {
-		case s.path == altStep:
+		case s.path == altStep, viaAlt:
 		case e.State != "":
 			worse(stateStatus(e.State))
 		case len(e.Owners) == 0:

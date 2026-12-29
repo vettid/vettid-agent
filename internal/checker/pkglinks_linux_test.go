@@ -26,7 +26,7 @@ func altFixture(t *testing.T) (*fakeSys, *PkgChecker) {
 	f.install("fw", actionsDir+"/x.desktop.choice", policyXML("x.act", "no", "no", "yes"))
 	f.link(altDir+"/x.policy", actionsDir+"/x.server.choice")
 	f.link(actionsDir+"/x.policy", altDir+"/x.policy")
-	f.own("fw", actionsDir+"/x.policy", "", false)
+	// no package lists either link: update-alternatives made both
 	return f, f.checker()
 }
 
@@ -296,5 +296,38 @@ func TestPackagePolicyLinkOutsideCodeAndDetail(t *testing.T) {
 	af = AdminFile{V: 1, Result: ResultAdmin, Policy: p, Parts: af.Parts}
 	if _, err := af.Canon().Marshal(); err != nil {
 		t.Errorf("admin result: %v", err)
+	}
+}
+
+// Neither link of the alternatives chain is asked for an owner, but the file
+// the chain ends at is: not owned, changed or listed by two packages, it is
+// judged as ever. A link into a watched folder that does not lead through
+// /etc/alternatives still needs its owner.
+func TestJudgeLinksAlternativesJudgeTheFinalFile(t *testing.T) {
+	f := newFakeSys(t)
+	f.write(actionsDir+"/x.server.choice", policyXML("x.act", "no", "no", "yes")) // no package lists it
+	f.link(altDir+"/x.policy", actionsDir+"/x.server.choice")
+	f.link(actionsDir+"/x.policy", altDir+"/x.policy")
+	c := f.checker()
+	if g := checkLink(t, c, actionsDir+"/x.policy"); g.Status != PkgUnowned {
+		t.Errorf("final file with no owner: %q", g.Status)
+	}
+	f2, c2 := altFixture(t)
+	if err := os.WriteFile(filepath.Join(f2.root, actionsDir, "x.server.choice"), []byte("changed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if g := checkLink(t, c2, actionsDir+"/x.policy"); g.Status != PkgChanged {
+		t.Errorf("final file changed: %q", g.Status)
+	}
+	f3 := newFakeSys(t)
+	f3.install("fw", actionsDir+"/y.choice", policyXML("y.act", "no", "no", "yes"))
+	f3.link(actionsDir+"/y.policy", actionsDir+"/y.choice") // nobody lists it
+	if g := checkLink(t, f3.checker(), actionsDir+"/y.policy"); g.Status != PkgUnowned {
+		t.Errorf("an unlisted link not through /etc/alternatives: %q", g.Status)
+	}
+	f3.link(actionsDir+"/z.policy", actionsDir+"/z.mid")
+	f3.link(actionsDir+"/z.mid", actionsDir+"/y.choice")
+	if g := checkLink(t, f3.checker(), actionsDir+"/z.policy"); g.Status != PkgUnowned {
+		t.Errorf("two unlisted links not through /etc/alternatives: %q", g.Status)
 	}
 }
