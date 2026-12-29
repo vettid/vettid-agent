@@ -32,11 +32,19 @@ var beforeEnded = func() {}
 
 // afterSlotFreed is a test seam: after a connection has given back its
 // place and before it closes the socket. afterConnClosed is another: after
-// the socket is closed, before serveConn returns. Both are nil outside tests.
+// the socket is closed, before serveConn returns. Both are nil outside tests
+// (atomic: a connection's teardown can still be running when a test sets the
+// next one).
 var (
-	afterSlotFreed  func()
-	afterConnClosed func()
+	afterSlotFreed  atomic.Pointer[func()]
+	afterConnClosed atomic.Pointer[func()]
 )
+
+func runSeam(p *atomic.Pointer[func()]) {
+	if f := p.Load(); f != nil {
+		(*f)()
+	}
+}
 
 // afterEndedSent is a test seam: after a run's `ended` is sent, before the
 // run's goroutine goes on.
@@ -642,13 +650,9 @@ func (h *Helper) serveConnHolding(ctx context.Context, conn *Conn, token uint64)
 		wg.Wait()
 		bg.Wait()
 		h.freeSlot(token)
-		if afterSlotFreed != nil {
-			afterSlotFreed()
-		}
+		runSeam(&afterSlotFreed)
 		conn.Close()
-		if afterConnClosed != nil {
-			afterConnClosed()
-		}
+		runSeam(&afterConnClosed)
 	}()
 	// A cancel ends a blocked read or send by a deadline; the socket is
 	// closed only by the teardown, after the place is given back.

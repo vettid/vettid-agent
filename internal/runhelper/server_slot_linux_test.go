@@ -15,9 +15,16 @@ import (
 // setSlotHooks sets the teardown seams for one test.
 func setSlotHooks(t *testing.T, freed, closed func()) {
 	t.Helper()
-	oldF, oldC := afterSlotFreed, afterConnClosed
-	t.Cleanup(func() { afterSlotFreed, afterConnClosed = oldF, oldC })
-	afterSlotFreed, afterConnClosed = freed, closed
+	set := func(p *atomic.Pointer[func()], f func()) {
+		if f == nil {
+			p.Store(nil)
+			return
+		}
+		p.Store(&f)
+	}
+	t.Cleanup(func() { set(&afterSlotFreed, nil); set(&afterConnClosed, nil) })
+	set(&afterSlotFreed, freed)
+	set(&afterConnClosed, closed)
 }
 
 // slotServer runs Serve on a socket whose peer is this process.
