@@ -1,0 +1,136 @@
+//go:build linux
+
+package checker
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// The record round-trips through its file (0600, nothing left behind), a
+// missing one is ErrNoRecord, and anything that isn't exactly what the writer
+// makes is refused.
+func TestPassRecordFile(t *testing.T) {
+	p := newPassT(t)
+	s := p.env.State
+	if _, err := s.ReadRecord(); !errors.Is(err, ErrNoRecord) {
+		t.Fatalf("%v", err)
+	}
+	want := PassRecord{BootID: bootA, Start: 5, End: NoEnd}
+	if err := s.WriteRecord(want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ReadRecord()
+	if err != nil || got != want || got.Ended() {
+		t.Fatalf("%+v %v", got, err)
+	}
+	st, err := os.Stat(filepath.Join(p.root, "state", RecordName))
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("%v %v", st, err)
+	}
+	want.End = 9
+	if err := s.WriteRecord(want); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.ReadRecord(); !got.Ended() || got.End != 9 {
+		t.Fatalf("%+v", got)
+	}
+	ents, _ := os.ReadDir(filepath.Join(p.root, "state"))
+	if len(ents) != 1 {
+		t.Errorf("left behind: %v", ents)
+	}
+	for _, bad := range []string{`{"boot_id":"x","start":1,"end":-1}`, ` {"boot_id":"` + bootA + `","start":1,"end":-1}`,
+		`{"boot_id":"` + bootA + `","start":5,"end":2}`, `{"boot_id":"` + bootA + `","start":1,"end":-1,"x":1}`} {
+		if err := os.WriteFile(filepath.Join(p.root, "state", RecordName), []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ReadRecord(); err == nil || errors.Is(err, ErrNoRecord) {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+	if err := s.WriteRecord(PassRecord{BootID: "no", Start: 1, End: NoEnd}); err == nil {
+		t.Error("a bad record was written")
+	}
+	if err := s.RemoveRecord(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveRecord(); err != nil { // already gone
+		t.Fatal(err)
+	}
+}
+
+// A file of another owner or mode in the state folder is not a record, and a
+// folder that is open to others is not used.
+func TestPassStateFolderChecks(t *testing.T) {
+	p := newPassT(t)
+	path := filepath.Join(p.root, "state", RecordName)
+	if err := os.WriteFile(path, []byte(`{"boot_id":"`+bootA+`","start":1,"end":-1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.env.State.ReadRecord(); err == nil || errors.Is(err, ErrNoRecord) {
+		t.Errorf("a record with mode 0644: %v", err)
+	}
+	if err := os.Chmod(filepath.Join(p.root, "state"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.env.State.SetMarker("alpha"); err == nil {
+		t.Error("a marker was set in a folder open to others")
+	}
+}
+
+// The markers: set, listed, cleared (one that isn't there is no error), only
+// for a valid pairing name.
+func TestPassMarkers(t *testing.T) {
+	p := newPassT(t)
+	s := p.env.State
+	for _, n := range []string{"alpha", "bravo"} {
+		if err := s.SetMarker(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SetMarker("../x"); err == nil {
+		t.Error("a bad name")
+	}
+	eq(t, "markers", p.markers(), []string{"alpha", "bravo"})
+	if err := s.ClearMarker("alpha"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearMarker("alpha"); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, "markers", p.markers(), []string{"bravo"})
+}
+
+// What lifts an unfinished record (§11.4): a part written in the current boot
+// when the record is from another boot, or when both are from this boot and
+// the part was written after the record's start. So a part that the elevated
+// status wrote after a reboot lifts the record from before it; a part from
+// another boot, an older one, or a record that ended, lifts nothing.
+func TestRecordLifts(t *testing.T) {
+	part := func(boot string, w int64) AdminPolicy { return AdminPolicy{BootID: boot, Written: w} }
+	for _, tc := range []struct {
+		name string
+		boot string // the current boot
+		rec  PassRecord
+		p    AdminPolicy
+		want bool
+	}{
+		{"same boot, part after the start", bootA, PassRecord{BootID: bootA, Start: 10, End: NoEnd}, part(bootA, 11), true},
+		{"same boot, part before the start", bootA, PassRecord{BootID: bootA, Start: 10, End: NoEnd}, part(bootA, 9), false},
+		{"same boot, part at the start", bootA, PassRecord{BootID: bootA, Start: 10, End: NoEnd}, part(bootA, 10), false},
+		{"status after a reboot, record from before it", bootB, PassRecord{BootID: bootA, Start: 900, End: NoEnd}, part(bootB, 5), true},
+		{"part from the old boot, record from this one", bootB, PassRecord{BootID: bootB, Start: 1, End: NoEnd}, part(bootA, 99), false},
+		{"part and record both from the old boot", bootB, PassRecord{BootID: bootA, Start: 1, End: NoEnd}, part(bootA, 99), false},
+		{"a part with no boot id", bootA, PassRecord{BootID: bootA, Start: 1, End: NoEnd}, part("", 99), false},
+		{"a record that ended", bootA, PassRecord{BootID: bootA, Start: 1, End: 5}, part(bootA, 9), false},
+	} {
+		if got := tc.rec.Lifts(tc.p, tc.boot); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+	if (PassRecord{BootID: bootA, Start: 1, End: NoEnd}).Lifts(part(bootA, 9), "") {
+		t.Error("with no boot id of this boot nothing lifts")
+	}
+}

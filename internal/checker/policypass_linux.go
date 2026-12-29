@@ -1,0 +1,528 @@
+//go:build linux
+
+package checker
+
+// The policy-check pass over every pairing (AGENT-LINUX-RUNTIME §11.4,
+// "How the package records are read", "What an old clear stands for"):
+//   - one time budget: the pass has PolicyPassDeadline, the package lock one
+//     wait of PassLockWait for the whole pass, every wait the lesser of its
+//     own limit and the time left, and the late writes of "not checked"
+//     (policycheck:deadline) one absolute end of PolicyNotCheckedWriteTime;
+//   - the package check is made once for all pairings (PkgRound), twice for
+//     the two agreeing checks, and each pairing's own parts beside it;
+//   - the pairings go by order_boottime, oldest first, and each is written as
+//     soon as its own parts are done;
+//   - the record of the pass and the pending markers (policystate_linux.go)
+//     keep a failed write, or a pass that dies, from hiding behind an old
+//     clear;
+//   - a pairing's folder is kept open from the listing to the write, and
+//     checked under its lock, so nothing is written into a pairing that was
+//     removed, or removed and installed again.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+)
+
+// Pairing is one pairing the pass listed, with its folder kept open.
+type Pairing struct {
+	Name      string
+	FD        int // the folder, opened through the checked chain; the pass closes it
+	Dev, Ino  uint64
+	Owner     uint32 // the owner the chain's folders and the lock must have (root)
+	GID       uint32
+	Member    uint32 // the member's uid, as service.json said at the listing
+	ConfigErr error  // service.json could not be read: the part is policycheck:config
+	cur       AdminPolicy
+	curFound  bool
+}
+
+// PassEnv is everything the pass touches, so tests give it fakes. The
+// production values are in cmd/vettid-agent/policycheck_linux.go.
+type PassEnv struct {
+	State        *PassState
+	Root         Chain                                              // /etc/vettid-agent
+	PairingChain func(n string) Chain                               // a pairing's configuration folder
+	GID          func(n string) (uint32, error)                     // the connector's group
+	Member       func(n string) (uint32, error)                     // the member's uid from service.json
+	Base         func(p *Pairing) func(context.Context) AdminPolicy // a pairing's own parts of one check
+	Round        func(ctx context.Context) *PkgRound                // one reading of the package records
+	Boot         func() (string, error)
+	BootNow      func() (int64, error)
+	Wall         func() time.Time
+	Wait         func(ctx context.Context, d time.Duration) error
+	Logf         func(format string, a ...any)
+
+	// Times; zero is the spec's.
+	PassTime, LateTime, Gap, LockWait, PkgLockWait time.Duration
+	// Put writes admin.json (tests); nil is the real write.
+	Put func(tmpfd int, tmpName string, dstfd int, dstName string, data []byte, mode uint32, gid int) error
+	// Unlink removes admin.json (tests); nil is unlinkat.
+	Unlink func(dirfd int, name string) error
+
+	markerFailed bool // a marker could not be set in this pass: its record gets no end
+}
+
+func (e *PassEnv) passTime() time.Duration { return orDur(e.PassTime, PolicyPassDeadline) }
+func (e *PassEnv) lateTime() time.Duration { return orDur(e.LateTime, PolicyNotCheckedWriteTime) }
+func (e *PassEnv) gap() time.Duration      { return orDur(e.Gap, AgreeGap) }
+func (e *PassEnv) lockWait() time.Duration { return orDur(e.LockWait, LockWait) }
+
+func orDur(d, def time.Duration) time.Duration {
+	if d == 0 {
+		return def
+	}
+	return d
+}
+
+// PassSummary is what a pass did, by pairing name.
+type PassSummary struct {
+	Written  []string // a result written (also a deadline part, in the late round)
+	Deadline []string // of these, the ones written as policycheck:deadline
+	Skipped  []string // not listed: the folder or its group could not be resolved
+	Failed   []string // not written: the lock, the folder or the disk
+	Gone     []string // removed, or replaced, after the listing: nothing written
+	Ended    bool     // the record got its end
+}
+
+// ErrConfigRepaired is a service.json that could be read at the write after
+// it could not be at the listing (§11.4: a reason that ends by itself): the
+// part written would not be for what was checked, so none is, and the next
+// pass checks it.
+var errConfigRepaired = errors.New("service.json can be read now")
+
+// Run makes one pass. root is the process's context (a signal ends it); the
+// pass's own deadline is made here.
+func (e *PassEnv) Run(root context.Context) PassSummary {
+	var sum PassSummary
+	e.markerFailed = false
+	pass, cancel := context.WithTimeout(root, e.passTime())
+	defer cancel()
+	ctx := WithLockBudget(pass, NewLockBudget(orDur(e.PkgLockWait, PassLockWait)))
+
+	boot, bootErr := e.Boot()
+	startT, clkErr := e.BootNow()
+	haveClock := bootErr == nil && clkErr == nil
+
+	pairings, present := e.list(&sum)
+	defer func() {
+		for _, p := range pairings {
+			unix.Close(p.FD)
+		}
+	}()
+	e.order(pairings, boot)
+
+	failed := false // a marker or a write that failed: the record gets no end
+
+	// The record of the pass before this one, and the trace it left.
+	rec, recErr := e.State.ReadRecord()
+	if recErr != nil && !errors.Is(recErr, ErrNoRecord) {
+		e.Logf("the record of the last pass can't be read; it counts as one with no end")
+	}
+	if recErr == nil && !rec.Ended() || recErr != nil && !errors.Is(recErr, ErrNoRecord) {
+		for _, p := range pairings {
+			if p.curFound && recErr == nil && rec.Lifts(p.cur, boot) {
+				continue
+			}
+			if err := e.State.SetMarker(p.Name); err != nil {
+				e.Logf("the marker of pairing %s can't be set: %v", p.Name, err)
+				failed = true
+			}
+		}
+	}
+	e.dropGoneMarkers(present)
+
+	started := false
+	if haveClock {
+		if err := e.State.WriteRecord(PassRecord{BootID: boot, Start: startT, End: NoEnd}); err != nil {
+			e.Logf("the start of the pass can't be written; the record is removed: %v", err)
+		} else {
+			started = true
+		}
+	} else {
+		e.Logf("no clock or boot id; the record is removed")
+	}
+	if !started {
+		if err := e.State.RemoveRecord(); err != nil {
+			e.Logf("the record can't be removed: %v", err)
+		}
+	}
+
+	var late []*Pairing
+	failed = e.sweep(ctx, root, pairings, &sum, &late) || failed
+	if len(late) > 0 {
+		failed = e.lateRound(root, late, &sum) || failed
+	}
+
+	if started && !failed && !e.markerFailed {
+		if end, err := e.BootNow(); err != nil {
+			e.Logf("no clock for the end of the pass")
+		} else if err := e.State.WriteRecord(PassRecord{BootID: boot, Start: startT, End: max(end, startT)}); err != nil {
+			e.Logf("the end of the pass can't be written: %v", err)
+		} else {
+			sum.Ended = true
+		}
+	}
+	return sum
+}
+
+// list opens each pairing's folder through its checked chain and keeps it
+// open. A folder that can't be opened, or whose group can't be resolved, is
+// skipped and logged (no guessed group). present is every valid name there,
+// for the markers of the pairings that are gone.
+func (e *PassEnv) list(sum *PassSummary) (out []*Pairing, present map[string]bool) {
+	present = map[string]bool{}
+	rfd, err := e.Root.Open()
+	if err != nil {
+		e.Logf("the pairings' folder can't be opened: %v", err)
+		return nil, present
+	}
+	unix.Close(rfd)
+	ents, err := os.ReadDir(filepath.Join(append([]string{e.Root.Start}, e.Root.Rel...)...))
+	if err != nil {
+		e.Logf("the pairings can't be listed: %v", err)
+		return nil, present
+	}
+	for _, ent := range ents {
+		n := ent.Name()
+		if !channel.ValidName(n) || !ent.IsDir() { // .removed-<n>-* is not a name
+			continue
+		}
+		present[n] = true
+		ch := e.PairingChain(n)
+		fd, err := ch.Open()
+		if err != nil {
+			e.Logf("pairing %s: the folder can't be resolved, skipped: %v", n, err)
+			sum.Skipped = append(sum.Skipped, n)
+			continue
+		}
+		var st unix.Stat_t
+		if unix.Fstat(fd, &st) != nil {
+			unix.Close(fd)
+			sum.Skipped = append(sum.Skipped, n)
+			continue
+		}
+		gid, err := e.GID(n)
+		if err != nil {
+			e.Logf("pairing %s: the connector's group can't be resolved, skipped", n)
+			unix.Close(fd)
+			sum.Skipped = append(sum.Skipped, n)
+			continue
+		}
+		p := &Pairing{Name: n, FD: fd, Dev: uint64(st.Dev), Ino: st.Ino, Owner: ch.Owner, GID: gid}
+		p.Member, p.ConfigErr = e.Member(n)
+		if p.ConfigErr != nil {
+			e.Logf("pairing %s: service.json can't be read", n)
+		}
+		out = append(out, p)
+	}
+	return out, present
+}
+
+// order puts the pairings oldest first by the order_boottime of their
+// policy part (§11.4): a part from another boot, no part, or no readable
+// file counts as the oldest, and ties go by name. A deadline doesn't move a
+// pairing's place, since the part carries the order forward.
+func (e *PassEnv) order(ps []*Pairing, boot string) {
+	key := map[string]int64{}
+	for _, p := range ps {
+		w := e.writer(p)
+		f, found, err := w.readIn(p.FD, p.GID)
+		key[p.Name] = -1
+		if err == nil && found {
+			p.cur, p.curFound = f.Policy, true
+			if boot != "" && f.Policy.BootID == boot {
+				key[p.Name] = f.Policy.Order
+			}
+		}
+	}
+	sort.SliceStable(ps, func(i, j int) bool {
+		if key[ps[i].Name] != key[ps[j].Name] {
+			return key[ps[i].Name] < key[ps[j].Name]
+		}
+		return ps[i].Name < ps[j].Name
+	})
+}
+
+// dropGoneMarkers removes the markers of pairings that are gone, and any
+// other file named like one.
+func (e *PassEnv) dropGoneMarkers(present map[string]bool) {
+	names, err := e.State.Markers()
+	if err != nil {
+		e.Logf("the markers can't be listed: %v", err)
+		return
+	}
+	for _, n := range names {
+		if !present[n] {
+			if err := e.State.remove(PendingPrefix + n); err != nil {
+				e.Logf("the marker of a pairing that is gone can't be removed: %v", err)
+			}
+		}
+	}
+}
+
+// writer is the pairing's writer: its folder pinned, its lock never made,
+// and the checks under the lock.
+func (e *PassEnv) writer(p *Pairing) *AdminWriter {
+	return &AdminWriter{
+		Chain:   e.PairingChain(p.Name),
+		GID:     func() (uint32, error) { return p.GID, nil },
+		Now:     e.Wall,
+		Gap:     e.gap(),
+		Wait:    e.Wait,
+		Logf:    func(code string) { e.Logf("pairing %s: admin.json: %s", p.Name, code) },
+		Boot:    e.Boot,
+		BootNow: e.BootNow,
+		Put:     e.Put,
+		Unlink:  e.Unlink,
+		Pin:     &Pin{FD: p.FD, Check: func() error { return e.check(p) }},
+	}
+}
+
+// check is made under the lock: the path still names the folder that was
+// listed (device and inode), and service.json still says the member that
+// was checked.
+func (e *PassEnv) check(p *Pairing) error {
+	fd, err := e.PairingChain(p.Name).Open()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrPairingChanged, err)
+	}
+	var st unix.Stat_t
+	err = unix.Fstat(fd, &st)
+	unix.Close(fd)
+	if err != nil || uint64(st.Dev) != p.Dev || st.Ino != p.Ino {
+		return ErrPairingChanged
+	}
+	uid, err := e.Member(p.Name)
+	switch {
+	case p.ConfigErr != nil && err == nil:
+		return errConfigRepaired
+	case p.ConfigErr != nil:
+		return nil
+	case err != nil:
+		return fmt.Errorf("service.json can't be read again: %w", err)
+	case uid != p.Member:
+		return ErrPairingChanged
+	}
+	return nil
+}
+
+// sweep is the main phase: the first check of every pairing, one wait, the
+// second, and each pairing written as soon as its parts are done. The
+// pairings the deadline reaches first are for the late round. It says
+// whether any write or marker failed.
+func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSummary, late *[]*Pairing) (failed bool) {
+	roundA := e.Round(ctx)
+	a := map[string]CheckedPolicy{}
+	for _, p := range ps {
+		if p.ConfigErr != nil {
+			continue
+		}
+		base := e.Base(p)
+		a[p.Name] = RunCheck(ctx, func(c context.Context) AdminPolicy { return roundA.Apply(c, base(c)) })
+	}
+	var roundB *PkgRound
+	if !roundA.Whole() && ctx.Err() == nil {
+		if err := e.Wait(ctx, e.gap()); err == nil && ctx.Err() == nil {
+			roundB = e.Round(ctx)
+		}
+	}
+	for _, p := range ps {
+		if root.Err() != nil {
+			return true
+		}
+		var g AgreedPolicy
+		switch {
+		case ctx.Err() != nil:
+			*late = append(*late, p)
+			continue
+		case p.ConfigErr != nil:
+			g = NotCheckedAgreed(CodePolicyConfig)
+		case roundA.Whole():
+			var ok bool
+			if g, ok = SettledPolicy(a[p.Name]); !ok {
+				g = NotCheckedAgreed(CodePolicyDeadline)
+			}
+		case roundB == nil || ctx.Err() != nil:
+			*late = append(*late, p)
+			continue
+		default:
+			base := e.Base(p)
+			b := RunCheck(ctx, func(c context.Context) AdminPolicy { return roundB.Apply(c, base(c)) })
+			g, _ = AgreePolicy(a[p.Name], b)
+		}
+		if ctx.Err() != nil {
+			*late = append(*late, p)
+			continue
+		}
+		switch e.write(ctx, p, g, e.lockWait(), sum) {
+		case outDeadline:
+			*late = append(*late, p)
+		case outFailed:
+			failed = true
+		}
+	}
+	return failed
+}
+
+// lateRound writes policycheck:deadline for the pairings the pass's deadline
+// reached, with one absolute end for all of them together: the pairings whose
+// lock is free first, then it goes round again for the others.
+func (e *PassEnv) lateRound(root context.Context, late []*Pairing, sum *PassSummary) (failed bool) {
+	ctx, cancel := context.WithTimeout(root, e.lateTime())
+	defer cancel()
+	g := NotCheckedAgreed(CodePolicyDeadline)
+	for len(late) > 0 && ctx.Err() == nil {
+		var left []*Pairing
+		for _, p := range late {
+			switch e.write(ctx, p, g, 0, sum) {
+			case outBusy, outDeadline:
+				left = append(left, p)
+			case outFailed:
+				failed = true
+			}
+		}
+		late = left
+		if len(late) > 0 && e.Wait(ctx, lockRetry) != nil {
+			break
+		}
+	}
+	for _, p := range late { // the lock never came: admin.json stays as it was, its marker stays
+		e.Logf("pairing %s: the lock was not free in time; admin.json is as it was", p.Name)
+		sum.Failed = append(sum.Failed, p.Name)
+		failed = true
+	}
+	return failed
+}
+
+type outcome int
+
+const (
+	outWritten  outcome = iota
+	outFailed           // not written (marker stays; the record gets no end)
+	outGone             // the pairing is not the one checked: nothing written
+	outBusy             // the lock was not free (wait 0)
+	outDeadline         // the context ended while waiting
+)
+
+// write records g for pairing p: the marker first, then the lock (with the
+// marker again once it is taken), the write, and the marker removed after
+// a good one. A result that isn't clear that can be neither marked nor
+// written has its admin.json removed (§11.4, "When nothing can be written").
+func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait time.Duration, sum *PassSummary) outcome {
+	marked := e.State.SetMarker(p.Name) == nil
+	if !marked {
+		e.Logf("pairing %s: the marker can't be set; the write is still tried", p.Name)
+	}
+	markFailed := !marked
+	if markFailed {
+		e.markerFailed = true
+	}
+	w := e.writer(p)
+	w.Lock = func(c context.Context) (func(), error) {
+		rel, err := e.lockPinned(c, p, wait)
+		if err != nil {
+			return nil, err
+		}
+		if err := e.State.SetMarker(p.Name); err != nil {
+			e.Logf("pairing %s: the marker can't be set after the lock", p.Name)
+			markFailed = true
+			e.markerFailed = true
+		} else {
+			marked = true
+		}
+		return rel, nil
+	}
+	_, err := w.WritePolicy(ctx, g)
+	switch {
+	case err == nil:
+		if cerr := e.State.ClearMarker(p.Name); cerr != nil {
+			e.Logf("pairing %s: the marker can't be removed: %v", p.Name, cerr)
+		}
+		sum.Written = append(sum.Written, p.Name)
+		if slices.Contains(g.Policy().NotChecked, CodePolicyDeadline) {
+			sum.Deadline = append(sum.Deadline, p.Name)
+		}
+		return outWritten
+	case errors.Is(err, ErrPairingChanged):
+		// removed, or removed and installed again: no write, and the marker
+		// of this pass for it goes (the new pairing's install writes its own)
+		_ = e.State.ClearMarker(p.Name)
+		e.Logf("pairing %s: gone or changed since it was listed; nothing written", p.Name)
+		sum.Gone = append(sum.Gone, p.Name)
+		return outGone
+	case wait == 0 && errors.Is(err, ErrLockWait):
+		return outBusy
+	case ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, ErrLockWait)):
+		return outDeadline
+	}
+	e.Logf("pairing %s: admin.json not written: %v", p.Name, err)
+	if g.Policy().Result != ResultClear && !marked && markFailed {
+		if rerr := w.RemoveFile(); rerr != nil {
+			e.Logf("pairing %s: admin.json can't be removed either: %v", p.Name, rerr)
+		} else {
+			e.Logf("pairing %s: admin.json removed: it can be neither marked nor written", p.Name)
+		}
+	}
+	sum.Failed = append(sum.Failed, p.Name)
+	return outFailed
+}
+
+// lockPinned takes the lock of the pairing's kept folder: the file that is
+// there, never a new one, so a folder that has gone gives none. After the
+// flock the path of lock must still name the file that was locked. A wait of
+// 0 tries once.
+func (e *PassEnv) lockPinned(ctx context.Context, p *Pairing, wait time.Duration) (func(), error) {
+	var waited time.Duration
+	for {
+		rel, err := takePinnedLock(p.FD, p.Owner)
+		if !errors.Is(err, channel.ErrLockBusy) {
+			return rel, err
+		}
+		if waited+lockRetry > wait {
+			return nil, ErrLockWait
+		}
+		if err := e.Wait(ctx, lockRetry); err != nil {
+			return nil, err
+		}
+		waited += lockRetry
+	}
+}
+
+func takePinnedLock(dirfd int, owner uint32) (func(), error) {
+	fd, err := unix.Openat(dirfd, "lock", unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0) // no O_CREAT
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, ErrPairingChanged
+		}
+		return nil, fmt.Errorf("the lock can't be opened: %w", err)
+	}
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != owner || st.Nlink != 1 {
+		unix.Close(fd)
+		return nil, errors.New("the lock is not a file of root's")
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		unix.Close(fd)
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, channel.ErrLockBusy
+		}
+		return nil, fmt.Errorf("the lock can't be taken: %w", err)
+	}
+	var now unix.Stat_t
+	if err := unix.Fstatat(dirfd, "lock", &now, unix.AT_SYMLINK_NOFOLLOW); err != nil || now.Dev != st.Dev || now.Ino != st.Ino {
+		unix.Close(fd)
+		return nil, ErrPairingChanged
+	}
+	return func() { unix.Close(fd) }, nil
+}

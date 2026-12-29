@@ -1,0 +1,827 @@
+//go:build linux
+
+package checker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	bootA = "11111111-1111-1111-1111-111111111111"
+	bootB = "22222222-2222-2222-2222-222222222222"
+)
+
+// passT is a pass in a temporary folder: pairings under etc/, the record and
+// markers under state/, a clock and a boot id that the test moves, a package
+// round and a check that give clear unless the test says otherwise.
+type passT struct {
+	t     *testing.T
+	root  string
+	env   *PassEnv
+	mu    sync.Mutex
+	now   int64
+	boot  string
+	logs  []string
+	order []string // the pairings' own checks, in the order they were first made
+	// what the test changes
+	round    func(ctx context.Context) *PkgRound
+	rounds   int
+	waits    []time.Duration
+	members  map[string]uint32
+	noMember map[string]bool
+	noGID    map[string]bool
+	onRound  func(nth int) // runs inside the round, as the first thing it does
+	failPut  func(name string) error
+	failDel  func(name string) error
+	failAdm  func() error
+}
+
+func newPassT(t *testing.T, names ...string) *passT {
+	t.Helper()
+	root := t.TempDir()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.Chmod(root, 0o755))
+	must(os.MkdirAll(filepath.Join(root, "etc"), 0o755))
+	must(os.Chmod(filepath.Join(root, "etc"), 0o755))
+	must(os.Mkdir(filepath.Join(root, "state"), 0o700))
+	p := &passT{t: t, root: root, now: 1_000_000_000, boot: bootA, members: map[string]uint32{}, noMember: map[string]bool{}, noGID: map[string]bool{}}
+	for i, n := range names {
+		p.addPairing(n, uint32(1000+i))
+	}
+	owner := uint32(os.Geteuid())
+	p.env = &PassEnv{
+		State:        &PassState{Chain: Chain{Start: root, Rel: []string{"state"}, Owner: owner}},
+		Root:         Chain{Start: root, Rel: []string{"etc"}, Owner: owner},
+		PairingChain: func(n string) Chain { return Chain{Start: root, Rel: []string{"etc", n}, Owner: owner} },
+		GID: func(n string) (uint32, error) {
+			if p.noGID[n] {
+				return 0, errors.New("no group")
+			}
+			return uint32(os.Getegid()), nil
+		},
+		Member: func(n string) (uint32, error) {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.noMember[n] {
+				return 0, errors.New("service.json unreadable")
+			}
+			return p.members[n], nil
+		},
+		Base: func(pr *Pairing) func(context.Context) AdminPolicy {
+			return func(context.Context) AdminPolicy {
+				p.mu.Lock()
+				if !slices.Contains(p.order, pr.Name) {
+					p.order = append(p.order, pr.Name)
+				}
+				p.mu.Unlock()
+				return clearPolicy(hexD)
+			}
+		},
+		Round: func(ctx context.Context) *PkgRound {
+			p.mu.Lock()
+			p.rounds++
+			n := p.rounds
+			p.mu.Unlock()
+			if p.onRound != nil {
+				p.onRound(n)
+			}
+			if p.round != nil {
+				return p.round(ctx)
+			}
+			return &PkgRound{c: &PkgChecker{}}
+		},
+		Boot:    func() (string, error) { return p.boot, nil },
+		BootNow: func() (int64, error) { p.mu.Lock(); defer p.mu.Unlock(); return p.now, nil },
+		Wall:    func() time.Time { return time.Unix(5000, 0) },
+		Wait: func(ctx context.Context, d time.Duration) error {
+			p.mu.Lock()
+			p.waits = append(p.waits, d)
+			p.now += int64(d)
+			p.mu.Unlock()
+			time.Sleep(time.Millisecond)
+			return ctx.Err()
+		},
+		Logf: func(f string, a ...any) {
+			p.mu.Lock()
+			p.logs = append(p.logs, strings.TrimSpace(sprintf(f, a...)))
+			p.mu.Unlock()
+		},
+		Put: func(tf int, tn string, df int, dn string, d []byte, m uint32, g int) error {
+			if p.failAdm != nil {
+				if err := p.failAdm(); err != nil {
+					return err
+				}
+			}
+			return WriteOwnedFileAt(tf, tn, df, dn, d, m, g, true)
+		},
+		LateTime: 300 * time.Millisecond,
+	}
+	p.env.State.Put = func(dirfd int, name string, data []byte) error {
+		if p.failPut != nil {
+			if err := p.failPut(name); err != nil {
+				return err
+			}
+		}
+		return WriteOwnedFileAt(dirfd, stateTmpName, dirfd, name, data, 0o600, -1, true)
+	}
+	p.env.State.Del = func(dirfd int, name string) error {
+		if p.failDel != nil {
+			if err := p.failDel(name); err != nil {
+				return err
+			}
+		}
+		if err := unix.Unlinkat(dirfd, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+		return unix.Fsync(dirfd)
+	}
+	return p
+}
+
+func sprintf(f string, a ...any) string { return fmt.Sprintf(f, a...) }
+
+func (p *passT) addPairing(n string, uid uint32) {
+	p.t.Helper()
+	d := filepath.Join(p.root, "etc", n)
+	if err := os.Mkdir(d, 0o755); err != nil {
+		p.t.Fatal(err)
+	}
+	_ = os.Chmod(d, 0o755)
+	if err := os.WriteFile(filepath.Join(d, "lock"), nil, 0o600); err != nil {
+		p.t.Fatal(err)
+	}
+	p.members[n] = uid
+}
+
+func (p *passT) dir(n string) string { return filepath.Join(p.root, "etc", n) }
+
+// seed writes n's admin.json with a clear policy part from boot, written at w
+// with order o.
+func (p *passT) seed(n, boot string, w, o int64) {
+	p.t.Helper()
+	pol := clearPolicy(hexD)
+	pol.BootID, pol.Written, pol.Order = boot, w, o
+	f := AdminFile{V: 1, Made: 1, Policy: pol}
+	for _, np := range f.Parts.Named() {
+		*np.Part = UnbuiltPart(np.Name, 1)
+	}
+	f.Result = f.Canon().Merge()
+	b, err := f.Marshal()
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	path := filepath.Join(p.dir(n), AdminName)
+	if err := os.WriteFile(path, b, 0o640); err != nil {
+		p.t.Fatal(err)
+	}
+	_ = os.Chmod(path, AdminMode)
+}
+
+func (p *passT) admin(n string) (AdminPolicy, bool) {
+	p.t.Helper()
+	b, err := os.ReadFile(filepath.Join(p.dir(n), AdminName))
+	if errors.Is(err, os.ErrNotExist) {
+		return AdminPolicy{}, false
+	}
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	f, err := ParseAdmin(b)
+	if err != nil {
+		p.t.Fatalf("%s: %v", n, err)
+	}
+	return f.Policy, true
+}
+
+func (p *passT) markers() []string {
+	p.t.Helper()
+	m, err := p.env.State.Markers()
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	sort.Strings(m)
+	return m
+}
+
+func (p *passT) record() (PassRecord, error) { return p.env.State.ReadRecord() }
+
+func (p *passT) run() PassSummary {
+	p.t.Helper()
+	p.mu.Lock()
+	p.order, p.rounds = nil, 0
+	p.mu.Unlock()
+	return p.env.Run(context.Background())
+}
+
+// hold takes pairing n's lock from the test, until the returned release.
+func (p *passT) hold(n string) func() {
+	p.t.Helper()
+	fd, err := unix.Open(filepath.Join(p.dir(n), "lock"), unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		p.t.Fatal(err)
+	}
+	var once sync.Once
+	rel := func() { once.Do(func() { unix.Close(fd) }) }
+	p.t.Cleanup(rel)
+	return rel
+}
+
+func (p *passT) logged(sub string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, l := range p.logs {
+		if strings.Contains(l, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func eq(t *testing.T, what string, got, want []string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("%s: %v, want %v", what, got, want)
+	}
+}
+
+// A healthy pass: every pairing written in the order of its order_boottime
+// (oldest first, ties by name), the package round made twice (the two checks)
+// with one wait between, the markers gone, and the record with its end.
+func TestPassWritesEveryPairingOldestFirst(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo", "charlie")
+	p.seed("alpha", bootA, 300, 300)
+	p.seed("bravo", bootA, 100, 100)
+	// charlie has no admin.json: oldest
+	sum := p.run()
+	eq(t, "order of the checks", p.order, []string{"charlie", "bravo", "alpha"})
+	eq(t, "written", sum.Written, []string{"charlie", "bravo", "alpha"})
+	if p.rounds != 2 || !slices.Contains(p.waits, AgreeGap) {
+		t.Errorf("rounds %d, waits %v", p.rounds, p.waits)
+	}
+	for _, n := range []string{"alpha", "bravo", "charlie"} {
+		got, ok := p.admin(n)
+		if !ok || got.Result != ResultClear || got.BootID != bootA || got.Written != p.now || got.Order != got.Written {
+			t.Errorf("%s: %v %+v", n, ok, got)
+		}
+	}
+	eq(t, "markers", p.markers(), nil)
+	rec, err := p.record()
+	if err != nil || !rec.Ended() || rec.BootID != bootA || !sum.Ended {
+		t.Errorf("record %+v %v", rec, err)
+	}
+}
+
+// A package check that ends "not checked" as a whole is recorded at once for
+// every pairing, with no second round (a stale lock reads pkg_locked once).
+func TestPassWholeRoundHasNoSecondRound(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	base := p.env.Base
+	p.env.Base = func(pr *Pairing) func(context.Context) AdminPolicy { // as production's: never clear
+		return func(ctx context.Context) AdminPolicy {
+			q := base(pr)(ctx)
+			q.Result, q.NotChecked = ResultNotChecked, []string{CodePolicyCheck}
+			return q
+		}
+	}
+	p.round = func(context.Context) *PkgRound {
+		return &PkgRound{c: &PkgChecker{}, err: fmt.Errorf("%w: /var/lib/dpkg/lock is held", ErrPkgLocked)}
+	}
+	sum := p.run()
+	if p.rounds != 1 || slices.Contains(p.waits, AgreeGap) {
+		t.Errorf("rounds %d, waits %v", p.rounds, p.waits)
+	}
+	eq(t, "written", sum.Written, []string{"alpha", "bravo"})
+	for _, n := range []string{"alpha", "bravo"} {
+		got, _ := p.admin(n)
+		if got.Result != ResultNotChecked || !slices.Contains(got.NotChecked, CodePkgLocked) {
+			t.Errorf("%s: %+v", n, got)
+		}
+	}
+}
+
+// Three pairings, two with a held lock, over two passes. In the first the free
+// one is written and the others are not (their markers stay and the record
+// has no end). The second, in the same boot, finds the record with no end and
+// sets a marker for the two that the first pass's part does not lift, before
+// it writes its own start; the two never written are the oldest and go first.
+func TestPassTwoHeldLocksOverTwoPasses(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo", "charlie")
+	p.env.LockWait = 40 * time.Millisecond // 200 ms steps of the fake wait: one try, one wait
+	relB, relC := p.hold("bravo"), p.hold("charlie")
+	sum := p.run()
+	eq(t, "written", sum.Written, []string{"alpha"})
+	eq(t, "failed", sum.Failed, []string{"bravo", "charlie"})
+	eq(t, "markers", p.markers(), []string{"bravo", "charlie"})
+	rec, _ := p.record()
+	if rec.Ended() || sum.Ended {
+		t.Errorf("the record of a pass with a failed write has an end: %+v", rec)
+	}
+	if _, ok := p.admin("bravo"); ok {
+		t.Error("bravo was written without its lock")
+	}
+	firstStart := rec.Start
+
+	// the second pass, in the same boot
+	p.now += int64(time.Minute)
+	var atRound1 struct {
+		markers []string
+		rec     PassRecord
+	}
+	p.onRound = func(n int) {
+		if n == 1 {
+			atRound1.markers = p.markers()
+			atRound1.rec, _ = p.record()
+		}
+	}
+	// bravo's lock stays held, charlie's is released
+	relC()
+	sum = p.run()
+	// before its first round: markers for bravo and charlie (alpha's part,
+	// written after the unfinished record's start, lifts it), then the new start
+	eq(t, "markers when the pass began", atRound1.markers, []string{"bravo", "charlie"})
+	if atRound1.rec.Start <= firstStart || atRound1.rec.Ended() {
+		t.Errorf("the start of the second pass: %+v", atRound1.rec)
+	}
+	eq(t, "order of the second pass", p.order, []string{"bravo", "charlie", "alpha"}) // never written: oldest, by name
+	eq(t, "written", sum.Written, []string{"charlie", "alpha"})
+	eq(t, "failed", sum.Failed, []string{"bravo"})
+	eq(t, "markers after", p.markers(), []string{"bravo"})
+	relB()
+	p.now += int64(time.Minute)
+	sum = p.run()
+	eq(t, "third pass", sum.Written, []string{"bravo", "alpha", "charlie"})
+	eq(t, "no markers", p.markers(), nil)
+	if rec, _ := p.record(); !rec.Ended() {
+		t.Errorf("%+v", rec)
+	}
+}
+
+// The pass's deadline: the package check runs past it, so every pairing gets
+// policycheck:deadline in the late round, with one end of LateTime for all of
+// them: the pairings whose lock is free first, the others tried again until
+// that end. The part carries order_boottime forward, so the order of the next
+// pass is the same.
+func TestPassDeadlineLateWritesOneEndAndKeepsTheOrder(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo", "charlie")
+	p.seed("alpha", bootA, 100, 100)
+	p.seed("bravo", bootA, 200, 200)
+	p.seed("charlie", bootA, 300, 300)
+	p.env.PassTime = 50 * time.Millisecond
+	p.round = func(ctx context.Context) *PkgRound {
+		<-ctx.Done() // the package check runs out of the pass's time
+		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+	}
+	rel := p.hold("alpha") // the oldest, whose lock is held until after the first try
+	started := time.Now()
+	go func() { time.Sleep(120 * time.Millisecond); rel() }()
+	sum := p.run()
+	eq(t, "written (free locks first, then the others)", sum.Written, []string{"bravo", "charlie", "alpha"})
+	eq(t, "all as deadline", sum.Deadline, sum.Written)
+	if d := time.Since(started); d > 5*time.Second {
+		t.Errorf("took %v", d)
+	}
+	for n, order := range map[string]int64{"alpha": 100, "bravo": 200, "charlie": 300} {
+		got, _ := p.admin(n)
+		if !slices.Equal(got.NotChecked, []string{CodePolicyDeadline}) || got.Order != order {
+			t.Errorf("%s: %+v", n, got)
+		}
+	}
+	eq(t, "markers", p.markers(), nil)
+	if rec, _ := p.record(); !rec.Ended() {
+		t.Errorf("a pass whose late writes all worked has an end: %+v", rec)
+	}
+	// the next pass goes in the same order: a deadline did not move a place
+	p.env.PassTime = 0
+	p.round = nil
+	p.run()
+	eq(t, "order of the next pass", p.order, []string{"alpha", "bravo", "charlie"})
+}
+
+// The late end is one absolute end: a lock that stays held is given up at it
+// (admin.json as it was, the marker stays, the record has no end), however
+// many pairings are waiting.
+func TestPassLateEndIsAbsolute(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	p.seed("alpha", bootA, 100, 100)
+	p.env.PassTime = 20 * time.Millisecond
+	p.env.LateTime = 150 * time.Millisecond
+	p.round = func(ctx context.Context) *PkgRound {
+		<-ctx.Done()
+		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+	}
+	p.hold("alpha")
+	p.hold("bravo")
+	start := time.Now()
+	sum := p.run()
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("took %v", d)
+	}
+	eq(t, "failed", sum.Failed, []string{"bravo", "alpha"}) // bravo has no part: oldest
+	eq(t, "markers", p.markers(), []string{"alpha", "bravo"})
+	got, _ := p.admin("alpha")
+	if got.Result != ResultClear {
+		t.Errorf("admin.json changed: %+v", got)
+	}
+	if rec, _ := p.record(); rec.Ended() {
+		t.Errorf("%+v", rec)
+	}
+}
+
+// order_boottime across a reboot: a part from another boot counts as the
+// oldest; a deadline part carries the order forward only within the boot it
+// was written in, and after a reboot writes 0.
+func TestPassOrderAcrossAReboot(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo", "charlie")
+	p.seed("alpha", bootA, 100, 100) // from before the reboot
+	p.seed("bravo", bootB, 900, 900) // this boot's
+	p.seed("charlie", bootB, 800, 800)
+	p.boot = bootB
+	p.env.PassTime = 20 * time.Millisecond
+	p.round = func(ctx context.Context) *PkgRound {
+		<-ctx.Done()
+		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+	}
+	p.run()
+	eq(t, "alpha, from another boot, is first, then the oldest by order", p.order, []string{"alpha", "charlie", "bravo"})
+	for n, order := range map[string]int64{"alpha": 0, "bravo": 900, "charlie": 800} {
+		got, _ := p.admin(n)
+		if got.Order != order || got.BootID != bootB || !slices.Equal(got.NotChecked, []string{CodePolicyDeadline}) {
+			t.Errorf("%s: order %d boot %s %v, want order %d", n, got.Order, got.BootID, got.NotChecked, order)
+		}
+	}
+	// the next pass: alpha (0, written this boot) is oldest, then charlie, bravo
+	p.env.PassTime = 0
+	p.round = nil
+	p.run()
+	eq(t, "order", p.order, []string{"alpha", "charlie", "bravo"})
+
+	// a part from another boot counts as older than any of this boot's
+	q := newPassT(t, "x1", "x2")
+	q.seed("x1", bootB, 5, 0)
+	q.seed("x2", bootA, 500, 500)
+	q.boot = bootB
+	q.run()
+	eq(t, "a part from another boot is older than this boot's 0", q.order, []string{"x2", "x1"})
+}
+
+// A dead pass (a record with no end) followed by a new one: pending-<n> is set
+// for every pairing before the new start is written, in the same boot and
+// after a reboot; a pairing whose part already lifts the record gets none.
+func TestPassDeadPassLeavesAMarkerForEveryPairing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recBoot  string
+		recStart int64
+		lifted   string // the pairing whose part lifts it
+	}{
+		{"same boot", bootA, 50, "bravo"},
+		{"after a reboot", bootB, 5_000_000_000, "bravo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPassT(t, "alpha", "bravo", "charlie")
+			p.boot = bootA
+			p.seed("bravo", bootA, 70, 70) // written this boot, after the record's start (same boot) or in a later boot
+			if err := p.env.State.WriteRecord(PassRecord{BootID: tc.recBoot, Start: tc.recStart, End: NoEnd}); err != nil {
+				t.Fatal(err)
+			}
+			var at struct {
+				markers []string
+				rec     PassRecord
+			}
+			p.onRound = func(n int) {
+				if n == 1 {
+					at.markers = p.markers()
+					at.rec, _ = p.record()
+				}
+			}
+			p.run()
+			eq(t, "markers when the first check began", at.markers, []string{"alpha", "charlie"})
+			if at.rec.BootID != bootA || at.rec.Start != 1_000_000_000 || at.rec.Ended() {
+				t.Errorf("the new start was not written before the checks: %+v", at.rec)
+			}
+			eq(t, "markers after a good pass", p.markers(), nil)
+		})
+	}
+	// a part written before the record's start does not lift it
+	p := newPassT(t, "alpha")
+	p.seed("alpha", bootA, 10, 10)
+	_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 50, End: NoEnd})
+	var got []string
+	p.onRound = func(n int) {
+		if n == 1 {
+			got = p.markers()
+		}
+	}
+	p.run()
+	eq(t, "an older part lifts nothing", got, []string{"alpha"})
+	// a record that ended, or an unreadable one
+	p = newPassT(t, "alpha")
+	_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 1, End: 2})
+	got = nil
+	p.onRound = func(n int) {
+		if n == 1 {
+			got = p.markers()
+		}
+	}
+	p.run()
+	eq(t, "an ended record leaves no marker", got, nil)
+	p = newPassT(t, "alpha")
+	if err := os.WriteFile(filepath.Join(p.root, "state", RecordName), []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.onRound = func(n int) {
+		if n == 1 {
+			got = p.markers()
+		}
+	}
+	p.run()
+	eq(t, "an unreadable record counts as one with no end", got, []string{"alpha"})
+}
+
+// A full disk: the start can't be written, so last-pass is removed (and a
+// missing record counts as a marker for pairings whose part was not written
+// in this boot); the pass goes on.
+func TestPassStartCannotBeWritten(t *testing.T) {
+	p := newPassT(t, "alpha")
+	_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 1, End: 2})
+	p.failPut = func(name string) error {
+		if name == RecordName {
+			return unix.ENOSPC
+		}
+		return nil
+	}
+	sum := p.run()
+	if _, err := p.record(); !errors.Is(err, ErrNoRecord) {
+		t.Errorf("last-pass was not removed: %v", err)
+	}
+	if !p.logged("start of the pass can't be written") || sum.Ended {
+		t.Errorf("%v", p.logs)
+	}
+	eq(t, "written", sum.Written, []string{"alpha"})
+}
+
+// A marker that can't be set: the write is still tried, it is logged, and the
+// record is left without an end.
+func TestPassMarkerCannotBeSet(t *testing.T) {
+	p := newPassT(t, "alpha")
+	p.failPut = func(name string) error {
+		if strings.HasPrefix(name, PendingPrefix) {
+			return unix.ENOSPC
+		}
+		return nil
+	}
+	sum := p.run()
+	eq(t, "written", sum.Written, []string{"alpha"})
+	if got, _ := p.admin("alpha"); got.Result != ResultClear {
+		t.Errorf("%+v", got)
+	}
+	if rec, _ := p.record(); rec.Ended() || sum.Ended || !p.logged("marker can't be set") {
+		t.Errorf("record %+v, logs %v", rec, p.logs)
+	}
+}
+
+// A result that isn't clear that can be neither marked nor written has its
+// admin.json removed; a clear one that can't be written leaves the old file
+// (nothing can be done), and a result that can be marked keeps the old file.
+func TestPassNothingCanBeWritten(t *testing.T) {
+	notClear := func(p *passT) {
+		p.round = func(context.Context) *PkgRound {
+			return &PkgRound{c: &PkgChecker{}, err: ErrPkgLocked}
+		}
+		base := p.env.Base
+		p.env.Base = func(pr *Pairing) func(context.Context) AdminPolicy {
+			return func(ctx context.Context) AdminPolicy {
+				q := base(pr)(ctx)
+				q.Result, q.NotChecked = ResultNotChecked, []string{CodePolicyCheck}
+				return q
+			}
+		}
+	}
+	full := func(name string) error { return unix.ENOSPC }
+	{ // not clear, no marker, no write: admin.json removed
+		p := newPassT(t, "alpha")
+		notClear(p)
+		p.seed("alpha", bootA, 10, 10)
+		p.failPut = func(name string) error {
+			if strings.HasPrefix(name, PendingPrefix) {
+				return full(name)
+			}
+			return nil
+		}
+		p.failAdm = func() error { return unix.ENOSPC }
+		sum := p.run()
+		if _, ok := p.admin("alpha"); ok {
+			t.Error("admin.json was not removed")
+		}
+		eq(t, "failed", sum.Failed, []string{"alpha"})
+		if !p.logged("removed") {
+			t.Errorf("%v", p.logs)
+		}
+	}
+	{ // not clear, marker set, no write: the old file stays
+		p := newPassT(t, "alpha")
+		notClear(p)
+		p.seed("alpha", bootA, 10, 10)
+		p.failAdm = func() error { return unix.ENOSPC }
+		p.run()
+		if got, ok := p.admin("alpha"); !ok || got.Result != ResultClear {
+			t.Errorf("%v %+v", ok, got)
+		}
+		eq(t, "marker stays", p.markers(), []string{"alpha"})
+	}
+	{ // clear, no marker, no write: the old file stays
+		p := newPassT(t, "alpha")
+		p.seed("alpha", bootA, 10, 10)
+		p.failPut = func(name string) error {
+			if strings.HasPrefix(name, PendingPrefix) {
+				return full(name)
+			}
+			return nil
+		}
+		p.failAdm = func() error { return unix.ENOSPC }
+		p.run()
+		if _, ok := p.admin("alpha"); !ok {
+			t.Error("a clear result's old file was removed")
+		}
+	}
+	{ // a read-only disk: even removing fails, so the old clear stands
+		// for what the run-start comparison doesn't cover (§11.6)
+		p := newPassT(t, "alpha")
+		notClear(p)
+		p.seed("alpha", bootA, 10, 10)
+		p.failPut = func(name string) error { return unix.EROFS }
+		p.failDel = func(name string) error { return unix.EROFS }
+		p.env.Put = func(int, string, int, string, []byte, uint32, int) error { return unix.EROFS }
+		p.env.Unlink = func(int, string) error { return unix.EROFS }
+		sum := p.run()
+		if got, ok := p.admin("alpha"); !ok || got.Result != ResultClear {
+			t.Errorf("%v %+v", ok, got)
+		}
+		eq(t, "failed", sum.Failed, []string{"alpha"})
+		if !p.logged("can't be removed either") || sum.Ended {
+			t.Errorf("%v", p.logs)
+		}
+	}
+}
+
+// A pairing removed during the pass, or removed and installed again (also for
+// the same member), gets no write and no new lock; its marker goes.
+func TestPassRemovedAndReplacedPairings(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo", "charlie")
+	p.seed("alpha", bootA, 1, 1)
+	p.seed("bravo", bootA, 2, 2)
+	p.seed("charlie", bootA, 3, 3)
+	p.onRound = func(n int) {
+		if n != 2 {
+			return
+		}
+		// alpha: renamed away after the pass listed it (uninstall's rename)
+		if err := os.Rename(p.dir("alpha"), filepath.Join(p.root, "etc", ".removed-1-abc")); err != nil {
+			t.Fatal(err)
+		}
+		// bravo: removed and installed again, for the same member
+		if err := os.RemoveAll(p.dir("bravo")); err != nil {
+			t.Fatal(err)
+		}
+		p.addPairing("bravo", p.members["bravo"])
+	}
+	sum := p.run()
+	eq(t, "written", sum.Written, []string{"charlie"})
+	eq(t, "gone", sum.Gone, []string{"alpha", "bravo"})
+	if _, err := os.Lstat(filepath.Join(p.root, "etc", ".removed-1-abc", AdminName)); err != nil {
+		t.Errorf("the removed folder's admin.json changed: %v", err)
+	}
+	if got, _ := p.admin("alpha"); got.Written != 0 {
+		t.Log("alpha path has no file") // the path is gone
+	}
+	if _, ok := p.admin("bravo"); ok {
+		t.Error("the new pairing got an admin.json from the pass")
+	}
+	eq(t, "no markers", p.markers(), nil)
+	// the removed folder's own lock was held by the pass's open descriptor, not
+	// re-created: no new lock file at alpha's path
+	if _, err := os.Lstat(p.dir("alpha")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("alpha's path came back: %v", err)
+	}
+}
+
+// A folder that has gone gives no new lock: the lock file is opened, never
+// made, and a folder without one is not written.
+func TestPassNeverCreatesLock(t *testing.T) {
+	p := newPassT(t, "alpha")
+	p.onRound = func(n int) {
+		if n == 2 {
+			if err := os.Remove(filepath.Join(p.dir("alpha"), "lock")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sum := p.run()
+	eq(t, "gone", sum.Gone, []string{"alpha"})
+	if _, err := os.Lstat(filepath.Join(p.dir("alpha"), "lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a lock was made: %v", err)
+	}
+	if _, ok := p.admin("alpha"); ok {
+		t.Error("written")
+	}
+}
+
+// The member read again under the lock: a different uid is no write for what
+// was checked, and a service.json repaired since the listing is none either.
+func TestPassMemberReadAgainUnderTheLock(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	p.noMember["bravo"] = true
+	p.onRound = func(n int) {
+		if n == 2 {
+			p.mu.Lock()
+			p.members["alpha"] = 4242
+			delete(p.noMember, "bravo")
+			p.mu.Unlock()
+		}
+	}
+	sum := p.run()
+	eq(t, "gone", sum.Gone, []string{"alpha"})
+	eq(t, "failed (repaired)", sum.Failed, []string{"bravo"})
+	eq(t, "the repaired one keeps its marker", p.markers(), []string{"bravo"})
+	if rec, _ := p.record(); rec.Ended() {
+		t.Errorf("%+v", rec)
+	}
+}
+
+// A pairing whose group can't be resolved is skipped and logged; one whose
+// service.json can't be read gets policycheck:config; neither stops the
+// others.
+func TestPassSkippedAndConfigPairings(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo", "charlie")
+	p.noGID["alpha"] = true
+	p.noMember["bravo"] = true
+	sum := p.run()
+	eq(t, "skipped", sum.Skipped, []string{"alpha"})
+	eq(t, "written", sum.Written, []string{"bravo", "charlie"})
+	if !p.logged("pairing alpha: the connector's group can't be resolved, skipped") {
+		t.Errorf("%v", p.logs)
+	}
+	if _, ok := p.admin("alpha"); ok {
+		t.Error("a skipped pairing was written")
+	}
+	b, _ := p.admin("bravo")
+	if b.Result != ResultNotChecked || !slices.Equal(b.NotChecked, []string{CodePolicyConfig}) {
+		t.Errorf("%+v", b)
+	}
+	if c, _ := p.admin("charlie"); c.Result != ResultClear {
+		t.Errorf("%+v", c)
+	}
+	for _, n := range []string{"alpha", "bravo", "charlie"} {
+		if slices.Contains(p.order, n) && n == "bravo" {
+			t.Error("a check was made for a pairing with no configuration")
+		}
+	}
+}
+
+// The markers of pairings that are gone are removed (also one named like no
+// pairing), a folder named .removed-... is not a pairing, and the pass's own
+// marker is gone after a good write.
+func TestPassRemovesMarkersOfGonePairings(t *testing.T) {
+	p := newPassT(t, "alpha")
+	for _, n := range []string{"zulu", "ghost", "BAD name"} {
+		if err := p.env.State.put(mustOpen(t, p), PendingPrefix+n, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(p.root, "etc", ".removed-3-xyz"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := p.run()
+	eq(t, "written", sum.Written, []string{"alpha"})
+	eq(t, "markers", p.markers(), nil)
+}
+
+func mustOpen(t *testing.T, p *passT) int {
+	t.Helper()
+	fd, err := p.env.State.Chain.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unix.Close(fd) })
+	return fd
+}
