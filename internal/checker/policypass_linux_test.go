@@ -1283,3 +1283,27 @@ func TestPassLockAllowanceIsNeverSleptPast(t *testing.T) {
 		t.Errorf("%v %+v", ok, got)
 	}
 }
+
+// A pairing's path that names a file now (not a folder) is "gone", as a path
+// that is not there: ENOTDIR counts like ENOENT, and nothing is written.
+func TestPassFolderReplacedByAFileIsGone(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	p.seed("alpha", bootA, 10, 10)
+	p.seed("bravo", bootA, 20, 20)
+	p.onRound = func(n int) {
+		if n != 2 {
+			return
+		}
+		if err := os.Rename(p.dir("alpha"), filepath.Join(p.root, "etc", ".removed-2-xyz")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p.dir("alpha"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum := p.run()
+	eq(t, "gone", sum.Gone, []string{"alpha"})
+	eq(t, "failed", sum.Failed, nil)
+	eq(t, "written", sum.Written, []string{"bravo"})
+	eq(t, "no markers", p.markers(), nil)
+}
