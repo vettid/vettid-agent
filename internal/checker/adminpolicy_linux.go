@@ -136,6 +136,9 @@ func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source
 // "subgid_<word>" of the reason.
 func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, sc *SubgidScanner) func(context.Context) AdminPolicy {
 	return func(ctx context.Context) AdminPolicy {
+		if ctx.Err() != nil {
+			return NotCheckedPolicy(CodePolicyDeadline)
+		}
 		p := AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}},
 			Rules: UndecidedRules(RulesReasonNoDigest), Scan: UndecidedScan(ScanReasonUnset)}
 		start, err := policyClock()
@@ -177,6 +180,9 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 		}
 		if sc != nil {
 			p.Scan = sc.Verdict(ctx, p.Subgid, p.Nsswitch)
+			if ctx.Err() != nil { // a cut-short scan is the deadline's, whatever it says
+				return NotCheckedPolicy(CodePolicyDeadline)
+			}
 			switch p.Scan.Verdict {
 			case ScanOverlap:
 				p.NotChecked = append(p.NotChecked, "subgid_overlap:"+admincheck.Name(sc.Group()))

@@ -50,7 +50,7 @@ const (
 	CodePkgDatabase    = "pkg_database"      // the database can't be read
 	CodePkgFolder      = "pkg_actions"       // an actions folder can't be listed
 	CodePkgUpdates     = "pkg_updates"       // /var/lib/dpkg/updates is not empty
-	CodePkgCanceled    = "pkg_canceled"      // the wait for the lock was canceled
+	CodePkgCanceled    = "pkg_canceled"      // a package read's context ended (the pass's deadline is policycheck:deadline, and decided by the context)
 )
 
 // NewPkgChecker is the production package check: dpkg, pacman and rpm.
@@ -308,9 +308,24 @@ func actionsDirs(in Inputs) []string {
 // alike.
 func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in Inputs, helpers []string) func(context.Context) AdminPolicy {
 	return func(ctx context.Context) AdminPolicy {
+		// A pass whose context has ended is one result and holds nothing: the
+		// context is asked after each step and decides, never the codes.
+		ended := func() bool { return ctx.Err() != nil }
+		stage := func(s string) {
+			if c.stageHook != nil {
+				c.stageHook(s)
+			}
+		}
 		p := base(ctx)
+		if ended() {
+			return NotCheckedPolicy(CodePolicyDeadline)
+		}
 		var inputs []PkgInput
 		for _, dir := range actionsDirs(in) {
+			stage("folder")
+			if ended() {
+				return NotCheckedPolicy(CodePolicyDeadline)
+			}
 			ents, err := os.ReadDir(c.real(dir))
 			if err != nil {
 				// only a folder that is not there is nothing; one that is a
@@ -330,6 +345,10 @@ func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in In
 			inputs = append(inputs, PkgInput{Path: h, Kind: PkgHelper})
 		}
 		_, files, err := c.Check(ctx, inputs)
+		stage("checked")
+		if ended() {
+			return NotCheckedPolicy(CodePolicyDeadline)
+		}
 		if err != nil {
 			p.NotChecked = append(p.NotChecked, pkgErrCode(err))
 			return p
@@ -369,7 +388,15 @@ func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in In
 				p.NotChecked = append(p.NotChecked, CodePkgFilePrefix+string(f.Status)+":"+name)
 			}
 		}
+		stage("reduced")
+		if ended() {
+			return NotCheckedPolicy(CodePolicyDeadline)
+		}
 		p.Files = RecordsOf(kept)
+		stage("recorded")
+		if ended() {
+			return NotCheckedPolicy(CodePolicyDeadline)
+		}
 		// Admin only where the format can hold it: D with its M (the base
 		// sets both and they are kept as they are) and both digests made.
 		// The format has an admin result hold reasons and no not-checked

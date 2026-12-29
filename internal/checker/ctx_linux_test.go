@@ -315,8 +315,8 @@ func TestPolicyScanStopsAtTheNextFile(t *testing.T) {
 	}
 }
 
-// The package part: a canceled context is "not checked" with the existing
-// code and never clear, whichever backend it reaches.
+// The package part: a canceled context is the pass's deadline result, whole,
+// whichever backend it reaches.
 func TestPackagePolicyCanceledIsNotChecked(t *testing.T) {
 	a := newFakeRpmSys(t)
 	c := a.checker()
@@ -326,7 +326,7 @@ func TestPackagePolicyCanceledIsNotChecked(t *testing.T) {
 		return AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}}}
 	}
 	p := c.PackagePolicy(base, Inputs{}, []string{"/usr/lib/h"})(ctx)
-	if p.Result != ResultNotChecked || !slicesHas(p.NotChecked, CodePkgCanceled) || len(p.Files) != 0 {
+	if !reflect.DeepEqual(p, NotCheckedPolicy(CodePolicyDeadline)) {
 		t.Fatalf("%+v", p)
 	}
 }

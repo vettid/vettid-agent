@@ -167,6 +167,8 @@ type PkgChecker struct {
 	// Polkitd lists where polkitd's program may be; the first that is there
 	// decides which manager is the system's.
 	Polkitd []string
+
+	stageHook func(stage string) // called by PackagePolicy between its steps (tests)
 }
 
 // PolkitdPrograms are where distributions put polkitd (the same list the
@@ -371,7 +373,19 @@ func (c *PkgChecker) Manager(ctx context.Context) (PkgBackend, error) {
 // database. An error is the check as a whole not made (the lock held, no or
 // many managers, a database that can't be read); a verdict of one input
 // that can't be made is in its Status.
+//
+// The context has the last word: if it has ended when Check returns, on any
+// path (the early exits and after the final probe of the lock too), the answer
+// is its error and no file.
 func (c *PkgChecker) Check(ctx context.Context, inputs []PkgInput) (PkgBackend, []PkgFile, error) {
+	b, files, err := c.check(ctx, inputs)
+	if cerr := ctx.Err(); cerr != nil {
+		return b, nil, cerr
+	}
+	return b, files, err
+}
+
+func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, []PkgFile, error) {
 	b, err := c.Manager(ctx)
 	if err != nil {
 		return nil, nil, err

@@ -100,7 +100,7 @@ func (d *Dpkg) WaitLock(ctx context.Context) error {
 	for {
 		held, err := d.lockHeld()
 		if err != nil {
-			return err
+			return ctxOr(ctx, err)
 		}
 		if !held {
 			return nil
@@ -297,6 +297,12 @@ func (d *Dpkg) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntr
 		var first string
 		same := true
 		for i, o := range pk {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if d.loopHook != nil {
+				d.loopHook("sums", o)
+			}
 			m, err := sumsOf(o)
 			if err != nil {
 				if e.State == "" {

@@ -211,6 +211,10 @@ func TestRpmRealDatabase(t *testing.T) {
 			}
 		} else if f.Status == PkgOK {
 			okWithDigest++
+		} else if f.Status != PkgChanged {
+			// a file that has a digest is ok or changed (and rpm -Va agrees
+			// below): anything else is named
+			t.Errorf("%s has a digest and comes out %s", p, f.Status)
 		}
 		switch {
 		case f.Status == PkgAbsent:
@@ -233,9 +237,9 @@ func TestRpmRealDatabase(t *testing.T) {
 	// the files with %verify(not filedigest) (nearly all of
 	// selinux-policy-targeted's) and those with no digest are left out of the
 	// denominator, as "not checked" is the right answer for them. The limit is
-	// ok * 100 >= withDigest * rpmRealMinShare (measured: 99.8 percent on Fedora 45 with rpm 6.1.0, 1384 of 1387, and
-	// 99.7 percent on AlmaLinux 10.3 with rpm 4.19.1.1, 1377 of 1382; the
-	// limit is 95 percent).
+	// ok * 100 >= withDigest * rpmRealMinShare (measured: every file with a digest was ok or changed, 1422 of
+	// 1425 ok on Fedora 45 with rpm 6.1.0 and 1377 of 1382 on AlmaLinux 10.3 with
+	// rpm 4.19.1.1, the rest the files this test changes; the limit is 95 percent).
 	withDigest := len(sample) - excluded
 	if withDigest <= 0 || okWithDigest*100 < withDigest*rpmRealMinShare {
 		t.Errorf("only %d of %d sampled files with a digest are ok", okWithDigest, withDigest)

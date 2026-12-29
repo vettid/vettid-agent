@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -127,28 +128,120 @@ func runProgram(ctx context.Context, prog string, args ...string) ([]byte, []byt
 
 // runProgramWith is runProgram with the environment and the most bytes of
 // each output given (the rpm backend's answers are longer).
+//
+// The program runs in a process group of its own, and the whole group is
+// killed when ctx ends (cmd.Cancel), so a child it started does not outlive a
+// cancel. The group is also ended when the program exits, before it is
+// reaped (as RunGetent does, so the group id can't have gone to another
+// process); a program that leaves a process holding its output open for more
+// than WaitDelay after it exited is an error, whatever its exit code was,
+// because its answer can't be known to be whole.
 func runProgramWith(ctx context.Context, maxOut int, env []string, prog string, args ...string) ([]byte, []byte, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, pacmanRunTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, prog, args...) // #nosec G204: prog is one of the fixed paths
 	cmd.Env = env
 	cmd.Dir = "/"
-	out, errb := &limitedBuf{max: maxOut}, &limitedBuf{max: maxOut}
-	cmd.Stdout, cmd.Stderr = out, errb
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 2 * time.Second
-	err := cmd.Run()
+	out, errb := &limitedBuf{max: maxOut}, &limitedBuf{max: maxOut}
+	// The outputs are read from pipes of our own, so that the end of the
+	// program and the end of its output are told apart.
+	var pipes [2]struct{ r, w *os.File }
+	for i := range pipes {
+		r, w, err := os.Pipe()
+		if err != nil {
+			for _, p := range pipes[:i] {
+				p.r.Close()
+				p.w.Close()
+			}
+			return nil, nil, -1, err
+		}
+		pipes[i].r, pipes[i].w = r, w
+	}
+	cmd.Stdout, cmd.Stderr = pipes[0].w, pipes[1].w
+	if err := cmd.Start(); err != nil {
+		for _, p := range pipes {
+			p.r.Close()
+			p.w.Close()
+		}
+		return nil, nil, -1, err
+	}
+	pipes[0].w.Close()
+	pipes[1].w.Close()
+	var wg sync.WaitGroup
+	for i, dst := range []*limitedBuf{out, errb} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := io.Copy(dst, pipes[i].r); err != nil {
+				pipes[i].r.Close() // a write past the limit: the program gets EPIPE
+			}
+		}()
+	}
+	readersDone := make(chan struct{})
+	go func() { wg.Wait(); close(readersDone) }()
+	closeReads := func() {
+		for _, p := range pipes {
+			p.r.Close()
+		}
+	}
+	pid := cmd.Process.Pid
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		var info unix.Siginfo
+		for {
+			if err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil); err != unix.EINTR {
+				return
+			}
+		}
+	}()
+	select {
+	case <-exited:
+	case <-ctx.Done():
+	}
+	// After the program exited its output must end within WaitDelay.
+	stuck := false
+	if ctx.Err() == nil {
+		select {
+		case <-readersDone:
+		case <-time.After(cmd.WaitDelay):
+			stuck = true
+		case <-ctx.Done():
+		}
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	<-exited
+	werr := cmd.Wait()
+	if ctx.Err() != nil {
+		closeReads()
+		return nil, nil, -1, ctx.Err()
+	}
+	if stuck {
+		closeReads()
+		return nil, nil, -1, errPacmanStuck
+	}
+	select { // the group is dead, so the pipes end
+	case <-readersDone:
+	case <-time.After(3 * time.Second):
+	}
+	closeReads()
 	if out.over || errb.over { // output that was cut is never an answer, whatever the exit
 		return nil, nil, -1, errPacmanOut
 	}
 	var ee *exec.ExitError
 	switch {
-	case err == nil:
+	case werr == nil:
 		return out.b.Bytes(), errb.b.Bytes(), 0, nil
-	case errors.As(err, &ee) && ee.ExitCode() >= 0:
+	case errors.As(werr, &ee) && ee.ExitCode() >= 0:
 		return out.b.Bytes(), errb.b.Bytes(), ee.ExitCode(), nil
 	}
-	return nil, nil, -1, err
+	return nil, nil, -1, werr
 }
+
+var errPacmanStuck = errors.New("a program left a process holding its output open")
 
 // chainAbsent says a folder chain's open failed because a level is not there.
 // Only ENOENT is that: a link (ENOTDIR under O_NOFOLLOW|O_DIRECTORY), a file

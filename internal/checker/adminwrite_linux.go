@@ -243,18 +243,38 @@ func (p AdminPolicy) canonPolicy() AdminPolicy {
 	return AdminFile{Policy: p}.Canon().Policy
 }
 
+// AgreedPolicy is a policy part that WritePolicy may record: the product of
+// AgreePolicy or of NotCheckedAgreed, and of nothing else (its field is not
+// exported). "Agreed" is about the two checks, not about the pass: two checks
+// that agree on "not checked" are still not checked, and equal findings are
+// not proof that they were read to the end.
+type AgreedPolicy struct{ p AdminPolicy }
+
+// Policy is the part the value holds (a copy).
+func (a AgreedPolicy) Policy() AdminPolicy { return a.p.canonPolicy() }
+
+// CopyPolicy is p with its lists copied and sorted, so nothing the check
+// returned can change under a later comparison. A caller that waits between
+// two checks copies the first before the wait.
+func CopyPolicy(p AdminPolicy) AdminPolicy { return p.canonPolicy() }
+
+// NotCheckedAgreed is NotCheckedPolicy(code) as a part WritePolicy takes.
+func NotCheckedAgreed(code string) AgreedPolicy { return AgreedPolicy{NotCheckedPolicy(code)} }
+
 // AgreePolicy compares two checks made a few seconds apart (their times
-// aside) and gives the policy to record: b if they agree (true), and "not
-// checked" with CodePolicyChanged and b's digests if they do not (false).
-func AgreePolicy(a, b AdminPolicy) (AdminPolicy, bool) {
+// aside; both are copied first) and gives the policy to record: b if they
+// agree (true), and "not checked" with CodePolicyChanged and b's digests if
+// they do not (false).
+func AgreePolicy(a, b AdminPolicy) (AgreedPolicy, bool) {
+	a, b = CopyPolicy(a), CopyPolicy(b)
 	if agree(a, b) {
-		return b, true
+		return AgreedPolicy{b}, true
 	}
-	return AdminPolicy{
+	return AgreedPolicy{AdminPolicy{
 		AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyChanged}},
 		D:         b.D, M: b.M, Subgid: b.Subgid, Nsswitch: b.Nsswitch, Files: b.Files,
 		Rules: UndecidedRules(RulesReasonChanged), Scan: UndecidedScan(ScanReasonChanged),
-	}, false
+	}}, false
 }
 
 // RecordPolicy runs check, waits Gap, runs it again, and records the
@@ -267,21 +287,21 @@ func AgreePolicy(a, b AdminPolicy) (AdminPolicy, bool) {
 func (w *AdminWriter) RecordPolicy(ctx context.Context, check func(context.Context) AdminPolicy) (AdminFile, error) {
 	// The first check is copied before the wait, so nothing the check
 	// returned (its lists) can change under the comparison.
-	first := check(ctx).canonPolicy()
+	first := CopyPolicy(check(ctx))
 	if err := w.Wait(ctx, w.Gap); err != nil {
 		return AdminFile{}, err
 	}
 	policy, _ := AgreePolicy(first, check(ctx))
-	return w.writePolicy(ctx, policy)
+	return w.WritePolicy(ctx, policy)
 }
 
 // WritePolicy records p as the pairing's policy part: it takes the pairing's
 // lock, reads the file there, carries every other part forward from that
 // copy, and writes the file. A verdict is kept only with the digests it was
-// read under (else it is undecided).
-func (w *AdminWriter) WritePolicy(ctx context.Context, p AdminPolicy) error {
-	_, err := w.writePolicy(ctx, p)
-	return err
+// read under (else it is undecided). It returns the file it wrote, which
+// holds the "unrecordable" fallback if the part could not be recorded as given.
+func (w *AdminWriter) WritePolicy(ctx context.Context, p AgreedPolicy) (AdminFile, error) {
+	return w.writePolicy(ctx, p.p)
 }
 
 func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (AdminFile, error) {

@@ -30,7 +30,7 @@ func TestPolicyCodesAreValid(t *testing.T) {
 			t.Fatalf("%q is not a code", code)
 		}
 		e := newAdminEnv(t)
-		if err := e.w.WritePolicy(context.Background(), NotCheckedPolicy(code)); err != nil {
+		if _, err := e.w.WritePolicy(context.Background(), NotCheckedAgreed(code)); err != nil {
 			t.Fatalf("%s: %v", code, err)
 		}
 		f := e.read() // parses and validates
@@ -46,12 +46,13 @@ func TestPolicyCodesAreValid(t *testing.T) {
 func TestAgreePolicy(t *testing.T) {
 	a, b := clearPolicy(hexD), clearPolicy(hexD)
 	a.Made, b.Made = 5, 9
-	if got, ok := AgreePolicy(a, b); !ok || got.Result != ResultClear || got.Made != 9 {
+	if got, ok := AgreePolicy(a, b); !ok || got.Policy().Result != ResultClear || got.Policy().Made != 9 {
 		t.Fatalf("%v %+v", ok, got)
 	}
 	c := clearPolicy(hexD)
 	c.Files = []FileDigest{{Path: "/usr/bin/y", Digest: hexD}}
-	got, ok := AgreePolicy(a, c)
+	g, ok := AgreePolicy(a, c)
+	got := g.Policy()
 	if ok || got.Result != ResultNotChecked || !slices.Equal(got.NotChecked, []string{CodePolicyChanged}) ||
 		got.D != c.D || got.Files[0].Path != "/usr/bin/y" || got.Rules.Reason != RulesReasonChanged || got.Scan.Reason != ScanReasonChanged {
 		t.Fatalf("%v %+v", ok, got)
@@ -63,7 +64,7 @@ func TestAgreePolicy(t *testing.T) {
 
 func TestWritePolicyWrites(t *testing.T) {
 	e := newAdminEnv(t)
-	if err := e.w.WritePolicy(context.Background(), clearPolicy(hexD)); err != nil {
+	if _, err := e.w.WritePolicy(context.Background(), agreed(clearPolicy(hexD))); err != nil {
 		t.Fatal(err)
 	}
 	f := e.read()
@@ -74,7 +75,7 @@ func TestWritePolicyWrites(t *testing.T) {
 	p := clearPolicy("")
 	p.Result, p.NotChecked = ResultNotChecked, []string{CodeNoDigest + "x"}
 	p.Rules = AdminRules{Verdict: RulesNone}
-	if err := e.w.WritePolicy(context.Background(), p); err != nil {
+	if _, err := e.w.WritePolicy(context.Background(), agreed(p)); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.read(); got.Policy.Rules.Verdict != RulesUndecided || got.Policy.Rules.Reason != RulesReasonNoDigest {
@@ -122,7 +123,7 @@ func TestManagerUnbuiltOverAnOlderClearFile(t *testing.T) {
 		t.Fatalf("the old file is meant to be clear: %q", old.Result)
 	}
 	e.put(old)
-	if err := e.w.WritePolicy(context.Background(), managerUnbuilt()); err != nil {
+	if _, err := e.w.WritePolicy(context.Background(), agreed(managerUnbuilt())); err != nil {
 		t.Fatal(err)
 	}
 	got := e.read()
@@ -226,7 +227,7 @@ func TestManagerUnbuiltOverAForeignFile(t *testing.T) {
 			if _, found, err := e.w.Read(); err != nil || found {
 				t.Fatalf("a foreign file is read as found=%v err=%v", found, err)
 			}
-			if err := e.w.WritePolicy(context.Background(), managerUnbuilt()); err != nil {
+			if _, err := e.w.WritePolicy(context.Background(), agreed(managerUnbuilt())); err != nil {
 				t.Fatal(err)
 			}
 			got := e.read()
@@ -243,4 +244,10 @@ func TestManagerUnbuiltOverAForeignFile(t *testing.T) {
 			}
 		})
 	}
+}
+
+// agreed is what AgreePolicy makes of one check that agrees with itself.
+func agreed(p AdminPolicy) AgreedPolicy {
+	g, _ := AgreePolicy(p, p)
+	return g
 }
