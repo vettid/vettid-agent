@@ -439,7 +439,7 @@ func (d *diffRun) run(c pacDiffCase) {
 		}
 		return runProgram(ctx, prog, append([]string{"--dbpath", d.db}, args...)...)
 	}}
-	if err := pm.prepare(); err != nil {
+	if err := pm.prepare(context.Background()); err != nil {
 		t.Fatalf("%s: %v", c.name, err)
 	}
 	want := map[string]bool{}

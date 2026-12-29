@@ -48,6 +48,10 @@ jobs:
         run: go mod verify
       - name: go vet
         run: go vet ./...
+      # The differential tests build only behind their tags.
+      - name: go vet with the differential tags
+        if: runner.os == 'Linux'
+        run: go vet -tags pacmandiff,rpmdiff ./internal/checker
       # The runner's user is an administrator, for whom every folder can be
       # changed, so internal/run's on-disk access checks skip in "go test".
       # Here the package's tests run again as a new standard user, and the
