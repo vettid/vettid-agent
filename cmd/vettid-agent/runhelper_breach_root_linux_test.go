@@ -14,23 +14,34 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
 // setupSeamed is setupHiddenHelper with seams in the unit's environment.
 func setupSeamed(t *testing.T, seams ...string) *hEnv {
 	t.Helper()
+	ensureResolveDir(t)
 	vf := machineFile(t)
 	var hide []string
 	for _, h := range vf.Hidden {
 		hide = append(hide, h.Path)
 	}
 	env := "Environment=VETTID_TEST_HIDDEN=" + strings.Join(seams, ",")
+	byMount := hideByMount()
 	h := setupHelperWith(t, func(lines []string) []string {
 		var out []string
 		for _, l := range lines {
+			if byMount && strings.HasPrefix(l, "ExecStart=") {
+				l = gatedExecStart(l)
+			}
 			out = append(out, l)
 			if strings.HasPrefix(l, "InaccessiblePaths=-/run/dbus") {
-				out = append(out, hiddenUnitLines(hide)...)
+				if byMount {
+					out = append(out, "BindReadOnlyPaths=-"+runhelper.ResolveDir)
+				} else {
+					out = append(out, hiddenUnitLines(hide)...)
+				}
 			}
 			if l == "[Service]" {
 				out = append(out, env)
@@ -38,6 +49,9 @@ func setupSeamed(t *testing.T, seams ...string) *hEnv {
 		}
 		return out
 	})
+	if byMount {
+		hideByMountWatcher(t, h, hide)
+	}
 	writeVarlink(t, h, vf)
 	return h
 }
