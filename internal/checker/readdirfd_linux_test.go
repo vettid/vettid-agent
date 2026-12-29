@@ -1,0 +1,55 @@
+//go:build linux
+
+package checker
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+// readDirFD gives every entry with its type from the folder (a link is not
+// followed), and entriesAt leaves out a name that is gone when it is asked
+// about, with no error.
+func TestReadDirFDTypesFromFstatat(t *testing.T) {
+	dir := t.TempDir()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.Mkdir(filepath.Join(dir, "sub"), 0o755))
+	must(os.WriteFile(filepath.Join(dir, "file"), nil, 0o644))
+	must(os.Symlink("sub", filepath.Join(dir, "link")))
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	must(err)
+	defer unix.Close(fd)
+	ents, err := readDirFD(fd)
+	must(err)
+	got := map[string]bool{}
+	var names []string
+	for _, e := range ents {
+		got[e.Name()] = e.IsDir()
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	if !slices.Equal(names, []string{"file", "link", "sub"}) || !got["sub"] || got["link"] || got["file"] {
+		t.Errorf("%v %v", names, got)
+	}
+	for _, e := range ents {
+		if e.Name() == "link" && e.Type()&os.ModeSymlink == 0 {
+			t.Errorf("a link's type: %v", e.Type())
+		}
+	}
+	// names for the folder that are not all there: the missing one is left out
+	ents, err = entriesAt(fd, []string{"file", "vanished", "sub"})
+	must(err)
+	if len(ents) != 2 || ents[0].Name() != "file" || ents[1].Name() != "sub" {
+		t.Errorf("%v", ents)
+	}
+}

@@ -358,6 +358,27 @@ func TestSudoRulesFromTheFixtures(t *testing.T) {
 	}
 }
 
+const ownLine = "sudo: unable to resolve host x: Temporary failure in name resolution\n"
+
+// ownNameOn makes sudo's call with the first argument print stderr and exit
+// with code (the -V case keeps its output).
+func ownNameOn(arg, stderr string, code int) func(*fakeSys) {
+	return func(s *fakeSys) {
+		b := s.exec
+		s.exec = func(p string, a []string) (ExecResult, error) {
+			if len(a) > 0 && a[0] == arg {
+				r, err := b(p, a)
+				r.Stderr, r.Code = stderr, code
+				if arg == "-ll" && code == 0 {
+					r.Stdout = "User fxuser is not allowed to run sudo on h.\n"
+				}
+				return r, err
+			}
+			return b(p, a)
+		}
+	}
+}
+
 func TestSudoFailuresAreNotChecked(t *testing.T) {
 	for name, c := range map[string]struct {
 		mod  func(*fakeSys)
@@ -367,11 +388,45 @@ func TestSudoFailuresAreNotChecked(t *testing.T) {
 			b := s.exec
 			s.exec = func(p string, a []string) (ExecResult, error) {
 				if len(a) > 0 && a[0] == "-ll" {
-					return ExecResult{Stderr: "sudo: unable to resolve host x: Name or service not known\n", Stdout: "User fxuser is not allowed to run sudo on h.\n"}, nil
+					return ExecResult{Stderr: "sudo: warning\n", Stdout: "User fxuser is not allowed to run sudo on h.\n"}, nil
 				}
 				return b(p, a)
 			}
 		}, []string{"sudo:stderr"}},
+		// sudo's one warning for a name that does not resolve has a code of
+		// its own, at each of the three places; anything else stays as it was
+		"own name on -ll":                     {ownNameOn("-ll", ownLine, 0), []string{"sudo:own_name"}},
+		"own name on -ll, no final line feed": {ownNameOn("-ll", "sudo: unable to resolve host x: Temporary failure in name resolution", 0), []string{"sudo:own_name"}},
+		"own name and another line on -ll":    {ownNameOn("-ll", ownLine+"sudo: another\n", 0), []string{"sudo:stderr"}},
+		"own name twice on -ll":               {ownNameOn("-ll", ownLine+ownLine, 0), []string{"sudo:stderr"}},
+		"own name after another line on -ll":  {ownNameOn("-ll", "sudo: another\n"+ownLine, 0), []string{"sudo:stderr"}},
+		"text before it on the line on -ll":   {ownNameOn("-ll", "x "+ownLine, 0), []string{"sudo:stderr"}},
+		"a near miss on -ll":                  {ownNameOn("-ll", "sudo: unable to resolve host x y: Name\n", 0), []string{"sudo:stderr"}},
+		"a near miss without a reason on -ll": {ownNameOn("-ll", "sudo: unable to resolve host x\n", 0), []string{"sudo:stderr"}},
+		"a near miss: other program on -ll":   {ownNameOn("-ll", "doas: unable to resolve host x: y\n", 0), []string{"sudo:stderr"}},
+		"own name with a failing exit on -ll": {ownNameOn("-ll", ownLine, 1), []string{"sudo:stderr"}},
+		"own name on -V":                      {ownNameOn("-V", ownLine, 0), []string{"sudo:own_name"}},
+		"own name and another line on -V":     {ownNameOn("-V", ownLine+"x\n", 0), []string{"sudo:v"}},
+		"a near miss on -V":                   {ownNameOn("-V", "sudo: unable to resolve host : y\n", 0), []string{"sudo:v"}},
+		"own name with a failing exit on -V":  {ownNameOn("-V", ownLine, 1), []string{"sudo:v"}},
+		"own name on cvtsudoers": {func(s *fakeSys) {
+			b := s.exec
+			s.exec = func(p string, a []string) (ExecResult, error) {
+				if strings.HasSuffix(p, "cvtsudoers") {
+					return ExecResult{Stderr: ownLine}, nil
+				}
+				return b(p, a)
+			}
+		}, []string{"sudo:own_name"}},
+		"own name and more on cvtsudoers": {func(s *fakeSys) {
+			b := s.exec
+			s.exec = func(p string, a []string) (ExecResult, error) {
+				if strings.HasSuffix(p, "cvtsudoers") {
+					return ExecResult{Stderr: ownLine + "x\n"}, nil
+				}
+				return b(p, a)
+			}
+		}, []string{"sudoers_other_hosts"}},
 		"a failing exit": {func(s *fakeSys) {
 			b := s.exec
 			s.exec = func(p string, a []string) (ExecResult, error) {

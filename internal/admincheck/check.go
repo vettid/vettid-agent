@@ -628,7 +628,7 @@ func (k *checkRun) sudo(ctx context.Context) {
 			continue
 		}
 		if er.Stderr != "" || er.Code != 0 {
-			k.c.NotChecked(NSudo, "v")
+			k.c.NotChecked(NSudo, sudoFailWhy(er, "v"))
 			continue
 		}
 		v := ParseSudoV(er.Stdout)
@@ -700,7 +700,7 @@ func (k *checkRun) listFor(ctx context.Context, b sudoBin, s Subject) (*LL, bool
 		return nil, false
 	}
 	if er.Stderr != "" {
-		k.c.NotChecked(NSudo, "stderr")
+		k.c.NotChecked(NSudo, sudoFailWhy(er, "stderr"))
 		return nil, false
 	}
 	ll, perr := ParseLL(er.Stdout)
@@ -746,6 +746,10 @@ func (k *checkRun) allHosts(ctx context.Context, b sudoBin, j *sudoJudge) {
 	// spec).
 	er, err := sys.Exec(ctx, cv, []string{"-f", "json", "-e", file})
 	if k.execFailed(er, err) {
+		return
+	}
+	if OwnNameWarning(er) {
+		k.c.NotChecked(NSudo, WhyOwnName)
 		return
 	}
 	if er.Stderr != "" || er.Code != 0 {
@@ -1146,4 +1150,29 @@ func (k *checkRun) probes(ctx context.Context) {
 			k.c.NotChecked(NProbe, name)
 		}
 	}
+}
+
+// WhyOwnName is the "why" of the sudo not-checked reason for a computer whose
+// own name does not resolve (sudo:own_name; chosen; not in the spec).
+const WhyOwnName = "own_name"
+
+// ownNameRE is sudo's one warning for a name that does not resolve, and
+// nothing else: exactly one line, ending in a line feed or not.
+var ownNameRE = regexp.MustCompile(`^sudo: unable to resolve host [^ :]+: .*\n?$`)
+
+// OwnNameWarning says whether the program's whole standard error is that one
+// warning and it exited 0: the check is still "could not check", with a code
+// of its own, so the member is told what to ask for (§11.2, "Failures").
+// Another line besides it, a near miss, or a failing exit is the other codes.
+func OwnNameWarning(er ExecResult) bool {
+	return er.Code == 0 && !er.TimedOut && !er.TooLong && ownNameRE.MatchString(er.Stderr)
+}
+
+// sudoFailWhy is the why of a sudo call that gave standard error or a failing
+// exit: the own-name code where it is that warning alone, else other.
+func sudoFailWhy(er ExecResult, other string) string {
+	if OwnNameWarning(er) {
+		return WhyOwnName
+	}
+	return other
 }

@@ -135,6 +135,7 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 	// The administrator check comes first, before anything is made, with
 	// the hidden-path check in it (§8).
 	res := h.admin(false)
+	h.logNotChecked(res)
 	send(adminMessage("", res))
 	if res.Result != AdminClear {
 		// A result that is only about the service's own accounts is not the
@@ -310,6 +311,7 @@ func (h *Helper) runOne(ctx context.Context, conn *Conn, rs *runState) {
 			h.endAtOnce(cg)
 			failWith(CodeHiddenPath)
 		} else {
+			h.logNotChecked(res)
 			send(adminMessage("", res))
 			failWith(refusalCode(res))
 		}

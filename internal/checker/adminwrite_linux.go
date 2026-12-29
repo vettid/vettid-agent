@@ -77,11 +77,10 @@ const (
 // The time of a pass and of writing "not checked" after it (chosen by the
 // owner's lead; not in the spec; AGENT-LINUX-RUNTIME §11.4 erratum).
 const (
-	// PolicyPassDeadline is the whole pass's time (declared only; nothing
-	// uses it yet).
+	// PolicyPassDeadline is the whole pass's time (PassEnv.Run).
 	PolicyPassDeadline = 10 * time.Minute
-	// PolicyNotCheckedWriteTime is the time of writing that result (declared
-	// only; nothing uses it yet).
+	// PolicyNotCheckedWriteTime is the one absolute end of the pass's late
+	// writes of that result (PassEnv's late round).
 	PolicyNotCheckedWriteTime = 60 * time.Second
 )
 
@@ -104,13 +103,18 @@ func NotCheckedPolicy(code string) AdminPolicy {
 
 // Pin is a pairing's folder kept open from the pass's listing to its write.
 type Pin struct {
-	FD    int          // the folder, opened through the checked chain
-	Check func() error // under the lock: ErrPairingChanged if it is not the one listed, or not for the same member
+	FD int // the folder, opened through the checked chain
+	// Check is made under the lock: ErrPairingChanged if the pairing is shown
+	// gone (the path is not there, or names another folder), another error if
+	// it can't be shown to be the one listed, or is not for the same member.
+	Check func() error
 }
 
-// ErrPairingChanged is a pairing that was removed, or removed and installed
-// again, or whose member changed, after the pass listed it: nothing is
-// written (§11.4).
+// ErrPairingChanged is a pairing shown to be removed, or removed and
+// installed again (its path is not there, or names another device and
+// inode), after the pass listed it: nothing is written and its marker goes
+// (§11.4). A member that changed in the same folder is not this (the trace
+// stays), and neither is a failure to open or look at the folder.
 var ErrPairingChanged = errors.New("the pairing is not the one the pass checked")
 
 // AdminChain is pairing n's configuration folder as production walks it

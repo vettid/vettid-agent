@@ -319,6 +319,11 @@ func RemoveChecker(h Host, n string) error {
 	if err := os.RemoveAll(h.path(checker.Dir(n))); err != nil {
 		return err
 	}
+	// The pass's marker for this pairing goes with it (CHECKER §2): the
+	// shared state folder stays while another pairing is left.
+	if err := h.remove(PolicyCheckStateDir, checker.PendingPrefix+n); err != nil {
+		return err
+	}
 	if !others {
 		for _, f := range []struct{ dir, name string }{
 			{UnitDir, PolicyCheckTimerUnit}, {UnitDir, PolicyCheckReqPathUnit}, {UnitDir, PolicyCheckPathUnit}, {UnitDir, PolicyCheckServiceUnit},

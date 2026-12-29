@@ -25,6 +25,33 @@ func TestMemberTextsOfTheViewAndResolverRefusalsArePinned(t *testing.T) {
 			t.Errorf("%s:\n got %q\nwant %q", c.name, c.got, c.want)
 		}
 	}
+	if textAdminOwnName != "The administrator check can't be done because this computer can't find its own name on the network, so this run or proxy is refused. This is not your doing. Ask your administrator to add this computer's name to /etc/hosts." {
+		t.Errorf("own name text: %q", textAdminOwnName)
+	}
+	// the refusal says it for sudo:own_name (alone or among other reasons),
+	// the next result's text replaces it, and other sudo codes keep the old one
+	say := func(lr *linuxRuns) string {
+		lr.mu.Lock()
+		defer lr.mu.Unlock()
+		return lr.notCheckedText()
+	}
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, "sudo:own_name"))
+	if say(lr) != textAdminOwnName {
+		t.Errorf("%q", say(lr))
+	}
+	lr.applyAdmin(adminMsgGen(2, runhelper.AdminNotChecked, "sudo:stderr"))
+	if say(lr) != textAdminNotChecked {
+		t.Errorf("%q", say(lr))
+	}
+	lr.applyAdmin(adminMsgGen(3, runhelper.AdminNotChecked, "unparsed:sudo_ll", "sudo:own_name"))
+	if say(lr) != textAdminOwnName {
+		t.Errorf("%q", say(lr))
+	}
+	lr.applyAdmin(adminMsgGen(4, runhelper.AdminClear))
+	if say(lr) != textAdminNotChecked {
+		t.Errorf("%q", say(lr))
+	}
 	if textHelperCodes[runhelper.CodeKeptSocket] != textKeptSocket {
 		t.Errorf("the run-error table has %q for kept_socket", textHelperCodes[runhelper.CodeKeptSocket])
 	}
