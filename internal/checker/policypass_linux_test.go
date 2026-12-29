@@ -756,6 +756,61 @@ func TestPassRemovedAndReplacedPairings(t *testing.T) {
 	}
 }
 
+// A pairing renamed away (uninstall's rename) and installed again under its
+// name, while the pass holds the old folder open: the old folder is still
+// there with its lock, and the path now names another folder, so by the device
+// and inode the pass writes into neither (also for the same member).
+func TestPassRenamedAwayAndInstalledAgain(t *testing.T) {
+	p := newPassT(t, "alpha", "delta")
+	p.seed("alpha", bootA, 1, 1)
+	p.seed("delta", bootA, 2, 2)
+	p.onRound = func(n int) {
+		if n != 2 {
+			return
+		}
+		if err := os.Rename(p.dir("delta"), filepath.Join(p.root, "etc", ".removed-2-def")); err != nil {
+			t.Fatal(err)
+		}
+		p.addPairing("delta", p.members["delta"])
+	}
+	sum := p.run()
+	eq(t, "written", sum.Written, []string{"alpha"})
+	eq(t, "gone", sum.Gone, []string{"delta"})
+	b, err := os.ReadFile(filepath.Join(p.root, "etc", ".removed-2-def", AdminName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, err := ParseAdmin(b); err != nil || f.Policy.Written != 2 {
+		t.Errorf("the renamed folder's admin.json was written: %v %+v", err, f.Policy)
+	}
+	if _, ok := p.admin("delta"); ok {
+		t.Error("the new pairing got an admin.json from the pass")
+	}
+}
+
+// The path of lock is looked at after the flock: a lock file replaced between
+// the two (so that the lock is on a file that is no longer the pairing's) gives
+// no write.
+func TestPassLockFileReplacedUnderTheFlock(t *testing.T) {
+	p := newPassT(t, "alpha")
+	lockRaceHook = func() {
+		lockRaceHook = nil
+		l := filepath.Join(p.dir("alpha"), "lock")
+		if err := os.Remove(l); err != nil {
+			t.Error(err)
+		}
+		if err := os.WriteFile(l, nil, 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { lockRaceHook = nil })
+	sum := p.run()
+	eq(t, "gone", sum.Gone, []string{"alpha"})
+	if _, ok := p.admin("alpha"); ok {
+		t.Error("written under a lock that was not the pairing's")
+	}
+}
+
 // A folder that has gone gives no new lock: the lock file is opened, never
 // made, and a folder without one is not written.
 func TestPassNeverCreatesLock(t *testing.T) {

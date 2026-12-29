@@ -501,6 +501,10 @@ func (e *PassEnv) lockPinned(ctx context.Context, p *Pairing, wait time.Duration
 	}
 }
 
+// lockRaceHook runs between the flock and the look at the lock's path (tests
+// put a new lock file there, as an uninstall and an install would).
+var lockRaceHook func()
+
 func takePinnedLock(dirfd int, owner uint32) (func(), error) {
 	fd, err := unix.Openat(dirfd, "lock", unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0) // no O_CREAT
 	if err != nil {
@@ -520,6 +524,9 @@ func takePinnedLock(dirfd int, owner uint32) (func(), error) {
 			return nil, channel.ErrLockBusy
 		}
 		return nil, fmt.Errorf("the lock can't be taken: %w", err)
+	}
+	if lockRaceHook != nil {
+		lockRaceHook()
 	}
 	var now unix.Stat_t
 	if err := unix.Fstatat(dirfd, "lock", &now, unix.AT_SYMLINK_NOFOLLOW); err != nil || now.Dev != st.Dev || now.Ino != st.Ino {
