@@ -163,6 +163,9 @@ type linuxRuns struct {
 	// has no policy checker yet (external:polkit), which a minute's wait
 	// does not change.
 	noChecker bool
+	// ownName: the newest not-checked result has sudo:own_name among its
+	// reasons (this computer can't find its own name), for the refusal's text.
+	ownName bool
 	// checkerCode is the checker's own failure the newest not-checked
 	// result names ("checker:timeout"...), for the refusal's text; those
 	// results start no minute's wait (the checker is asked again at the next
@@ -263,6 +266,9 @@ func (e *errNoAnswer) Error() string { return "the run helper did not answer the
 func (lr *linuxRuns) notCheckedText() string {
 	if lr.noChecker {
 		return textAdminNotAvailable
+	}
+	if lr.ownName {
+		return textAdminOwnName
 	}
 	if lr.checkerCode == checker.CodeGroupsDiffer {
 		return textGroupsDiffer(lr.checkerDetail)
@@ -444,6 +450,9 @@ const (
 	textServiceAdmin = "Runs and proxies are off: the connector's account or a run account of this pairing holds a sudo or doas rule, or is in a group that gives an administrator's rights. Tell your administrator."
 	// textAdminNotChecked is said when the check could not be completed;
 	// the next run or proxy checks again, at most once a minute.
+	// textAdminOwnName is said when sudo can't find this computer's name
+	// (sudo:own_name); the text was approved with the merge.
+	textAdminOwnName      = "The administrator check can't be done because this computer can't find its own name on the network, so this run or proxy is refused. This is not your doing. Ask your administrator to add this computer's name to /etc/hosts."
 	textAdminNotAvailable = "This computer's administrator check is not available in this build, so runs and proxies are refused."
 	textAdminNotChecked   = "A check of this computer's administrator settings could not be completed, so this run or proxy is refused. Try again in a minute."
 )
@@ -490,7 +499,9 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 			// The checker's own failure: no minute's wait, so one timeout
 			// does not refuse every run for a minute.
 			lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = time.Time{}, false, code, m.Detail
+			lr.ownName = false
 		} else {
+			lr.ownName = slices.Contains(m.Reasons, admincheck.NSudo+":"+admincheck.WhyOwnName)
 			lr.notCheckedAt = lr.now()
 			lr.noChecker = slices.ContainsFunc(m.Reasons, buildHold)
 			lr.checkerCode, lr.checkerDetail = "", ""
@@ -517,6 +528,7 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		lr.softOrd = ord
 		lr.mu.Lock()
 		lr.svcAdmin, lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = nil, time.Time{}, false, "", ""
+		lr.ownName = false
 		lr.mu.Unlock()
 	case runhelper.AdminAdmin:
 		if !member && !soft {
@@ -556,6 +568,7 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		if soft {
 			lr.softOrd = ord
 			lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = time.Time{}, false, "", ""
+			lr.ownName = false
 		}
 		lr.mu.Unlock()
 		if member && lr.onAdmin != nil {
