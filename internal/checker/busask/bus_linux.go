@@ -18,12 +18,14 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/godbus/dbus/v5"
+	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 )
@@ -61,7 +63,7 @@ func OpenSystemBus(ctx context.Context) (Bus, error) {
 // openBusAt connects to the bus at the address, authenticates as this
 // process's effective uid and says Hello, all under ctx.
 func openBusAt(ctx context.Context, addr string) (*dbusBus, error) {
-	conn, err := dbus.Dial(addr, dbus.WithContext(ctx))
+	conn, err := dbus.Dial(addr, dbus.WithContext(ctx), dbus.WithIncomingInterceptor(closeIncomingFDs))
 	if err != nil {
 		return nil, err
 	}
@@ -77,6 +79,54 @@ func openBusAt(ctx context.Context, addr string) (*dbusBus, error) {
 }
 
 func (b *dbusBus) Close() { b.c.Close() }
+
+// closeIncomingFDs closes every unix fd a message brought in its body: no
+// call of ours expects one, a peer can send one in a unicast signal, and
+// godbus keeps it open otherwise, in a root process (found while building the
+// hop; older than it). A descriptor the header counts but the body does not
+// name can't be reached from here.
+func closeIncomingFDs(msg *dbus.Message) {
+	for _, v := range msg.Body {
+		closeFDsIn(reflect.ValueOf(v), 0)
+	}
+}
+
+var (
+	unixFDType  = reflect.TypeOf(dbus.UnixFD(0))
+	variantType = reflect.TypeOf(dbus.Variant{})
+)
+
+func closeFDsIn(v reflect.Value, depth int) {
+	if depth > 32 || !v.IsValid() {
+		return
+	}
+	switch {
+	case v.Type() == unixFDType:
+		_ = unix.Close(int(v.Int()))
+		return
+	case v.Type() == variantType:
+		closeFDsIn(reflect.ValueOf(v.Interface().(dbus.Variant).Value()), depth+1)
+		return
+	}
+	switch v.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if !v.IsNil() {
+			closeFDsIn(v.Elem(), depth+1)
+		}
+	case reflect.Slice, reflect.Array:
+		if k := v.Type().Elem().Kind(); k == reflect.Uint8 || k == reflect.String {
+			return
+		}
+		for i := 0; i < v.Len(); i++ {
+			closeFDsIn(v.Index(i), depth+1)
+		}
+	case reflect.Map:
+		it := v.MapRange()
+		for it.Next() {
+			closeFDsIn(it.Value(), depth+1)
+		}
+	}
+}
 
 // call makes one method call under ctx. Only BackendVersion may start a
 // service; every other call carries FlagNoAutoStart.
