@@ -184,7 +184,7 @@ func TestHopUnitProps(t *testing.T) {
 		names = append(names, p.Name)
 	}
 	want := []string{"Description", "Type", "User", "CollectMode", "RuntimeMaxUSec", "TimeoutStartUSec", "TimeoutStopUSec",
-		"TasksMax", "MemoryMax", "CapabilityBoundingSet", "StandardInput",
+		"TasksMax", "MemoryMax", "CapabilityBoundingSet", "NoNewPrivileges", "StandardInput",
 		"StandardOutputFileDescriptor", "StandardError", "WorkingDirectory", "ExecStart"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("properties %v", names)
@@ -192,7 +192,7 @@ func TestHopUnitProps(t *testing.T) {
 	m := propMap(t, props)
 	if m["User"] != "1001" || m["Type"] != "exec" || m["CollectMode"] != "inactive-or-failed" ||
 		m["RuntimeMaxUSec"] != uint64(30e6) || m["TimeoutStopUSec"] != uint64(3e6) || m["TimeoutStartUSec"] != uint64(10e6) ||
-		m["TasksMax"] != uint64(hopTasksMax) || m["MemoryMax"] != uint64(hopMemoryMax) || m["CapabilityBoundingSet"] != uint64(0) ||
+		m["TasksMax"] != uint64(hopTasksMax) || m["MemoryMax"] != uint64(hopMemoryMax) || m["CapabilityBoundingSet"] != uint64(0) || m["NoNewPrivileges"] != true ||
 		m["StandardInput"] != "null" || m["StandardError"] != "null" || m["WorkingDirectory"] != "/" {
 		t.Errorf("%v", m)
 	}
@@ -203,7 +203,7 @@ func TestHopUnitProps(t *testing.T) {
 	}
 	// None of what would hide or block the member's bus, no session.
 	for _, bad := range []string{"PAMName", "ProtectHome", "TemporaryFileSystem", "InaccessiblePaths", "PrivateUsers",
-		"RestrictAddressFamilies", "NoNewPrivileges", "PrivateTmp", "PrivateNetwork", "ProtectSystem", "RootDirectory", "SELinuxContext", "Slice"} {
+		"RestrictAddressFamilies", "PrivateTmp", "PrivateNetwork", "ProtectSystem", "RootDirectory", "SELinuxContext", "Slice"} {
 		if _, ok := m[bad]; ok {
 			t.Errorf("the hop unit has %s", bad)
 		}

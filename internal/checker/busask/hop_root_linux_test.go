@@ -374,14 +374,14 @@ func TestRootHopRuns(t *testing.T) {
 			hs["PrivateUsers"] != "no" || (hs["RestrictAddressFamilies"] != "" && hs["RestrictAddressFamilies"] != "~") || hs["TemporaryFileSystem"] != "" ||
 			hs["CollectMode"] != "inactive-or-failed" || hs["RuntimeMaxUSec"] != "30s" || hs["ActiveState"] != "active" ||
 			hs["TimeoutStartUSec"] != "10s" || hs["TasksMax"] != strconv.Itoa(hopTasksMax) || hs["MemoryMax"] != strconv.Itoa(hopMemoryMax) ||
-			hs["CapabilityBoundingSet"] != "" {
+			hs["CapabilityBoundingSet"] != "" || hs["NoNewPrivileges"] != "yes" {
 			t.Errorf("the hop unit: %v", hs)
 		}
 		// the hop's process: the member's, no capabilities
 		hpid, _ := strconv.Atoi(show("show", sys[0], "-p", "MainPID")["MainPID"])
 		hst, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", hpid))
 		if !strings.Contains(string(hst), "Uid:\t"+r.u.Uid+"\t") || !strings.Contains(string(hst), "CapEff:\t0000000000000000") ||
-			!strings.Contains(string(hst), "CapBnd:\t0000000000000000") {
+			!strings.Contains(string(hst), "CapBnd:\t0000000000000000") || !strings.Contains(string(hst), "NoNewPrivs:\t1") {
 			t.Errorf("the hop's process: %s", strings.Join(grepLines(string(hst), "Uid", "CapEff", "CapBnd"), " "))
 		}
 		// not dumpable: the files of its /proc folder that carry its memory

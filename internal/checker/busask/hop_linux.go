@@ -182,9 +182,11 @@ func (r *HopResult) Close() {
 // output is the reply channel; its input and error are none. It ends by
 // itself after UnitRunMax, or TimeoutStart if it never starts, and is
 // collected when it is inactive or failed. It holds nothing that the member
-// could use: no capability, at most hopTasksMax tasks and hopMemoryMax bytes
-// (chosen; not in the spec). NoNewPrivileges is not set: with an SELinux
-// context to take it is not measured to work (see the hop's tests).
+// could use: no capability, no new privileges, at most hopTasksMax tasks and
+// hopMemoryMax bytes (chosen; not in the spec). NoNewPrivileges together with
+// SELinuxContext was measured to work on Fedora 45 (enforcing): the hop still
+// reaches the member's bus. (The waiting unit has none: it is the member's
+// own user service, which sets nothing of the kind.)
 func hopUnitProps(uid uint32, id, exe string, out *os.File, selinux string) []Prop {
 	u := strconv.FormatUint(uint64(uid), 10)
 	props := []Prop{
@@ -198,6 +200,7 @@ func hopUnitProps(uid uint32, id, exe string, out *os.File, selinux string) []Pr
 		usecProp("TasksMax", hopTasksMax),
 		usecProp("MemoryMax", hopMemoryMax),
 		usecProp("CapabilityBoundingSet", 0),
+		boolProp("NoNewPrivileges", true),
 		strProp("StandardInput", "null"),
 		Prop{"StandardOutputFileDescriptor", dbus.MakeVariant(dbus.UnixFD(out.Fd()))},
 		strProp("StandardError", "null"),
