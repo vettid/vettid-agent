@@ -48,12 +48,12 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 4 && os.Args[1] == "hopcaller" {
 		os.Exit(hopCaller(os.Args[2:]))
 	}
-	if len(os.Args) >= 4 && os.Args[1] == "checker" && os.Args[2] == "--hop-uid" {
+	if len(os.Args) >= 6 && os.Args[1] == "checker" && os.Args[2] == "--hop-uid" && os.Args[4] == "--hop-id" {
 		n, err := strconv.ParseUint(os.Args[3], 10, 32)
 		if err != nil {
 			os.Exit(2)
 		}
-		os.Exit(HopMain(uint32(n), os.Stdout))
+		os.Exit(HopMain(uint32(n), os.Args[5], os.Stdout))
 	}
 	if len(os.Args) >= 3 && os.Args[1] == "checker" && os.Args[2] == "--hop-wait" {
 		os.Exit(WaitUnit())

@@ -132,7 +132,7 @@ func hopRun(t *testing.T, sd Systemd, told uint32, own int) (*HopRun, *os.File, 
 		Open:       func(_ context.Context, uid uint32) (Systemd, error) { return sd, nil },
 		Exe:        "/usr/local/bin/vettid-agent",
 		UID:        func() int { return own },
-		Name:       func(p string) (string, error) { return p + "w1.service", nil },
+		ID:         testWaitID,
 		StartBound: 300 * time.Millisecond,
 	}, r, w
 }
@@ -163,10 +163,10 @@ func TestHopRunSaysThePid(t *testing.T) {
 		t.Fatal("the hop did not end when the channel closed")
 	}
 	_ = w
-	if !slices.Equal(sd.stopped, []string{waitPrefix + "w1.service"}) {
+	if !slices.Equal(sd.stopped, []string{waitPrefix + testWaitID + ".service"}) {
 		t.Errorf("stopped %v", sd.stopped)
 	}
-	if len(sd.started) != 1 || sd.started[0].name != waitPrefix+"w1.service" {
+	if len(sd.started) != 1 || sd.started[0].name != waitPrefix+testWaitID+".service" {
 		t.Fatalf("%+v", sd.started)
 	}
 	if !sd.closed {
@@ -246,7 +246,7 @@ func TestHopRunRefusals(t *testing.T) {
 		if n, _ := r.Read(make([]byte, 8)); n != 0 {
 			t.Errorf("%s: it said something", name)
 		}
-		if !slices.Equal(sd.stopped, []string{waitPrefix + "w1.service"}) {
+		if !slices.Equal(sd.stopped, []string{waitPrefix + testWaitID + ".service"}) {
 			t.Errorf("%s: stopped %v", name, sd.stopped)
 		}
 	}
@@ -254,7 +254,7 @@ func TestHopRunRefusals(t *testing.T) {
 	sd := &userSD{fakeSD: newFakeSD()}
 	sd.onStart = func(*fakeSD, string, []Prop) error { return errors.New("masked") }
 	h, _, _ := hopRun(t, sd, uint32(uid), uid)
-	if c := h.Run(uint32(uid)); c != hopNoStart || !slices.Equal(sd.stopped, []string{waitPrefix + "w1.service"}) {
+	if c := h.Run(uint32(uid)); c != hopNoStart || !slices.Equal(sd.stopped, []string{waitPrefix + testWaitID + ".service"}) {
 		t.Errorf("exit %d, stopped %v", c, sd.stopped)
 	}
 	// no bus
@@ -299,5 +299,54 @@ func TestHopRunWaitsForTheManagersName(t *testing.T) {
 	start := time.Now()
 	if c := h.Run(uint32(uid)); c != hopNoStart || time.Since(start) > 2*time.Second {
 		t.Errorf("exit %d after %v", c, time.Since(start))
+	}
+}
+
+const testWaitID = "0123456789abcdef0123456789abcdef"
+
+// The hop takes the id of the waiting unit's name from the checker, in its
+// exact form, and refuses anything else before it touches the bus.
+func TestHopRunRefusesABadID(t *testing.T) {
+	uid := os.Getuid()
+	if uid == 0 {
+		t.Skip("the hop is the member's, not root's")
+	}
+	for _, id := range []string{"", "x", testWaitID[:31], testWaitID + "0", strings.ToUpper(testWaitID), strings.Repeat("g", 32),
+		"../" + testWaitID[:29], testWaitID[:31] + "\n", testWaitID[:31] + "-", testWaitID[:30] + ".s"} {
+		sd := &userSD{fakeSD: newFakeSD()}
+		opened := false
+		h, _, _ := hopRun(t, sd, uint32(uid), uid)
+		h.ID = id
+		h.Open = func(context.Context, uint32) (Systemd, error) { opened = true; return sd, nil }
+		if c := h.Run(uint32(uid)); c != hopNoUID || opened || len(sd.started) != 0 {
+			t.Errorf("%q: exit %d, opened %v", id, c, opened)
+		}
+		if OKWaitID(id) {
+			t.Errorf("%q is ok", id)
+		}
+	}
+	if !OKWaitID(testWaitID) || !OKWaitID(strings.Repeat("0", 32)) {
+		t.Error("a good id refused")
+	}
+	if got := HopArgs(1001, testWaitID); !slices.Equal(got, []string{"checker", "--hop-uid", "1001", "--hop-id", testWaitID}) {
+		t.Errorf("%v", got)
+	}
+}
+
+// A checker that is gone before the hop writes: the write fails (EPIPE, with
+// SIGPIPE ignored) and the waiting unit is stopped by name all the same.
+func TestHopRunStopsTheUnitWhenTheCheckerIsGone(t *testing.T) {
+	uid := os.Getuid()
+	if uid == 0 {
+		t.Skip("the hop is the member's, not root's")
+	}
+	sd := &userSD{fakeSD: newFakeSD(), waitStates: []UnitState{{Active: "active", Sub: "running", MainPID: 5151}}}
+	h, r, _ := hopRun(t, sd, uint32(uid), uid)
+	r.Close() // nobody reads
+	if c := h.Run(uint32(uid)); c != hopNoReply {
+		t.Errorf("exit %d", c)
+	}
+	if !slices.Equal(sd.stopped, []string{waitPrefix + testWaitID + ".service"}) {
+		t.Errorf("stopped %v", sd.stopped)
 	}
 }

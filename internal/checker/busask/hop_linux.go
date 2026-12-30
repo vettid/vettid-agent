@@ -76,8 +76,11 @@ type Hop struct {
 	NewChan func() (replyChan, error)
 	// Bound is HopBound.
 	Bound time.Duration
-	// Name makes a unit's name from its prefix.
+	// Name makes the hop unit's name from its prefix.
 	Name func(prefix string) (string, error)
+	// WaitID makes the waiting unit's name's random part (32 lowercase hex
+	// digits): the checker's choice, told to the hop.
+	WaitID func() (string, error)
 }
 
 func (h *Hop) proc() string {
@@ -99,6 +102,8 @@ type HopResult struct {
 	h    *Hop
 	sd   Systemd
 	drop context.CancelFunc
+	uid  uint32
+	id   string
 	unit string
 	ch   replyChan
 	done bool
@@ -141,7 +146,7 @@ func (r *HopResult) Close() {
 	stopHopUnit(r.sd, r.unit)
 	if r.Pidfd != nil {
 		pfd := []unix.PollFd{{Fd: int32(r.Pidfd.Fd()), Events: unix.POLLIN}}
-		if n, _ := unix.Poll(pfd, int(killGrace/time.Millisecond)); n == 0 && r.h.inWaitingUnit(r.Proc) {
+		if n, _ := unix.Poll(pfd, int(killGrace/time.Millisecond)); n == 0 && r.h.inWaitingUnit(r.Proc, r.uid, r.id) {
 			_ = unix.PidfdSendSignal(int(r.Pidfd.Fd()), unix.SIGKILL, nil, 0)
 		}
 		r.Pidfd.Close()
@@ -157,7 +162,7 @@ func (r *HopResult) Close() {
 // AF_UNIX, each of which would hide or block the member's bus. Its standard
 // output is the reply channel; its input and error are none. It ends by
 // itself after UnitRunMax, and is collected when it is inactive or failed.
-func hopUnitProps(uid uint32, exe string, out *os.File, selinux string) []Prop {
+func hopUnitProps(uid uint32, id, exe string, out *os.File, selinux string) []Prop {
 	u := strconv.FormatUint(uint64(uid), 10)
 	props := []Prop{
 		strProp("Description", "VettID agent checker hop"),
@@ -170,7 +175,7 @@ func hopUnitProps(uid uint32, exe string, out *os.File, selinux string) []Prop {
 		Prop{"StandardOutputFileDescriptor", dbus.MakeVariant(dbus.UnixFD(out.Fd()))},
 		strProp("StandardError", "null"),
 		strProp("WorkingDirectory", "/"),
-		execProp(exe, exe, "checker", "--hop-uid", u),
+		execProp(exe, append([]string{exe}, HopArgs(uid, id)...)...),
 	}
 	if selinux != "" {
 		props = append(props, strProp("SELinuxContext", selinux))
@@ -181,7 +186,9 @@ func hopUnitProps(uid uint32, exe string, out *os.File, selinux string) []Prop {
 // okSELinuxContext: what an SELinux context is made of (user:role:type:level
 // with categories), short.
 func okSELinuxContext(s string) bool {
-	if s == "" || len(s) > 256 || strings.Count(s, ":") < 3 {
+	// A leading letter: a "-" in front of SELinuxContext= means "ignore a
+	// failure to set it".
+	if s == "" || len(s) > 256 || strings.Count(s, ":") < 3 || !(s[0] >= 'a' && s[0] <= 'z' || s[0] >= 'A' && s[0] <= 'Z') {
 		return false
 	}
 	for _, c := range []byte(s) {
@@ -196,8 +203,9 @@ func okSELinuxContext(s string) bool {
 // process, which the hop takes (measured needed on Fedora 44: the member's
 // bus refused a system service's own context). "" where SELinux is not on
 // (selinuxfs not mounted); where it is, a context that can't be read is an
-// error, never "".
-func (h *Hop) managerSELinuxContext(pid int) (string, error) {
+// error, never "". The process is held through a pidfd while it is read: its
+// start time must be the same before and after, and its uids the member's.
+func (h *Hop) managerSELinuxContext(pid int, uid uint32) (string, error) {
 	fs := h.SELinuxFS
 	if fs == "" {
 		fs = "/sys/fs/selinux"
@@ -208,8 +216,35 @@ func (h *Hop) managerSELinuxContext(pid int) (string, error) {
 		}
 		return "", err
 	}
-	b, err := os.ReadFile(fmt.Sprintf("%s/%d/attr/current", h.proc(), pid))
+	rd := func(name string) ([]byte, error) {
+		return os.ReadFile(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name))
+	}
+	stat, err := rd("stat")
 	if err != nil {
+		return "", err
+	}
+	start := admincheck.StatStartTime(stat)
+	if start == 0 {
+		return "", errors.New("unreadable stat")
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return "", err
+	}
+	defer unix.Close(fd)
+	b, err := rd("attr/current")
+	if err != nil {
+		return "", err
+	}
+	stat2, err := rd("stat")
+	if err != nil || admincheck.StatStartTime(stat2) != start {
+		return "", errors.New("not the process meant")
+	}
+	st, err := rd("status")
+	if err != nil || !admincheck.StatusUids(string(st), strconv.FormatUint(uint64(uid), 10)) {
+		return "", errors.New("not the member's")
+	}
+	if err := unix.PidfdSendSignal(fd, 0, nil, 0); err != nil {
 		return "", err
 	}
 	s := strings.TrimRight(string(b), "\x00\n")
@@ -283,7 +318,7 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	case mgr.Active != "active" || mgr.MainPID <= 1 || mgr.MainPID > maxPid:
 		return nil, ErrNoManager
 	}
-	selinux, err := h.managerSELinuxContext(int(mgr.MainPID))
+	selinux, err := h.managerSELinuxContext(int(mgr.MainPID), uid)
 	if err != nil {
 		dbg("selinux", err)
 		return nil, hopErr(checker.CodeHop)
@@ -314,6 +349,15 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 		ch.Close()
 		return nil, hopErr(checker.CodeHop)
 	}
+	newID := h.WaitID
+	if newID == nil {
+		newID = func() (string, error) { return randHex(16) }
+	}
+	id, err := newID()
+	if err != nil || !OKWaitID(id) {
+		ch.Close()
+		return nil, hopErr(checker.CodeHop)
+	}
 	var res *HopResult
 	defer func() {
 		if !ok {
@@ -324,7 +368,7 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 			ch.Close()
 		}
 	}()
-	err = sd.StartTransient(ctx, unit, hopUnitProps(uid, exe, ch.Peer(), selinux))
+	err = sd.StartTransient(ctx, unit, hopUnitProps(uid, id, exe, ch.Peer(), selinux))
 	runtime.KeepAlive(ch)
 	ch.ClosePeer()
 	if err != nil {
@@ -335,12 +379,12 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, pfd, err := h.confirm(pid, uid)
+	p, pfd, err := h.confirm(pid, uid, id)
 	if err != nil {
 		return nil, hopErr(checker.CodeHopPid)
 	}
 	ok = true
-	res = &HopResult{Proc: p, Pidfd: pfd, h: h, sd: sd, drop: drop, unit: unit, ch: ch}
+	res = &HopResult{Proc: p, Pidfd: pfd, h: h, sd: sd, drop: drop, uid: uid, id: id, unit: unit, ch: ch}
 	return res, nil
 }
 
@@ -401,9 +445,10 @@ func (h *Hop) readReply(ctx context.Context, sd Systemd, ch replyChan, unit stri
 // the member's own slice: the pid's start time is read, the pidfd opened,
 // the start time read again, then the status and the cgroup, and the pidfd
 // must still refer to a live process. A process of another uid, another
-// user's manager, no manager or a zombie is refused. (The further
+// user's manager, the manager itself, another pass's waiting unit or a zombie
+// is refused. (The further
 // confirmations are C7g2b's.)
-func (h *Hop) confirm(pid int, uid uint32) (Proc, *os.File, error) {
+func (h *Hop) confirm(pid int, uid uint32, id string) (Proc, *os.File, error) {
 	rd := func(name string) ([]byte, error) {
 		return os.ReadFile(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name))
 	}
@@ -436,7 +481,7 @@ func (h *Hop) confirm(pid int, uid uint32) (Proc, *os.File, error) {
 		return fail(errors.New("not the member's"))
 	}
 	cg, err := rd("cgroup")
-	if err != nil || !inUserManager(cgroupPath(string(cg)), uid) {
+	if err != nil || cgroupPath(string(cg)) != waitCgroup(uid, id) {
 		return fail(errors.New("not under the member's manager"))
 	}
 	if err := unix.PidfdSendSignal(fd, 0, nil, 0); err != nil {
@@ -445,30 +490,30 @@ func (h *Hop) confirm(pid int, uid uint32) (Proc, *os.File, error) {
 	return Proc{PID: pid, Start: start}, f, nil
 }
 
-// inWaitingUnit says the process is still the one named and sits in a
-// vettid-checker-wait-<hex>.service cgroup: only a process of the waiting
-// unit is killed by the pidfd, never another process of the member's that
-// the hop may have named (its manager, say).
-func (h *Hop) inWaitingUnit(p Proc) bool {
-	b, err := os.ReadFile(fmt.Sprintf("%s/%d/stat", h.proc(), p.PID))
+// waitCgroup is where the member's manager places the waiting unit: a
+// transient user service goes to app.slice (measured on Ubuntu 26.04,
+// Fedora 45 and Debian 12).
+func waitCgroup(uid uint32, id string) string {
+	u := strconv.FormatUint(uint64(uid), 10)
+	return "/user.slice/user-" + u + ".slice/user@" + u + ".service/app.slice/" + waitPrefix + id + ".service"
+}
+
+// inWaitingUnit says the process is still the one named, the member's (all
+// four uids), and sits in this pass's own waiting unit's cgroup: only that
+// process is killed by the pidfd, never another process of the member's the
+// hop may have named, nor another pass's waiting unit.
+func (h *Hop) inWaitingUnit(p Proc, uid uint32, id string) bool {
+	rd := func(name string) ([]byte, error) {
+		return os.ReadFile(fmt.Sprintf("%s/%d/%s", h.proc(), p.PID, name))
+	}
+	b, err := rd("stat")
 	if err != nil || admincheck.StatStartTime(b) != p.Start {
 		return false
 	}
-	cg, err := os.ReadFile(fmt.Sprintf("%s/%d/cgroup", h.proc(), p.PID))
-	if err != nil {
+	st, err := rd("status")
+	if err != nil || !admincheck.StatusUids(string(st), strconv.FormatUint(uint64(uid), 10)) {
 		return false
 	}
-	path := cgroupPath(string(cg))
-	last := path[strings.LastIndexByte(path, '/')+1:]
-	hex, ok := strings.CutPrefix(last, waitPrefix)
-	hex, ok2 := strings.CutSuffix(hex, ".service")
-	return ok && ok2 && len(hex) == 32
-}
-
-// inUserManager: the cgroup path is below user@<uid>.service of the user's
-// own slice, in a cgroup of its own below it (not the manager's folder).
-func inUserManager(path string, uid uint32) bool {
-	u := strconv.FormatUint(uint64(uid), 10)
-	rest, ok := strings.CutPrefix(path, "/user.slice/user-"+u+".slice/user@"+u+".service/")
-	return ok && rest != "" && !strings.HasPrefix(rest, "/")
+	cg, err := rd("cgroup")
+	return err == nil && OKWaitID(id) && cgroupPath(string(cg)) == waitCgroup(uid, id)
 }

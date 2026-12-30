@@ -40,9 +40,24 @@ const (
 // documented. The hop unit's are HopArgs(uid).
 var HopWaitArgs = []string{"checker", "--hop-wait"}
 
-// HopArgs is the hop program's arguments for a member's uid.
-func HopArgs(uid uint32) []string {
-	return []string{"checker", "--hop-uid", strconv.FormatUint(uint64(uid), 10)}
+// HopArgs is the hop program's arguments for a member's uid and the id of
+// the waiting unit's name, which the checker chose.
+func HopArgs(uid uint32, id string) []string {
+	return []string{"checker", "--hop-uid", strconv.FormatUint(uint64(uid), 10), "--hop-id", id}
+}
+
+// OKWaitID says an id is exactly 32 lowercase hex digits: 128 random bits,
+// what follows "vettid-checker-wait-" in the waiting unit's name.
+func OKWaitID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, c := range []byte(id) {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // WaitUnit is the waiting program in the unit mode: it sleeps until it is
@@ -63,8 +78,9 @@ type HopRun struct {
 	Exe string
 	// UID is the process's own uid; by default os.Getuid.
 	UID func() int
-	// Name makes the waiting unit's name.
-	Name func(prefix string) (string, error)
+	// ID is the waiting unit's name's random part, chosen by the checker (a
+	// hop that picked its own would be the member's choice).
+	ID string
 	// StartBound is how long the member's manager has to run the waiting
 	// unit: WaitStartBound.
 	StartBound time.Duration
@@ -89,8 +105,8 @@ func waitUnitProps(exe string) []Prop {
 	}
 }
 
-// HopMain is `checker --hop-uid <uid>`: the hop with the real seams.
-func HopMain(uid uint32, out *os.File) int { return (&HopRun{Out: out}).Run(uid) }
+// HopMain is `checker --hop-uid <uid> --hop-id <id>`: the hop with the real seams.
+func HopMain(uid uint32, id string, out *os.File) int { return (&HopRun{Out: out, ID: id}).Run(uid) }
 
 // Run is the hop; it returns the exit code.
 func (r *HopRun) Run(told uint32) int {
@@ -100,9 +116,12 @@ func (r *HopRun) Run(told uint32) int {
 	}
 	// It refuses to act for any uid but its own (the checker never trusts
 	// the hop for this, and the bus path is made from the uid alone).
-	if told == 0 || uint32(own()) != told || uint32(os.Geteuid()) != told {
+	if told == 0 || uint32(own()) != told || uint32(os.Geteuid()) != told || !OKWaitID(r.ID) {
 		return hopNoUID
 	}
+	// A checker that is gone before the hop writes must give EPIPE, not a
+	// SIGPIPE that ends the hop before it stops the waiting unit.
+	signal.Ignore(syscall.SIGPIPE)
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer signal.Stop(sigs)
@@ -133,17 +152,7 @@ func (r *HopRun) Run(told uint32) int {
 	}
 	defer drop()
 	defer sd.Close()
-	mkName := r.Name
-	if mkName == nil {
-		mkName = func(p string) (string, error) {
-			s, err := randHex(16)
-			return p + s + ".service", err
-		}
-	}
-	unit, err := mkName(waitPrefix)
-	if err != nil {
-		return hopNoStart
-	}
+	unit := waitPrefix + r.ID + ".service"
 	exe := r.Exe
 	if exe == "" {
 		if exe, err = os.Executable(); err != nil {

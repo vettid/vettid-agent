@@ -29,6 +29,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/vettid/vettid-agent/internal/checker"
 )
 
@@ -303,8 +305,9 @@ func TestRootHopRuns(t *testing.T) {
 			t.Errorf("the waiting process: %s", strings.Join(grepLines(string(st), "Uid", "NoNewPrivs", "CapEff"), " "))
 		}
 		cgp, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
-		if !inUserManager(cgroupPath(string(cgp)), r.uid) {
-			t.Errorf("cgroup %s", cgp)
+		t.Logf("cgroup of the waiting process: %s", strings.TrimSpace(string(cgp)))
+		if uu := r.userUnits(t); len(uu) != 1 || cgroupPath(string(cgp)) != waitCgroup(r.uid, strings.TrimSuffix(strings.TrimPrefix(uu[0], waitPrefix), ".service")) {
+			t.Errorf("cgroup %s, units %v", cgp, uu)
 		}
 		// the hop unit, as the system manager has it
 		sys := systemUnits(t)
@@ -779,17 +782,93 @@ func TestRootHopHostileReplies(t *testing.T) {
 		_ = start
 	}
 	// the manager's own process is the member's, in a cgroup under its
-	// manager: it passes this check (C7g2b's confirmations are what refuse
-	// it) and is never killed by the checker's end
+	// manager, but it is not this pass's waiting unit: refused, and never
+	// killed by the checker's end
 	r.script(t, fmt.Sprintf("echo 'pid %d'; sleep 100", mp))
-	res, err, _ := r.start(t)
-	if err != nil {
-		t.Fatalf("the manager's own pid: %v", err)
+	if res, err, _ := r.start(t); res != nil || HopCode(err) != checker.CodeHopPid {
+		t.Errorf("the manager's own pid: %v %v", res, err)
 	}
-	res.Close()
 	if syscall.Kill(mp, 0) != nil {
 		t.Error("the member's manager was killed")
 	}
+	// another pass's waiting process (a real one, from a pass of its own
+	// that is still running): refused, and not killed by this pass's end
+	r.h.Exe = r.exe
+	b, err, _ := r.start(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.script(t, fmt.Sprintf("echo 'pid %d'; sleep 100", b.Proc.PID))
+	if res, err, _ := r.start(t); res != nil || HopCode(err) != checker.CodeHopPid {
+		t.Errorf("another pass's waiting process: %v %v", res, err)
+	}
+	time.Sleep(700 * time.Millisecond)
+	if syscall.Kill(b.Proc.PID, 0) != nil {
+		t.Error("another pass's waiting process was killed")
+	}
+	// ... even by a pass that holds its pidfd and is closed: it is not in
+	// this pass's unit
+	r.h.Exe = r.exe
+	a, err, _ := r.start(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Pidfd.Close()
+	pfd, err := pidfdOf(b.Proc.PID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Proc, a.Pidfd = b.Proc, pfd
+	a.Close()
+	if syscall.Kill(b.Proc.PID, 0) != nil {
+		t.Error("another pass's waiting process was killed by this pass's Close")
+	}
+	b.Close()
+}
+
+func pidfdOf(pid int) (*os.File, error) {
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), "pidfd"), nil
+}
+
+// A checker that is gone before the hop writes: the hop (as the member,
+// really run) does not die of SIGPIPE; it ends by itself with its code and
+// the waiting unit is stopped.
+func TestRootHopCheckerGoneBeforeTheWrite(t *testing.T) {
+	r := newHopRig(t, true)
+	r.dropin(t, "[Service]\nExecStartPre=/bin/sleep 1\n")
+	id, _ := randHex(16)
+	cmd := exec.Command(r.exe, HopArgs(r.uid, id)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: r.uid, Gid: uint32(mustAtoi(t, r.u.Gid))}}
+	rd, wr, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stdout = wr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	wr.Close()
+	rd.Close() // the checker is gone: nothing reads
+	err = cmd.Wait()
+	ee, _ := err.(*exec.ExitError)
+	if ee == nil || ee.ExitCode() != hopNoReply {
+		t.Errorf("the hop ended with %v (signal: %v)", err, ee != nil && ee.Sys().(syscall.WaitStatus).Signaled())
+	}
+	if d, left := r.gone(t, 5*time.Second); left != nil {
+		t.Errorf("left after %v: %v", d, left)
+	}
+}
+
+func mustAtoi(t *testing.T, s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 func grepLines(s string, prefixes ...string) []string {

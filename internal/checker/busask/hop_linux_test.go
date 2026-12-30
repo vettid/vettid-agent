@@ -55,7 +55,7 @@ func procFor(t *testing.T, uids, cgroup string) string {
 const uid1 = 1001
 
 func cg(uid int) string {
-	return fmt.Sprintf("0::/user.slice/user-%d.slice/user@%d.service/app.slice/vettid-checker-wait-x.service\n", uid, uid)
+	return fmt.Sprintf("0::/user.slice/user-%d.slice/user@%d.service/app.slice/vettid-checker-wait-%s.service\n", uid, uid, testWaitID)
 }
 
 func uidsOf(uid int) string { return fmt.Sprintf("%d\t%d\t%d\t%d", uid, uid, uid, uid) }
@@ -81,7 +81,8 @@ func newRig(t *testing.T) *rig {
 			r.ch = c.(*pipeChan)
 			return c, err
 		},
-		Name: func(p string) (string, error) { return p + "abc.service", nil },
+		Name:   func(p string) (string, error) { return p + "abc.service", nil },
+		WaitID: func() (string, error) { return testWaitID, nil },
 	}
 	return r
 }
@@ -185,7 +186,7 @@ func TestHopUnitProps(t *testing.T) {
 	}
 	ex, ok := m["ExecStart"].([]ExecStart)
 	if !ok || len(ex) != 1 || ex[0].Path != "/usr/local/bin/vettid-agent" ||
-		!slices.Equal(ex[0].Argv, []string{"/usr/local/bin/vettid-agent", "checker", "--hop-uid", "1001"}) || ex[0].IgnoreFailure {
+		!slices.Equal(ex[0].Argv, []string{"/usr/local/bin/vettid-agent", "checker", "--hop-uid", "1001", "--hop-id", testWaitID}) || ex[0].IgnoreFailure {
 		t.Errorf("ExecStart %#v", m["ExecStart"])
 	}
 	// None of what would hide or block the member's bus, no session.
@@ -197,8 +198,10 @@ func TestHopUnitProps(t *testing.T) {
 	}
 }
 
-// Under SELinux the hop takes the context of the member's manager.
-func TestHopSELinuxContext(t *testing.T) {
+// selinuxRig is a rig whose manager is the test's own process, with a
+// selinuxfs and a /proc of its own that carry the manager's context.
+func selinuxRig(t *testing.T, ctxText string) (*rig, string) {
+	t.Helper()
 	r := newRig(t)
 	root := t.TempDir()
 	fs := filepath.Join(root, "fs")
@@ -209,19 +212,11 @@ func TestHopSELinuxContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.h.SELinuxFS = fs
-	pdir := filepath.Join(root, "proc", "700", "attr")
-	if err := os.MkdirAll(pdir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	ctxText := "unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023"
-	if err := os.WriteFile(filepath.Join(pdir, "current"), []byte(ctxText+"\x00"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	r.sd.states["user@1001.service"] = UnitState{Active: "active", Sub: "running", MainPID: uint32(os.Getpid())}
 	own := r.h.Proc
 	r.h.Proc = filepath.Join(root, "proc")
-	// the manager's own folder is read from the proc root, the reply's pid
-	// from a second root with the same name for the test's own pid
-	if err := os.MkdirAll(filepath.Join(r.h.Proc, fmt.Sprint(os.Getpid())), 0o755); err != nil {
+	pdir := filepath.Join(r.h.Proc, fmt.Sprint(os.Getpid()))
+	if err := os.MkdirAll(filepath.Join(pdir, "attr"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	for _, n := range []string{"stat", "status", "cgroup"} {
@@ -229,10 +224,21 @@ func TestHopSELinuxContext(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(r.h.Proc, fmt.Sprint(os.Getpid()), n), b, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(pdir, n), b, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(pdir, "attr", "current"), []byte(ctxText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return r, pdir
+}
+
+// Under SELinux the hop takes the context of the member's manager, read
+// while the process is held through a pidfd and found to be the member's.
+func TestHopSELinuxContext(t *testing.T) {
+	ctxText := "unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023"
+	r, _ := selinuxRig(t, ctxText+"\x00")
 	r.replyWith(t, HopReplyLine(os.Getpid()))
 	res, err := r.h.Start(context.Background(), uid1)
 	if err != nil {
@@ -245,27 +251,35 @@ func TestHopSELinuxContext(t *testing.T) {
 	if m["SELinuxContext"] != ctxText {
 		t.Errorf("SELinuxContext %v", m["SELinuxContext"])
 	}
-	// A context that can't be read where SELinux is on, or is not made of
-	// what a context is: could not check, nothing started.
-	for _, bad := range []string{"", "a b:c:d:e", "x;y:a:b:c", strings.Repeat("a:", 200), "nocolons"} {
-		r2 := newRig(t)
-		r2.h.SELinuxFS = fs
-		r2.h.Proc = r.h.Proc
-		if err := os.WriteFile(filepath.Join(pdir, "current"), []byte(bad), 0o644); err != nil {
-			t.Fatal(err)
-		}
+	// A context that is not made of what a context is, or that begins with
+	// a "-" (which would mean "ignore a failure"): could not check, nothing
+	// started.
+	for _, bad := range []string{"", "a b:c:d:e", "x;y:a:b:c", strings.Repeat("a:", 200), "nocolons", "-u:r:t:s0", "-a:b:c:d", ":a:b:c", "1u:r:t:s0"} {
+		r2, _ := selinuxRig(t, bad)
 		if _, err := r2.h.Start(context.Background(), uid1); HopCode(err) != checker.CodeHop || len(r2.sd.started) != 0 {
 			t.Errorf("%q: %v, started %d", bad, err, len(r2.sd.started))
 		}
 	}
-	// the manager's attr file missing under SELinux
-	if err := os.Remove(filepath.Join(pdir, "current")); err != nil {
+	// the manager's process is not the member's: another uid
+	r3, pdir := selinuxRig(t, ctxText)
+	if err := os.WriteFile(filepath.Join(pdir, "status"), []byte("Uid:\t0\t0\t0\t0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r3 := newRig(t)
-	r3.h.SELinuxFS, r3.h.Proc = fs, r.h.Proc
 	if _, err := r3.h.Start(context.Background(), uid1); HopCode(err) != checker.CodeHop || len(r3.sd.started) != 0 {
+		t.Errorf("another uid: %v", err)
+	}
+	// the manager's process is gone (no folder), or has no pidfd to open
+	r4, pdir4 := selinuxRig(t, ctxText)
+	if err := os.Remove(filepath.Join(pdir4, "attr", "current")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r4.h.Start(context.Background(), uid1); HopCode(err) != checker.CodeHop || len(r4.sd.started) != 0 {
 		t.Errorf("no attr: %v", err)
+	}
+	r5, _ := selinuxRig(t, ctxText)
+	r5.sd.states["user@1001.service"] = UnitState{Active: "active", Sub: "running", MainPID: 4194303}
+	if _, err := r5.h.Start(context.Background(), uid1); HopCode(err) != checker.CodeHop || len(r5.sd.started) != 0 {
+		t.Errorf("no such process: %v", err)
 	}
 }
 
@@ -570,27 +584,78 @@ func TestHopNamesAreRandom(t *testing.T) {
 	rb.Close()
 }
 
-// Only a process in a vettid-checker-wait-<32 hex>.service cgroup, and still
-// the process named, is killed by the pidfd at the end.
+// Only a process in this pass's own waiting unit's cgroup, the member's,
+// and still the process named, is killed by the pidfd at the end; not the
+// manager's, not another pass's waiting unit.
 func TestInWaitingUnit(t *testing.T) {
-	hex := strings.Repeat("ab", 16)
-	wait := "0::/user.slice/user-1001.slice/user@1001.service/app.slice/vettid-checker-wait-" + hex + ".service\n"
+	id := testWaitID
+	other := strings.Repeat("cd", 16)
+	pre := "0::/user.slice/user-1001.slice/user@1001.service/"
 	for cgroup, want := range map[string]bool{
-		wait: true,
-		"0::/user.slice/user-1001.slice/user@1001.service/init.scope\n":                                              false,
-		"0::/user.slice/user-1001.slice/user@1001.service/app.slice/other.service\n":                                 false,
-		"0::/user.slice/user-1001.slice/user@1001.service/app.slice/vettid-checker-wait-" + hex[:30] + ".service\n":  false,
-		"0::/user.slice/user-1001.slice/user@1001.service/app.slice/vettid-checker-wait-" + hex + ".scope\n":         false,
-		"0::/user.slice/user-1001.slice/user@1001.service/app.slice/vettid-checker-wait-" + hex + ".service/child\n": false,
+		pre + "app.slice/vettid-checker-wait-" + id + ".service\n": true,
+		pre + "init.scope\n":                                                                                  false,
+		pre + "app.slice/other.service\n":                                                                     false,
+		pre + "app.slice/vettid-checker-wait-" + other + ".service\n":                                         false, // another pass's
+		pre + "app.slice/vettid-checker-wait-" + id[:30] + ".service\n":                                       false,
+		pre + "app.slice/vettid-checker-wait-" + id + ".scope\n":                                              false,
+		pre + "app.slice/vettid-checker-wait-" + id + ".service/child\n":                                      false,
+		pre + "vettid-checker-wait-" + id + ".service\n":                                                      false, // not in app.slice
+		pre + "background.slice/vettid-checker-wait-" + id + ".service\n":                                     false,
+		"0::/user.slice/user-1002.slice/user@1002.service/app.slice/vettid-checker-wait-" + id + ".service\n": false,
+		"0::/system.slice/vettid-checker-wait-" + id + ".service\n":                                           false,
 		"": false,
 	} {
 		h := &Hop{Proc: procFor(t, uidsOf(uid1), cgroup)}
-		if got := h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 555}); got != want {
+		if got := h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 555}, uid1, id); got != want {
 			t.Errorf("%q: %v", cgroup, got)
 		}
 	}
-	h := &Hop{Proc: procFor(t, uidsOf(uid1), wait)}
-	if h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 556}) {
+	good := pre + "app.slice/vettid-checker-wait-" + id + ".service\n"
+	h := &Hop{Proc: procFor(t, uidsOf(uid1), good)}
+	if h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 556}, uid1, id) {
 		t.Error("another start time")
 	}
+	if h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 555}, uid1, "") || h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 555}, uid1, strings.ToUpper(id)) {
+		t.Error("a bad id")
+	}
+	// the uids are checked again at the end
+	h = &Hop{Proc: procFor(t, uidsOf(0), good)}
+	if h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 555}, uid1, id) {
+		t.Error("another uid")
+	}
+}
+
+// What the hop names must be this pass's own waiting unit, exactly: the
+// manager's own process, another pass's waiting unit and a non-hex name are
+// refused, and a Close never kills another pass's waiting process.
+func TestHopPidMustBeThisPassesWaitingUnit(t *testing.T) {
+	pre := "0::/user.slice/user-1001.slice/user@1001.service/"
+	other := strings.Repeat("cd", 16)
+	for name, cgroup := range map[string]string{
+		"the manager's init.scope":                pre + "init.scope\n",
+		"another pass's waiting unit":             pre + "app.slice/vettid-checker-wait-" + other + ".service\n",
+		"a non-hex suffix":                        pre + "app.slice/vettid-checker-wait-" + strings.Repeat("zz", 16) + ".service\n",
+		"another app":                             pre + "app.slice/gnome-shell.service\n",
+		"this pass's unit, outside the app slice": pre + "vettid-checker-wait-" + testWaitID + ".service\n",
+	} {
+		r := newRig(t)
+		r.h.Proc = procFor(t, uidsOf(uid1), cgroup)
+		r.replyWith(t, HopReplyLine(os.Getpid()))
+		res, err := r.h.Start(context.Background(), uid1)
+		if res != nil || HopCode(err) != checker.CodeHopPid {
+			t.Errorf("%s: %v %v", name, res, err)
+		}
+		r.checkEnded(t)
+	}
+	// Close of a pass that was given a process in another pass's unit does
+	// not kill it: only a process in its own unit is killed. (The process
+	// here is this test's own: it is still there afterwards.)
+	r := newRig(t)
+	r.replyWith(t, HopReplyLine(os.Getpid()))
+	res, err := r.h.Start(context.Background(), uid1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.h.Proc = procFor(t, uidsOf(uid1), pre+"app.slice/vettid-checker-wait-"+other+".service\n") // it moved to another unit
+	res.Close()                                                                                  // would kill this process if it were its own and stayed
 }

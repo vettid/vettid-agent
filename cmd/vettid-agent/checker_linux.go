@@ -28,6 +28,7 @@ func runChecker(args []string, _, stderr io.Writer) int {
 	// (AGENT-LINUX-RUNTIME §11.4): the hop runs as the member under a
 	// transient system unit of the checker's; neither is for people.
 	hopUID := fs.Uint64("hop-uid", 0, "")
+	hopID := fs.String("hop-id", "", "")
 	hopWait := fs.Bool("hop-wait", false, "")
 	fs.Usage = func() { fmt.Fprintln(stderr, "Usage: vettid-agent checker --name NAME (started by systemd only)") }
 	if err := fs.Parse(args); err != nil {
@@ -39,11 +40,11 @@ func runChecker(args []string, _, stderr io.Writer) int {
 	if *wait && fs.NArg() == 0 && *name == "" {
 		return busask.Wait(os.Stdout)
 	}
-	if *hopWait && fs.NArg() == 0 && *name == "" && !*wait && *hopUID == 0 {
+	if *hopWait && fs.NArg() == 0 && *name == "" && !*wait && *hopUID == 0 && *hopID == "" {
 		return busask.WaitUnit()
 	}
 	if *hopUID != 0 && *hopUID <= math.MaxUint32 && fs.NArg() == 0 && *name == "" && !*wait && !*hopWait {
-		return busask.HopMain(uint32(*hopUID), os.Stdout)
+		return busask.HopMain(uint32(*hopUID), *hopID, os.Stdout)
 	}
 	if fs.NArg() != 0 || !channel.ValidName(*name) {
 		fs.Usage()
