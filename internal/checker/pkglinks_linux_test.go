@@ -216,11 +216,11 @@ func TestJudgeLinksRelative(t *testing.T) {
 	if g := checkLink(t, f.checker(), actionsDir+"/viaalt.policy"); g.Status != PkgOK {
 		t.Errorf("a relative link through alternatives: %q %q", g.Status, g.Detail)
 	}
+	// a ".." after a name is refused, even where it would clean to a place
+	// that counts
 	f.link(actionsDir+"/viaalt2.policy", "../../../../etc/alternatives/../alternatives/rl")
 	f.own("fw", actionsDir+"/viaalt2.policy", "", false)
-	if g := checkLink(t, f.checker(), actionsDir+"/viaalt2.policy"); g.Status != PkgOK {
-		t.Errorf("a clean-able link: %q %q", g.Status, g.Detail)
-	}
+	wantOutside(t, checkLink(t, f.checker(), actionsDir+"/viaalt2.policy"), actionsDir+"/viaalt2.policy")
 	// a relative link in /etc/alternatives (a relative step there) is
 	// compared as it is written
 	f.link(actionsDir+"/r2.policy", altDir+"/rl2")
@@ -228,6 +228,55 @@ func TestJudgeLinksRelative(t *testing.T) {
 	f.own("fw", actionsDir+"/r2.policy", "", false)
 	if g := checkLink(t, f.checker(), actionsDir+"/r2.policy"); g.Status != PkgOK {
 		t.Errorf("a relative step in /etc/alternatives: %q %q", g.Status, g.Detail)
+	}
+}
+
+// A ".." after a name in a link's target is refused: with a folder on the way
+// that is not there yet, the text and the disk disagree, and a folder made
+// later would lead to a file nothing watched.
+func TestJudgeLinksDotDotAfterName(t *testing.T) {
+	f, c := altFixture(t)
+	f.install("fw", "/home/m/keep", "c")
+	// the attack: an alternatives link whose target climbs out of a folder
+	// that does not exist, to a place in a watched folder that no package owns
+	if err := os.Remove(filepath.Join(f.root, altDir, "x.policy")); err != nil {
+		t.Fatal(err)
+	}
+	f.link(altDir+"/x.policy", "/home/m/foo/../../../usr/share/polkit-1/actions/x.choice")
+	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/x.policy")
+	// a folder that does exist does not change that (a ".." after a name)
+	if err := os.MkdirAll(filepath.Join(f.root, "home/m/foo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/x.policy")
+	// in an absolute target in a watched folder, and a relative one
+	f.install("fw", actionsDir+"/t.choice", policyXML("t.act", "no", "no", "yes"))
+	f.link(actionsDir+"/a.policy", "/usr/share/polkit-1/actions/../actions/t.choice")
+	f.own("fw", actionsDir+"/a.policy", "", false)
+	wantOutside(t, checkLink(t, c, actionsDir+"/a.policy"), actionsDir+"/a.policy")
+	f.link(actionsDir+"/b.policy", "sub/../t.choice")
+	f.own("fw", actionsDir+"/b.policy", "", false)
+	wantOutside(t, checkLink(t, c, actionsDir+"/b.policy"), actionsDir+"/b.policy")
+	// a target that only climbs, or has a ".", is as before
+	f.link(actionsDir+"/d.policy", "./t.choice")
+	f.own("fw", actionsDir+"/d.policy", "", false)
+	if g := checkLink(t, c, actionsDir+"/d.policy"); g.Status != PkgOK {
+		t.Errorf("dot: %q %q", g.Status, g.Detail)
+	}
+}
+
+// Where the walk stopped at something missing must be the place the check
+// worked out: a folder on the way that is missing is outside.
+func TestJudgeLinksMissingFolderOnTheWay(t *testing.T) {
+	f := newFakeSys(t)
+	f.link(actionsDir+"/m.policy", "/usr/share/polkit-1/actions/nodir/x.choice")
+	f.own("fw", actionsDir+"/m.policy", "", false)
+	wantOutside(t, checkLink(t, f.checker(), actionsDir+"/m.policy"), "/usr/share/polkit-1/actions/nodir/x.choice")
+	// the target itself missing, in the watched folder, is dangling as ever
+	f.link(actionsDir+"/n.policy", actionsDir+"/missing.choice")
+	f.own("fw", actionsDir+"/n.policy", "", false)
+	if g := checkLink(t, f.checker(), actionsDir+"/n.policy"); g.Status == PkgLinkOutside {
+		t.Errorf("%q", g.Status)
 	}
 }
 

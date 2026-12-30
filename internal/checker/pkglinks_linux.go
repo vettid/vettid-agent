@@ -33,7 +33,7 @@ import (
 // A link that is met on a folder of the path, so that the chain is not one
 // line of links, is outside too. It returns the alternatives link that
 // counted ("" for none), or the first place that is outside.
-func (c *PkgChecker) judgeLinks(in PkgInput, steps []linkStep, final string, gone bool) (alt, outside string) {
+func (c *PkgChecker) judgeLinks(in PkgInput, steps []linkStep, final string, gone bool, stop string) (alt, outside string) {
 	watched := func(p string) bool {
 		d := path.Dir(p)
 		for _, w := range in.LinkDirs {
@@ -56,11 +56,19 @@ func (c *PkgChecker) judgeLinks(in PkgInput, steps []linkStep, final string, gon
 			return "", loc
 		}
 		t := s.target
+		// A ".." after a name is refused: worked out as text it can leave out
+		// a folder that is not there yet, and a link that is made there later
+		// would lead elsewhere with nothing watched changing. Only a target
+		// that begins by climbing (and a "." anywhere) is the same as text
+		// and on disk.
+		if climbsAfterName(t) {
+			return "", loc
+		}
 		if !path.IsAbs(t) {
 			t = path.Join(path.Dir(s.path), t)
 		}
 		// The place is the lexical one: resolve met every link of the path
-		// as it went, so ".." and "." in a target are resolved as it did,
+		// as it went, so a leading ".." in a target is resolved as it did,
 		// and a chain that does not line up with it is refused above.
 		loc = path.Clean(t)
 		if alt == s.path && !watched(loc) { // the place after it is a watched one, directly
@@ -70,10 +78,34 @@ func (c *PkgChecker) judgeLinks(in PkgInput, steps []linkStep, final string, gon
 	if !gone && final != loc {
 		return "", final
 	}
+	// Where the walk stopped at something missing must be this very place:
+	// otherwise a folder on the way is missing, and made later it would lead
+	// elsewhere.
+	if gone && stop != loc {
+		return "", loc
+	}
 	if !watched(loc) {
 		return "", loc
 	}
 	return alt, ""
+}
+
+// climbsAfterName says whether the link target t has a ".." element after an
+// element that is a name.
+func climbsAfterName(t string) bool {
+	name := false
+	for _, el := range strings.Split(t, "/") {
+		switch el {
+		case "", ".":
+		case "..":
+			if name {
+				return true
+			}
+		default:
+			name = true
+		}
+	}
+	return false
 }
 
 // altCounts says whether the link s, a direct entry of /etc/alternatives,

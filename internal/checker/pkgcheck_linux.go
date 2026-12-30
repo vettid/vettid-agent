@@ -216,10 +216,10 @@ type linkStep struct{ path, target string }
 
 // resolve follows p through its links, one component at a time. steps are
 // the links met, in order; final is the real path. gone says a component or
-// the target is not there.
-func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone bool, err error) {
+// the target is not there, and stop is the place of the component that is not.
+func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone bool, stop string, err error) {
 	if !path.IsAbs(p) || path.Clean(p) != p {
-		return nil, "", false, errUnread
+		return nil, "", false, "", errUnread
 	}
 	rest := strings.Split(strings.TrimPrefix(p, "/"), "/")
 	cur := "/"
@@ -237,20 +237,20 @@ func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone boo
 		var st unix.Stat_t
 		if e := unix.Lstat(c.real(next), &st); e != nil {
 			if errors.Is(e, unix.ENOENT) { // ENOTDIR and the rest are not "gone"
-				return steps, "", true, nil
+				return steps, "", true, next, nil
 			}
-			return nil, "", false, errUnread
+			return nil, "", false, "", errUnread
 		}
 		if st.Mode&unix.S_IFMT != unix.S_IFLNK {
 			cur = next
 			continue
 		}
 		if len(steps) >= maxPkgLinks {
-			return nil, "", false, ErrPkgLoop
+			return nil, "", false, "", ErrPkgLoop
 		}
 		t, e := os.Readlink(c.real(next))
 		if e != nil || t == "" {
-			return nil, "", false, errUnread
+			return nil, "", false, "", errUnread
 		}
 		steps = append(steps, linkStep{next, t})
 		parts := strings.Split(t, "/")
@@ -259,7 +259,7 @@ func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone boo
 		}
 		rest = append(parts, rest...)
 	}
-	return steps, cur, false, nil
+	return steps, cur, false, "", nil
 }
 
 // digestFile reads the regular file at real path rp (O_NOFOLLOW,
@@ -348,7 +348,7 @@ func ctxOr(ctx context.Context, err error) error {
 func (c *PkgChecker) Manager(ctx context.Context) (PkgBackend, error) {
 	prog := ""
 	for _, p := range c.Polkitd {
-		_, final, gone, err := c.resolve(p)
+		_, final, gone, _, err := c.resolve(p)
 		if err != nil {
 			return nil, err
 		}
@@ -437,7 +437,7 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 			return b, nil, err
 		}
 		pl := plan{in: in}
-		steps, final, gone, err := c.resolve(in.Path)
+		steps, final, gone, stop, err := c.resolve(in.Path)
 		switch {
 		case errors.Is(err, ErrPkgLoop):
 			pl.stat = PkgLoop
@@ -448,7 +448,7 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 			// is not there: a dangling link no package lists is unowned.
 			pl.steps, pl.final = steps, final
 			if in.Kind == PkgPolicy && len(in.LinkDirs) > 0 {
-				if pl.alt, pl.bad = c.judgeLinks(in, steps, final, gone); pl.bad != "" {
+				if pl.alt, pl.bad = c.judgeLinks(in, steps, final, gone, stop); pl.bad != "" {
 					pl.stat = PkgLinkOutside
 					plans[i] = pl
 					continue
