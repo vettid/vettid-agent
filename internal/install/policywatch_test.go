@@ -22,8 +22,21 @@ func TestPolicyCheckWatchHasTheHelpers(t *testing.T) {
 			t.Errorf("helper %s is not watched", p)
 		}
 	}
-	if got := policyCheckWatchText([]string{"/a b/h%x", `/c\d`, "/bad\\"}); !strings.Contains(got, "PathChanged=/a b/h%%x\n") || !strings.Contains(got, `PathChanged=/c\d`+"\n") || strings.Contains(got, "/bad") {
-		t.Errorf("escaping:\n%s", got)
+	if text == "" {
+		t.Error("the fixed helper list can't be held by the unit")
+	}
+	if got, err := policyCheckWatchUnit(); err != nil || got != text {
+		t.Errorf("the unit for writing: %v", err)
+	}
+	got, err := policyCheckWatchText([]string{"/a b/h%x", `/c\d`})
+	if err != nil || !strings.Contains(got, "PathChanged=/a b/h%%x\n") || !strings.Contains(got, `PathChanged=/c\d`+"\n") {
+		t.Errorf("escaping: %v\n%s", err, got)
+	}
+	// a path the unit can't hold is an error, not a line left out
+	for _, bad := range []string{"/bad\\", "rel", "/x\ny"} {
+		if got, err := policyCheckWatchText([]string{"/ok/h", bad}); err == nil || got != "" {
+			t.Errorf("%q: %v %q", bad, err, got)
+		}
 	}
 }
 

@@ -149,13 +149,25 @@ var polkitBases = []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/p
 // one), so the line costs nothing there and a folder that appears later is
 // watched at once. The package check counts such a link only when the unit it
 // runs under has this line (chosen; not in the spec).
+//
+// It is "" if a helper's path can't be held by a unit file (the list is fixed
+// and none is such, a test says so); the unit is written by
+// policyCheckWatchUnit, which refuses with an error instead.
 func PolicyCheckWatchText() string {
+	t, _ := policyCheckWatchText(checker.HelperPrograms())
+	return t
+}
+
+// policyCheckWatchUnit is the text of the unit for writing it: an error if a
+// helper's path can't be held (it is never left out silently).
+func policyCheckWatchUnit() (string, error) {
 	return policyCheckWatchText(checker.HelperPrograms())
 }
 
 // policyCheckWatchText is PolicyCheckWatchText for the given helper programs
-// (tests give their own).
-func policyCheckWatchText(helpers []string) string {
+// (tests give their own). A helper whose path a unit file can't hold is an
+// error: a program left out of the watch would go unseen.
+func policyCheckWatchText(helpers []string) (string, error) {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	w("[Unit]")
@@ -170,7 +182,7 @@ func policyCheckWatchText(helpers []string) string {
 	for _, p := range helpers {
 		v, ok := unitPathValue(p)
 		if !ok {
-			continue
+			return "", fmt.Errorf("the policy check's path unit can't hold the helper path %q", p)
 		}
 		w("PathChanged=%s", v)
 	}
@@ -188,7 +200,7 @@ func policyCheckWatchText(helpers []string) string {
 	w("")
 	w("[Install]")
 	w("WantedBy=paths.target")
-	return b.String()
+	return b.String(), nil
 }
 
 // PolicyCheckServiceText is vettid-policycheck.service
