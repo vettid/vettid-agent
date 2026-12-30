@@ -488,10 +488,11 @@ func (h *Helper) killFailed(cg *RunCgroup) bool {
 	if gone {
 		return false
 	}
+	result := ResultKillFailed
 	if gerr != nil {
-		err = errors.Join(err, gerr)
+		result = endResult(gerr)
 	}
-	h.cfg.Log.Warn("a run that was to end at once could not be killed", "code", CodeHiddenPath, "error", err.Error())
+	h.cfg.Log.Warn(MsgRunNotKilled, "code", CodeHiddenPath, "result", result)
 	h.unkillable.Store(true)
 	return true
 }
@@ -514,6 +515,22 @@ func (h *Helper) verifyEnded(cg *RunCgroup) {
 	if err == nil || errors.Is(err, os.ErrClosed) || errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	h.cfg.Log.Warn("a run that was ended at once is still there", "code", CodeHiddenPath, "error", err.Error())
+	h.cfg.Log.Warn(MsgRunNotEnded, "code", CodeHiddenPath, "result", endResult(err))
 	h.unkillable.Store(true)
+}
+
+// endResult is the log's fixed word for why a run's end could not be
+// shown: never the error's text, which can name a path.
+func endResult(err error) string {
+	switch {
+	case errors.Is(err, errStillPopulated):
+		return ResultPopulated
+	case errors.Is(err, errEventsOpen):
+		return ResultEventsOpenFailed
+	case errors.Is(err, errEventsRead):
+		return ResultEventsReadFailed
+	case errors.Is(err, errNoPopulatedLine):
+		return ResultNoPopulatedLine
+	}
+	return ResultOther
 }

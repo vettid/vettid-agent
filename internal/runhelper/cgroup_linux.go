@@ -302,7 +302,7 @@ func (r *RunCgroup) populated() (bool, error) {
 		f, err = r.file("cgroup.events", os.O_RDONLY)
 	}
 	if err != nil {
-		return false, gone(err)
+		return false, fmt.Errorf("%w: %w", errEventsOpen, gone(err))
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
@@ -312,10 +312,19 @@ func (r *RunCgroup) populated() (bool, error) {
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return false, gone(err)
+		return false, fmt.Errorf("%w: %w", errEventsRead, gone(err))
 	}
-	return false, errors.New("cgroup.events has no populated line")
+	return false, errNoPopulatedLine
 }
+
+// The failures of a check of cgroup.events, which endResult names in the
+// log by a fixed word.
+var (
+	errEventsOpen      = errors.New("cgroup.events could not be opened")
+	errEventsRead      = errors.New("cgroup.events could not be read")
+	errNoPopulatedLine = errors.New("cgroup.events has no populated line")
+	errStillPopulated  = errors.New("the run's cgroup is not empty")
+)
 
 // gone reports whether the cgroup has nothing left because it is closed, or
 // because cgroup.events of the folder the helper holds open says that it
@@ -351,7 +360,7 @@ func (r *RunCgroup) Empty() error {
 			return nil
 		}
 		if time.Now().After(end) {
-			return errors.New("the run's cgroup is not empty")
+			return errStillPopulated
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
