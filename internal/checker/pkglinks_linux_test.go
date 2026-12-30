@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -633,5 +634,66 @@ func TestJudgeLinksAlternativesTargetIsReadAgain(t *testing.T) {
 	// a name that is not the one of an entry
 	if c.altCounts(linkStep{path: altDir + "/nothere", target: good.target}) {
 		t.Error("a link that is not there counted")
+	}
+}
+
+// The stop rule in the real round: a chain into /run/polkit-1/actions while
+// /run/polkit-1 is missing stops at a folder on the way, not at the place the
+// target names, so it is outside, with that place.
+func TestPackagePolicyLinkIntoMissingRunFolderIsOutside(t *testing.T) {
+	f := newFakeSys(t)
+	f.link(actionsDir+"/r.policy", "/run/polkit-1/actions/r.policy")
+	f.own("fw", actionsDir+"/r.policy", "", false)
+	p := f.checker().PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
+	if !slicesHas(p.NotChecked, CodePkgLinkOutside) || p.Detail != "/run/polkit-1/actions/r.policy" {
+		t.Errorf("%+v", p)
+	}
+}
+
+// No rules.d folder in the real round: a .policy file that leads into one is
+// outside, though the path unit watches rules.d.
+func TestPackagePolicyLinkIntoRulesDIsOutside(t *testing.T) {
+	f := newFakeSys(t)
+	f.install("fw", "/etc/polkit-1/rules.d/k.policy", policyXML("k.act", "no", "no", "yes"))
+	f.link(actionsDir+"/k.policy", "/etc/polkit-1/rules.d/k.policy")
+	f.own("fw", actionsDir+"/k.policy", "", false)
+	p := f.checker().PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
+	if !slicesHas(p.NotChecked, CodePkgLinkOutside) || p.Detail != "/etc/polkit-1/rules.d/k.policy" {
+		t.Errorf("%+v", p)
+	}
+}
+
+// The skip of an outside .policy file with no yes depends on this: the
+// digest D follows the link and hashes the file wherever it is, so a yes
+// written into it later changes D, which the run-start comparison sees.
+func TestDigestCoversAnOutsidePolicyFile(t *testing.T) {
+	root := t.TempDir()
+	actions := filepath.Join(root, "usr/share/polkit-1/actions")
+	other := filepath.Join(root, "usr/share/other")
+	for _, d := range []string{actions, other} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(other, "n.policy")
+	if err := os.WriteFile(file, []byte(policyXML("n.act", "no", "no", "no")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(file, filepath.Join(actions, "n.policy")); err != nil {
+		t.Fatal(err)
+	}
+	digest := func() string {
+		d, _, err := Digest(InputsUnder(root), func() int64 { return 0 }, int64(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	before := digest()
+	if err := os.WriteFile(file, []byte(policyXML("n.act", "no", "no", "yes")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if after := digest(); after == before {
+		t.Error("a yes written into the outside file left D as it was")
 	}
 }
