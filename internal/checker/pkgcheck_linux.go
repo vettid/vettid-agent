@@ -145,7 +145,7 @@ type PkgInput struct {
 	// result.
 	Keep bool
 	// LinkDirs, when set, are the folders the policy check's path unit
-	// watches (the actions and rules.d folders): a `.policy` file that is a
+	// watches for a `.policy` file's chain (the actions folders): a file that is a
 	// link counts only if every step of its chain is in one of them, or
 	// passes under judgeLinks' rule for /etc/alternatives. Nil: not judged.
 	LinkDirs []string
@@ -429,6 +429,7 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		stat  PkgStatus
 		alt   string // the link in /etc/alternatives that counts, if any
 		bad   string
+		gone  bool
 	}
 	plans := make([]plan, len(inputs))
 	want := map[string]bool{}
@@ -446,7 +447,7 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		default:
 			// A link met on the way is judged even when what it leads to
 			// is not there: a dangling link no package lists is unowned.
-			pl.steps, pl.final = steps, final
+			pl.steps, pl.final, pl.gone = steps, final, gone
 			if in.Kind == PkgPolicy && len(in.LinkDirs) > 0 {
 				if pl.alt, pl.bad = c.judgeLinks(in, steps, final, gone, stop); pl.bad != "" {
 					pl.stat = PkgLinkOutside
@@ -483,6 +484,16 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		}
 		out[i] = c.judge(ctx, b, db, pl.in, pl.steps, pl.final, pl.stat, pl.alt)
 		out[i].Detail = pl.bad
+		// A file outside the watched folders is not judged against the
+		// database, but its content is read when asked for (and the file is
+		// there): a `.policy` file that holds no yes needs no watch, and the
+		// caller skips it as it skips any such file. Unread, it stays "not
+		// checked".
+		if pl.bad != "" && pl.in.Keep && !pl.gone {
+			if _, _, _, content, err := digestFile(ctx, c.real(pl.final), "", true); err == nil {
+				out[i].Content = content
+			}
+		}
 	}
 	// A file that stopped on a canceled ctx is not a verdict.
 	if err := ctx.Err(); err != nil {

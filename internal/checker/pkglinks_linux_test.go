@@ -426,3 +426,47 @@ func TestJudgeLinksAlternativesListedLinksAreJudged(t *testing.T) {
 		t.Errorf("leading link listed as a folder: %q", g.Status)
 	}
 }
+
+// A `.policy` file outside the watched folders that holds no yes is skipped
+// as any such file is, and records nothing; one with a yes, one that can't be
+// read and one that is not there stay "link outside".
+func TestPackagePolicyLinkOutsideNoYesIsSkipped(t *testing.T) {
+	round := func(f *fakeSys) AdminPolicy {
+		return f.checker().PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
+	}
+	f := newFakeSys(t)
+	f.install("fw", "/usr/share/other/n.policy", policyXML("n.act", "no", "no", "no"))
+	f.link(actionsDir+"/n.policy", "/usr/share/other/n.policy")
+	f.own("fw", actionsDir+"/n.policy", "", false)
+	p := round(f)
+	if slicesHas(p.NotChecked, CodePkgLinkOutside) || p.Detail != "" || len(p.Admin) != 0 || len(p.Files) != 0 {
+		t.Errorf("no yes, outside: %+v", p)
+	}
+	// the same file in the watched folder gives the same (skipped, no records)
+	g := newFakeSys(t)
+	g.install("fw", actionsDir+"/n.policy", policyXML("n.act", "no", "no", "no"))
+	if q := round(g); len(q.Files) != len(p.Files) || len(q.NotChecked) != len(p.NotChecked) {
+		t.Errorf("inside: %+v", q)
+	}
+	// with a yes: not checked, with the place
+	f.install("fw", "/usr/share/other/y.policy", policyXML("y.act", "no", "no", "yes"))
+	f.link(actionsDir+"/y.policy", "/usr/share/other/y.policy")
+	f.own("fw", actionsDir+"/y.policy", "", false)
+	if p = round(f); !slicesHas(p.NotChecked, CodePkgLinkOutside) || p.Detail != "/usr/share/other/y.policy" {
+		t.Errorf("yes, outside: %+v", p)
+	}
+	// can't be read (a folder, and a file that is not there)
+	h := newFakeSys(t)
+	h.mkdir("usr/share/other/dir")
+	h.link(actionsDir+"/d.policy", "/usr/share/other/dir")
+	h.own("fw", actionsDir+"/d.policy", "", false)
+	if p = round(h); !slicesHas(p.NotChecked, CodePkgLinkOutside) {
+		t.Errorf("unread: %+v", p)
+	}
+	k := newFakeSys(t)
+	k.link(actionsDir+"/e.policy", "/usr/share/other/missing")
+	k.own("fw", actionsDir+"/e.policy", "", false)
+	if p = round(k); !slicesHas(p.NotChecked, CodePkgLinkOutside) {
+		t.Errorf("not there: %+v", p)
+	}
+}

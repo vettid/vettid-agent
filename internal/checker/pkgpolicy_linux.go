@@ -389,7 +389,10 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 				continue
 			}
 			// A `.policy` file that was read and holds no yes is not
-			// checked; one that couldn't be read can't be told, and is.
+			// checked, wherever its chain leads (a file outside the watched
+			// folders is read for this, and goes no further than this
+			// skip: nothing of it is recorded); one that couldn't be read
+			// can't be told, and is.
 			if f.Content != nil && !policyHasYes(f.Content) {
 				continue
 			}
