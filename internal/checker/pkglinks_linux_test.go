@@ -470,3 +470,59 @@ func TestPackagePolicyLinkOutsideNoYesIsSkipped(t *testing.T) {
 		t.Errorf("not there: %+v", p)
 	}
 }
+
+// A detail is written with the code it describes only: the rule-reach detail
+// of the part stands beside its code, the place of a link outside is written
+// where no rule-reach code is in the part, and the format's pairing can't be
+// met by the other code's detail.
+func TestPackagePolicyDetailGoesWithItsCode(t *testing.T) {
+	f := newFakeSys(t)
+	f.install("fw", "/usr/share/other/y.policy", policyXML("y.act", "no", "no", "yes"))
+	f.link(actionsDir+"/y.policy", "/usr/share/other/y.policy")
+	f.own("fw", actionsDir+"/y.policy", "", false)
+	withBase := func(codes []string, detail string) AdminPolicy {
+		base := func(ctx context.Context) AdminPolicy {
+			p := stubBase(ctx)
+			p.NotChecked, p.Detail = codes, detail
+			return p
+		}
+		return f.checker().PackagePolicy(base, InputsUnder(""), nil)(context.Background())
+	}
+	valid := func(p AdminPolicy) error {
+		af := AdminFile{V: 1, Result: p.Result, Policy: p}
+		af.Parts = AdminParts{Groups: UnbuiltPart("groups", 0), Kubernetes: UnbuiltPart("kubernetes", 0), Pam: UnbuiltPart("pam", 0), Snapd: UnbuiltPart("snapd", 0), Sudo: UnbuiltPart("sudo", 0)}
+		_, err := af.Canon().Marshal()
+		return err
+	}
+	// the rule-reach code with its detail first: its detail stays, the link's is not written
+	p := withBase([]string{CodePolicyRuleReachesProcess}, "/etc/polkit-1/rules.d/a.rules:3")
+	if p.Detail != "/etc/polkit-1/rules.d/a.rules:3" || !slicesHas(p.NotChecked, CodePkgLinkOutside) || !slicesHas(p.NotChecked, CodePolicyRuleReachesProcess) {
+		t.Errorf("reach first: %+v", p)
+	}
+	if err := valid(p); err != nil {
+		t.Errorf("reach first: %v", err)
+	}
+	// the rule-reach code without a detail: the link's place is not put on it
+	if p = withBase([]string{CodePolicyRuleReachesProcess}, ""); p.Detail != "" {
+		t.Errorf("reach without detail: %q", p.Detail)
+	}
+	// the link's code alone: its place is the detail
+	if p = withBase([]string{CodePolicyCheck}, ""); p.Detail != "/usr/share/other/y.policy" {
+		t.Errorf("link only: %q", p.Detail)
+	}
+	if err := valid(p); err != nil {
+		t.Errorf("link only: %v", err)
+	}
+	// a detail that came with the part and no rule-reach code to go with
+	// is not kept beside the link's code
+	if p = withBase([]string{CodePolicyCheck}, "/etc/foreign"); p.Detail != "/usr/share/other/y.policy" {
+		t.Errorf("foreign detail: %q", p.Detail)
+	}
+	// two files outside: the first one's place
+	f.install("fw", "/usr/share/other/z.policy", policyXML("z.act", "no", "no", "yes"))
+	f.link(actionsDir+"/z.policy", "/usr/share/other/z.policy")
+	f.own("fw", actionsDir+"/z.policy", "", false)
+	if p = withBase([]string{CodePolicyCheck}, ""); p.Detail != "/usr/share/other/y.policy" {
+		t.Errorf("two outside: %q", p.Detail)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -370,6 +371,18 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 	if r.ended || ended() {
 		return NotCheckedPolicy(CodePolicyDeadline)
 	}
+	// The part's detail belongs to one code, and admin.json's format pairs it
+	// with either of two (the reach of a rule, the place of a link outside),
+	// so a detail is written only together with the code it describes. The
+	// rule: the detail is the first code's that has one. A detail that came
+	// with the part is the rule-reach one and stands only beside that code (it
+	// is dropped otherwise, as the format would pair it with another code);
+	// the place of a link outside is written only where that code is not in
+	// the part, so a rule-reach code with no detail never carries it.
+	reaches := slices.Contains(p.NotChecked, CodePolicyRuleReachesProcess)
+	if !reaches {
+		p.Detail = ""
+	}
 	if r.folderErr {
 		p.NotChecked = append(p.NotChecked, CodePkgFolder)
 	}
@@ -414,7 +427,7 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 				p.Admin = append(p.Admin, CodePkgChanged+":"+name)
 			case PkgLinkOutside:
 				p.NotChecked = append(p.NotChecked, CodePkgLinkOutside)
-				if p.Detail == "" {
+				if p.Detail == "" && !reaches { // the first code's detail stands
 					p.Detail = SafeDetail(f.Detail)
 				}
 			default:
