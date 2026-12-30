@@ -96,6 +96,7 @@ type RunCgroup struct {
 	procRoot string
 	pidfd    func(pid int) (int, error)
 	signal   func(pidfd int, sig unix.Signal) error
+	events   func() (io.ReadCloser, error) // tests: the open of cgroup.events
 }
 
 // NewRun makes <unit>/run-<slot> fresh, with the run's limits, and opens
@@ -277,11 +278,31 @@ func (r *RunCgroup) killProcs() error {
 	return fmt.Errorf("the run's cgroup still has %d processes", left)
 }
 
-// populated reads cgroup.events.
+// populated reads cgroup.events. A cgroup folder the helper holds that has
+// been removed normally answers ENOENT at an open of its files, and ENODEV
+// at the read of one opened before the removal (or, in a narrow race, at
+// the open); both are "not there" (os.ErrNotExist), as for a name that is
+// gone. Any other failure, and a file without a populated line, is an error
+// that the cgroup could not be checked.
 func (r *RunCgroup) populated() (bool, error) {
-	f, err := r.file("cgroup.events", os.O_RDONLY)
+	r.mu.Lock()
+	held := !r.closed && r.fd >= 0
+	r.mu.Unlock()
+	gone := func(err error) error {
+		if held && errors.Is(err, unix.ENODEV) {
+			return fmt.Errorf("the run's cgroup is gone (%v): %w", err, os.ErrNotExist)
+		}
+		return err
+	}
+	var f io.ReadCloser
+	var err error
+	if r.events != nil {
+		f, err = r.events()
+	} else {
+		f, err = r.file("cgroup.events", os.O_RDONLY)
+	}
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("%w: %w", errEventsOpen, gone(err))
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
@@ -290,7 +311,41 @@ func (r *RunCgroup) populated() (bool, error) {
 			return v == "1", nil
 		}
 	}
-	return false, errors.New("cgroup.events has no populated line")
+	if err := sc.Err(); err != nil {
+		return false, fmt.Errorf("%w: %w", errEventsRead, gone(err))
+	}
+	return false, errNoPopulatedLine
+}
+
+// The failures of a check of cgroup.events, which endResult names in the
+// log by a fixed word.
+var (
+	errEventsOpen      = errors.New("cgroup.events could not be opened")
+	errEventsRead      = errors.New("cgroup.events could not be read")
+	errNoPopulatedLine = errors.New("cgroup.events has no populated line")
+	errStillPopulated  = errors.New("the run's cgroup is not empty")
+)
+
+// gone reports whether the cgroup has nothing left because it is closed, or
+// because cgroup.events of the folder the helper holds open says that it
+// has been removed. A folder that is not held, a cgroup that is there
+// (populated or not), and a read that fails in another way are not gone;
+// the error is that of the read.
+func (r *RunCgroup) gone() (bool, error) {
+	r.mu.Lock()
+	closed, held := r.closed, !r.closed && r.fd >= 0
+	r.mu.Unlock()
+	if closed {
+		return true, nil
+	}
+	_, err := r.populated()
+	switch {
+	case errors.Is(err, os.ErrClosed):
+		return true, nil
+	case held && errors.Is(err, os.ErrNotExist):
+		return true, nil
+	}
+	return false, err
 }
 
 // Empty waits up to emptyWait for the cgroup to have no process.
@@ -305,7 +360,7 @@ func (r *RunCgroup) Empty() error {
 			return nil
 		}
 		if time.Now().After(end) {
-			return errors.New("the run's cgroup is not empty")
+			return errStillPopulated
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
