@@ -264,3 +264,40 @@ func TestHopRunRefusals(t *testing.T) {
 		t.Errorf("exit %d", c)
 	}
 }
+
+// A manager that has not taken its name on the member's bus yet is asked
+// again, within the start time; one that never does is a failure.
+func TestHopRunWaitsForTheManagersName(t *testing.T) {
+	uid := os.Getuid()
+	if uid == 0 {
+		t.Skip("the hop is the member's, not root's")
+	}
+	calls := 0
+	sd := &userSD{fakeSD: newFakeSD(), waitStates: []UnitState{{Active: "active", Sub: "running", MainPID: 77}}}
+	sd.onStart = func(f *fakeSD, name string, _ []Prop) error {
+		calls++
+		if calls < 4 {
+			return ErrNoOwner
+		}
+		return nil
+	}
+	h, r, _ := hopRun(t, sd, uint32(uid), uid)
+	h.StartBound = 2 * time.Second
+	done := make(chan int, 1)
+	go func() { done <- h.Run(uint32(uid)) }()
+	_ = r.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 64)
+	if n, err := r.Read(buf); err != nil || string(buf[:n]) != "pid 77\n" || calls != 4 {
+		t.Fatalf("%q %v after %d calls", buf[:n], err, calls)
+	}
+	r.Close()
+	<-done
+
+	sd = &userSD{fakeSD: newFakeSD()}
+	sd.onStart = func(*fakeSD, string, []Prop) error { return ErrNoOwner }
+	h, _, _ = hopRun(t, sd, uint32(uid), uid)
+	start := time.Now()
+	if c := h.Run(uint32(uid)); c != hopNoStart || time.Since(start) > 2*time.Second {
+		t.Errorf("exit %d after %v", c, time.Since(start))
+	}
+}

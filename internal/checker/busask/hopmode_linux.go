@@ -14,6 +14,7 @@ package busask
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/signal"
 	"strconv"
@@ -109,14 +110,28 @@ func (r *HopRun) Run(told uint32) int {
 	// bus's opening and the waiting unit's start (chosen; not in the spec).
 	ctx, cancel := context.WithTimeout(context.Background(), HopBound)
 	defer cancel()
+	// A stop ends the calls that wait on the manager at once (a manager that
+	// hangs answers nobody), and ends the hold.
+	stopped := make(chan struct{})
+	over := make(chan struct{})
+	defer close(over)
+	go func() {
+		select {
+		case <-sigs:
+			close(stopped)
+			cancel()
+		case <-over:
+		}
+	}()
 	open := r.Open
 	if open == nil {
 		open = OpenUserSystemd
 	}
-	sd, err := open(ctx, told)
+	sd, drop, err := openBounded(HopBound, func(c context.Context) (Systemd, error) { return open(c, told) })
 	if err != nil {
 		return hopNoBus
 	}
+	defer drop()
 	defer sd.Close()
 	mkName := r.Name
 	if mkName == nil {
@@ -145,8 +160,23 @@ func (r *HopRun) Run(told uint32) int {
 		}
 	}()
 	started = true // the call may have taken effect, even if it errors
-	if err := sd.StartTransient(ctx, unit, waitUnitProps(exe)); err != nil {
-		return hopNoStart
+	// A manager that has only just started has not taken its name on the
+	// member's bus yet: the call is repeated while the bus says so, within
+	// the time for the waiting unit's start.
+	startBy := time.Now().Add(r.startBound())
+	for {
+		err = sd.StartTransient(ctx, unit, waitUnitProps(exe))
+		if err == nil {
+			break
+		}
+		if !(errors.Is(err, ErrNoOwner) || isNoService(err)) || time.Now().After(startBy) {
+			return hopNoStart
+		}
+		select {
+		case <-ctx.Done():
+			return hopNoStart
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	pid, ok := r.waitRunning(ctx, sd, unit)
 	if !ok {
@@ -157,19 +187,22 @@ func (r *HopRun) Run(told uint32) int {
 	}
 	// Wait for the checker to go (the channel has no reader: POLLERR), for a
 	// stop, or for the waiting unit to end.
-	r.hold(sigs, sd, unit)
+	r.hold(stopped, sd, unit)
 	return hopOK
+}
+
+func (r *HopRun) startBound() time.Duration {
+	if r.StartBound == 0 {
+		return WaitStartBound
+	}
+	return r.StartBound
 }
 
 // waitRunning polls the waiting unit until it is active and running with a
 // pid, within WaitStartBound (chosen; not in the spec). A unit that failed,
 // ended or is not there is a failure at once.
 func (r *HopRun) waitRunning(ctx context.Context, sd Systemd, unit string) (int, bool) {
-	b := r.StartBound
-	if b == 0 {
-		b = WaitStartBound
-	}
-	ctx, cancel := context.WithTimeout(ctx, b)
+	ctx, cancel := context.WithTimeout(ctx, r.startBound())
 	defer cancel()
 	for {
 		st, err := sd.State(ctx, unit)
@@ -195,11 +228,11 @@ func (r *HopRun) waitRunning(ctx context.Context, sd Systemd, unit string) (int,
 
 // hold returns when the checker has gone (no reader on the channel), when a
 // stop signal comes, or when the waiting unit is no longer there.
-func (r *HopRun) hold(sigs chan os.Signal, sd Systemd, unit string) {
+func (r *HopRun) hold(stopped chan struct{}, sd Systemd, unit string) {
 	last := time.Now()
 	for {
 		select {
-		case <-sigs:
+		case <-stopped:
 			return
 		default:
 		}

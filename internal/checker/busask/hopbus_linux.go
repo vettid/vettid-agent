@@ -12,6 +12,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -193,4 +194,23 @@ func usecProp(name string, v uint64) Prop {
 }
 func execProp(path string, argv ...string) Prop {
 	return Prop{"ExecStart", dbus.MakeVariant([]ExecStart{{Path: path, Argv: argv}})}
+}
+
+// openBounded opens a connection that lives until the returned cancel is
+// called, not until a deadline: godbus closes a connection when the context
+// it was opened under ends, and the units must still be stopped after the
+// hop's time has run out. Only the opening itself is bounded.
+func openBounded[T any](bound time.Duration, open func(ctx context.Context) (T, error)) (T, context.CancelFunc, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(bound, cancel)
+	v, err := open(ctx)
+	if !timer.Stop() && err == nil {
+		err = context.DeadlineExceeded // the timer ended it as it was opened
+	}
+	if err != nil {
+		cancel()
+		var zero T
+		return zero, nil, err
+	}
+	return v, cancel, nil
 }

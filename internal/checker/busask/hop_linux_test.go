@@ -569,3 +569,28 @@ func TestHopNamesAreRandom(t *testing.T) {
 	}
 	rb.Close()
 }
+
+// Only a process in a vettid-checker-wait-<32 hex>.service cgroup, and still
+// the process named, is killed by the pidfd at the end.
+func TestInWaitingUnit(t *testing.T) {
+	hex := strings.Repeat("ab", 16)
+	wait := "0::/user.slice/user-1001.slice/user@1001.service/app.slice/vettid-checker-wait-" + hex + ".service\n"
+	for cgroup, want := range map[string]bool{
+		wait: true,
+		"0::/user.slice/user-1001.slice/user@1001.service/init.scope\n":                                              false,
+		"0::/user.slice/user-1001.slice/user@1001.service/app.slice/other.service\n":                                 false,
+		"0::/user.slice/user-1001.slice/user@1001.service/app.slice/vettid-checker-wait-" + hex[:30] + ".service\n":  false,
+		"0::/user.slice/user-1001.slice/user@1001.service/app.slice/vettid-checker-wait-" + hex + ".scope\n":         false,
+		"0::/user.slice/user-1001.slice/user@1001.service/app.slice/vettid-checker-wait-" + hex + ".service/child\n": false,
+		"": false,
+	} {
+		h := &Hop{Proc: procFor(t, uidsOf(uid1), cgroup)}
+		if got := h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 555}); got != want {
+			t.Errorf("%q: %v", cgroup, got)
+		}
+	}
+	h := &Hop{Proc: procFor(t, uidsOf(uid1), wait)}
+	if h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 556}) {
+		t.Error("another start time")
+	}
+}

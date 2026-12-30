@@ -98,6 +98,7 @@ type HopResult struct {
 
 	h    *Hop
 	sd   Systemd
+	drop context.CancelFunc
 	unit string
 	ch   replyChan
 	done bool
@@ -140,13 +141,14 @@ func (r *HopResult) Close() {
 	stopHopUnit(r.sd, r.unit)
 	if r.Pidfd != nil {
 		pfd := []unix.PollFd{{Fd: int32(r.Pidfd.Fd()), Events: unix.POLLIN}}
-		if n, _ := unix.Poll(pfd, int(killGrace/time.Millisecond)); n == 0 {
+		if n, _ := unix.Poll(pfd, int(killGrace/time.Millisecond)); n == 0 && r.h.inWaitingUnit(r.Proc) {
 			_ = unix.PidfdSendSignal(int(r.Pidfd.Fd()), unix.SIGKILL, nil, 0)
 		}
 		r.Pidfd.Close()
 	}
 	r.ch.Close()
 	r.sd.Close()
+	r.drop()
 }
 
 // hopUnitProps is the hop unit's properties (§11.4): the member's uid as
@@ -257,7 +259,7 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	if open == nil {
 		open = OpenSystemd
 	}
-	sd, err := open(ctx)
+	sd, drop, err := openBounded(bound, open)
 	if err != nil {
 		dbg("open", err)
 		return nil, timeOr(checker.CodeHop)
@@ -266,6 +268,7 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	defer func() {
 		if !ok {
 			sd.Close()
+			drop()
 		}
 	}()
 	// The manager: only while user@<uid>.service is already active; it is
@@ -337,7 +340,7 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 		return nil, hopErr(checker.CodeHopPid)
 	}
 	ok = true
-	res = &HopResult{Proc: p, Pidfd: pfd, h: h, sd: sd, unit: unit, ch: ch}
+	res = &HopResult{Proc: p, Pidfd: pfd, h: h, sd: sd, drop: drop, unit: unit, ch: ch}
 	return res, nil
 }
 
@@ -440,6 +443,26 @@ func (h *Hop) confirm(pid int, uid uint32) (Proc, *os.File, error) {
 		return fail(err)
 	}
 	return Proc{PID: pid, Start: start}, f, nil
+}
+
+// inWaitingUnit says the process is still the one named and sits in a
+// vettid-checker-wait-<hex>.service cgroup: only a process of the waiting
+// unit is killed by the pidfd, never another process of the member's that
+// the hop may have named (its manager, say).
+func (h *Hop) inWaitingUnit(p Proc) bool {
+	b, err := os.ReadFile(fmt.Sprintf("%s/%d/stat", h.proc(), p.PID))
+	if err != nil || admincheck.StatStartTime(b) != p.Start {
+		return false
+	}
+	cg, err := os.ReadFile(fmt.Sprintf("%s/%d/cgroup", h.proc(), p.PID))
+	if err != nil {
+		return false
+	}
+	path := cgroupPath(string(cg))
+	last := path[strings.LastIndexByte(path, '/')+1:]
+	hex, ok := strings.CutPrefix(last, waitPrefix)
+	hex, ok2 := strings.CutSuffix(hex, ".service")
+	return ok && ok2 && len(hex) == 32
 }
 
 // inUserManager: the cgroup path is below user@<uid>.service of the user's
