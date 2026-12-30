@@ -156,21 +156,35 @@ func (e *PassEnv) removeRecord() {
 //     pairing, whatever the boot, and no part lifts it; only a pass does, by
 //     writing a record again. A record that can't be read (any other error)
 //     is in doubt the same way;
+//   - a record that is not valid (an empty one, say) is in doubt the same
+//     way;
 //   - a record that has ended has nothing to lift: the part counts;
-//   - a record with no end counts for the part only if the part lifts it:
-//     both are from this boot and the part was written after the record's
-//     start, or the record is from another boot and the part is from this one.
+//   - a record with no end from this boot that is younger than
+//     PassRecordFresh is a pass under way: nothing is refused, so the part
+//     counts. now is the time in CLOCK_BOOTTIME; a start after now counts as
+//     long ago;
+//   - any other record with no end (from another boot, or older) counts for
+//     the part only if the part lifts it: both are from this boot and the
+//     part was written after the record's start, or the record is from
+//     another boot and the part is from this one.
 //
 // It says nothing of what else the helper compares at each run start.
-func PartCounts(rec PassRecord, recErr error, marker bool, p AdminPolicy, boot string) bool {
+func PartCounts(rec PassRecord, recErr error, marker bool, p AdminPolicy, boot string, now int64) bool {
 	switch {
-	case marker, recErr != nil:
+	case marker, recErr != nil, !rec.valid():
 		return false
 	case rec.Ended():
+		return true
+	case boot != "" && rec.BootID == boot && now >= rec.Start && now-rec.Start < int64(PassRecordFresh):
 		return true
 	}
 	return rec.Lifts(p, boot)
 }
+
+// PassRecordFresh is how long a record with no end, from this boot, stands
+// for a pass under way (§11.4): the unit's TimeoutStartSec=720, after which
+// systemd has ended the pass whatever it was doing.
+const PassRecordFresh = 720 * time.Second
 
 // Run makes one pass. root is the process's context (a signal ends it); the
 // pass's own deadline is made here.
@@ -188,23 +202,23 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 	haveClock := bootErr == nil && clkErr == nil
 
 	// The record of the pass before this one, read before the listing or any
-	// lookup, and handled in the order of §11.4:
-	//   - one that has ended: this pass's start, with no end, is written at
-	//     once (an old clear is in doubt from here on, whatever follows); if
-	//     it can't be written, the record is removed;
-	//   - one that can't be read: it is removed (and counts as missing);
-	//   - one with no end, or none: it stays; the listing is made, the
-	//     markers it stands for are set (for a missing one, all), and then
-	//     the start is written.
+	// lookup, and handled in the order of §11.4: an ended record gets this
+	// pass's start, with no end, at once (if that can't be written, it is
+	// removed); every other one (no end, or one that can't be read) is
+	// removed. The markers a record with no end stands for are set after the
+	// listing from the copy read here, and then the start is written; a pass
+	// killed in between leaves no record, which counts as a marker for every
+	// pairing.
 	rec, recErr := e.State.ReadRecord()
 	missing := errors.Is(recErr, ErrNoRecord)
-	unreadable := recErr != nil && !missing
 	started, startHandled := false, false
 	switch {
 	case recErr == nil && rec.Ended():
 		started, startHandled = e.startUnended(haveClock, boot, startT), true
-	case unreadable:
-		e.Logf("the record of the last pass can't be read; it is removed (%v)", recErr)
+	case !missing:
+		if recErr != nil {
+			e.Logf("the record of the last pass can't be read; it is removed (%v)", recErr)
+		}
 		e.removeRecord()
 	}
 
