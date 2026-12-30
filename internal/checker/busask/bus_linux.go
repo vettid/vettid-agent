@@ -51,7 +51,17 @@ type dbusBus struct{ c *dbus.Conn }
 // OpenSystemBus connects, authenticates and says Hello, all under ctx: when
 // ctx ends the connection closes and every blocked call returns.
 func OpenSystemBus(ctx context.Context) (Bus, error) {
-	conn, err := dbus.Dial(SystemBusAddress, dbus.WithContext(ctx))
+	b, err := openBusAt(ctx, SystemBusAddress)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// openBusAt connects to the bus at the address, authenticates as this
+// process's effective uid and says Hello, all under ctx.
+func openBusAt(ctx context.Context, addr string) (*dbusBus, error) {
+	conn, err := dbus.Dial(addr, dbus.WithContext(ctx))
 	if err != nil {
 		return nil, err
 	}
