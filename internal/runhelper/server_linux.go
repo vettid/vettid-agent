@@ -27,8 +27,24 @@ import (
 )
 
 // beforeEnded is a test seam: between a connection's end and the signal
-// that tells Serve of it.
-var beforeEnded = func() {}
+// that tells Serve of it. Atomic, like the seams below.
+var beforeEnded atomic.Pointer[func()]
+
+// afterSlotFreed is a test seam: after a connection has given back its
+// place and before it closes the socket. afterConnClosed is another: after
+// the socket is closed, before serveConn returns. Both are nil outside tests
+// (atomic: a connection's teardown can still be running when a test sets the
+// next one).
+var (
+	afterSlotFreed  atomic.Pointer[func()]
+	afterConnClosed atomic.Pointer[func()]
+)
+
+func runSeam(p *atomic.Pointer[func()]) {
+	if f := p.Load(); f != nil {
+		(*f)()
+	}
+}
 
 // afterEndedSent is a test seam: after a run's `ended` is sent, before the
 // run's goroutine goes on.
@@ -111,9 +127,13 @@ type slotState struct {
 type Helper struct {
 	cfg Config
 
-	mu     sync.Mutex
-	slots  [2]slotState
-	active bool
+	mu    sync.Mutex
+	slots [2]slotState
+	// holder is the token of the connection that has the helper's one place,
+	// 0 when it is free; a connection gives back only its own token, once
+	// (see serveConnHolding). holderSeq makes the tokens.
+	holder    uint64
+	holderSeq uint64
 
 	// What showed through (AGENT-LINUX-CHECKER §8): hid is its code, set
 	// once, with hidCh closed at the same time; the runs that were going
@@ -401,20 +421,22 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 			return
 		}
 		h.mu.Lock()
-		if h.active {
+		if h.holder != 0 {
 			h.mu.Unlock()
 			conn.Close()
 			h.cfg.Log.Warn("a second connection was refused")
 			return
 		}
-		h.active = true
+		h.holderSeq++
+		token := h.holderSeq
+		h.holder = token
 		h.mu.Unlock()
 		go func() {
-			h.serveConn(ctx, conn)
-			h.mu.Lock()
-			h.active = false
-			h.mu.Unlock()
-			beforeEnded()
+			// The place is given back inside serveConnHolding, before the
+			// socket is closed: a connector that sees the close may open
+			// its next connection at once.
+			h.serveConnHolding(ctx, conn, token)
+			runSeam(&beforeEnded)
 			ended <- struct{}{}
 		}()
 	}
@@ -432,7 +454,7 @@ func (h *Helper) Serve(ctx context.Context, l *net.UnixListener) error {
 	// TemporaryFileSystem=), so the next helper starts without them.
 	tryExit := func() (done bool, err error) {
 		h.mu.Lock()
-		busy := h.active
+		busy := h.holder != 0
 		h.mu.Unlock()
 		if busy || (!h.Clean() && h.hiddenCode() == "" && !h.unkillable.Load()) {
 			// A connection was accepted in the meantime: the helper
@@ -597,19 +619,51 @@ type runState struct {
 	retire func()
 }
 
-// serveConn is one connection's life.
+// serveConn is one connection's life, for a connection that holds no place.
 func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
+	h.serveConnHolding(ctx, conn, 0)
+}
+
+// freeSlot gives back the place of the connection with the token, if it
+// still holds it.
+func (h *Helper) freeSlot(token uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if token != 0 && h.holder == token {
+		h.holder = 0
+	}
+}
+
+// serveConnHolding is one connection's life. The connection with a token
+// holds the helper's place (token 0: none). Whatever way it ends (the
+// connector's close, an error, a panic, the cancel of ctx), the deferred
+// teardown ends its runs, checks and watcher goroutines, gives the place
+// back, and only then closes the socket. The idle-retry goroutine is not
+// waited for: a retry can take seconds (a slot's cgroup or keys), and the
+// next connection must not be refused for it. A retry still going when the
+// place is free touches only the helper's slot state, which retrySlot marks
+// busy and changes under h.mu, as it does beside any connection.
+func (h *Helper) serveConnHolding(ctx context.Context, conn *Conn, token uint64) {
 	ctx, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
+	var wg sync.WaitGroup // the runs and checks of the connection
+	var bg sync.WaitGroup // its other goroutines
 	defer func() {
 		// The connection closing kills every run of it (§7).
 		cancel()
 		wg.Wait()
+		bg.Wait()
+		h.freeSlot(token)
+		runSeam(&afterSlotFreed)
 		conn.Close()
+		runSeam(&afterConnClosed)
 	}()
+	// A cancel ends a blocked read or send by a deadline; the socket is
+	// closed only by the teardown, after the place is given back.
+	bg.Add(1)
 	go func() {
+		defer bg.Done()
 		<-ctx.Done()
-		conn.Close()
+		_ = conn.SetDeadline(time.Now())
 	}()
 	// When something shows through (§8) the runs going are ended at once
 	// (runOne), and once their `ended` is sent the connection is closed: the
@@ -622,7 +676,9 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 	settle := make(chan struct{}, 1) // this connection's own: an answer of another one's is not its
 	h.settle = settle
 	h.mu.Unlock()
+	bg.Add(1)
 	go func() {
+		defer bg.Done()
 		select {
 		case <-h.hidCh:
 		case <-ctx.Done():
@@ -683,6 +739,9 @@ func (h *Helper) serveConn(ctx context.Context, conn *Conn) {
 				return
 			case <-t.C:
 				h.retrySlot(1)
+				if ctx.Err() != nil {
+					return
+				}
 				h.retrySlot(2)
 			}
 		}

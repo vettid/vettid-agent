@@ -201,3 +201,19 @@ func TestFreezeKillFreezesThenKillsAndFallsBackToPids(t *testing.T) {
 		t.Error("nothing could be killed and there was no error")
 	}
 }
+
+// A run's cgroup that its end has closed has nothing left: a late watcher
+// that finds it closed does not mark the run unkillable.
+func TestKillFailedOnAClosedCgroupIsNotUnkillable(t *testing.T) {
+	h := testHelper(t)
+	r, _ := fakeCgroup(t, map[int]string{10: "/unit/run-1"})
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+	if h.killFailed(r) {
+		t.Error("a closed cgroup was reported as one that could not be killed")
+	}
+	if h.unkillable.Load() {
+		t.Error("the helper was marked unkillable")
+	}
+}
