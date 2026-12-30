@@ -501,8 +501,10 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 // altStep is the link in /etc/alternatives that judgeLinks let count: the
 // update-alternatives program makes it, and no package lists it, so it is not
 // asked for an owner, nor is the link that leads into it (update-alternatives
-// made it too); their targets are recorded and compared like any link's, and
-// the file the chain ends at is the one whose owner is judged.
+// made it too). Only a missing owner is waived: a link that some package does
+// list is judged like any link (its state, its recorded target, a file or
+// folder it replaces), and the file the chain ends at is the one whose owner
+// is judged.
 func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final string, stat PkgStatus, altStep string) PkgFile {
 	f := PkgFile{PkgInput: in, Status: stat, Final: final}
 	if stat != "" && stat != PkgAbsent {
@@ -533,11 +535,12 @@ func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgE
 			worse(PkgUnreadable)
 		}
 		switch {
-		case s.path == altStep, viaAlt:
 		case e.State != "":
 			worse(stateStatus(e.State))
 		case len(e.Owners) == 0:
-			worse(PkgUnowned)
+			if s.path != altStep && !viaAlt { // the one thing waived for the two links
+				worse(PkgUnowned)
+			}
 		case e.Target != nil && *e.Target != s.target:
 			worse(PkgChanged)
 		case e.Target == nil && linkReplacesSomething(s, e):

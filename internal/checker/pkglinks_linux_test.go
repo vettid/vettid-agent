@@ -380,3 +380,48 @@ func TestJudgeLinksAlternativesJudgeTheFinalFile(t *testing.T) {
 		t.Errorf("two unlisted links not through /etc/alternatives: %q", g.Status)
 	}
 }
+
+// The owner is waived only where no package lists the two links of the
+// alternatives chain: one that a package lists is judged as any link is.
+func TestJudgeLinksAlternativesListedLinksAreJudged(t *testing.T) {
+	f, _ := altFixture(t)
+	f.write(polkitdPath, "polkitd")
+	sum := func(c string) string { return sha(c) }
+	final := policyXML("x.act", "no", "no", "yes")
+	altTgt := actionsDir + "/x.server.choice"
+	intoAlt := altDir + "/x.policy"
+	other := "/elsewhere"
+	run := func(entries map[string]PkgEntry) PkgFile {
+		entries[polkitdPath] = PkgEntry{Owners: []string{"p"}, Algo: "sha256", Sum: sum("polkitd"), Size: 7}
+		entries[actionsDir+"/x.server.choice"] = PkgEntry{Owners: []string{"p"}, Algo: "sha256", Sum: sum(final), Size: int64(len(final))}
+		c := &PkgChecker{Root: f.root, Backends: []PkgBackend{&fakeBackend{name: "fake", entries: entries}}, Polkitd: []string{polkitdPath}, AltOwner: uint32(os.Getuid()), AltWatched: func() bool { return true }}
+		return checkLink(t, c, actionsDir+"/x.policy")
+	}
+	if g := run(map[string]PkgEntry{}); g.Status != PkgOK {
+		t.Errorf("not listed (waived): %q", g.Status)
+	}
+	same := func(tg string) *string { return &tg }
+	// the link in /etc/alternatives
+	if g := run(map[string]PkgEntry{altDir + "/x.policy": {Owners: []string{"p"}, Target: same(altTgt)}}); g.Status != PkgOK {
+		t.Errorf("alternatives link listed with the same target: %q", g.Status)
+	}
+	if g := run(map[string]PkgEntry{altDir + "/x.policy": {Owners: []string{"p"}, Target: same(other)}}); g.Status != PkgChanged {
+		t.Errorf("alternatives link listed with another target: %q", g.Status)
+	}
+	if g := run(map[string]PkgEntry{altDir + "/x.policy": {Owners: []string{"p"}, Regular: true}}); g.Status != PkgChanged {
+		t.Errorf("alternatives link listed as a file: %q", g.Status)
+	}
+	if g := run(map[string]PkgEntry{altDir + "/x.policy": {Owners: []string{"p"}, Target: same(altTgt), State: "half_installed"}}); g.Status == PkgOK {
+		t.Errorf("alternatives link of a package not installed: %q", g.Status)
+	}
+	// the link that leads into it
+	if g := run(map[string]PkgEntry{actionsDir + "/x.policy": {Owners: []string{"p"}, Target: same(intoAlt)}}); g.Status != PkgOK {
+		t.Errorf("leading link listed with the same target: %q", g.Status)
+	}
+	if g := run(map[string]PkgEntry{actionsDir + "/x.policy": {Owners: []string{"p"}, Target: same(other)}}); g.Status != PkgChanged {
+		t.Errorf("leading link listed with another target: %q", g.Status)
+	}
+	if g := run(map[string]PkgEntry{actionsDir + "/x.policy": {Owners: []string{"p"}, Folder: true}}); g.Status != PkgChanged {
+		t.Errorf("leading link listed as a folder: %q", g.Status)
+	}
+}
