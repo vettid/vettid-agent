@@ -21,6 +21,10 @@ const TmpfilesDir = "/etc/tmpfiles.d"
 // PolicyCheckDir is the shared policy-check requests' folder (§2).
 const PolicyCheckDir = "/run/vettid-policycheck"
 
+// PolicyCheckStateDir is the folder of the pass's record and the pending
+// markers (§2; root's, 0700, made by a `d` line of vettid-policycheck.conf).
+const PolicyCheckStateDir = "/var/lib/vettid-policycheck"
+
 // The shared files of §2: the first install adds them, the last uninstall
 // removes them. The policy-check units come with them (PolicyCheckServiceText,
 // PolicyCheckWatchText and PolicyCheckReqPathText below).
@@ -38,6 +42,8 @@ const (
 	PolicyCheckServiceUnit = "vettid-policycheck.service"
 	PolicyCheckPathUnit    = "vettid-policycheck.path"
 	PolicyCheckReqPathUnit = "vettid-policycheck-req.path"
+	// PolicyCheckTimerUnit starts the service once at boot (CHECKER §3.6).
+	PolicyCheckTimerUnit = "vettid-policycheck.timer"
 )
 
 // CheckerServiceUnit is the unit's name for pairing n's checker oneshot.
@@ -162,17 +168,31 @@ func PolicyCheckWatchText() string {
 }
 
 // PolicyCheckServiceText is vettid-policycheck.service
-// (AGENT-LINUX-RUNTIME §2, AGENT-LINUX-CHECKER §3.6): root, a oneshot, started by its two path units and at boot.
-// It always exits 0 and has no start limit, since the request watch is a
-// second trigger and a limit hit would refuse every start (§3.6).
+// (AGENT-LINUX-RUNTIME §2, AGENT-LINUX-CHECKER §3.6): root, a oneshot, started
+// by its two path units, by its timer at boot and by install. It exits 0
+// whenever it ends by itself and has no start limit, since the request watch
+// is a second trigger and a limit hit would refuse every start (§3.6). It has
+// no [Install] section: a oneshot wanted by multi-user.target keeps the boot
+// "starting" for as long as it runs, up to 12 minutes with a stale package
+// lock, so vettid-policycheck.timer starts it instead.
 //
-// The sandbox is what the part that empties the requests needs and no
-// more (chosen; not in the spec): the helper's options that apply, no
-// network, no system bus, and writing to /etc/vettid-agent and the
-// requests' folder only. The later parts that build the policy check loosen
-// what they need: the bus (and so AF_UNIX, the address families and the
-// bus's folders), the package databases and the capabilities for reading
-// polkit's folders.
+// The sandbox is what the pass needs and no more (RUNTIME §2):
+//   - TimeoutStartSec=720 is 600 + 60 + 60 seconds: the pass, the late
+//     writes, and a margin so that systemd's kill never comes before the
+//     pass's own end;
+//   - CAP_DAC_READ_SEARCH to read polkit's folders where a distribution makes
+//     them polkitd's, and CAP_CHOWN because the write of admin.json sets the
+//     file's group;
+//   - RestrictAddressFamilies=none (0.1.15): no address family at all, since
+//     a group source that would need a socket or the network is refused first
+//     (§11.4, "Group sources"), so the pass needs no socket, and the sockets
+//     left in /run/systemd (the userdb folder's) can't be connected to;
+//   - the rpm database folders writable (a "-" says: if present) only because
+//     rpm itself writes its -shm and -wal files and its lock files there; the
+//     pass opens nothing there for writing, and first requires the main file
+//     to exist (a root `rpm -q` in an empty writable folder makes a database);
+//   - the pass's own folder, /var/lib/vettid-policycheck, for the record and
+//     the markers.
 //
 // On systemd 255, ProtectKernelTunables=yes leaves /run writable under
 // ProtectSystem=strict (measured), and this service judges polkit's inputs,
@@ -192,6 +212,7 @@ func PolicyCheckServiceText() string {
 	w("Type=oneshot")
 	w("ExecStart=%s policycheck", ProgramPath)
 	for _, l := range []string{
+		"TimeoutStartSec=720",
 		"UMask=0077",
 		"NoNewPrivileges=yes",
 		"RestrictSUIDSGID=yes",
@@ -217,15 +238,16 @@ func PolicyCheckServiceText() string {
 		"ProtectSystem=strict",
 		"ProtectHome=yes",
 		"ReadOnlyPaths=/run",
-		"ReadWritePaths=/etc/vettid-agent " + PolicyCheckDir,
+		"ReadWritePaths=/etc/vettid-agent " + PolicyCheckDir + " " + PolicyCheckStateDir + " -/var/lib/rpm -/usr/lib/sysimage/rpm",
 		"InaccessiblePaths=-/run/dbus",
 		// /run/systemd is an empty read-only tmpfs, with no "-": a unit that
 		// can't build it does not run. InaccessiblePaths=-/run/systemd/private
 		// made systemd fail with 226 under SELinux (an AVC on mounting over
 		// the socket node), so the folder is replaced (chosen; not in the
 		// spec). The unit logs to its standard error, which systemd opened
-		// before the sandbox, and has no address family, so it needs no
-		// socket of the journal.
+		// before the sandbox, so it needs no socket of the journal, which the
+		// tmpfs leaves out; it has no address family (§2, 0.1.15), so nothing
+		// in what is left of /run/systemd can be connected to.
 		"TemporaryFileSystem=/run/systemd:ro",
 		// It reads the group sources (§11.4, "Group sources"), so it sees the
 		// real folder of systemd's userdb sockets. That brings
@@ -234,13 +256,28 @@ func PolicyCheckServiceText() string {
 		// the unit running where the folder is not there; the rule then
 		// refuses, since PID 1 always serves io.systemd.DynamicUser.
 		"BindReadOnlyPaths=-/run/systemd/userdb",
-		"CapabilityBoundingSet=CAP_DAC_READ_SEARCH",
+		"CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_CHOWN",
 	} {
 		w("%s", l)
 	}
+	return b.String()
+}
+
+// PolicyCheckTimerText is vettid-policycheck.timer (CHECKER §3.6): it starts
+// the service once, 2 minutes after boot, with no repeat, so that nothing
+// waits for the pass. A timer enabled long after boot would fire at once, so
+// install starts a pass itself and does not start the timer.
+func PolicyCheckTimerText() string {
+	var b strings.Builder
+	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	w("[Unit]")
+	w("Description=VettID agent policy check at boot")
+	w("")
+	w("[Timer]")
+	w("OnBootSec=2min")
 	w("")
 	w("[Install]")
-	w("WantedBy=multi-user.target")
+	w("WantedBy=timers.target")
 	return b.String()
 }
 
@@ -265,8 +302,10 @@ func CheckerTmpfilesText(n string) string {
 // below it (chosen; not in the spec).
 func CheckerSharedTmpfilesText() string { return dLines(checker.BaseDir) }
 
-// PolicyCheckTmpfilesText is the shared policy-check requests' file (§2).
-// The parent is 0700 too (chosen; not in the spec).
+// PolicyCheckTmpfilesText is the shared policy-check file (§2): the
+// requests' folders under /run, and (0.1.6) /var/lib/vettid-policycheck for
+// the pass's record and markers, which a reboot keeps. The parent is 0700 too
+// (chosen; not in the spec).
 func PolicyCheckTmpfilesText() string {
-	return dLines(PolicyCheckDir, PolicyCheckDir+"/tmp", PolicyCheckDir+"/req", PolicyCheckDir+"/quarantine")
+	return dLines(PolicyCheckDir, PolicyCheckDir+"/tmp", PolicyCheckDir+"/req", PolicyCheckDir+"/quarantine", PolicyCheckStateDir)
 }

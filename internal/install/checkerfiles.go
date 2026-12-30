@@ -119,11 +119,12 @@ func (h Host) writeFile(dir, name, text string) (wasLink bool, err error) {
 // shared files: the tmpfiles.d files and the policy-check units (the same
 // text each time, so the first install adds them and the others leave them
 // as they are). It makes the /run folders with systemd-tmpfiles, and then
-// enables the request watches and the policy-check service and starts the
+// enables the request watches and the policy-check timer, starts the
 // watches (§2: "install runs systemd-tmpfiles --create on its own file
-// once", and the folders exist before the path units start). The
-// policy-check service is enabled for its boot start, and not started
-// here. A failure leaves what was written; RemoveChecker takes it away.
+// once", and the folders exist before the path units start) and starts one
+// pass of the policy-check service without waiting for it. The timer is
+// enabled for the boot and not started. A failure leaves what was written;
+// RemoveChecker takes it away.
 //
 // A destination that is a link (an administrator's mask of a unit, a link
 // to /dev/null) is replaced by the file of the spec's text, and its path is
@@ -143,6 +144,7 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 		{UnitDir, PolicyCheckServiceUnit, PolicyCheckServiceText()},
 		{UnitDir, PolicyCheckPathUnit, PolicyCheckWatchText()},
 		{UnitDir, PolicyCheckReqPathUnit, PolicyCheckReqPathText()},
+		{UnitDir, PolicyCheckTimerUnit, PolicyCheckTimerText()},
 	} {
 		link, err := h.writeFile(f.dir, f.name, f.text)
 		if link {
@@ -160,16 +162,27 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 	if err := h.run("systemctl", "daemon-reload"); err != nil {
 		return replaced, err
 	}
+	// A host that ran an earlier build has the service in multi-user.target.wants;
+	// the service is started by the timer and the paths, never enabled.
+	if err := h.disablePath(PolicyCheckServiceUnit, "multi-user.target"); err != nil {
+		return replaced, err
+	}
 	if err := h.run("systemctl", "enable", "--", CheckerPathUnit(n)); err != nil {
 		return replaced, err
 	}
-	if err := h.run("systemctl", "enable", "--", PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit); err != nil {
+	if err := h.run("systemctl", "enable", "--", PolicyCheckTimerUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit); err != nil {
 		return replaced, err
 	}
 	if err := h.run("systemctl", "start", "--", CheckerPathUnit(n)); err != nil {
 		return replaced, err
 	}
-	return replaced, h.run("systemctl", "start", "--", PolicyCheckPathUnit, PolicyCheckReqPathUnit)
+	if err := h.run("systemctl", "start", "--", PolicyCheckPathUnit, PolicyCheckReqPathUnit); err != nil {
+		return replaced, err
+	}
+	// The timer is enabled for the next boot and not started: one enabled
+	// long after boot fires at once, and install starts the one pass itself
+	// (CHECKER §3.6), without waiting for it.
+	return replaced, h.run("systemctl", "start", "--no-block", "--", PolicyCheckServiceUnit)
 }
 
 // pairingsLeft says whether a pairing other than n has checker files: a
@@ -236,13 +249,20 @@ func (h Host) stopAndDisable(n string) error {
 // stopAndDisablePolicyCheck is the same for the shared policy-check units:
 // both path units, then the service, then the disabling of all three.
 func (h Host) stopAndDisablePolicyCheck() error {
-	for _, u := range []string{PolicyCheckReqPathUnit, PolicyCheckPathUnit, PolicyCheckServiceUnit} {
+	for _, u := range []string{PolicyCheckTimerUnit, PolicyCheckReqPathUnit, PolicyCheckPathUnit, PolicyCheckServiceUnit} {
 		if err := h.stopUnit(u); err != nil {
 			return err
 		}
 	}
+	// A pass that ended failed (systemd's kill at 720 seconds, or a program
+	// that could not start) leaves the unit "failed", which outlives its file;
+	// a unit that is not loaded has nothing to reset.
+	if err := h.run("systemctl", "reset-failed", "--", PolicyCheckServiceUnit); err != nil && !strings.Contains(err.Error(), "not loaded") {
+		return err
+	}
 	for _, u := range []struct{ name, wants string }{
-		{PolicyCheckReqPathUnit, "paths.target"}, {PolicyCheckPathUnit, "paths.target"}, {PolicyCheckServiceUnit, "multi-user.target"},
+		{PolicyCheckTimerUnit, "timers.target"}, {PolicyCheckReqPathUnit, "paths.target"}, {PolicyCheckPathUnit, "paths.target"},
+		{PolicyCheckServiceUnit, "multi-user.target"}, // an earlier build enabled the service
 	} {
 		if err := h.disablePath(u.name, u.wants); err != nil {
 			return err
@@ -291,17 +311,24 @@ func RemoveChecker(h Host, n string) error {
 	if err := os.RemoveAll(h.path(checker.Dir(n))); err != nil {
 		return err
 	}
+	// The pass's marker for this pairing goes with it (CHECKER §2): the
+	// shared state folder stays while another pairing is left.
+	if err := h.remove(PolicyCheckStateDir, checker.PendingPrefix+n); err != nil {
+		return err
+	}
 	if !others {
 		for _, f := range []struct{ dir, name string }{
-			{UnitDir, PolicyCheckReqPathUnit}, {UnitDir, PolicyCheckPathUnit}, {UnitDir, PolicyCheckServiceUnit},
+			{UnitDir, PolicyCheckTimerUnit}, {UnitDir, PolicyCheckReqPathUnit}, {UnitDir, PolicyCheckPathUnit}, {UnitDir, PolicyCheckServiceUnit},
 			{TmpfilesDir, PolicyCheckTmpfiles}, {TmpfilesDir, CheckerSharedTmpfiles},
 		} {
 			if err := h.remove(f.dir, f.name); err != nil {
 				return err
 			}
 		}
-		if err := os.RemoveAll(h.path(PolicyCheckDir)); err != nil {
-			return err
+		for _, d := range []string{PolicyCheckDir, PolicyCheckStateDir} { // the record and markers go with the last pairing
+			if err := os.RemoveAll(h.path(d)); err != nil {
+				return err
+			}
 		}
 		// Only when empty: a folder of a pairing left with no files stays.
 		if ents, err := os.ReadDir(h.path(checker.BaseDir)); err == nil && len(ents) == 0 {

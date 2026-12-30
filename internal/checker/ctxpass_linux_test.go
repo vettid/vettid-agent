@@ -311,7 +311,7 @@ func TestDpkgLookupCancelAtTheEnd(t *testing.T) {
 // afterwards changes nothing.
 func TestAgreePolicyHoldsACopy(t *testing.T) {
 	a, b := clearPolicy(hexD), clearPolicy(hexD)
-	g, ok := AgreePolicy(a, b)
+	g, ok := AgreePolicy(ran(a), ran(b))
 	if !ok {
 		t.Fatal("they agree")
 	}

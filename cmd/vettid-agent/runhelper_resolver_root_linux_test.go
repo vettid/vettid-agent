@@ -16,6 +16,7 @@ package main
 // VETTID_TEST_LINUX_ROOT=1.
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
@@ -236,13 +237,14 @@ func TestRootRunHelperNoResolverFolderRunsGoOn(t *testing.T) {
 	}
 	// With no folder to copy, the helper's own programs (sudo looks up this
 	// computer's name) have no resolver files to read. Where /etc/resolv.conf
-	// leads into resolved's folder the name must then come from /etc/hosts:
-	// the test's unit gets a copy of the host's file with the name added,
-	// bound over /etc/hosts. The host's file is never written.
-	hosts := ""
-	if l, err := os.Readlink("/etc/resolv.conf"); err == nil && strings.Contains(l, "systemd/resolve") {
-		hosts = hostsWithName(t)
-	}
+	// leads into resolved's folder the name must then come from /etc/hosts.
+	// Whatever the machine has (a runner that does not name itself, a
+	// nsswitch with resolve before files), the test's unit always gets its
+	// own hosts file naming the computer and its own nsswitch.conf with
+	// "hosts: files", bound over the host's. The host's files are never
+	// written.
+	hosts := hostsWithName(t)
+	nsswitch := filesOnlyNsswitch(t)
 	h := setupHelperWith(t, func(lines []string) []string {
 		out := slices.Clone(lines)
 		for i, l := range out {
@@ -250,14 +252,88 @@ func TestRootRunHelperNoResolverFolderRunsGoOn(t *testing.T) {
 				out[i] = "BindReadOnlyPaths=-/run/vettid-test-no-such-folder:" + strings.SplitN(l, ":", 2)[1]
 			}
 		}
-		if hosts != "" {
-			out = append(out, "BindReadOnlyPaths="+hosts+":/etc/hosts")
-		}
-		return out
+		return append(out, "BindReadOnlyPaths="+hosts+":/etc/hosts", "BindReadOnlyPaths="+nsswitch+":/etc/nsswitch.conf")
 	})
 	res := h.connector("one", "VT_FIRST=viewprobe", "VT_VIEW="+runhelper.ViewDir(h.name), "VT_NAME="+h.name, "VT_COPY="+runhelper.CopyDir(h.name))
 	if len(res) != 1 || res[0].Err != "" || !res[0].Started || res[0].prog()["copies"] != "" {
+		t.Logf("the name sudo asks for: %s", hostNameFacts())
 		t.Fatalf("%+v", res)
+	}
+}
+
+// hostNameFacts is what decides whether sudo can resolve this computer's own
+// name: the name, the lines of /etc/hosts that name it, nsswitch's hosts line
+// and where resolv.conf leads (for a failing run's log).
+func hostNameFacts() string {
+	name, _ := os.Hostname()
+	var lines []string
+	if b, err := os.ReadFile("/etc/hosts"); err == nil {
+		for _, l := range strings.Split(string(b), "\n") {
+			if strings.Contains(l, name) {
+				lines = append(lines, strings.TrimSpace(l))
+			}
+		}
+	}
+	hostsLine := ""
+	if b, err := os.ReadFile("/etc/nsswitch.conf"); err == nil {
+		for _, l := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(l, "hosts:") {
+				hostsLine = l
+			}
+		}
+	}
+	link, _ := os.Readlink("/etc/resolv.conf")
+	return fmt.Sprintf("name %q; /etc/hosts lines naming it %q; nsswitch %q; resolv.conf -> %q", name, lines, hostsLine, link)
+}
+
+// sudo prints "unable to resolve host" on standard error when this computer's
+// name does not resolve, and the administrator check treats any output of
+// sudo on standard error as "could not check" (AGENT-LINUX-RUNTIME §11.2,
+// "Failures": chosen: no line is let through). With the name made
+// unresolvable (a hosts file without it bound over /etc/hosts, and no resolver
+// folder) the run is refused, and the helper's journal names the code.
+func TestRootRunHelperUnresolvableOwnNameIsNotChecked(t *testing.T) {
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+	name, err := os.Hostname()
+	if err != nil || name == "" {
+		t.Fatal(err)
+	}
+	host, err := os.ReadFile("/etc/hosts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	for _, l := range strings.Split(string(host), "\n") {
+		if !strings.Contains(l, name) {
+			kept = append(kept, l)
+		}
+	}
+	hosts := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(hosts, []byte(strings.Join(kept, "\n")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = exec.Command("chcon", "--reference=/etc/hosts", hosts).Run()
+	// "hosts: files" only: a runner whose nsswitch asks DNS (or resolved) would
+	// find the name there, and nothing would be refused
+	nsswitch := filesOnlyNsswitch(t)
+	h := setupHelperWith(t, func(lines []string) []string {
+		out := slices.Clone(lines)
+		for i, l := range out {
+			if strings.HasPrefix(l, "BindReadOnlyPaths=-"+runhelper.ResolveDir+":") {
+				out[i] = "BindReadOnlyPaths=-/run/vettid-test-no-such-folder:" + strings.SplitN(l, ":", 2)[1]
+			}
+		}
+		return append(out, "BindReadOnlyPaths="+hosts+":/etc/hosts", "BindReadOnlyPaths="+nsswitch+":/etc/nsswitch.conf")
+	})
+	res := h.connector("one", "VT_FIRST=viewprobe", "VT_VIEW="+runhelper.ViewDir(h.name), "VT_NAME="+h.name, "VT_COPY="+runhelper.CopyDir(h.name))
+	if len(res) != 1 || res[0].Started || res[0].Err != textAdminOwnName {
+		t.Fatalf("a computer whose own name does not resolve was not refused with its own text: %+v (%s)", res, hostNameFacts())
+	}
+	j := h.journal()
+	if !strings.Contains(j, "could not be completed") || !strings.Contains(j, "sudo:own_name") {
+		t.Errorf("the journal does not name the code:\n%s", j)
 	}
 }
 
@@ -451,9 +527,9 @@ func TestRootRunHelperKilledAndStartedAgainServes(t *testing.T) {
 }
 
 // hostsWithName is a file of the test's own: the host's /etc/hosts and, if no
-// line names this computer, one more line with its name. It is "" when the
-// host's file has the name already (nothing is bound then). The file has the
-// host's mode and, where there is SELinux, its label.
+// line names this computer, one more line with its name. It is always a
+// file of the test's own, even when the host's names the computer already. It
+// has the host's mode and, where there is SELinux, its label.
 func hostsWithName(t *testing.T) string {
 	t.Helper()
 	name, err := os.Hostname()
@@ -465,16 +541,43 @@ func hostsWithName(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	named := false
 	for _, l := range strings.Split(string(host), "\n") {
 		if i := strings.Index(l, "#"); i >= 0 {
 			l = l[:i]
 		}
 		if f := strings.Fields(l); len(f) > 1 && slices.Contains(f[1:], name) {
-			return ""
+			named = true
 		}
 	}
+	add := ""
+	if !named {
+		add = "\n127.0.0.1 " + name + "\n"
+	}
 	out := filepath.Join(t.TempDir(), "hosts")
-	if err := os.WriteFile(out, append(slices.Clone(host), []byte("\n127.0.0.1 "+name+"\n")...), 0o644); err != nil {
+	if err := os.WriteFile(out, append(slices.Clone(host), []byte(add)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = exec.Command("chcon", "--reference="+p, out).Run()
+	return out
+}
+
+// filesOnlyNsswitch is a nsswitch.conf of the test's own: the host's with its
+// hosts line replaced by "hosts: files", so the name is read from the hosts
+// file alone, whatever order the machine has.
+func filesOnlyNsswitch(t *testing.T) string {
+	t.Helper()
+	const p = "/etc/nsswitch.conf"
+	b, _ := os.ReadFile(p)
+	var lines []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if !strings.HasPrefix(l, "hosts:") {
+			lines = append(lines, l)
+		}
+	}
+	lines = append(lines, "hosts: files", "")
+	out := filepath.Join(t.TempDir(), "nsswitch.conf")
+	if err := os.WriteFile(out, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_ = exec.Command("chcon", "--reference="+p, out).Run()

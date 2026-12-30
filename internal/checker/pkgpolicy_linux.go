@@ -308,53 +308,97 @@ func actionsDirs(in Inputs) []string {
 // alike.
 func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in Inputs, helpers []string) func(context.Context) AdminPolicy {
 	return func(ctx context.Context) AdminPolicy {
-		// A pass whose context has ended is one result and holds nothing: the
-		// context is asked after each step and decides, never the codes.
-		ended := func() bool { return ctx.Err() != nil }
-		stage := func(s string) {
-			if c.stageHook != nil {
-				c.stageHook(s)
-			}
-		}
 		p := base(ctx)
-		if ended() {
+		if ctx.Err() != nil {
 			return NotCheckedPolicy(CodePolicyDeadline)
 		}
-		var inputs []PkgInput
-		for _, dir := range actionsDirs(in) {
-			stage("folder")
-			if ended() {
-				return NotCheckedPolicy(CodePolicyDeadline)
-			}
-			ents, err := os.ReadDir(c.real(dir))
-			if err != nil {
-				// only a folder that is not there is nothing; one that is a
-				// file, or can't be listed, is a doubt (a partial listing
-				// is still checked)
-				if !errors.Is(err, unix.ENOENT) {
-					p.NotChecked = append(p.NotChecked, CodePkgFolder)
-				}
-			}
-			for _, e := range ents {
-				if strings.HasSuffix(e.Name(), ".policy") && !e.IsDir() {
-					inputs = append(inputs, PkgInput{Path: path.Join(dir, e.Name()), Kind: PkgPolicy, Keep: true})
-				}
-			}
+		return c.PackageRound(ctx, in, helpers).Apply(ctx, p)
+	}
+}
+
+// PkgRound is one reading of the package records: the `.policy` files and
+// the helper programs checked against the database, once, for every pairing
+// of the pass (§11.4: "the package check is made once for all of them").
+// Apply puts its findings on one pairing's part.
+type PkgRound struct {
+	c         *PkgChecker
+	folderErr bool // an actions folder couldn't be listed
+	files     []PkgFile
+	err       error // the check as a whole not made
+	ended     bool  // the context had ended when the round was done
+}
+
+// Whole says the check as a whole was not made (the lock, no package manager,
+// a database that can't be read): its result is the same for every pairing
+// and is recorded at once, with no second round (§11.4).
+func (r *PkgRound) Whole() bool { return r.err != nil && !r.ended }
+
+// PackageRound reads the package records for the `.policy` files of the
+// actions folders and the helper programs, once.
+func (c *PkgChecker) PackageRound(ctx context.Context, in Inputs, helpers []string) *PkgRound {
+	r := &PkgRound{c: c}
+	ended := func() bool { return ctx.Err() != nil }
+	stage := func(s string) {
+		if c.stageHook != nil {
+			c.stageHook(s)
 		}
-		for _, h := range helpers {
-			inputs = append(inputs, PkgInput{Path: h, Kind: PkgHelper})
-		}
-		_, files, err := c.Check(ctx, inputs)
-		stage("checked")
+	}
+	var inputs []PkgInput
+	for _, dir := range actionsDirs(in) {
+		stage("folder")
 		if ended() {
-			return NotCheckedPolicy(CodePolicyDeadline)
+			r.ended = true
+			return r
 		}
+		ents, err := os.ReadDir(c.real(dir))
 		if err != nil {
-			p.NotChecked = append(p.NotChecked, pkgErrCode(err))
-			return p
+			// only a folder that is not there is nothing; one that is a
+			// file, or can't be listed, is a doubt (a partial listing
+			// is still checked)
+			if !errors.Is(err, unix.ENOENT) {
+				r.folderErr = true
+			}
 		}
-		kept := files[:0:0]
-		for _, f := range files {
+		for _, e := range ents {
+			if strings.HasSuffix(e.Name(), ".policy") && !e.IsDir() {
+				inputs = append(inputs, PkgInput{Path: path.Join(dir, e.Name()), Kind: PkgPolicy, Keep: true})
+			}
+		}
+	}
+	for _, h := range helpers {
+		inputs = append(inputs, PkgInput{Path: h, Kind: PkgHelper})
+	}
+	_, r.files, r.err = c.Check(ctx, inputs)
+	stage("checked")
+	r.ended = ended()
+	return r
+}
+
+// Apply is p, the pairing's own parts, with the round's findings: what each
+// verdict does to the part. A round or a context that has ended is the
+// deadline's result and holds nothing: the context is asked after each step
+// and decides, never the codes.
+func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
+	c := r.c
+	ended := func() bool { return ctx.Err() != nil }
+	stage := func(s string) {
+		if c.stageHook != nil {
+			c.stageHook(s)
+		}
+	}
+	if r.ended || ended() {
+		return NotCheckedPolicy(CodePolicyDeadline)
+	}
+	if r.folderErr {
+		p.NotChecked = append(p.NotChecked, CodePkgFolder)
+	}
+	if r.err != nil {
+		p.NotChecked = append(p.NotChecked, pkgErrCode(r.err))
+		return p
+	}
+	{
+		kept := r.files[:0:0]
+		for _, f := range r.files {
 			switch f.Kind {
 			case PkgHelper:
 				kept = append(kept, f)
@@ -393,28 +437,28 @@ func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in In
 			return NotCheckedPolicy(CodePolicyDeadline)
 		}
 		p.Files = RecordsOf(kept)
-		stage("recorded")
-		if ended() {
-			return NotCheckedPolicy(CodePolicyDeadline)
-		}
-		// Admin only where the format can hold it: D with its M (the base
-		// sets both and they are kept as they are) and both digests made.
-		// The format has an admin result hold reasons and no not-checked
-		// code, and a not-checked one hold none of the member's reasons
-		// (admincheck's outcome): so an admin result drops the not-checked
-		// codes (the unbuilt parts among them), and where it can't be
-		// recorded the reasons are replaced by external:policy_unrecordable
-		// and the result stays not checked.
-		if len(p.Admin) > 0 {
-			if p.D != "" && p.M != "" && p.Subgid != "" && p.Nsswitch != "" {
-				p.Result, p.NotChecked = ResultAdmin, nil
-			} else {
-				p.Admin = nil
-				p.NotChecked = append(p.NotChecked, CodePolicyUnrecordable)
-			}
-		}
-		return p
 	}
+	stage("recorded")
+	if ended() {
+		return NotCheckedPolicy(CodePolicyDeadline)
+	}
+	// Admin only where the format can hold it: D with its M (the base
+	// sets both and they are kept as they are) and both digests made.
+	// The format has an admin result hold reasons and no not-checked
+	// code, and a not-checked one hold none of the member's reasons
+	// (admincheck's outcome): so an admin result drops the not-checked
+	// codes (the unbuilt parts among them), and where it can't be
+	// recorded the reasons are replaced by external:policy_unrecordable
+	// and the result stays not checked.
+	if len(p.Admin) > 0 {
+		if p.D != "" && p.M != "" && p.Subgid != "" && p.Nsswitch != "" {
+			p.Result, p.NotChecked = ResultAdmin, nil
+		} else {
+			p.Admin = nil
+			p.NotChecked = append(p.NotChecked, CodePolicyUnrecordable)
+		}
+	}
+	return p
 }
 
 func pkgErrCode(err error) string {

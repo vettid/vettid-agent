@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -241,6 +242,15 @@ func (a *fakeRpmSys) rpm() *Rpm {
 	return &Rpm{Root: a.fs.root, Owner: uint32(os.Getuid()), LockWait: 300 * time.Millisecond, Poll: 20 * time.Millisecond,
 		Now: Boottime, Sleep: sleepCtx, Run: a.run}
 }
+
+func (a *fakeRpmSys) rpmAt(root string) *Rpm {
+	r := a.rpm()
+	r.Root = root
+	return r
+}
+
+// prepareErr is prepare for a test that wants only its error.
+func (r *Rpm) prepareErr(ctx context.Context) (bool, error) { return true, r.prepare(ctx) }
 
 func (a *fakeRpmSys) checker() *PkgChecker {
 	if _, err := os.Lstat(filepath.Join(a.fs.root, polkitdPath)); err != nil {
@@ -1146,8 +1156,92 @@ func TestRpmNone(t *testing.T) {
 	if err := os.Remove(filepath.Join(c.fs.root, "var/lib/rpm/rpmdb.sqlite")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.rpm().Lookup(context.Background(), []string{"/x"}); !errors.Is(err, ErrPkgNone) {
+	if _, err := c.rpm().Lookup(context.Background(), []string{"/x"}); !errors.Is(err, ErrPkgEmptyDB) {
 		t.Fatalf("no database file: %v", err)
+	}
+}
+
+// A database folder that holds no database (§2, §11.4): no `rpm -q` is run,
+// since a root rpm in an empty folder that is writable makes a database and
+// answers "not installed"; the check is pkg_database, and the folder is as
+// it was. Where another manager owns polkitd's program the empty folder is no
+// database of rpm's.
+func TestRpmEmptyDatabaseFolderRunsNoQuery(t *testing.T) {
+	a := newFakeRpmSys(t)
+	a.install("polkit", polkitdPath, "polkitd")
+	if err := os.Remove(filepath.Join(a.fs.root, "var/lib/rpm/rpmdb.sqlite")); err != nil {
+		t.Fatal(err)
+	}
+	before := listFolder(t, filepath.Join(a.fs.root, "var/lib/rpm"))
+	_, _, err := a.checker().Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}})
+	if !errors.Is(err, ErrPkgEmptyDB) || pkgErrCode(err) != CodePkgDatabase {
+		t.Fatalf("%v (%s)", err, pkgErrCode(err))
+	}
+	for _, l := range a.log {
+		if strings.HasPrefix(l, "rpm ") && strings.Contains(l, " -q") {
+			t.Errorf("an rpm query was run: %s", l)
+		}
+	}
+	if after := listFolder(t, filepath.Join(a.fs.root, "var/lib/rpm")); !slices.Equal(before, after) {
+		t.Errorf("the folder changed: %v -> %v", before, after)
+	}
+	// another manager owns polkitd's program: the empty folder is not rpm's
+	f := newFakeSys(t)
+	f.install("polkitd", polkitdPath, "polkitd")
+	c := &PkgChecker{Root: f.root, Backends: []PkgBackend{f.dpkg(), a.rpmAt(f.root)}, Polkitd: []string{polkitdPath}}
+	f.write("/usr/bin/rpm", "#!/bin/sh\n")
+	if err := os.Chmod(filepath.Join(f.root, "usr/bin/rpm"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(f.root, "var/lib/rpm"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(f.root, "var/lib/rpm"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := c.Manager(context.Background()); err != nil || b.Name() != "dpkg" {
+		t.Errorf("%v %v", b, err)
+	}
+}
+
+func listFolder(t *testing.T, d string) []string {
+	t.Helper()
+	ents, err := os.ReadDir(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range ents {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+// rpm's database folder other than the two the unit makes writable is
+// pkg_database at once, before any `rpm -q` (and before any lock wait).
+func TestRpmDatabaseFolderOtherThanTheTwo(t *testing.T) {
+	for _, db := range []string{"/var/lib/rpm", "/usr/lib/sysimage/rpm"} {
+		a := newFakeRpmSys(t)
+		r := db + "\n" + db + "/.rpm.lock\n"
+		a.evalOut = &r
+		if err := (func() error { _, err := a.rpm().prepareErr(context.Background()); return err })(); err != nil {
+			t.Errorf("%s: %v", db, err)
+		}
+	}
+	for _, db := range []string{"/var/lib/other", "/opt/rpm", "/var/lib/rpm/sub", "/usr/lib/sysimage/rpm2", "/etc"} {
+		a := newFakeRpmSys(t)
+		a.install("polkit", polkitdPath, "polkitd")
+		r := db + "\n" + db + "/.rpm.lock\n"
+		a.evalOut = &r
+		_, _, err := a.checker().Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}})
+		if err == nil || errors.Is(err, ErrPkgNone) || pkgErrCode(err) != CodePkgDatabase {
+			t.Errorf("%s: %v", db, err)
+		}
+		for _, l := range a.log {
+			if strings.Contains(l, " -q") {
+				t.Errorf("%s: an rpm query was run: %s", db, l)
+			}
+		}
 	}
 }
 

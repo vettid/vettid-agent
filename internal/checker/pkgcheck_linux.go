@@ -72,6 +72,10 @@ var (
 	ErrPkgLocked = errors.New("the package manager's lock stayed held")
 	ErrPkgNone   = errors.New("no database of this package manager here")
 	ErrPkgLoop   = errors.New("links without an end")
+	// ErrPkgEmptyDB: a database folder is there and holds no database. It is
+	// no database of this manager when another manager owns polkitd's program,
+	// and the database that can't be read (pkg_database) when none does.
+	ErrPkgEmptyDB = errors.New("the database folder holds no database")
 	// ErrPkgUpdates: the manager has an operation under way or interrupted.
 	ErrPkgUpdates = errors.New("the package manager has updates pending")
 )
@@ -339,6 +343,7 @@ func (c *PkgChecker) Manager(ctx context.Context) (PkgBackend, error) {
 		return nil, ErrPkgNoManager
 	}
 	var owner PkgBackend
+	emptyDB := false
 	for _, b := range c.Backends {
 		m, err := b.Lookup(ctx, []string{prog})
 		if errors.Is(err, ErrPkgLocked) {
@@ -352,6 +357,9 @@ func (c *PkgChecker) Manager(ctx context.Context) (PkgBackend, error) {
 		switch {
 		case errors.Is(err, ErrPkgNone):
 			continue
+		case errors.Is(err, ErrPkgEmptyDB):
+			emptyDB = true
+			continue
 		case err != nil:
 			return nil, err
 		}
@@ -364,6 +372,9 @@ func (c *PkgChecker) Manager(ctx context.Context) (PkgBackend, error) {
 		owner = b
 	}
 	if owner == nil {
+		if emptyDB {
+			return nil, ErrPkgEmptyDB
+		}
 		return nil, ErrPkgNoManager
 	}
 	return owner, nil

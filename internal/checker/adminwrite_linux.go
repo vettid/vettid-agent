@@ -19,7 +19,10 @@ package checker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -74,11 +77,10 @@ const (
 // The time of a pass and of writing "not checked" after it (chosen by the
 // owner's lead; not in the spec; AGENT-LINUX-RUNTIME §11.4 erratum).
 const (
-	// PolicyPassDeadline is the whole pass's time (declared only; nothing
-	// uses it yet).
+	// PolicyPassDeadline is the whole pass's time (PassEnv.Run).
 	PolicyPassDeadline = 10 * time.Minute
-	// PolicyNotCheckedWriteTime is the time of writing that result (declared
-	// only; nothing uses it yet).
+	// PolicyNotCheckedWriteTime is the one absolute end of the pass's late
+	// writes of that result (PassEnv's late round).
 	PolicyNotCheckedWriteTime = 60 * time.Second
 )
 
@@ -99,6 +101,22 @@ func NotCheckedPolicy(code string) AdminPolicy {
 	}
 }
 
+// Pin is a pairing's folder kept open from the pass's listing to its write.
+type Pin struct {
+	FD int // the folder, opened through the checked chain
+	// Check is made under the lock: ErrPairingChanged if the pairing is shown
+	// gone (the path is not there, or names another folder), another error if
+	// it can't be shown to be the one listed, or is not for the same member.
+	Check func() error
+}
+
+// ErrPairingChanged is a pairing shown to be removed, or removed and
+// installed again (its path is not there, or names another device and
+// inode), after the pass listed it: nothing is written and its marker goes
+// (§11.4). A member that changed in the same folder is not this (the trace
+// stays), and neither is a failure to open or look at the folder.
+var ErrPairingChanged = errors.New("the pairing is not the one the pass checked")
+
 // AdminChain is pairing n's configuration folder as production walks it
 // (§2: root's, no group or other write, every folder up to /).
 func AdminChain(n string) Chain {
@@ -113,6 +131,20 @@ type AdminWriter struct {
 	Now   func() time.Time                                 // the time written as "made", for status only
 	Gap   time.Duration                                    // between the two checks
 	Wait  func(ctx context.Context, d time.Duration) error // sleeps; tests replace it
+	// Boot and BootNow stamp the policy part with the boot's id and the time
+	// in CLOCK_BOOTTIME (§11.4); nil, or an error, stamps "" and 0.
+	Boot    func() (string, error)
+	BootNow func() (int64, error)
+	// Pin is the pairing's folder as the pass listed it and kept it open
+	// (§11.4): with it the write goes through that descriptor, after Check
+	// has said, under the lock, that the folder is still the pairing and
+	// member that were checked. Nil: the folder is walked by Chain.
+	Pin *Pin
+	// Put writes the file (tests replace it to fail a write); nil is
+	// WriteOwnedFileAt with sync.
+	Put func(tmpfd int, tmpName string, dstfd int, dstName string, data []byte, mode uint32, gid int) error
+	// Unlink removes a name (tests replace it for a read-only disk).
+	Unlink func(dirfd int, name string) error
 	// Logf is told, with a fixed code and never a file's content, when a
 	// file that is there can't be carried forward and is replaced (chosen;
 	// not in the spec). Nil says nothing.
@@ -150,6 +182,9 @@ func NewAdminWriter(n string, logf func(code string)) (*AdminWriter, error) {
 		Now:   time.Now,
 		Gap:   AgreeGap,
 		Wait:  sleepCtx,
+
+		Boot:    BootID,
+		BootNow: Boottime,
 	}, nil
 }
 
@@ -261,20 +296,61 @@ func CopyPolicy(p AdminPolicy) AdminPolicy { return p.canonPolicy() }
 // NotCheckedAgreed is NotCheckedPolicy(code) as a part WritePolicy takes.
 func NotCheckedAgreed(code string) AgreedPolicy { return AgreedPolicy{NotCheckedPolicy(code)} }
 
-// AgreePolicy compares two checks made a few seconds apart (their times
-// aside; both are copied first) and gives the policy to record: b if they
-// agree (true), and "not checked" with CodePolicyChanged and b's digests if
-// they do not (false).
-func AgreePolicy(a, b AdminPolicy) (AgreedPolicy, bool) {
-	a, b = CopyPolicy(a), CopyPolicy(b)
-	if agree(a, b) {
-		return AgreedPolicy{b}, true
+// CheckedPolicy is the result of one run of a check: the policy part and
+// the number of the run that made it. Only RunCheck makes one (its fields
+// are not exported), and every run has a number of its own, so AgreePolicy
+// can tell two runs from one run given twice (AGENT-LINUX-RUNTIME §11.4: a
+// clear needs two checks a few seconds apart; one result handed over twice
+// is one check).
+type CheckedPolicy struct {
+	p   AdminPolicy
+	run uint64
+}
+
+// checkRuns numbers the runs of RunCheck: 1, 2, ... never 0, so the zero
+// CheckedPolicy (no run) agrees with nothing.
+var checkRuns atomic.Uint64
+
+// RunCheck runs check once and keeps its result, copied, with the run's
+// number.
+func RunCheck(ctx context.Context, check func(context.Context) AdminPolicy) CheckedPolicy {
+	n := checkRuns.Add(1)
+	return CheckedPolicy{p: CopyPolicy(check(ctx)), run: n}
+}
+
+// Policy is the part the result holds (a copy).
+func (c CheckedPolicy) Policy() AdminPolicy { return c.p.canonPolicy() }
+
+// Result is the part's result.
+func (c CheckedPolicy) Result() string { return c.p.Result }
+
+// AgreePolicy compares two results of RunCheck (their times aside) and gives
+// the policy to record: b's if they agree (true), and "not checked" with
+// CodePolicyChanged and b's digests if they do not (false). The seal enforces
+// only that a is an earlier run than b: the same run twice, a later run first,
+// or a result that no RunCheck made, is no agreement (false). That the two
+// runs were a gap apart, and of the same pairing, is for the caller.
+func AgreePolicy(a, b CheckedPolicy) (AgreedPolicy, bool) {
+	if a.run != 0 && a.run < b.run && agree(a.p, b.p) {
+		return AgreedPolicy{b.p}, true
 	}
 	return AgreedPolicy{AdminPolicy{
 		AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyChanged}},
-		D:         b.D, M: b.M, Subgid: b.Subgid, Nsswitch: b.Nsswitch, GroupSrc: b.GroupSrc, Files: b.Files,
+		D:         b.p.D, M: b.p.M, Subgid: b.p.Subgid, Nsswitch: b.p.Nsswitch, GroupSrc: b.p.GroupSrc, Files: b.p.Files,
 		Rules: UndecidedRules(RulesReasonChanged), Scan: UndecidedScan(ScanReasonChanged),
 	}}, false
+}
+
+// SettledPolicy is one run's result as a part WritePolicy takes, when that
+// result is "not checked": such a part is recorded as it is, with no second
+// run (§11.4: a round that ends not checked for the package check as a whole
+// is recorded at once). A clear or admin result is false here: it needs
+// AgreePolicy.
+func SettledPolicy(c CheckedPolicy) (AgreedPolicy, bool) {
+	if c.run == 0 || c.p.Result != ResultNotChecked {
+		return AgreedPolicy{}, false
+	}
+	return AgreedPolicy{c.p}, true
 }
 
 // RecordPolicy runs check, waits Gap, runs it again, and records the
@@ -287,11 +363,11 @@ func AgreePolicy(a, b AdminPolicy) (AgreedPolicy, bool) {
 func (w *AdminWriter) RecordPolicy(ctx context.Context, check func(context.Context) AdminPolicy) (AdminFile, error) {
 	// The first check is copied before the wait, so nothing the check
 	// returned (its lists) can change under the comparison.
-	first := CopyPolicy(check(ctx))
+	first := RunCheck(ctx, check)
 	if err := w.Wait(ctx, w.Gap); err != nil {
 		return AdminFile{}, err
 	}
-	policy, _ := AgreePolicy(first, check(ctx))
+	policy, _ := AgreePolicy(first, RunCheck(ctx, check))
 	return w.WritePolicy(ctx, policy)
 }
 
@@ -320,11 +396,11 @@ func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (Admi
 	if err := ctx.Err(); err != nil {
 		return AdminFile{}, err
 	}
-	dirfd, err := w.Chain.Open()
+	dirfd, closeDir, err := w.openDir()
 	if err != nil {
 		return AdminFile{}, err
 	}
-	defer unix.Close(dirfd)
+	defer closeDir()
 	gid, err := w.GID()
 	if err != nil {
 		return AdminFile{}, err
@@ -348,6 +424,7 @@ func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (Admi
 		}
 	}
 	policy.Made = now
+	policy = w.stamp(policy, prev.Policy, found)
 	next.Policy = policy
 	next.Result = next.Canon().Merge()
 	data, err := next.Marshal()
@@ -358,6 +435,7 @@ func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (Admi
 		// checked" with no files and no digests is written instead.
 		next.Policy = AdminPolicy{AdminPart: AdminPart{Made: now, Result: ResultNotChecked, NotChecked: []string{CodePolicyUnrecordable}},
 			Rules: UndecidedRules(RulesReasonUnrecordable), Scan: UndecidedScan(RulesReasonUnrecordable)}
+		next.Policy = w.stamp(next.Policy, prev.Policy, found)
 		next.Result = next.Canon().Merge()
 		if data, err = next.Marshal(); err != nil {
 			return AdminFile{}, err
@@ -368,10 +446,80 @@ func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (Admi
 			return AdminFile{}, err
 		}
 	}
-	if err := WriteOwnedFileAt(dirfd, adminTmpName, dirfd, AdminName, data, AdminMode, int(gid), true); err != nil {
+	put := WriteOwnedFileAt
+	if w.Put != nil {
+		put = func(tf int, tn string, df int, dn string, d []byte, m uint32, g int, _ bool) error {
+			return w.Put(tf, tn, df, dn, d, m, g)
+		}
+	}
+	if err := put(dirfd, adminTmpName, dirfd, AdminName, data, AdminMode, int(gid), true); err != nil {
 		return AdminFile{}, err
 	}
 	return next.Canon(), nil
+}
+
+// openDir is the folder to write in: the pinned one, once Check says it is
+// still the pairing's (the caller holds the lock), or the walked chain's.
+func (w *AdminWriter) openDir() (int, func(), error) {
+	if w.Pin != nil {
+		if err := w.Pin.Check(); err != nil {
+			return -1, nil, err
+		}
+		return w.Pin.FD, func() {}, nil
+	}
+	fd, err := w.Chain.Open()
+	if err != nil {
+		return -1, nil, err
+	}
+	return fd, func() { unix.Close(fd) }, nil
+}
+
+// RemoveFile removes admin.json from the pinned folder, the last resort when
+// a result that isn't clear can be neither marked nor written (§11.4): a
+// missing file is not an error. It needs no lock: removing a name is atomic,
+// and a file that goes reads as "not checked".
+func (w *AdminWriter) RemoveFile() error {
+	if w.Pin == nil {
+		return errors.New("no folder")
+	}
+	del := func(fd int, name string) error { return unix.Unlinkat(fd, name, 0) }
+	if w.Unlink != nil {
+		del = w.Unlink
+	}
+	if err := del(w.Pin.FD, AdminName); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("the unlink failed: %w", err)
+	}
+	if err := unix.Fsync(w.Pin.FD); err != nil { // the removal is on disk
+		return fmt.Errorf("it was unlinked but the folder could not be synced: %w", err)
+	}
+	return nil
+}
+
+// stamp sets the three fields of §11.4 on p, written now over prev: the boot's
+// id, the time, and the order: the time itself for a part that isn't
+// policycheck:deadline, and for one that is, the old part's order when that
+// part is from this boot, else 0 (a part from another boot is the oldest).
+func (w *AdminWriter) stamp(p, prev AdminPolicy, found bool) AdminPolicy {
+	p.BootID, p.Written, p.Order = "", 0, 0
+	if w.Boot == nil || w.BootNow == nil {
+		return p
+	}
+	id, err := w.Boot()
+	if err != nil {
+		return p
+	}
+	t, err := w.BootNow()
+	if err != nil || t < 0 {
+		return p
+	}
+	p.BootID, p.Written = id, t
+	switch {
+	case !slices.Contains(p.NotChecked, CodePolicyDeadline):
+		p.Order = t
+	case found && prev.BootID == id:
+		p.Order = prev.Order
+	}
+	return p
 }
 
 // clearUnusable makes room for the new file where a folder, a socket, a FIFO

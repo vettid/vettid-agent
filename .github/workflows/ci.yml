@@ -373,7 +373,7 @@ jobs:
           # helper refuses every run as "not checked: external:polkit".
           CGO_ENABLED=0 go test -tags runtest -c -o "$RUNNER_TEMP/service.test" ./cmd/vettid-agent
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootService' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/service-root.txt"
-          for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal; do
+          for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal TestRootServicePolicyCheckRealPass; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/service-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run helper on Linux as root (AGENT-PLAN A5.6, part 3): the real
@@ -393,7 +393,7 @@ jobs:
                    TestRootRunHelperHiddenPathShowsThroughEndsTheRun TestRootRunHelperHiddenTransientSocketOnTheList TestRootRunHelperHiddenDbusMadeAgain TestRootRunHelperHiddenDaemonReexec TestRootRunHelperHiddenNewSocketJudgedOnTheEvent TestRootRunHelperHiddenNewSocketAtTheRunStart TestRootRunHelperHiddenKeptSocketRefusesNothing TestRootRunHelperHiddenVarlinkFileStates TestRootRunHelperHiddenResolvedRestart TestRootRunHelperHiddenKillFailsAndPidsEndTheRun TestRootRunHelperHiddenUnkillableRunMakesTheHelperFail TestRootRunHelperHiddenRunEndingAtTheMomentIsTold TestRootRunHelperHiddenEndWithAFailedCleanup TestRootRunHelperHiddenLastCheckFindsANewSocket TestRootRunHelperHiddenLastCheckNotWholeRefusesWithoutLatch TestRootRunHelperHiddenVarlinkAbsentRefuses "TestRootRunHelperHiddenVarlinkAbsentRefuses/absent" "TestRootRunHelperHiddenVarlinkAbsentRefuses/written" \
                    TestRootRunHelperHeldGroupsRefuseARunStart TestRootRunHelperHeldGroupsRefuseAProxyOpening \
                    TestRootRunHelperSystemdFolderIsTheTmpfs TestRootRunHelperUserdbViewIsOnlyTheHelpers TestRootRunHelperUserdbViewNotWholeRefuses "TestRootRunHelperUserdbViewNotWholeRefuses/no_bind" "TestRootRunHelperUserdbViewNotWholeRefuses/mode_0755" "TestRootRunHelperUserdbViewNotWholeRefuses/whole" \
-                   "TestRootRunHelperResolverCopiesFollowTheFilesWithNoRestart/files" "TestRootRunHelperResolverCopiesFollowTheFilesWithNoRestart/link" TestRootRunHelperCopyFolderModeAndWhatRunsCanDoWithIt TestRootRunHelperResolverUnsafeFileIsLeftOutAndLogged TestRootRunHelperNoResolverFolderRunsGoOn \
+                   "TestRootRunHelperResolverCopiesFollowTheFilesWithNoRestart/files" "TestRootRunHelperResolverCopiesFollowTheFilesWithNoRestart/link" TestRootRunHelperCopyFolderModeAndWhatRunsCanDoWithIt TestRootRunHelperResolverUnsafeFileIsLeftOutAndLogged TestRootRunHelperNoResolverFolderRunsGoOn TestRootRunHelperUnresolvableOwnNameIsNotChecked \
                    TestRootRunHelperRunCannotReachTheView TestRootRunHelperRunResolvesThroughTheKeptSocket TestRootRunHelperKeptSocketThatIsALinkRefusesTheRun TestRootRunHelperTwoPairingsKeepTheirOwnViews TestRootRunHelperKilledAndStartedAgainServes \
                    "TestRootRunHelperRefusals/a_member_in_a_refusing_group" "TestRootRunHelperRefusals/core_handler:_apport" "TestRootRunHelperRefusals/core_handler:_an_unknown_handler" "TestRootRunHelperRefusals/core_handler:_a_socket" \
                    "TestRootRunHelperRefusals/core_handler:_systemd-coredump" "TestRootRunHelperRefusals/core_handler:_a_file_pattern" "TestRootRunHelperRefusals/a_pinned_program_in_a_folder_the_member_can_change"; do
@@ -402,7 +402,7 @@ jobs:
           if grep -E -- '--- SKIP: TestRootRunHelperHiddenVarlinkAbsentRefuses' "$RUNNER_TEMP/runhelper-root.txt"; then echo "::error::the absent varlink.json root test skipped"; exit 1; fi
           # The tests that need a resolver, or none, are not skipped here: this
           # runner runs systemd-resolved (VETTID_TEST_REQUIRE_RESOLVED).
-          if grep -E -- '--- SKIP: TestRootRunHelper(Resolver(CopiesFollowTheFilesWithNoRestart|UnsafeFileIsLeftOutAndLogged)|CopyFolderMode|NoResolverFolder|RunResolvesThroughTheKeptSocket|KeptSocketThatIsALinkRefusesTheRun|SystemdFolderIsTheTmpfs|UserdbView|RunCannotReachTheView|TwoPairings|KilledAndStarted)' "$RUNNER_TEMP/runhelper-root.txt"; then echo "::error::a resolver or view root test skipped"; exit 1; fi
+          if grep -E -- '--- SKIP: TestRootRunHelper(Resolver(CopiesFollowTheFilesWithNoRestart|UnsafeFileIsLeftOutAndLogged)|CopyFolderMode|NoResolverFolder|UnresolvableOwnName|RunResolvesThroughTheKeptSocket|KeptSocketThatIsALinkRefusesTheRun|SystemdFolderIsTheTmpfs|UserdbView|RunCannotReachTheView|TwoPairings|KilledAndStarted)' "$RUNNER_TEMP/runhelper-root.txt"; then echo "::error::a resolver or view root test skipped"; exit 1; fi
           # The hidden-path tests again in the form they take where SELinux
           # enforces (the sockets hidden by a mount from outside, not by the
           # unit's InaccessiblePaths=, which an enforcing policy may refuse):

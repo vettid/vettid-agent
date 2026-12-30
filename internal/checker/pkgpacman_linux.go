@@ -381,6 +381,12 @@ func (p *Pacman) WaitLock(ctx context.Context) error {
 	if err != nil {
 		return clockErr(err)
 	}
+	limit := lockLimit(ctx, p.LockWait)
+	defer func() { // the pass's one wait for the lock is spent as it is waited
+		if now, err := p.Now(); err == nil {
+			lockCharge(ctx, time.Duration(now-start))
+		}
+	}()
 	for {
 		held, err := p.lockHeld(ctx)
 		if err != nil {
@@ -393,10 +399,10 @@ func (p *Pacman) WaitLock(ctx context.Context) error {
 		if err != nil {
 			return clockErr(err)
 		}
-		if now-start >= int64(p.LockWait) {
+		if now-start >= int64(limit) {
 			return fmt.Errorf("%w: %s is there", ErrPkgLocked, p.lockText())
 		}
-		if err := p.Sleep(ctx, p.Poll); err != nil {
+		if err := p.Sleep(ctx, min(p.Poll, time.Duration(int64(limit)-(now-start)))); err != nil {
 			return err
 		}
 	}
