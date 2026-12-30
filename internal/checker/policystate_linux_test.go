@@ -136,33 +136,47 @@ func TestRecordLifts(t *testing.T) {
 }
 
 // PartCounts is the one reading of the record and the marker: a marker, a
-// missing record (whatever the boot), or one that can't be read means a part
-// does not count, and no part lifts a missing record; a record that ended lets
-// it count; one with no end lets it count only when the part lifts it.
+// missing record (whatever the boot), or one that can't be read or isn't
+// valid means a part does not count, and no part lifts a missing record; a
+// record that ended lets it count; one with no end from this boot younger
+// than PassRecordFresh is a pass under way and lets it count; any other with
+// no end lets it count only when the part lifts it.
 func TestPartCounts(t *testing.T) {
 	part := func(boot string, w int64) AdminPolicy { return AdminPolicy{BootID: boot, Written: w} }
 	unfinished := PassRecord{BootID: bootA, Start: 10, End: NoEnd}
 	ended := PassRecord{BootID: bootA, Start: 1, End: 5}
+	stale := 10 + int64(PassRecordFresh) // the unfinished record's start, 720 s on
 	for _, tc := range []struct {
 		name   string
 		rec    PassRecord
 		err    error
 		marker bool
 		p      AdminPolicy
+		now    int64
 		want   bool
 	}{
-		{"ended, no marker", ended, nil, false, part(bootA, 9), true},
-		{"ended, a marker", ended, nil, true, part(bootA, 9), false},
-		{"ended from another boot", PassRecord{BootID: bootB, Start: 1, End: 5}, nil, false, part(bootA, 9), true},
-		{"missing, a part of this boot", PassRecord{}, ErrNoRecord, false, part(bootA, 99999), false},
-		{"missing, whatever the boot", PassRecord{}, ErrNoRecord, false, part(bootB, 5), false},
-		{"unreadable", PassRecord{}, ErrBadAdmin, false, part(bootA, 99999), false},
-		{"unfinished, the part lifts it", unfinished, nil, false, part(bootA, 11), true},
-		{"unfinished, a part from before it", unfinished, nil, false, part(bootA, 9), false},
-		{"unfinished, the part lifts it, a marker", unfinished, nil, true, part(bootA, 11), false},
-		{"unfinished from another boot, a part of this boot", PassRecord{BootID: bootB, Start: 900, End: NoEnd}, nil, false, part(bootA, 5), true},
+		{"unfinished, under way (fresh), a part from before it", unfinished, nil, false, part(bootA, 9), stale - 1, true},
+		{"unfinished, under way, a marker", unfinished, nil, true, part(bootA, 9), stale - 1, false},
+		{"unfinished, a start after now counts as long ago", unfinished, nil, false, part(bootA, 9), 9, false},
+		{"unfinished from another boot is never under way", PassRecord{BootID: bootB, Start: 10, End: NoEnd}, nil, false, part(bootB, 9), 11, false},
+		{"empty record", PassRecord{}, nil, false, part(bootA, 9), stale, false},
+		{"ended, a part from another boot", ended, nil, false, part(bootB, 3), stale, true},
+		{"ended, no marker", ended, nil, false, part(bootA, 9), 0, true},
+		{"ended, a marker", ended, nil, true, part(bootA, 9), 0, false},
+		{"ended from another boot", PassRecord{BootID: bootB, Start: 1, End: 5}, nil, false, part(bootA, 9), 0, true},
+		{"missing, a part of this boot", PassRecord{}, ErrNoRecord, false, part(bootA, 99999), 0, false},
+		{"missing, whatever the boot", PassRecord{}, ErrNoRecord, false, part(bootB, 5), 0, false},
+		{"unreadable", PassRecord{}, ErrBadAdmin, false, part(bootA, 99999), 0, false},
+		{"unfinished, the part lifts it", unfinished, nil, false, part(bootA, 11), 0, true},
+		{"unfinished, a part from before it", unfinished, nil, false, part(bootA, 9), 0, false},
+		{"unfinished, the part lifts it, a marker", unfinished, nil, true, part(bootA, 11), 0, false},
+		{"unfinished from another boot, a part of this boot", PassRecord{BootID: bootB, Start: 900, End: NoEnd}, nil, false, part(bootA, 5), 0, true},
 	} {
-		if got := PartCounts(tc.rec, tc.err, tc.marker, tc.p, bootA); got != tc.want {
+		now := tc.now
+		if now == 0 {
+			now = stale
+		}
+		if got := PartCounts(tc.rec, tc.err, tc.marker, tc.p, bootA, now); got != tc.want {
 			t.Errorf("%s: %v", tc.name, got)
 		}
 	}

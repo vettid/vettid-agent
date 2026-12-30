@@ -1291,13 +1291,15 @@ func TestPassFolderReplacedByAFileIsGone(t *testing.T) {
 }
 
 // partCountsNow is what the helper's reading (PartCounts) says of the part
-// part for pairing n, from what is on disk now: the record, and the marker.
+// part for pairing n, from what is on disk now (the record, and the marker),
+// once a pass that may be under way would have been ended (PassRecordFresh
+// later): a doubt that only a pass's being under way hides shows here.
 func (p *passT) partCountsNow(n string, part AdminPolicy) bool {
 	p.t.Helper()
 	rec, err := p.record()
 	names, merr := p.env.State.Markers()
 	marker := merr != nil || slices.Contains(names, n)
-	return PartCounts(rec, err, marker, part, p.boot)
+	return PartCounts(rec, err, marker, part, p.boot, p.now+int64(PassRecordFresh))
 }
 
 // The matrix of §11.4's order at the start of a pass: whatever the record was
@@ -1307,7 +1309,7 @@ func (p *passT) partCountsNow(n string, part AdminPolicy) bool {
 // doubt afterwards by the rule the helper reads with (PartCounts); and once
 // the fault is gone, one healthy pass makes everything count again.
 func TestPassOldClearIsInDoubtWhateverTheRecordAndTheFault(t *testing.T) {
-	records := []string{"ended", "unfinished", "unreadable", "missing"}
+	records := []string{"ended", "unfinished", "unfinished, older than the part", "unreadable", "missing"}
 	faults := []string{"listing fails", "killed during the listing", "full disk", "skipped marker fails"}
 	for _, rk := range records {
 		for _, fk := range faults {
@@ -1324,13 +1326,16 @@ func TestPassOldClearIsInDoubtWhateverTheRecordAndTheFault(t *testing.T) {
 					_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 1, End: 2})
 				case "unfinished": // a pass that began after it and did not end
 					_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 50, End: NoEnd})
+				case "unfinished, older than the part": // the part lifts it
+					_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 5, End: NoEnd})
 				case "unreadable":
 					if err := os.WriteFile(filepath.Join(p.root, "state", RecordName), []byte("junk"), 0o600); err != nil {
 						t.Fatal(err)
 					}
 				}
-				// before the pass: only an ended record lets the old part count
-				if got, want := p.partCountsNow("alpha", old), rk == "ended"; got != want {
+				// before the pass: an ended record, or one the part lifts, lets
+				// the old part count
+				if got, want := p.partCountsNow("alpha", old), rk == "ended" || rk == "unfinished, older than the part"; got != want {
 					t.Fatalf("before the pass the part counts: %v, want %v", got, want)
 				}
 				switch fk {
@@ -1362,17 +1367,14 @@ func TestPassOldClearIsInDoubtWhateverTheRecordAndTheFault(t *testing.T) {
 					t.Errorf("an old clear counts after the fault: record %+v %v", rec, err)
 				}
 				// what the record is after the fault: removed, unless the pass
-				// wrote its own start and nothing took it away (§11.4's order)
+				// wrote its own start and nothing took it away (§11.4's order:
+				// an ended record gets the new start, every other is removed)
 				rec, err := p.record()
 				switch {
 				case fk == "killed during the listing" && rk == "ended", fk == "skipped marker fails" && rk == "ended":
 					// this pass's start, with no end, written at once
 					if err != nil || rec.Ended() || rec.Start != 1_000_000_000 {
 						t.Errorf("want this pass's start with no end: %+v %v", rec, err)
-					}
-				case fk == "killed during the listing" && rk == "unfinished":
-					if err != nil || rec.Ended() || rec.Start != 50 {
-						t.Errorf("want the older start as it was: %+v %v", rec, err)
 					}
 				default:
 					if !errors.Is(err, ErrNoRecord) {
