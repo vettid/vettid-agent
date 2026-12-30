@@ -98,6 +98,7 @@ func waitUnitProps(exe string) []Prop {
 		strProp("Type", "exec"),
 		strProp("CollectMode", "inactive-or-failed"),
 		usecProp("RuntimeMaxUSec", uint64(UnitRunMax/time.Microsecond)),
+		usecProp("TimeoutStartUSec", uint64(WaitStartBound/time.Microsecond)),
 		strProp("StandardInput", "null"),
 		strProp("StandardOutput", "null"),
 		strProp("StandardError", "null"),
@@ -106,7 +107,13 @@ func waitUnitProps(exe string) []Prop {
 }
 
 // HopMain is `checker --hop-uid <uid> --hop-id <id>`: the hop with the real seams.
-func HopMain(uid uint32, id string, out *os.File) int { return (&HopRun{Out: out, ID: id}).Run(uid) }
+// Its first act is to make the process not dumpable: another process of the
+// member's (the same uid) can then not attach to it with ptrace or read its
+// memory while it holds the member's bus connection (chosen; not in the spec).
+func HopMain(uid uint32, id string, out *os.File) int {
+	_ = unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
+	return (&HopRun{Out: out, ID: id}).Run(uid)
+}
 
 // Run is the hop; it returns the exit code.
 func (r *HopRun) Run(told uint32) int {
@@ -146,7 +153,7 @@ func (r *HopRun) Run(told uint32) int {
 	if open == nil {
 		open = OpenUserSystemd
 	}
-	sd, drop, err := openBounded(HopBound, func(c context.Context) (Systemd, error) { return open(c, told) })
+	sd, drop, err := openBounded(ctx, HopBound, func(c context.Context) (Systemd, error) { return open(c, told) })
 	if err != nil {
 		return hopNoBus
 	}
@@ -218,12 +225,14 @@ func (r *HopRun) waitRunning(ctx context.Context, sd Systemd, unit string) (int,
 		if err != nil {
 			return 0, false
 		}
-		switch st.Active {
-		case "active":
+		switch {
+		case st.Active == "active":
 			if st.Sub == "running" && st.MainPID > 1 && st.MainPID <= maxPid {
 				return int(st.MainPID), true
 			}
-		case "activating":
+		case st.Active == "activating", st.Pending():
+			// Still starting, or its start queued behind the manager's other
+			// jobs: wait, within the bound.
 		default:
 			return 0, false
 		}
@@ -255,7 +264,7 @@ func (r *HopRun) hold(stopped chan struct{}, sd Systemd, unit string) {
 			ctx, c := context.WithTimeout(context.Background(), stopBound)
 			st, err := sd.State(ctx, unit)
 			c()
-			if err != nil || (st.Active != "active" && st.Active != "activating") {
+			if err != nil || (st.Active != "active" && st.Active != "activating" && !st.Pending()) {
 				return
 			}
 		}

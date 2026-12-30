@@ -42,7 +42,9 @@ func HopReplyLine(pid int) []byte { return []byte("pid " + strconv.Itoa(pid) + "
 // "pid <decimal>\n", the decimal with no sign, no leading zero and no more
 // than seven digits, a pid above 1 and at most 2^22. Extra bytes after the
 // newline, a missing newline, a wrong form or a zero, negative or huge pid
-// are errors.
+// are errors. The channel is read only until the first newline has come, so
+// bytes written after that read are never seen at all (not an error: the
+// line is the whole reply; chosen, not in the spec).
 func ParseHopReply(b []byte) (int, error) {
 	if len(b) > MaxHopReply || len(b) < len("pid 2\n") || string(b[:4]) != "pid " || b[len(b)-1] != '\n' {
 		return 0, errHopReply

@@ -182,13 +182,13 @@ func TestWaitUnitProps(t *testing.T) {
 	for _, p := range props {
 		names = append(names, p.Name)
 	}
-	want := []string{"Description", "Type", "CollectMode", "RuntimeMaxUSec", "StandardInput", "StandardOutput", "StandardError", "ExecStart"}
+	want := []string{"Description", "Type", "CollectMode", "RuntimeMaxUSec", "TimeoutStartUSec", "StandardInput", "StandardOutput", "StandardError", "ExecStart"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("%v", names)
 	}
 	m := propMap(t, props)
 	ex := m["ExecStart"].([]ExecStart)
-	if m["Type"] != "exec" || m["CollectMode"] != "inactive-or-failed" || m["RuntimeMaxUSec"] != uint64(30e6) ||
+	if m["Type"] != "exec" || m["CollectMode"] != "inactive-or-failed" || m["RuntimeMaxUSec"] != uint64(30e6) || m["TimeoutStartUSec"] != uint64(5e6) ||
 		m["StandardInput"] != "null" || m["StandardOutput"] != "null" || m["StandardError"] != "null" ||
 		ex[0].Path != "/usr/local/bin/vettid-agent" || ex[0].IgnoreFailure ||
 		!slices.Equal(ex[0].Argv, []string{"/usr/local/bin/vettid-agent", "checker", "--hop-wait"}) {

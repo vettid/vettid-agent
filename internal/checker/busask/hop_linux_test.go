@@ -22,6 +22,16 @@ import (
 
 // Fakes of the systemd manager (fakeSD) are in hopmode_linux_test.go.
 
+// outFD is the fd of the StandardOutputFileDescriptor property.
+func outFD(props []Prop) dbus.UnixFD {
+	for _, p := range props {
+		if p.Name == "StandardOutputFileDescriptor" {
+			return p.Value.Value().(dbus.UnixFD)
+		}
+	}
+	return -1
+}
+
 // say writes bytes to the standard output the unit was given, as the hop
 // would: the fd of the StandardOutputFileDescriptor property, duplicated.
 func say(t *testing.T, props []Prop, b []byte) {
@@ -173,14 +183,16 @@ func TestHopUnitProps(t *testing.T) {
 	for _, p := range props {
 		names = append(names, p.Name)
 	}
-	want := []string{"Description", "Type", "User", "CollectMode", "RuntimeMaxUSec", "TimeoutStopUSec", "StandardInput",
+	want := []string{"Description", "Type", "User", "CollectMode", "RuntimeMaxUSec", "TimeoutStartUSec", "TimeoutStopUSec",
+		"TasksMax", "MemoryMax", "CapabilityBoundingSet", "StandardInput",
 		"StandardOutputFileDescriptor", "StandardError", "WorkingDirectory", "ExecStart"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("properties %v", names)
 	}
 	m := propMap(t, props)
 	if m["User"] != "1001" || m["Type"] != "exec" || m["CollectMode"] != "inactive-or-failed" ||
-		m["RuntimeMaxUSec"] != uint64(30e6) || m["TimeoutStopUSec"] != uint64(3e6) ||
+		m["RuntimeMaxUSec"] != uint64(30e6) || m["TimeoutStopUSec"] != uint64(3e6) || m["TimeoutStartUSec"] != uint64(10e6) ||
+		m["TasksMax"] != uint64(hopTasksMax) || m["MemoryMax"] != uint64(hopMemoryMax) || m["CapabilityBoundingSet"] != uint64(0) ||
 		m["StandardInput"] != "null" || m["StandardError"] != "null" || m["WorkingDirectory"] != "/" {
 		t.Errorf("%v", m)
 	}
@@ -191,7 +203,7 @@ func TestHopUnitProps(t *testing.T) {
 	}
 	// None of what would hide or block the member's bus, no session.
 	for _, bad := range []string{"PAMName", "ProtectHome", "TemporaryFileSystem", "InaccessiblePaths", "PrivateUsers",
-		"RestrictAddressFamilies", "PrivateTmp", "PrivateNetwork", "ProtectSystem", "RootDirectory", "SELinuxContext", "Slice"} {
+		"RestrictAddressFamilies", "NoNewPrivileges", "PrivateTmp", "PrivateNetwork", "ProtectSystem", "RootDirectory", "SELinuxContext", "Slice"} {
 		if _, ok := m[bad]; ok {
 			t.Errorf("the hop unit has %s", bad)
 		}
@@ -284,23 +296,35 @@ func TestHopSELinuxContext(t *testing.T) {
 }
 
 func TestHopNoManagerIsNotStarted(t *testing.T) {
-	for name, st := range map[string]*UnitState{
-		"not loaded":   nil,
-		"inactive":     {Active: "inactive", Sub: "dead"},
-		"activating":   {Active: "activating", Sub: "start", MainPID: 700},
-		"failed":       {Active: "failed", Sub: "failed"},
-		"no main pid":  {Active: "active", Sub: "running", MainPID: 0},
-		"pid one":      {Active: "active", Sub: "running", MainPID: 1},
-		"huge pid":     {Active: "active", Sub: "running", MainPID: 1 << 30},
-		"deactivating": {Active: "deactivating", Sub: "stop", MainPID: 700},
+	// "Not asked": no such unit, inactive (a queued start included) or failed;
+	// nothing is started. Any other state of a manager that lives is "could
+	// not check" (checker:hop), since the member can hold it there.
+	for name, c := range map[string]struct {
+		st   *UnitState
+		want string // "" for ErrNoManager
+	}{
+		"not loaded":         {nil, ""},
+		"inactive":           {&UnitState{Active: "inactive", Sub: "dead"}, ""},
+		"inactive, queued":   {&UnitState{Active: "inactive", Sub: "dead", Job: 5}, ""},
+		"failed":             {&UnitState{Active: "failed", Sub: "failed"}, ""},
+		"activating":         {&UnitState{Active: "activating", Sub: "start", MainPID: 700}, checker.CodeHop},
+		"reloading":          {&UnitState{Active: "reloading", Sub: "reload", MainPID: 700}, checker.CodeHop},
+		"deactivating":       {&UnitState{Active: "deactivating", Sub: "stop", MainPID: 700}, checker.CodeHop},
+		"maintenance":        {&UnitState{Active: "maintenance", Sub: "x", MainPID: 700}, checker.CodeHop},
+		"an unknown state":   {&UnitState{Active: "wat", Sub: "x", MainPID: 700}, checker.CodeHop},
+		"active, no pid":     {&UnitState{Active: "active", Sub: "running", MainPID: 0}, checker.CodeHop},
+		"active, pid one":    {&UnitState{Active: "active", Sub: "running", MainPID: 1}, checker.CodeHop},
+		"active, huge pid":   {&UnitState{Active: "active", Sub: "running", MainPID: 1 << 30}, checker.CodeHop},
+		"reloading, no pid":  {&UnitState{Active: "reloading", Sub: "reload"}, checker.CodeHop},
+		"deactivating, none": {&UnitState{Active: "deactivating", Sub: "stop-sigterm"}, checker.CodeHop},
 	} {
 		r := newRig(t)
 		delete(r.sd.states, "user@1001.service")
-		if st != nil {
-			r.sd.states["user@1001.service"] = *st
+		if c.st != nil {
+			r.sd.states["user@1001.service"] = *c.st
 		}
 		res, err := r.h.Start(context.Background(), uid1)
-		if res != nil || !errors.Is(err, ErrNoManager) || HopCode(err) != "" {
+		if res != nil || HopCode(err) != c.want || (c.want == "" && !errors.Is(err, ErrNoManager)) || (c.want != "" && errors.Is(err, ErrNoManager)) {
 			t.Errorf("%s: %v %v", name, res, err)
 		}
 		if len(r.sd.started) != 0 || len(r.sd.stopped) != 0 {
@@ -400,7 +424,7 @@ func TestHopDeadlines(t *testing.T) {
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
 		keep = props // the channel stays open: no EOF
-		n, _ := unix.Dup(int(props[7].Value.Value().(dbus.UnixFD)))
+		n, _ := unix.Dup(int(outFD(props)))
 		t.Cleanup(func() { unix.Close(n) })
 		return nil
 	}
@@ -420,7 +444,7 @@ func TestHopDeadlines(t *testing.T) {
 	r.h.Bound = 300 * time.Millisecond
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
-		n, _ := unix.Dup(int(props[7].Value.Value().(dbus.UnixFD)))
+		n, _ := unix.Dup(int(outFD(props)))
 		go func() {
 			time.Sleep(700 * time.Millisecond)
 			_, _ = unix.Write(n, HopReplyLine(os.Getpid()))
@@ -451,7 +475,7 @@ func TestHopUnitEndsWithoutReply(t *testing.T) {
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		// The channel's other end stays open (as systemd's copy does until
 		// the unit is collected); the unit is failed.
-		n, _ := unix.Dup(int(props[7].Value.Value().(dbus.UnixFD)))
+		n, _ := unix.Dup(int(outFD(props)))
 		t.Cleanup(func() { unix.Close(n) })
 		f.set(name, UnitState{Active: "failed", Sub: "failed"})
 		return nil
@@ -584,50 +608,9 @@ func TestHopNamesAreRandom(t *testing.T) {
 	rb.Close()
 }
 
-// Only a process in this pass's own waiting unit's cgroup, the member's,
-// and still the process named, is killed by the pidfd at the end; not the
-// manager's, not another pass's waiting unit.
-func TestInWaitingUnit(t *testing.T) {
-	id := testWaitID
-	other := strings.Repeat("cd", 16)
-	pre := "0::/user.slice/user-1001.slice/user@1001.service/"
-	for cgroup, want := range map[string]bool{
-		pre + "app.slice/vettid-checker-wait-" + id + ".service\n": true,
-		pre + "init.scope\n":                                                                                  false,
-		pre + "app.slice/other.service\n":                                                                     false,
-		pre + "app.slice/vettid-checker-wait-" + other + ".service\n":                                         false, // another pass's
-		pre + "app.slice/vettid-checker-wait-" + id[:30] + ".service\n":                                       false,
-		pre + "app.slice/vettid-checker-wait-" + id + ".scope\n":                                              false,
-		pre + "app.slice/vettid-checker-wait-" + id + ".service/child\n":                                      false,
-		pre + "vettid-checker-wait-" + id + ".service\n":                                                      false, // not in app.slice
-		pre + "background.slice/vettid-checker-wait-" + id + ".service\n":                                     false,
-		"0::/user.slice/user-1002.slice/user@1002.service/app.slice/vettid-checker-wait-" + id + ".service\n": false,
-		"0::/system.slice/vettid-checker-wait-" + id + ".service\n":                                           false,
-		"": false,
-	} {
-		h := &Hop{Proc: procFor(t, uidsOf(uid1), cgroup)}
-		if got := h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 555}, uid1, id); got != want {
-			t.Errorf("%q: %v", cgroup, got)
-		}
-	}
-	good := pre + "app.slice/vettid-checker-wait-" + id + ".service\n"
-	h := &Hop{Proc: procFor(t, uidsOf(uid1), good)}
-	if h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 556}, uid1, id) {
-		t.Error("another start time")
-	}
-	if h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 555}, uid1, "") || h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 555}, uid1, strings.ToUpper(id)) {
-		t.Error("a bad id")
-	}
-	// the uids are checked again at the end
-	h = &Hop{Proc: procFor(t, uidsOf(0), good)}
-	if h.inWaitingUnit(Proc{PID: os.Getpid(), Start: 555}, uid1, id) {
-		t.Error("another uid")
-	}
-}
-
 // What the hop names must be this pass's own waiting unit, exactly: the
 // manager's own process, another pass's waiting unit and a non-hex name are
-// refused, and a Close never kills another pass's waiting process.
+// refused.
 func TestHopPidMustBeThisPassesWaitingUnit(t *testing.T) {
 	pre := "0::/user.slice/user-1001.slice/user@1001.service/"
 	other := strings.Repeat("cd", 16)
@@ -647,15 +630,4 @@ func TestHopPidMustBeThisPassesWaitingUnit(t *testing.T) {
 		}
 		r.checkEnded(t)
 	}
-	// Close of a pass that was given a process in another pass's unit does
-	// not kill it: only a process in its own unit is killed. (The process
-	// here is this test's own: it is still there afterwards.)
-	r := newRig(t)
-	r.replyWith(t, HopReplyLine(os.Getpid()))
-	res, err := r.h.Start(context.Background(), uid1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.h.Proc = procFor(t, uidsOf(uid1), pre+"app.slice/vettid-checker-wait-"+other+".service\n") // it moved to another unit
-	res.Close()                                                                                  // would kill this process if it were its own and stayed
 }

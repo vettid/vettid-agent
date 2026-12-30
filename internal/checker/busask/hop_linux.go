@@ -13,9 +13,16 @@ package busask
 // Everything the hop says is the member's word. The uid is the caller's and
 // nothing the hop or the bus says changes it; the reply is one short line
 // read with a deadline; the pid it names leads to nothing here but a pidfd,
-// after the process is found to be the member's, in a cgroup under
-// user@<uid>.service. The policy question about the process, its further
-// confirmations and the stored result are C7g2b's.
+// after the process is found to be the member's and to sit in the waiting
+// unit's own cgroup. That is all Start says of it: see HopResult. The policy
+// question about the process, its further confirmations and the stored
+// result are C7g2b's.
+//
+// Open (not for this change): nothing calls this yet. The checker's own unit
+// has no AF_UNIX, no /run/dbus and no CAP_KILL, so it can't make this hop as
+// it is; the change that wires it in brings a small component that may talk
+// to the bus, or a stated change to the hardening, and a test under the real
+// unit. Until then the answer stays manager_unbuilt.
 
 import (
 	"bytes"
@@ -76,11 +83,20 @@ type Hop struct {
 	NewChan func() (replyChan, error)
 	// Bound is HopBound.
 	Bound time.Duration
+	// ReadFile reads a file of /proc; os.ReadFile by default.
+	ReadFile func(path string) ([]byte, error)
 	// Name makes the hop unit's name from its prefix.
 	Name func(prefix string) (string, error)
 	// WaitID makes the waiting unit's name's random part (32 lowercase hex
 	// digits): the checker's choice, told to the hop.
 	WaitID func() (string, error)
+}
+
+func (h *Hop) read(path string) ([]byte, error) {
+	if h.ReadFile != nil {
+		return h.ReadFile(path)
+	}
+	return os.ReadFile(path)
 }
 
 func (h *Hop) proc() string {
@@ -90,11 +106,15 @@ func (h *Hop) proc() string {
 	return h.Proc
 }
 
-// HopResult is a hop that succeeded: the process of the member's waiting
-// unit, held through a pidfd, and what ends the units.
+// HopResult is a hop that succeeded, and says no more than this: a process
+// of the member's (all four uids) that sat in the cgroup of the waiting unit
+// whose name the checker chose, at the moment Start looked, and had not yet
+// ended then (its pidfd was not readable). The program it runs, its
+// NoNewPrivs and its capabilities are not checked, nor is the unit's
+// properties or drop-ins; what the member runs there is the member's word.
+// C7g2b confirms the rest before it asks polkitd.
 type HopResult struct {
-	// Proc is the pid the hop named, with its start time, confirmed to be
-	// the member's by Start.
+	// Proc is the pid the hop named, with its start time, as described above.
 	Proc Proc
 	// Pidfd refers to that process; the caller owns it until Close.
 	Pidfd *os.File
@@ -121,7 +141,7 @@ func stopHopUnit(sd Systemd, unit string) {
 	defer cancel2()
 	for {
 		st, err := sd.State(gone, unit)
-		if err != nil || st.Active == "inactive" || st.Active == "failed" {
+		if err != nil || st.Ended() {
 			return
 		}
 		select {
@@ -132,12 +152,15 @@ func stopHopUnit(sd Systemd, unit string) {
 	}
 }
 
-// Close ends both units: the hop unit by its name (which stops the waiting
-// unit, and ends if the hop is stuck: TimeoutStopSec and SIGKILL), then the
-// waiting process if it is still there, by the pidfd (the member's own
-// process, which the pidfd keeps from being any other). It is safe to call
-// twice. The checker's own death does the same without this: the hop sees
-// the channel close.
+// Close ends both units: the hop unit by its name, which makes the hop stop
+// the waiting unit (and ends the hop itself if it is stuck: TimeoutStopSec,
+// then SIGKILL). It is safe to call twice. The waiting process is not
+// signalled: a hop that could not stop the unit (killed, say) leaves it to
+// end by itself, when the waiting program's WaitBound passes (25 s) or the
+// unit's own limit does (30 s), since a signal sent by pidfd to a process
+// that may have run a program of the member's with other privileges since the
+// check is not worth the 25 s (chosen; not in the spec). The checker's own
+// death does the same without this: the hop sees the channel close.
 func (r *HopResult) Close() {
 	if r == nil || r.done {
 		return
@@ -145,10 +168,6 @@ func (r *HopResult) Close() {
 	r.done = true
 	stopHopUnit(r.sd, r.unit)
 	if r.Pidfd != nil {
-		pfd := []unix.PollFd{{Fd: int32(r.Pidfd.Fd()), Events: unix.POLLIN}}
-		if n, _ := unix.Poll(pfd, int(killGrace/time.Millisecond)); n == 0 && r.h.inWaitingUnit(r.Proc, r.uid, r.id) {
-			_ = unix.PidfdSendSignal(int(r.Pidfd.Fd()), unix.SIGKILL, nil, 0)
-		}
 		r.Pidfd.Close()
 	}
 	r.ch.Close()
@@ -161,7 +180,11 @@ func (r *HopResult) Close() {
 // tmpfs over /run, PrivateUsers= or an address-family restriction without
 // AF_UNIX, each of which would hide or block the member's bus. Its standard
 // output is the reply channel; its input and error are none. It ends by
-// itself after UnitRunMax, and is collected when it is inactive or failed.
+// itself after UnitRunMax, or TimeoutStart if it never starts, and is
+// collected when it is inactive or failed. It holds nothing that the member
+// could use: no capability, at most hopTasksMax tasks and hopMemoryMax bytes
+// (chosen; not in the spec). NoNewPrivileges is not set: with an SELinux
+// context to take it is not measured to work (see the hop's tests).
 func hopUnitProps(uid uint32, id, exe string, out *os.File, selinux string) []Prop {
 	u := strconv.FormatUint(uint64(uid), 10)
 	props := []Prop{
@@ -170,7 +193,11 @@ func hopUnitProps(uid uint32, id, exe string, out *os.File, selinux string) []Pr
 		strProp("User", u),
 		strProp("CollectMode", "inactive-or-failed"),
 		usecProp("RuntimeMaxUSec", uint64(UnitRunMax/time.Microsecond)),
+		usecProp("TimeoutStartUSec", uint64(HopBound/time.Microsecond)),
 		usecProp("TimeoutStopUSec", uint64(stopBound/time.Microsecond)),
+		usecProp("TasksMax", hopTasksMax),
+		usecProp("MemoryMax", hopMemoryMax),
+		usecProp("CapabilityBoundingSet", 0),
 		strProp("StandardInput", "null"),
 		Prop{"StandardOutputFileDescriptor", dbus.MakeVariant(dbus.UnixFD(out.Fd()))},
 		strProp("StandardError", "null"),
@@ -217,7 +244,7 @@ func (h *Hop) managerSELinuxContext(pid int, uid uint32) (string, error) {
 		return "", err
 	}
 	rd := func(name string) ([]byte, error) {
-		return os.ReadFile(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name))
+		return h.read(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name))
 	}
 	stat, err := rd("stat")
 	if err != nil {
@@ -244,8 +271,8 @@ func (h *Hop) managerSELinuxContext(pid int, uid uint32) (string, error) {
 	if err != nil || !admincheck.StatusUids(string(st), strconv.FormatUint(uint64(uid), 10)) {
 		return "", errors.New("not the member's")
 	}
-	if err := unix.PidfdSendSignal(fd, 0, nil, 0); err != nil {
-		return "", err
+	if pidfdEnded(fd) {
+		return "", errors.New("the process has ended")
 	}
 	s := strings.TrimRight(string(b), "\x00\n")
 	if !okSELinuxContext(s) {
@@ -262,7 +289,10 @@ func (h *Hop) exe() (string, error) {
 			return "", err
 		}
 	}
-	// A program replaced since it started reads "<path> (deleted)".
+	// A program replaced or removed since this one started reads
+	// "<path> (deleted)": its path now names another file, so it is refused
+	// (could not check) rather than run; a path that really ends so is
+	// refused too (chosen; not in the spec).
 	if !filepath.IsAbs(p) || strings.HasSuffix(p, " (deleted)") || strings.ContainsAny(p, "\x00\n") {
 		return "", errors.New("the program's path is not usable")
 	}
@@ -271,7 +301,9 @@ func (h *Hop) exe() (string, error) {
 
 // Start makes the hop for the member with this uid: the uid is the
 // caller's alone. It returns ErrNoManager, without having started anything,
-// when user@<uid>.service is not active, and otherwise either a result or a
+// when user@<uid>.service is not loaded, inactive or failed ("not asked",
+// AGENT-LINUX-RUNTIME §11.4: only while it is already active; any other
+// state of a manager that lives is "could not check"), and otherwise either a result or a
 // *HopError with its code. Every unit it started is ended on every error
 // return.
 func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
@@ -282,10 +314,17 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	if bound == 0 {
 		bound = HopBound
 	}
+	// One deadline for the whole of Start, the caller's cancellation
+	// included: opening, the manager's state, the start, the reply and the
+	// pid's confirmation. Ending the units on an error takes up to 5 s more
+	// (stopBound and goneBound), under contexts of their own.
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
 	timeOr := func(code string) error {
-		if ctx.Err() != nil {
+		// The deadline's own timer and the opening's may fire in either order:
+		// past the deadline is a time error whichever ran first.
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			return hopErr(checker.CodeHopTime)
 		}
 		return hopErr(code)
@@ -294,7 +333,7 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	if open == nil {
 		open = OpenSystemd
 	}
-	sd, drop, err := openBounded(bound, open)
+	sd, drop, err := openBounded(ctx, bound, open)
 	if err != nil {
 		dbg("open", err)
 		return nil, timeOr(checker.CodeHop)
@@ -315,8 +354,15 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	case err != nil:
 		dbg("manager", err)
 		return nil, timeOr(checker.CodeHop)
-	case mgr.Active != "active" || mgr.MainPID <= 1 || mgr.MainPID > maxPid:
+	case mgr.Active == "inactive" || mgr.Active == "failed":
+		// Not running: not asked (never started for this), even with a start
+		// queued.
 		return nil, ErrNoManager
+	case mgr.Active != "active" || mgr.MainPID <= 1 || mgr.MainPID > maxPid:
+		// A manager that lives but is reloading, starting, stopping or has no
+		// usable main pid: it can be held in such a state by the member, so it
+		// is "could not check", never "not asked".
+		return nil, hopErr(checker.CodeHop)
 	}
 	selinux, err := h.managerSELinuxContext(int(mgr.MainPID), uid)
 	if err != nil {
@@ -422,7 +468,7 @@ func (h *Hop) readReply(ctx context.Context, sd Systemd, ch replyChan, unit stri
 		}
 		// Nothing came: the hop unit must still be starting or running.
 		st, serr := sd.State(ctx, unit)
-		if ctx.Err() == nil && (serr != nil || st.Active != "active" && st.Active != "activating") {
+		if ctx.Err() == nil && (serr != nil || st.Ended() || (st.Active != "active" && st.Active != "activating" && !st.Pending())) {
 			// The hop unit ended (or can't be read): one more read, for a
 			// line written just before, and then no more waiting.
 			_ = ch.SetReadDeadline(time.Now())
@@ -450,7 +496,7 @@ func (h *Hop) readReply(ctx context.Context, sd Systemd, ch replyChan, unit stri
 // confirmations are C7g2b's.)
 func (h *Hop) confirm(pid int, uid uint32, id string) (Proc, *os.File, error) {
 	rd := func(name string) ([]byte, error) {
-		return os.ReadFile(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name))
+		return h.read(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name))
 	}
 	stat, err := rd("stat")
 	if err != nil {
@@ -484,36 +530,32 @@ func (h *Hop) confirm(pid int, uid uint32, id string) (Proc, *os.File, error) {
 	if err != nil || cgroupPath(string(cg)) != waitCgroup(uid, id) {
 		return fail(errors.New("not under the member's manager"))
 	}
-	if err := unix.PidfdSendSignal(fd, 0, nil, 0); err != nil {
-		return fail(err)
+	// The last look: the pidfd is readable once the process has ended, which
+	// signal 0 does not say of a zombie.
+	if pidfdEnded(fd) {
+		return fail(errors.New("the process has ended"))
 	}
 	return Proc{PID: pid, Start: start}, f, nil
 }
 
 // waitCgroup is where the member's manager places the waiting unit: a
 // transient user service goes to app.slice (measured on Ubuntu 26.04,
-// Fedora 45 and Debian 12).
+// Fedora 45 and Debian 12; chosen, not in the spec: a manager that places
+// it elsewhere makes the hop "could not check", never a wrong process).
 func waitCgroup(uid uint32, id string) string {
 	u := strconv.FormatUint(uint64(uid), 10)
 	return "/user.slice/user-" + u + ".slice/user@" + u + ".service/app.slice/" + waitPrefix + id + ".service"
 }
 
-// inWaitingUnit says the process is still the one named, the member's (all
-// four uids), and sits in this pass's own waiting unit's cgroup: only that
-// process is killed by the pidfd, never another process of the member's the
-// hop may have named, nor another pass's waiting unit.
-func (h *Hop) inWaitingUnit(p Proc, uid uint32, id string) bool {
-	rd := func(name string) ([]byte, error) {
-		return os.ReadFile(fmt.Sprintf("%s/%d/%s", h.proc(), p.PID, name))
+// pidfdEnded says the process the pidfd refers to has ended (it is readable
+// then, a zombie included); a poll that fails says it has too.
+func pidfdEnded(fd int) bool {
+	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for {
+		n, err := unix.Poll(pfd, 0)
+		if err == unix.EINTR {
+			continue
+		}
+		return err != nil || n > 0
 	}
-	b, err := rd("stat")
-	if err != nil || admincheck.StatStartTime(b) != p.Start {
-		return false
-	}
-	st, err := rd("status")
-	if err != nil || !admincheck.StatusUids(string(st), strconv.FormatUint(uint64(uid), 10)) {
-		return false
-	}
-	cg, err := rd("cgroup")
-	return err == nil && OKWaitID(id) && cgroupPath(string(cg)) == waitCgroup(uid, id)
 }

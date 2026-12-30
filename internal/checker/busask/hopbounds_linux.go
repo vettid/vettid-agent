@@ -18,9 +18,10 @@ const (
 	// the checker waits to see them gone.
 	stopBound = 3 * time.Second
 	goneBound = 2 * time.Second
-	// killGrace is how long the checker lets the waiting process end by the
-	// hop's own stop before it kills it by the pidfd.
-	killGrace = 500 * time.Millisecond
+	// hopTasksMax and hopMemoryMax limit the hop unit: one Go program with
+	// a few threads.
+	hopTasksMax  = 64
+	hopMemoryMax = 256 << 20
 	// replyPoll is how often the reply is read between looks at the hop
 	// unit.
 	replyPoll = 100 * time.Millisecond

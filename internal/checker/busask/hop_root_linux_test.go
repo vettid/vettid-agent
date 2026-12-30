@@ -135,31 +135,61 @@ func newHopRig(t *testing.T, linger bool) *hopRig {
 	return r
 }
 
-// userUnits lists the member's manager's transient units of ours.
-func (r *hopRig) userUnits(t *testing.T) []string {
+// listUnits runs `systemctl list-units --all` for a pattern and returns the
+// units it names with their state ("name (active/sub)"). A failure of
+// systemctl is an error of the test, not an empty list: a list that could
+// not be read must not read as "nothing left". It is tried twice, since a
+// manager may be answering its last call.
+func listUnits(t *testing.T, args []string, prefix string) []string {
 	t.Helper()
-	out, _ := exec.Command("systemctl", "--machine="+r.u.Username+"@.host", "--user", "list-units", "--all",
-		"--no-legend", "--plain", "vettid-checker-*").CombinedOutput()
+	var out []byte
+	var err error
+	for i := 0; i < 2; i++ {
+		out, err = exec.Command("systemctl", append(args, "list-units", "--all", "--no-legend", "--plain", prefix+"*")...).CombinedOutput()
+		if err == nil {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if err != nil {
+		t.Errorf("systemctl %v list-units: %v: %s", args, err, out)
+	}
 	var l []string
 	for _, ln := range strings.Split(string(out), "\n") {
-		if f := strings.Fields(ln); len(f) > 0 && strings.HasPrefix(f[0], "vettid-checker-") {
-			l = append(l, f[0])
+		if f := strings.Fields(ln); len(f) >= 4 && strings.HasPrefix(f[0], prefix) {
+			l = append(l, fmt.Sprintf("%s (%s/%s)", f[0], f[2], f[3]))
 		}
 	}
 	return l
 }
 
-func systemUnits(t *testing.T) []string {
-	t.Helper()
-	out, _ := exec.Command("systemctl", "list-units", "--all", "--no-legend", "--plain", "vettid-checker-hop-*").CombinedOutput()
-	var l []string
-	for _, ln := range strings.Split(string(out), "\n") {
-		if f := strings.Fields(ln); len(f) > 0 && strings.HasPrefix(f[0], "vettid-checker-hop-") {
-			l = append(l, f[0])
-		}
+func unitNames(l []string) []string {
+	n := make([]string, len(l))
+	for i, s := range l {
+		n[i], _, _ = strings.Cut(s, " ")
 	}
-	return l
+	return n
 }
+
+// userUnitsState lists the member's manager's transient units of ours with
+// their states.
+func (r *hopRig) userUnitsState(t *testing.T) []string {
+	t.Helper()
+	return listUnits(t, []string{"--machine=" + r.u.Username + "@.host", "--user"}, "vettid-checker-")
+}
+
+// userUnits lists their names.
+func (r *hopRig) userUnits(t *testing.T) []string {
+	t.Helper()
+	return unitNames(r.userUnitsState(t))
+}
+
+func systemUnitsState(t *testing.T) []string {
+	t.Helper()
+	return listUnits(t, nil, "vettid-checker-hop-")
+}
+
+func systemUnits(t *testing.T) []string { t.Helper(); return unitNames(systemUnitsState(t)) }
 
 // userSystemctl runs systemctl --user against the member's own manager.
 func (r *hopRig) userSystemctl(args ...string) (string, error) {
@@ -171,9 +201,9 @@ func (r *hopRig) userSystemctl(args ...string) (string, error) {
 // waiting units the member's has, and the processes of either mode.
 func (r *hopRig) leftovers(t *testing.T) (sys, usr []string, procs []int) {
 	t.Helper()
-	sys = systemUnits(t)
+	sys = systemUnitsState(t)
 	if _, err := os.Stat("/run/user/" + r.u.Uid + "/bus"); err == nil {
-		usr = r.userUnits(t)
+		usr = r.userUnitsState(t)
 	}
 	ents, _ := os.ReadDir("/proc")
 	for _, e := range ents {
@@ -207,7 +237,7 @@ func (r *hopRig) goneExcept(t *testing.T, d time.Duration, except map[string]boo
 		sys, usr, procs := r.leftovers(t)
 		var keep []string
 		for _, u := range usr {
-			if !except[u] {
+			if n, _, _ := strings.Cut(u, " "); !except[n] {
 				keep = append(keep, u)
 			}
 		}
@@ -338,28 +368,37 @@ func TestRootHopRuns(t *testing.T) {
 			return m
 		}
 		hs := show("show", sys[0], "-p", "User,PAMName,ProtectHome,PrivateUsers,RestrictAddressFamilies,TemporaryFileSystem,"+
-			"CollectMode,RuntimeMaxUSec,Type,NoNewPrivileges,SELinuxContext,StandardInput,StandardError,ActiveState")
+			"CollectMode,RuntimeMaxUSec,TimeoutStartUSec,TasksMax,MemoryMax,CapabilityBoundingSet,Type,NoNewPrivileges,SELinuxContext,StandardInput,StandardError,ActiveState")
 		t.Logf("hop unit: %v", hs)
 		if hs["User"] != r.u.Uid && hs["User"] != r.u.Username || hs["PAMName"] != "" || hs["ProtectHome"] != "no" ||
 			hs["PrivateUsers"] != "no" || (hs["RestrictAddressFamilies"] != "" && hs["RestrictAddressFamilies"] != "~") || hs["TemporaryFileSystem"] != "" ||
-			hs["CollectMode"] != "inactive-or-failed" || hs["RuntimeMaxUSec"] != "30s" || hs["ActiveState"] != "active" {
+			hs["CollectMode"] != "inactive-or-failed" || hs["RuntimeMaxUSec"] != "30s" || hs["ActiveState"] != "active" ||
+			hs["TimeoutStartUSec"] != "10s" || hs["TasksMax"] != strconv.Itoa(hopTasksMax) || hs["MemoryMax"] != strconv.Itoa(hopMemoryMax) ||
+			hs["CapabilityBoundingSet"] != "" {
 			t.Errorf("the hop unit: %v", hs)
 		}
 		// the hop's process: the member's, no capabilities
 		hpid, _ := strconv.Atoi(show("show", sys[0], "-p", "MainPID")["MainPID"])
 		hst, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", hpid))
-		if !strings.Contains(string(hst), "Uid:\t"+r.u.Uid+"\t") {
-			t.Errorf("the hop's process: %s", strings.Join(grepLines(string(hst), "Uid", "CapEff"), " "))
+		if !strings.Contains(string(hst), "Uid:\t"+r.u.Uid+"\t") || !strings.Contains(string(hst), "CapEff:\t0000000000000000") ||
+			!strings.Contains(string(hst), "CapBnd:\t0000000000000000") {
+			t.Errorf("the hop's process: %s", strings.Join(grepLines(string(hst), "Uid", "CapEff", "CapBnd"), " "))
+		}
+		// not dumpable: the files of its /proc folder that carry its memory
+		// and environment belong to root, so the member can't read them or
+		// attach to it (the folder itself stays the member's)
+		if fi, err := os.Stat(fmt.Sprintf("/proc/%d/environ", hpid)); err != nil || fi.Sys().(*syscall.Stat_t).Uid != 0 {
+			t.Errorf("the hop's /proc/<pid>/environ: %v %v", fi, err)
 		}
 		// the waiting unit, as the member's manager has it
 		usr := r.userUnits(t)
 		if len(usr) != 1 {
 			t.Fatalf("waiting units %v", usr)
 		}
-		out, _ := r.userSystemctl("show", usr[0], "-p", "NoNewPrivileges,CollectMode,RuntimeMaxUSec,Type,ActiveState,MainPID")
+		out, _ := r.userSystemctl("show", usr[0], "-p", "NoNewPrivileges,CollectMode,RuntimeMaxUSec,TimeoutStartUSec,Type,ActiveState,MainPID")
 		t.Logf("waiting unit: %s", strings.ReplaceAll(strings.TrimSpace(out), "\n", " "))
 		if !strings.Contains(out, "NoNewPrivileges=no") || !strings.Contains(out, "RuntimeMaxUSec=30s") ||
-			!strings.Contains(out, "CollectMode=inactive-or-failed") || !strings.Contains(out, "MainPID="+strconv.Itoa(pid)) {
+			!strings.Contains(out, "TimeoutStartUSec=5s") || !strings.Contains(out, "CollectMode=inactive-or-failed") || !strings.Contains(out, "MainPID="+strconv.Itoa(pid)) {
 			t.Errorf("the waiting unit: %s", out)
 		}
 		res.Close()
@@ -506,10 +545,15 @@ func TestRootHopAbortedRuns(t *testing.T) {
 			r.killHopUnit(t)
 			time.Sleep(200 * time.Millisecond)
 			start := time.Now()
-			res.Close() // the checker's end: the waiting process is killed by the pidfd
-			d, left := r.goneExcept(t, 8*time.Second, lingering)
-			if left != nil {
-				t.Errorf("run %d %s: left after %v: %v", i, mode, d, left)
+			// The checker's end: the hop unit is gone already, and the waiting
+			// unit has nobody to stop it, so it ends by itself (25 s; 30 s at
+			// the latest); nothing is signalled by the pidfd.
+			res.Close()
+			if sys := systemUnitsState(t); len(sys) != 0 {
+				t.Errorf("run %d %s: hop units left: %v", i, mode, sys)
+			}
+			for _, u := range unitNames(r.userUnitsState(t)) {
+				lingering[u] = true
 			}
 			note(time.Since(start))
 		case "hop-and-checker-killed":
@@ -523,7 +567,7 @@ func TestRootHopAbortedRuns(t *testing.T) {
 			// the waiting unit has nobody to stop it: only its own limit
 			time.Sleep(300 * time.Millisecond)
 			_, usr, _ := r.leftovers(t)
-			for _, u := range usr {
+			for _, u := range unitNames(usr) {
 				lingering[u] = true
 			}
 		case "no-reply":
@@ -633,7 +677,7 @@ func TestRootHopMemberDropins(t *testing.T) {
 		_, usr, _ := r.leftovers(t)
 		t.Logf("%s: member's waiting units after the end: %v", c.name, usr)
 		// clear the member's units for the next case
-		for _, u := range usr {
+		for _, u := range unitNames(usr) {
 			_, _ = r.userSystemctl("kill", "--signal=SIGKILL", u)
 			_, _ = r.userSystemctl("reset-failed", u)
 		}

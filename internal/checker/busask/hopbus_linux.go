@@ -48,6 +48,21 @@ type auxUnit struct {
 type UnitState struct {
 	Active, Sub string
 	MainPID     uint32
+	// Job is the id of the unit's queued or running job, 0 if none. It is
+	// read in the same call as Active: systemd answers GetUnit before it
+	// has run its job queue, so a unit whose start is queued reads as
+	// inactive with a job (AGENT-LINUX-RUNTIME §11.4, chosen; not in the
+	// spec).
+	Job uint32
+}
+
+// Pending says the unit is not started yet but its start is queued.
+func (u UnitState) Pending() bool { return u.Active == "inactive" && u.Job != 0 }
+
+// Ended says the unit is not there to wait for: inactive with no job, or
+// failed.
+func (u UnitState) Ended() bool {
+	return (u.Active == "inactive" && u.Job == 0) || u.Active == "failed"
 }
 
 // Systemd is the few calls the hop makes to one systemd manager.
@@ -113,20 +128,53 @@ func (c *sdClient) State(ctx context.Context, name string) (UnitState, error) {
 	if err != nil {
 		return UnitState{}, err
 	}
-	var st UnitState
-	if st.Active, err = c.b.getString(ctx, sdName, p, sdUnit, "ActiveState", dbus.FlagNoAutoStart); err != nil {
+	// ActiveState, SubState and Job in one call, so the job can't end between
+	// two reads.
+	body, err := c.b.call(ctx, sdName, p, "org.freedesktop.DBus.Properties.GetAll", dbus.FlagNoAutoStart, sdUnit)
+	if err != nil {
 		return UnitState{}, vanishedUnit(err)
 	}
-	if st.Sub, err = c.b.getString(ctx, sdName, p, sdUnit, "SubState", dbus.FlagNoAutoStart); err != nil {
-		return UnitState{}, vanishedUnit(err)
+	st, err := decodeUnitProps(body)
+	if err != nil {
+		return UnitState{}, err
 	}
-	body, err := c.b.call(ctx, sdName, p, propsGet, dbus.FlagNoAutoStart, sdSvc, "MainPID")
+	body, err = c.b.call(ctx, sdName, p, propsGet, dbus.FlagNoAutoStart, sdSvc, "MainPID")
 	if err != nil {
 		return UnitState{}, vanishedUnit(err)
 	}
 	if st.MainPID, err = decodeUint32Prop(body); err != nil {
 		return UnitState{}, err
 	}
+	return st, nil
+}
+
+// maxUnitProps bounds the properties of a GetAll reply.
+const maxUnitProps = 512
+
+// decodeUnitProps is GetAll's `a{sv}` of the Unit interface, of which only
+// ActiveState (s), SubState (s) and Job ((uo)) are read, each by its exact
+// type; a reply that lacks one or has it in another type is ErrBadReply.
+func decodeUnitProps(body []any) (UnitState, error) {
+	if len(body) != 1 {
+		return UnitState{}, ErrBadReply
+	}
+	m, ok := body[0].(map[string]dbus.Variant)
+	if !ok || len(m) > maxUnitProps {
+		return UnitState{}, ErrBadReply
+	}
+	var st UnitState
+	a, ok1 := m["ActiveState"].Value().(string)
+	sub, ok2 := m["SubState"].Value().(string)
+	job, ok3 := m["Job"].Value().([]any)
+	if !(ok1 && ok2 && ok3) || !okString(a) || !okString(sub) || len(job) != 2 {
+		return UnitState{}, ErrBadReply
+	}
+	id, ok4 := job[0].(uint32)
+	path, ok5 := job[1].(dbus.ObjectPath)
+	if !(ok4 && ok5) || !path.IsValid() || len(path) > 256 || (id == 0) != (path == "/") {
+		return UnitState{}, ErrBadReply
+	}
+	st.Active, st.Sub, st.Job = a, sub, id
 	return st, nil
 }
 
@@ -199,17 +247,29 @@ func execProp(path string, argv ...string) Prop {
 // openBounded opens a connection that lives until the returned cancel is
 // called, not until a deadline: godbus closes a connection when the context
 // it was opened under ends, and the units must still be stopped after the
-// hop's time has run out. Only the opening itself is bounded.
-func openBounded[T any](bound time.Duration, open func(ctx context.Context) (T, error)) (T, context.CancelFunc, error) {
+// hop's time has run out. Only the opening itself is bounded, by the
+// parent's end (its deadline or its cancellation) and by bound, whichever
+// comes first.
+func openBounded[T any](parent context.Context, bound time.Duration, open func(ctx context.Context) (T, error)) (T, context.CancelFunc, error) {
+	var zero T
+	if err := parent.Err(); err != nil {
+		return zero, nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	timer := time.AfterFunc(bound, cancel)
+	stop := context.AfterFunc(parent, cancel)
 	v, err := open(ctx)
-	if !timer.Stop() && err == nil {
-		err = context.DeadlineExceeded // the timer ended it as it was opened
+	// Past this point nothing but the caller's cancel ends the connection.
+	stopped := timer.Stop()
+	stop()
+	if err == nil && (!stopped || ctx.Err() != nil || parent.Err() != nil) {
+		err = context.DeadlineExceeded // ended as it was opened
 	}
 	if err != nil {
 		cancel()
-		var zero T
+		if v2, ok := any(v).(interface{ Close() }); ok {
+			v2.Close()
+		}
 		return zero, nil, err
 	}
 	return v, cancel, nil
