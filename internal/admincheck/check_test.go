@@ -394,7 +394,7 @@ func TestSudoFailuresAreNotChecked(t *testing.T) {
 			}
 		}, []string{"sudo:stderr"}},
 		// sudo's one warning for a name that does not resolve has a code of
-		// its own, at each of the three places; anything else stays as it was
+		// its own, at the two places sudo prints it (-V and -ll); anything else stays
 		"own name on -ll":                     {ownNameOn("-ll", ownLine, 0), []string{"sudo:own_name"}},
 		"own name on -ll, no final line feed": {ownNameOn("-ll", "sudo: unable to resolve host x: Temporary failure in name resolution", 0), []string{"sudo:own_name"}},
 		"own name and another line on -ll":    {ownNameOn("-ll", ownLine+"sudo: another\n", 0), []string{"sudo:stderr"}},
@@ -409,6 +409,10 @@ func TestSudoFailuresAreNotChecked(t *testing.T) {
 		"own name and another line on -V":     {ownNameOn("-V", ownLine+"x\n", 0), []string{"sudo:v"}},
 		"a near miss on -V":                   {ownNameOn("-V", "sudo: unable to resolve host : y\n", 0), []string{"sudo:v"}},
 		"own name with a failing exit on -V":  {ownNameOn("-V", ownLine, 1), []string{"sudo:v"}},
+		"a name with a tab on -ll":            {ownNameOn("-ll", "sudo: unable to resolve host x\ty: Name\n", 0), []string{"sudo:stderr"}},
+		"an empty reason on -ll":              {ownNameOn("-ll", "sudo: unable to resolve host x: \n", 0), []string{"sudo:stderr"}},
+		"an empty reason on -V":               {ownNameOn("-V", "sudo: unable to resolve host x: ", 0), []string{"sudo:v"}},
+		"two lines of it on -V":               {ownNameOn("-V", ownLine+ownLine, 0), []string{"sudo:v"}},
 		"own name on cvtsudoers": {func(s *fakeSys) {
 			b := s.exec
 			s.exec = func(p string, a []string) (ExecResult, error) {
@@ -417,7 +421,7 @@ func TestSudoFailuresAreNotChecked(t *testing.T) {
 				}
 				return b(p, a)
 			}
-		}, []string{"sudo:own_name"}},
+		}, []string{"sudoers_other_hosts"}}, // cvtsudoers never prints it (the plugin does); it is any stderr
 		"own name and more on cvtsudoers": {func(s *fakeSys) {
 			b := s.exec
 			s.exec = func(p string, a []string) (ExecResult, error) {

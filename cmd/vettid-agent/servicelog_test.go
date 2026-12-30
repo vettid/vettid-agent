@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/vettid/vettid-agent/internal/runhelper"
 )
 
 type recordSink struct{ lines []string }
@@ -113,5 +115,22 @@ func TestEventLogHandlerRunStoppedAdmin(t *testing.T) {
 	got, w := strings.Join(sink.lines, string(rune(10))), strings.Join(want, string(rune(10)))
 	if got != w {
 		t.Fatalf("logged:%c%s%cwant:%c%s", 10, got, 10, 10, w)
+	}
+}
+
+// The run helper's lines for a run whose end could not be shown pass on
+// each of their result words through the service's log, and never an
+// error's text.
+func TestEventLogHandlerRunEndResults(t *testing.T) {
+	for _, msg := range []string{runhelper.MsgRunNotKilled, runhelper.MsgRunNotEnded} {
+		for _, w := range runhelper.EndResults {
+			sink := &recordSink{}
+			log := slog.New(&eventLogHandler{sink: sink, name: "work"})
+			log.Warn(msg, "code", runhelper.CodeHiddenPath, "result", w, "error", "open /sys/fs/cgroup/x: EIO")
+			want := "W pairing work: " + msg + " code=" + runhelper.CodeHiddenPath + " result=" + w
+			if len(sink.lines) != 1 || sink.lines[0] != want {
+				t.Errorf("logged %q, want %q", sink.lines, want)
+			}
+		}
 	}
 }

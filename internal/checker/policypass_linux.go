@@ -77,6 +77,10 @@ type PassEnv struct {
 	// (found there at the start, or set and not removed): a pairing whose
 	// write is given up on without one has its admin.json removed (§11.4).
 	onDisk map[string]bool
+	// skippedFD are the folders of the skipped pairings that could be opened
+	// (their group could not be resolved), kept open to the end of the pass,
+	// so that an admin.json that can't be marked is removed (§11.4).
+	skippedFD map[string]int
 }
 
 func (e *PassEnv) passTime() time.Duration { return orDur(e.PassTime, PolicyPassDeadline) }
@@ -116,12 +120,65 @@ var errConfigRepaired = errors.New("service.json can be read now")
 // its trace stays.
 var errMemberChanged = errors.New("service.json names another member than the one checked")
 
+// startUnended writes the record of this pass's start, with no end. Where
+// that can't be written, or there is no clock or boot id, the record is
+// removed: a missing record counts as a marker for every pairing, whatever the
+// boot, and no part lifts it; only a pass does (§11.4, "When nothing can be
+// written"). It says whether the start was written.
+func (e *PassEnv) startUnended(haveClock bool, boot string, startT int64) bool {
+	if haveClock {
+		err := e.State.WriteRecord(PassRecord{BootID: boot, Start: startT, End: NoEnd})
+		if err == nil {
+			return true
+		}
+		e.Logf("the start of the pass can't be written; the record is removed: %v", err)
+	} else {
+		e.Logf("no clock or boot id; the record is removed")
+	}
+	e.removeRecord()
+	return false
+}
+
+// removeRecord removes last-pass: the strictest state, which a full disk
+// does not stop, and which no part lifts.
+func (e *PassEnv) removeRecord() {
+	if err := e.State.RemoveRecord(); err != nil {
+		e.Logf("the record can't be removed: %v", err)
+	}
+}
+
+// PartCounts is the one reading of the pass's record and the pending marker
+// that says whether a policy part stands (§11.4, "What an old clear stands
+// for"), for the pass's own tests and for the helper that reads it:
+//   - a marker for the pairing, whether it exists or could not be told
+//     (marker true), means it does not count;
+//   - a record that is not there (ErrNoRecord) counts as a marker for every
+//     pairing, whatever the boot, and no part lifts it; only a pass does, by
+//     writing a record again. A record that can't be read (any other error)
+//     is in doubt the same way;
+//   - a record that has ended has nothing to lift: the part counts;
+//   - a record with no end counts for the part only if the part lifts it:
+//     both are from this boot and the part was written after the record's
+//     start, or the record is from another boot and the part is from this one.
+//
+// It says nothing of what else the helper compares at each run start.
+func PartCounts(rec PassRecord, recErr error, marker bool, p AdminPolicy, boot string) bool {
+	switch {
+	case marker, recErr != nil:
+		return false
+	case rec.Ended():
+		return true
+	}
+	return rec.Lifts(p, boot)
+}
+
 // Run makes one pass. root is the process's context (a signal ends it); the
 // pass's own deadline is made here.
 func (e *PassEnv) Run(root context.Context) PassSummary {
 	var sum PassSummary
 	e.markerFailed = false
 	e.onDisk = map[string]bool{}
+	e.skippedFD = map[string]int{}
 	pass, cancel := context.WithTimeout(root, e.passTime())
 	defer cancel()
 	ctx := WithLockBudget(pass, NewLockBudget(orDur(e.PkgLockWait, PassLockWait)))
@@ -130,12 +187,42 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 	startT, clkErr := e.BootNow()
 	haveClock := bootErr == nil && clkErr == nil
 
+	// The record of the pass before this one, read before the listing or any
+	// lookup, and handled in the order of §11.4:
+	//   - one that has ended: this pass's start, with no end, is written at
+	//     once (an old clear is in doubt from here on, whatever follows); if
+	//     it can't be written, the record is removed;
+	//   - one that can't be read: it is removed (and counts as missing);
+	//   - one with no end, or none: it stays; the listing is made, the
+	//     markers it stands for are set (for a missing one, all), and then
+	//     the start is written.
+	rec, recErr := e.State.ReadRecord()
+	missing := errors.Is(recErr, ErrNoRecord)
+	unreadable := recErr != nil && !missing
+	started, startHandled := false, false
+	switch {
+	case recErr == nil && rec.Ended():
+		started, startHandled = e.startUnended(haveClock, boot, startT), true
+	case unreadable:
+		e.Logf("the record of the last pass can't be read; it is removed (%v)", recErr)
+		e.removeRecord()
+	}
+
+	defer func() {
+		for _, fd := range e.skippedFD {
+			unix.Close(fd)
+		}
+	}()
 	pairings, present, listFailed := e.list(&sum)
 	if listFailed {
-		// Not shown to be empty: the markers, the trace of a dead pass and the
-		// record stay as they are, nothing is written, and the record gets
-		// no end (the next pass lists again).
+		// Not shown to be empty: the markers stay and no result is written.
+		// The record is removed, whatever it was (a missing record counts as
+		// a marker for every pairing and no part lifts it), so that nothing
+		// that was checked before is taken for checked after a pass that
+		// could not look; the next pass lists again.
 		sum.ListFailed = true
+		e.Logf("the record is removed: the pairings could not be listed")
+		e.removeRecord()
 		return sum
 	}
 	defer func() {
@@ -150,16 +237,16 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 		}
 	}
 
-	failed := false // a marker or a write that failed: the record gets no end
+	failed := false      // a marker or a write that failed: the record gets no end
+	traceFailed := false // a marker the record's own trace needed could not be set
 
-	// The record of the pass before this one, and the trace it left.
-	rec, recErr := e.State.ReadRecord()
-	if recErr != nil && !errors.Is(recErr, ErrNoRecord) {
-		e.Logf("the record of the last pass can't be read; it counts as one with no end")
-	}
-	if recErr == nil && !rec.Ended() || recErr != nil && !errors.Is(recErr, ErrNoRecord) {
-		// every folder with a valid name has the trace (§11.4), a skipped one
-		// too: its group or folder could not be resolved, so nothing lifts it
+	// The trace the record left: a record with no end, or none (every
+	// folder with a valid name has the trace (§11.4), a skipped one too: its
+	// group or folder could not be resolved, so nothing lifts it, but the
+	// part of a pairing that lifts a record with no end stands).
+	if rec.Ended() && recErr == nil {
+		// nothing to leave: this pass's own start is the record now
+	} else {
 		listed := map[string]*Pairing{}
 		for _, p := range pairings {
 			listed[p.Name] = p
@@ -170,7 +257,7 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 			}
 			if err := e.State.SetMarker(n); err != nil {
 				e.Logf("the marker of pairing %s can't be set: %v", n, err)
-				failed = true
+				failed, traceFailed = true, true
 			} else {
 				e.onDisk[n] = true
 			}
@@ -179,31 +266,31 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 	// A pairing that was skipped is not checked in any pass: its own marker is
 	// set (durably) before the end, and the pass still ends, so that one bad
 	// pairing doesn't make the others "not checked". Only a later pass that
-	// writes the pairing's result clears it.
+	// writes the pairing's result clears it. Where its marker can't be set and
+	// none is on disk, an old clear must not stand: its admin.json is removed
+	// where the folder was opened, as the late round does.
 	for _, n := range sum.Skipped {
 		if err := e.State.SetMarker(n); err != nil {
 			e.Logf("the marker of skipped pairing %s can't be set: %v", n, err)
 			failed = true
+			if !e.onDisk[n] {
+				e.dropSkippedAdmin(n)
+			}
 		} else {
 			e.onDisk[n] = true
 		}
 	}
 	e.dropGoneMarkers(present)
 
-	started := false
-	if haveClock {
-		if err := e.State.WriteRecord(PassRecord{BootID: boot, Start: startT, End: NoEnd}); err != nil {
-			e.Logf("the start of the pass can't be written; the record is removed: %v", err)
-		} else {
-			started = true
-		}
-	} else {
-		e.Logf("no clock or boot id; the record is removed")
-	}
-	if !started {
-		if err := e.State.RemoveRecord(); err != nil {
-			e.Logf("the record can't be removed: %v", err)
-		}
+	switch {
+	case startHandled:
+	case traceFailed:
+		// A marker that can't be set doesn't get the start written over the
+		// record that stands for it: the record is removed instead.
+		e.Logf("a marker could not be set; the record is removed")
+		e.removeRecord()
+	default:
+		started = e.startUnended(haveClock, boot, startT)
 	}
 
 	var late []*Pairing
@@ -240,7 +327,7 @@ func (e *PassEnv) list(sum *PassSummary) (out []*Pairing, present map[string]boo
 		if errors.Is(err, unix.ENOENT) {
 			return nil, present, false
 		}
-		e.Logf("the pairings' folder can't be opened; nothing is changed: %v", err)
+		e.Logf("the pairings' folder can't be opened; no marker is removed and nothing is written: %v", err)
 		return nil, present, true
 	}
 	ls := readDirFD
@@ -250,7 +337,7 @@ func (e *PassEnv) list(sum *PassSummary) (out []*Pairing, present map[string]boo
 	ents, err := ls(rfd)
 	unix.Close(rfd)
 	if err != nil {
-		e.Logf("the pairings can't be listed; nothing is changed: %v", err)
+		e.Logf("the pairings can't be listed; no marker is removed and nothing is written: %v", err)
 		return nil, present, true
 	}
 	for _, ent := range ents {
@@ -275,7 +362,7 @@ func (e *PassEnv) list(sum *PassSummary) (out []*Pairing, present map[string]boo
 		gid, err := e.GID(n)
 		if err != nil {
 			e.Logf("pairing %s: the connector's group can't be resolved, skipped", n)
-			unix.Close(fd)
+			e.skippedFD[n] = fd // kept open: its admin.json goes if it can't be marked
 			sum.Skipped = append(sum.Skipped, n)
 			continue
 		}
@@ -312,6 +399,25 @@ func (e *PassEnv) order(ps []*Pairing, boot string) {
 		}
 		return ps[i].Name < ps[j].Name
 	})
+}
+
+// dropSkippedAdmin removes the admin.json of a skipped pairing whose folder
+// was opened, when its marker can't be set and none is on disk: it reads as
+// "not checked", so an old clear can't stand (§11.4, "When nothing can be
+// written"). A pairing whose folder could not be opened has nothing to remove
+// it through.
+func (e *PassEnv) dropSkippedAdmin(n string) {
+	fd, ok := e.skippedFD[n]
+	if !ok {
+		e.Logf("pairing %s: its folder is not open, so its admin.json can't be removed", n)
+		return
+	}
+	w := &AdminWriter{Pin: &Pin{FD: fd}, Unlink: e.Unlink}
+	if err := w.RemoveFile(); err != nil {
+		e.Logf("pairing %s: admin.json could not be removed (%v), so it is not known to be gone", n, err)
+		return
+	}
+	e.Logf("pairing %s: admin.json removed: it can't be marked", n)
 }
 
 // dropGoneMarkers removes the markers of pairings that are gone, and any
@@ -563,6 +669,14 @@ func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait ti
 		// the same folder with another member: nothing written, and the
 		// marker stays for the next pass to check it again
 		e.Logf("pairing %s: service.json changed since it was read; nothing written", p.Name)
+		if !e.onDisk[p.Name] {
+			// no marker on disk to say so: an old clear must not stand
+			if rerr := w.RemoveFile(); rerr != nil {
+				e.Logf("pairing %s: admin.json could not be removed (%v), so it is not known to be gone", p.Name, rerr)
+			} else {
+				e.Logf("pairing %s: admin.json removed: it has no marker", p.Name)
+			}
+		}
 		sum.Failed = append(sum.Failed, p.Name)
 		return outFailed
 	case wait == 0 && errors.Is(err, ErrLockWait):

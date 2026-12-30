@@ -589,9 +589,9 @@ func TestPassDeadPassLeavesAMarkerForEveryPairing(t *testing.T) {
 	eq(t, "an unreadable record counts as one with no end", got, []string{"alpha"})
 }
 
-// A full disk: the start can't be written, so last-pass is removed (and a
-// missing record counts as a marker for pairings whose part was not written
-// in this boot); the pass goes on.
+// A full disk: the start can't be written, so last-pass is removed (a
+// missing record counts as a marker for every pairing, whatever the boot, and
+// no part lifts it); the pass goes on.
 func TestPassStartCannotBeWritten(t *testing.T) {
 	p := newPassT(t, "alpha")
 	_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 1, End: 2})
@@ -615,6 +615,7 @@ func TestPassStartCannotBeWritten(t *testing.T) {
 // record is left without an end.
 func TestPassMarkerCannotBeSet(t *testing.T) {
 	p := newPassT(t, "alpha")
+	_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 1, End: 2})
 	p.failPut = func(name string) error {
 		if strings.HasPrefix(name, PendingPrefix) {
 			return unix.ENOSPC
@@ -893,13 +894,15 @@ func TestPassPairingsFolderCannotBeOpenedOrListed(t *testing.T) {
 			t.Errorf("%+v", sum)
 		}
 		eq(t, "markers", p.markers(), []string{"alpha", "ghost"})
-		if rec, err := p.record(); err != nil || rec.Ended() || rec.Start != 500 {
-			t.Errorf("the record changed: %+v %v", rec, err)
+		// the record is removed: a missing one counts as a marker for every
+		// pairing and no part lifts it
+		if rec, err := p.record(); !errors.Is(err, ErrNoRecord) {
+			t.Errorf("the record stays: %+v %v", rec, err)
 		}
 		if got, ok := p.admin("alpha"); !ok || got.Written != 10 {
 			t.Errorf("%v %+v", ok, got)
 		}
-		if !p.logged("nothing is changed") {
+		if !p.logged("no marker is removed and nothing is written") {
 			t.Errorf("not logged: %v", p.logs)
 		}
 	}
@@ -928,6 +931,75 @@ func TestPassPairingsFolderCannotBeOpenedOrListed(t *testing.T) {
 		}
 		eq(t, "markers", p.markers(), nil)
 	})
+}
+
+// A pass that can't list the pairings removes the record, whatever it was (a
+// missing record counts as a marker for every pairing, and no part lifts it),
+// so nothing that was checked before is taken for checked after a pass that
+// could not look. The markers stay, and no result is written.
+func TestPassListFailedRemovesTheRecord(t *testing.T) {
+	cases := []struct {
+		name    string
+		before  *PassRecord // nil: no record
+		garbled bool        // the record is there but can't be read
+		full    bool        // no record can be written
+	}{
+		{name: "ended", before: &PassRecord{BootID: bootA, Start: 1, End: 2}},
+		{name: "none"},
+		{name: "unfinished", before: &PassRecord{BootID: bootA, Start: 500, End: NoEnd}},
+		{name: "unreadable", garbled: true},
+		{name: "full disk", before: &PassRecord{BootID: bootA, Start: 1, End: 2}, full: true},
+	}
+	for _, how := range []string{"open", "list"} {
+		for _, c := range cases {
+			t.Run(how+"/"+c.name, func(t *testing.T) {
+				p := newPassT(t, "alpha")
+				p.seed("alpha", bootA, 10, 10)
+				if c.before != nil {
+					if err := p.env.State.WriteRecord(*c.before); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if c.garbled {
+					if err := os.WriteFile(filepath.Join(p.root, "state", RecordName), []byte("garbled"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := p.env.State.SetMarker("ghost"); err != nil {
+					t.Fatal(err)
+				}
+				if c.full {
+					p.failPut = func(name string) error {
+						if name == RecordName {
+							return unix.ENOSPC
+						}
+						return nil
+					}
+				}
+				if how == "open" {
+					if err := os.Chmod(filepath.Join(p.root, "etc"), 0o777); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					p.env.ListDir = func(int) ([]os.DirEntry, error) { return nil, unix.EIO }
+				}
+				sum := p.run()
+				if !sum.ListFailed || len(sum.Written) != 0 || sum.Ended {
+					t.Errorf("%+v", sum)
+				}
+				if rec, err := p.record(); !errors.Is(err, ErrNoRecord) {
+					t.Errorf("the record stays: %+v %v", rec, err)
+				}
+				if _, err := os.Lstat(filepath.Join(p.root, "state", RecordName)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("last-pass is there: %v", err)
+				}
+				eq(t, "markers", p.markers(), []string{"ghost"})
+				if got, ok := p.admin("alpha"); !ok || got.Written != 10 {
+					t.Errorf("%v %+v", ok, got)
+				}
+			})
+		}
+	}
 }
 
 // The lock is held to the end and the marker can't be set (the disk is
@@ -1191,5 +1263,245 @@ func TestPassLockAllowanceIsNeverSleptPast(t *testing.T) {
 	eq(t, "written", sum.Written, []string{"alpha"})
 	if got, ok := p.admin("alpha"); !ok || got.Result != ResultNotChecked {
 		t.Errorf("%v %+v", ok, got)
+	}
+}
+
+// A pairing's path that names a file now (not a folder) is "gone", as a path
+// that is not there: ENOTDIR counts like ENOENT, and nothing is written.
+func TestPassFolderReplacedByAFileIsGone(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	p.seed("alpha", bootA, 10, 10)
+	p.seed("bravo", bootA, 20, 20)
+	p.onRound = func(n int) {
+		if n != 2 {
+			return
+		}
+		if err := os.Rename(p.dir("alpha"), filepath.Join(p.root, "etc", ".removed-2-xyz")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p.dir("alpha"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum := p.run()
+	eq(t, "gone", sum.Gone, []string{"alpha"})
+	eq(t, "failed", sum.Failed, nil)
+	eq(t, "written", sum.Written, []string{"bravo"})
+	eq(t, "no markers", p.markers(), nil)
+}
+
+// partCountsNow is what the helper's reading (PartCounts) says of the part
+// part for pairing n, from what is on disk now: the record, and the marker.
+func (p *passT) partCountsNow(n string, part AdminPolicy) bool {
+	p.t.Helper()
+	rec, err := p.record()
+	names, merr := p.env.State.Markers()
+	marker := merr != nil || slices.Contains(names, n)
+	return PartCounts(rec, err, marker, part, p.boot)
+}
+
+// The matrix of §11.4's order at the start of a pass: whatever the record was
+// ({ended, unfinished, unreadable, missing}) and whatever goes wrong
+// ({the listing fails, the pass is killed during it, a full disk, a skipped
+// pairing whose marker can't be set}), an old clear from this boot is in
+// doubt afterwards by the rule the helper reads with (PartCounts); and once
+// the fault is gone, one healthy pass makes everything count again.
+func TestPassOldClearIsInDoubtWhateverTheRecordAndTheFault(t *testing.T) {
+	records := []string{"ended", "unfinished", "unreadable", "missing"}
+	faults := []string{"listing fails", "killed during the listing", "full disk", "skipped marker fails"}
+	for _, rk := range records {
+		for _, fk := range faults {
+			t.Run(rk+"/"+fk, func(t *testing.T) {
+				names := []string{"alpha"}
+				if fk == "skipped marker fails" {
+					names = append(names, "skipme")
+				}
+				p := newPassT(t, names...)
+				p.seed("alpha", bootA, 10, 10) // an old clear of this boot
+				old, _ := p.admin("alpha")
+				switch rk {
+				case "ended": // the pass ended after the part was written
+					_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 1, End: 2})
+				case "unfinished": // a pass that began after it and did not end
+					_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 50, End: NoEnd})
+				case "unreadable":
+					if err := os.WriteFile(filepath.Join(p.root, "state", RecordName), []byte("junk"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// before the pass: only an ended record lets the old part count
+				if got, want := p.partCountsNow("alpha", old), rk == "ended"; got != want {
+					t.Fatalf("before the pass the part counts: %v, want %v", got, want)
+				}
+				switch fk {
+				case "listing fails":
+					p.env.ListDir = func(int) ([]os.DirEntry, error) { return nil, unix.EIO }
+				case "killed during the listing":
+					p.env.ListDir = func(int) ([]os.DirEntry, error) { panic("killed") }
+				case "full disk":
+					p.failPut = func(string) error { return unix.ENOSPC }
+				case "skipped marker fails":
+					p.noGID["skipme"] = true
+					p.failPut = func(name string) error {
+						if name == PendingPrefix+"skipme" {
+							return unix.ENOSPC
+						}
+						return nil
+					}
+				}
+				func() {
+					defer func() {
+						if r := recover(); r != nil && fk != "killed during the listing" {
+							panic(r)
+						}
+					}()
+					p.run()
+				}()
+				if p.partCountsNow("alpha", old) {
+					rec, err := p.record()
+					t.Errorf("an old clear counts after the fault: record %+v %v", rec, err)
+				}
+				// what the record is after the fault: removed, unless the pass
+				// wrote its own start and nothing took it away (§11.4's order)
+				rec, err := p.record()
+				switch {
+				case fk == "killed during the listing" && rk == "ended", fk == "skipped marker fails" && rk == "ended":
+					// this pass's start, with no end, written at once
+					if err != nil || rec.Ended() || rec.Start != 1_000_000_000 {
+						t.Errorf("want this pass's start with no end: %+v %v", rec, err)
+					}
+				case fk == "killed during the listing" && rk == "unfinished":
+					if err != nil || rec.Ended() || rec.Start != 50 {
+						t.Errorf("want the older start as it was: %+v %v", rec, err)
+					}
+				default:
+					if !errors.Is(err, ErrNoRecord) {
+						t.Errorf("want the record removed: %+v %v", rec, err)
+					}
+					if _, serr := os.Lstat(filepath.Join(p.root, "state", RecordName)); !errors.Is(serr, os.ErrNotExist) {
+						t.Errorf("last-pass is there: %v", serr)
+					}
+				}
+				// the fault is gone: one healthy pass makes everything count
+				p.env.ListDir, p.failPut = nil, nil
+				p.noGID["skipme"] = false
+				p.mu.Lock()
+				p.now += 1000
+				p.mu.Unlock()
+				sum := p.run()
+				if !sum.Ended || sum.ListFailed {
+					t.Fatalf("the healthy pass: %+v", sum)
+				}
+				for _, n := range names {
+					part, ok := p.admin(n)
+					if !ok || part.Result != ResultClear {
+						t.Errorf("%s: %v %+v", n, ok, part)
+						continue
+					}
+					if !p.partCountsNow(n, part) {
+						t.Errorf("%s does not count after a healthy pass", n)
+					}
+				}
+				eq(t, "markers", p.markers(), nil)
+			})
+		}
+	}
+}
+
+// A pairing whose member changed in place, or a skipped pairing whose folder
+// was opened, with no marker that can be set and none on disk: its old clear
+// must not stand, so its admin.json is removed; with a marker it stays.
+func TestPassNoMarkerRemovesTheOldClearOfAChangedOrSkippedPairing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prepare  func(p *passT)
+		markerOK bool
+	}{
+		{"member changed, no marker", func(p *passT) {
+			p.onRound = func(n int) {
+				if n == 2 {
+					p.mu.Lock()
+					p.members["alpha"] = 4242
+					p.mu.Unlock()
+				}
+			}
+		}, false},
+		{"member changed, marker set", func(p *passT) {
+			p.onRound = func(n int) {
+				if n == 2 {
+					p.mu.Lock()
+					p.members["alpha"] = 4242
+					p.mu.Unlock()
+				}
+			}
+		}, true},
+		{"skipped, no marker", func(p *passT) { p.noGID["alpha"] = true }, false},
+		{"skipped, marker set", func(p *passT) { p.noGID["alpha"] = true }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPassT(t, "alpha", "bravo")
+			p.seed("alpha", bootA, 10, 10)
+			_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 1, End: 2})
+			tc.prepare(p)
+			if !tc.markerOK {
+				p.failPut = func(name string) error {
+					if name == PendingPrefix+"alpha" {
+						return unix.ENOSPC
+					}
+					return nil
+				}
+			}
+			p.run()
+			_, ok := p.admin("alpha")
+			if ok == !tc.markerOK {
+				t.Errorf("admin.json there: %v, with the marker set: %v", ok, tc.markerOK)
+			}
+			if !tc.markerOK && !p.logged("admin.json removed") {
+				t.Errorf("not logged: %v", p.logs)
+			}
+		})
+	}
+}
+
+// A record with no end, one that can't be read and none at all leave the
+// trace for every pairing, set before the start is written and before the
+// first check (for a missing one, no part lifts it); one that ended leaves
+// none, its place taken by this pass's own start.
+func TestPassTraceByRecordKind(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(p *passT)
+		markers []string
+		start   bool // this pass's start is on disk when the first check begins
+	}{
+		{"ended", func(p *passT) { _ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 1, End: 2}) }, nil, true},
+		{"unfinished", func(p *passT) { _ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 50, End: NoEnd}) }, []string{"alpha", "bravo"}, true},
+		{"unreadable", func(p *passT) {
+			if err := os.WriteFile(filepath.Join(p.root, "state", RecordName), []byte("junk"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"alpha", "bravo"}, true},
+		{"missing, whatever the boot", func(p *passT) {
+			p.seed("bravo", bootA, 70, 70) // written this boot: nothing lifts a missing record
+		}, []string{"alpha", "bravo"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPassT(t, "alpha", "bravo")
+			tc.prepare(p)
+			var markers []string
+			var rec PassRecord
+			var recErr error
+			p.onRound = func(n int) {
+				if n == 1 {
+					markers = p.markers()
+					rec, recErr = p.record()
+				}
+			}
+			p.run()
+			eq(t, "markers when the first check began", markers, tc.markers)
+			if tc.start && (recErr != nil || rec.Ended() || rec.Start != 1_000_000_000) {
+				t.Errorf("this pass's start is not on disk when the first check begins: %+v %v", rec, recErr)
+			}
+		})
 	}
 }

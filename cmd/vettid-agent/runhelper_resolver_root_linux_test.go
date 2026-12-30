@@ -315,6 +315,9 @@ func TestRootRunHelperUnresolvableOwnNameIsNotChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = exec.Command("chcon", "--reference=/etc/hosts", hosts).Run()
+	// "hosts: files" only: a runner whose nsswitch asks DNS (or resolved) would
+	// find the name there, and nothing would be refused
+	nsswitch := filesOnlyNsswitch(t)
 	h := setupHelperWith(t, func(lines []string) []string {
 		out := slices.Clone(lines)
 		for i, l := range out {
@@ -322,7 +325,7 @@ func TestRootRunHelperUnresolvableOwnNameIsNotChecked(t *testing.T) {
 				out[i] = "BindReadOnlyPaths=-/run/vettid-test-no-such-folder:" + strings.SplitN(l, ":", 2)[1]
 			}
 		}
-		return append(out, "BindReadOnlyPaths="+hosts+":/etc/hosts")
+		return append(out, "BindReadOnlyPaths="+hosts+":/etc/hosts", "BindReadOnlyPaths="+nsswitch+":/etc/nsswitch.conf")
 	})
 	res := h.connector("one", "VT_FIRST=viewprobe", "VT_VIEW="+runhelper.ViewDir(h.name), "VT_NAME="+h.name, "VT_COPY="+runhelper.CopyDir(h.name))
 	if len(res) != 1 || res[0].Started || res[0].Err != textAdminOwnName {

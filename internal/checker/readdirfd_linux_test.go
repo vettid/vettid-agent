@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -51,5 +52,26 @@ func TestReadDirFDTypesFromFstatat(t *testing.T) {
 	must(err)
 	if len(ents) != 2 || ents[0].Name() != "file" || ents[1].Name() != "sub" {
 		t.Errorf("%v", ents)
+	}
+}
+
+// An error of fstatat on one entry (anything but "gone") fails the whole
+// listing: the pass must not take the entries it could look at for all the
+// pairings there are.
+func TestEntriesAtFailsOnAnErrorOfOneEntry(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if ents, err := entriesAt(fd, []string{"file", "bad\x00name", "file"}); err == nil || ents != nil {
+		t.Errorf("an entry that can't be asked about did not fail the listing: %v %v", ents, err)
+	}
+	if ents, err := entriesAt(fd, []string{"file", strings.Repeat("a", 300)}); err == nil || ents != nil {
+		t.Errorf("a name that is too long did not fail the listing: %v %v", ents, err)
 	}
 }
