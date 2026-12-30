@@ -43,6 +43,21 @@ func TestMain(m *testing.M) {
 	if len(os.Args) >= 3 && os.Args[1] == WaitArgs[0] && os.Args[2] == WaitArgs[1] {
 		os.Exit(Wait(os.Stdout))
 	}
+	// ... and the hop (as the member, a transient system unit) and the
+	// waiting unit it starts in the member's manager (hop_root_linux_test.go).
+	if len(os.Args) >= 4 && os.Args[1] == "hopcaller" {
+		os.Exit(hopCaller(os.Args[2:]))
+	}
+	if len(os.Args) >= 4 && os.Args[1] == "checker" && os.Args[2] == "--hop-uid" {
+		n, err := strconv.ParseUint(os.Args[3], 10, 32)
+		if err != nil {
+			os.Exit(2)
+		}
+		os.Exit(HopMain(uint32(n), os.Stdout))
+	}
+	if len(os.Args) >= 3 && os.Args[1] == "checker" && os.Args[2] == "--hop-wait" {
+		os.Exit(WaitUnit())
+	}
 	os.Exit(m.Run())
 }
 
