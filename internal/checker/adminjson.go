@@ -251,6 +251,26 @@ const CodePolicyRuleReachesProcess = "policycheck:rule_reaches_process"
 // check"; the place is in the part's detail (chosen; not in the spec).
 const CodePkgLinkOutside = "pkg_link_outside"
 
+// PkgLockFiles is the fixed list of §11.4 of the lock files a package
+// manager's lock can be held on; the detail of pkg_locked is one of them,
+// exactly, and never a path read from a program or a file (chosen; not in
+// the spec: the list is the five lock paths of the three managers).
+var PkgLockFiles = []string{
+	"/var/lib/dpkg/lock-frontend",
+	"/var/lib/dpkg/lock",
+	"/var/lib/rpm/.rpm.lock",
+	"/usr/lib/sysimage/rpm/.rpm.lock",
+	"/var/lib/pacman/db.lck",
+}
+
+// PkgLockDetail is file when it is on PkgLockFiles, "" otherwise.
+func PkgLockDetail(file string) string {
+	if slices.Contains(PkgLockFiles, file) {
+		return file
+	}
+	return ""
+}
+
 // AdminParts are the findings of the other checks, which the policy-check
 // oneshot carries forward and never writes (§11.4). The names are those of
 // §11.4's list: "the snapd and Kubernetes items, the sudo, PAM and group
@@ -457,11 +477,17 @@ func (f AdminFile) Validate() error {
 		return bad()
 	}
 	// A detail is the safe text of ReachDetail (or the place a link leads
-	// outside, CodePkgLinkOutside), and goes only with the code that it is
-	// about, in a not-checked part.
-	if d := f.Policy.Detail; d != "" && (d != SafeDetail(d) || f.Policy.Result != ResultNotChecked ||
-		!slices.Contains(f.Policy.NotChecked, CodePolicyRuleReachesProcess) && !slices.Contains(f.Policy.NotChecked, CodePkgLinkOutside)) {
-		return bad()
+	// outside, CodePkgLinkOutside, or the lock file of CodePkgLocked, which
+	// is one of PkgLockFiles), and goes only with the code that it is about,
+	// in a not-checked part. A detail that is a lock file and no more is
+	// allowed only beside CodePkgLocked; any other detail needs a code that
+	// takes a free text.
+	if d := f.Policy.Detail; d != "" {
+		free := slices.Contains(f.Policy.NotChecked, CodePolicyRuleReachesProcess) || slices.Contains(f.Policy.NotChecked, CodePkgLinkOutside)
+		lock := slices.Contains(f.Policy.NotChecked, "pkg_locked") && PkgLockDetail(d) != ""
+		if d != SafeDetail(d) || f.Policy.Result != ResultNotChecked || !free && !lock {
+			return bad()
+		}
 	}
 	if len(f.Policy.Files) > maxAdminFiles {
 		return bad()

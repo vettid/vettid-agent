@@ -400,7 +400,7 @@ func (p *Pacman) WaitLock(ctx context.Context) error {
 			return clockErr(err)
 		}
 		if now-start >= int64(limit) {
-			return fmt.Errorf("%w: %s is there", ErrPkgLocked, p.lockText())
+			return fmt.Errorf("%w: %s is there", &PkgLockedError{File: p.lockText()}, p.lockText())
 		}
 		if err := p.Sleep(ctx, min(p.Poll, time.Duration(int64(limit)-(now-start)))); err != nil {
 			return err
@@ -417,7 +417,7 @@ func (p *Pacman) LockFree() error {
 		return err
 	}
 	if held {
-		return fmt.Errorf("%w: %s is there", ErrPkgLocked, p.lockText())
+		return fmt.Errorf("%w: %s is there", &PkgLockedError{File: p.lockText()}, p.lockText())
 	}
 	return nil
 }

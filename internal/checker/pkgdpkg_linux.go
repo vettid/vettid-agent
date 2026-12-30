@@ -108,7 +108,7 @@ func (d *Dpkg) WaitLock(ctx context.Context) error {
 		if err != nil {
 			return ctxOr(ctx, err)
 		}
-		if !held {
+		if held == "" {
 			return nil
 		}
 		now, err := d.Now()
@@ -116,7 +116,7 @@ func (d *Dpkg) WaitLock(ctx context.Context) error {
 			return clockErr(err)
 		}
 		if now-start >= int64(limit) {
-			return ErrPkgLocked
+			return &PkgLockedError{File: held}
 		}
 		if err := d.Sleep(ctx, min(d.Poll, time.Duration(int64(limit)-(now-start)))); err != nil {
 			return err
@@ -124,14 +124,18 @@ func (d *Dpkg) WaitLock(ctx context.Context) error {
 	}
 }
 
-func (d *Dpkg) lockHeld() (bool, error) {
+// lockHeld is the absolute path of the lock that is held, "" if none is.
+func (d *Dpkg) lockHeld() (string, error) {
 	for _, n := range dpkgLockNames {
 		held, err := d.lockHeldOn(n)
-		if held || err != nil {
-			return held, err
+		if held {
+			return path.Join("/", path.Join(dpkgDirRel...), n), nil
+		}
+		if err != nil {
+			return "", err
 		}
 	}
-	return false, nil
+	return "", nil
 }
 
 // LockFree probes the locks once: nil when neither is held, ErrPkgLocked
@@ -141,8 +145,8 @@ func (d *Dpkg) LockFree() error {
 	if err != nil {
 		return err
 	}
-	if held {
-		return ErrPkgLocked
+	if held != "" {
+		return &PkgLockedError{File: held}
 	}
 	return nil
 }

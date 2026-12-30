@@ -67,6 +67,25 @@ type PkgBackend interface {
 	Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error)
 }
 
+// PkgLockedError is ErrPkgLocked with the lock file that was seen held (a
+// manager's own lock path). It is ErrPkgLocked for errors.Is, and its text is
+// ErrPkgLocked's, so a caller that wraps it adds the detail. The records that
+// changed during the read, and a clock that can't be read, are plain
+// ErrPkgLocked with no file.
+type PkgLockedError struct{ File string }
+
+func (e *PkgLockedError) Error() string        { return ErrPkgLocked.Error() }
+func (e *PkgLockedError) Is(target error) bool { return target == ErrPkgLocked }
+
+// pkgLockedFile is the lock file an error says was held, "" for none.
+func pkgLockedFile(err error) string {
+	var le *PkgLockedError
+	if errors.As(err, &le) {
+		return le.File
+	}
+	return ""
+}
+
 // Errors of the package check.
 var (
 	ErrPkgLocked = errors.New("the package manager's lock stayed held")
