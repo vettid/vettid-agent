@@ -1,0 +1,221 @@
+//go:build linux
+
+package busask
+
+// The hop's own program (AGENT-LINUX-RUNTIME §11.4): `vettid-agent checker
+// --hop-uid <uid>`, started by the checker as a transient system service
+// with User=<member>, so it runs as the member, in no session. It connects
+// to /run/user/<uid>/bus, asks the member's manager to start the waiting
+// program as an ordinary transient user service (no NoNewPrivileges), waits
+// for it to run, says its pid on its standard output, and then waits for
+// the checker to go: when the channel has no reader any more, or on SIGTERM,
+// it stops the waiting unit and ends. It runs as the member, so what it does
+// and says is the member's word; the checker trusts none of it for the uid.
+
+import (
+	"context"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// The hop's exit codes. They tell the test and the journal nothing the
+// checker reads; the checker judges the reply and the unit's state alone.
+const (
+	hopOK       = 0
+	hopNoUID    = 2 // the uid it was told is not its own
+	hopNoBus    = 3
+	hopNoStart  = 4
+	hopNotReady = 5
+	hopNoReply  = 6
+)
+
+// HopWaitArgs is the waiting program's arguments in the unit mode (no
+// NoNewPrivs of its own: an ordinary user service); the flag is not
+// documented. The hop unit's are HopArgs(uid).
+var HopWaitArgs = []string{"checker", "--hop-wait"}
+
+// HopArgs is the hop program's arguments for a member's uid.
+func HopArgs(uid uint32) []string {
+	return []string{"checker", "--hop-uid", strconv.FormatUint(uint64(uid), 10)}
+}
+
+// WaitUnit is the waiting program in the unit mode: it sleeps until it is
+// stopped or WaitBound passes. It sets nothing, reads nothing and writes
+// nothing.
+func WaitUnit() int {
+	time.Sleep(WaitBound)
+	return 0
+}
+
+// HopRun is the hop's body; the fields are the seams of the tests.
+type HopRun struct {
+	// Out is the reply channel (the standard output).
+	Out *os.File
+	// Open connects to the member's own manager.
+	Open func(ctx context.Context, uid uint32) (Systemd, error)
+	// Exe is the program the waiting unit runs; by default this one.
+	Exe string
+	// UID is the process's own uid; by default os.Getuid.
+	UID func() int
+	// Name makes the waiting unit's name.
+	Name func(prefix string) (string, error)
+	// StartBound is how long the member's manager has to run the waiting
+	// unit: WaitStartBound.
+	StartBound time.Duration
+}
+
+// waitUnitProps is the waiting unit's properties: an ordinary transient
+// user service of the member's manager, started with Type=exec so that it
+// is active only once the program has been executed, with no input or
+// output, and no NoNewPrivileges (nothing here sets it: a user service of
+// the member runs without; §11.4). It ends by itself after UnitRunMax and
+// is collected when it is inactive or failed.
+func waitUnitProps(exe string) []Prop {
+	return []Prop{
+		strProp("Description", "VettID agent checker waiting program"),
+		strProp("Type", "exec"),
+		strProp("CollectMode", "inactive-or-failed"),
+		usecProp("RuntimeMaxUSec", uint64(UnitRunMax/time.Microsecond)),
+		strProp("StandardInput", "null"),
+		strProp("StandardOutput", "null"),
+		strProp("StandardError", "null"),
+		execProp(exe, append([]string{exe}, HopWaitArgs...)...),
+	}
+}
+
+// HopMain is `checker --hop-uid <uid>`: the hop with the real seams.
+func HopMain(uid uint32, out *os.File) int { return (&HopRun{Out: out}).Run(uid) }
+
+// Run is the hop; it returns the exit code.
+func (r *HopRun) Run(told uint32) int {
+	own := os.Getuid
+	if r.UID != nil {
+		own = r.UID
+	}
+	// It refuses to act for any uid but its own (the checker never trusts
+	// the hop for this, and the bus path is made from the uid alone).
+	if told == 0 || uint32(own()) != told || uint32(os.Geteuid()) != told {
+		return hopNoUID
+	}
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	defer signal.Stop(sigs)
+	// The whole hop is bounded by the unit's RuntimeMaxSec; this bounds the
+	// bus's opening and the waiting unit's start (chosen; not in the spec).
+	ctx, cancel := context.WithTimeout(context.Background(), HopBound)
+	defer cancel()
+	open := r.Open
+	if open == nil {
+		open = OpenUserSystemd
+	}
+	sd, err := open(ctx, told)
+	if err != nil {
+		return hopNoBus
+	}
+	defer sd.Close()
+	mkName := r.Name
+	if mkName == nil {
+		mkName = func(p string) (string, error) {
+			s, err := randHex(16)
+			return p + s + ".service", err
+		}
+	}
+	unit, err := mkName(waitPrefix)
+	if err != nil {
+		return hopNoStart
+	}
+	exe := r.Exe
+	if exe == "" {
+		if exe, err = os.Executable(); err != nil {
+			return hopNoStart
+		}
+	}
+	started := false
+	// Whatever happens next, the waiting unit is stopped by name.
+	defer func() {
+		if started {
+			stop, c := context.WithTimeout(context.Background(), stopBound)
+			defer c()
+			_ = sd.Stop(stop, unit)
+		}
+	}()
+	started = true // the call may have taken effect, even if it errors
+	if err := sd.StartTransient(ctx, unit, waitUnitProps(exe)); err != nil {
+		return hopNoStart
+	}
+	pid, ok := r.waitRunning(ctx, sd, unit)
+	if !ok {
+		return hopNotReady
+	}
+	if n, err := r.Out.Write(HopReplyLine(pid)); err != nil || n != len(HopReplyLine(pid)) {
+		return hopNoReply
+	}
+	// Wait for the checker to go (the channel has no reader: POLLERR), for a
+	// stop, or for the waiting unit to end.
+	r.hold(sigs, sd, unit)
+	return hopOK
+}
+
+// waitRunning polls the waiting unit until it is active and running with a
+// pid, within WaitStartBound (chosen; not in the spec). A unit that failed,
+// ended or is not there is a failure at once.
+func (r *HopRun) waitRunning(ctx context.Context, sd Systemd, unit string) (int, bool) {
+	b := r.StartBound
+	if b == 0 {
+		b = WaitStartBound
+	}
+	ctx, cancel := context.WithTimeout(ctx, b)
+	defer cancel()
+	for {
+		st, err := sd.State(ctx, unit)
+		if err != nil {
+			return 0, false
+		}
+		switch st.Active {
+		case "active":
+			if st.Sub == "running" && st.MainPID > 1 && st.MainPID <= maxPid {
+				return int(st.MainPID), true
+			}
+		case "activating":
+		default:
+			return 0, false
+		}
+		select {
+		case <-ctx.Done():
+			return 0, false
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+// hold returns when the checker has gone (no reader on the channel), when a
+// stop signal comes, or when the waiting unit is no longer there.
+func (r *HopRun) hold(sigs chan os.Signal, sd Systemd, unit string) {
+	last := time.Now()
+	for {
+		select {
+		case <-sigs:
+			return
+		default:
+		}
+		pfd := []unix.PollFd{{Fd: int32(r.Out.Fd()), Events: 0}}
+		n, err := unix.Poll(pfd, 100)
+		if err == nil && n > 0 && pfd[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+			return
+		}
+		if time.Since(last) >= time.Second {
+			last = time.Now()
+			ctx, c := context.WithTimeout(context.Background(), stopBound)
+			st, err := sd.State(ctx, unit)
+			c()
+			if err != nil || (st.Active != "active" && st.Active != "activating") {
+				return
+			}
+		}
+	}
+}
