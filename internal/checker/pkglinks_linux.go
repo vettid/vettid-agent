@@ -150,7 +150,8 @@ func (c *PkgChecker) altSafeDir(fd int) bool {
 
 // altWatched says whether the path unit watches /etc/alternatives: AltWatched
 // if set, else the unit's file says so (a regular file of AltOwner's that is
-// not writable by group or others, with the line).
+// not writable by group or others, with the line; a last line with no newline
+// at the end of the file counts, as systemd reads it).
 func (c *PkgChecker) altWatched() bool {
 	if c.AltWatched != nil {
 		return c.AltWatched()
@@ -166,7 +167,7 @@ func (c *PkgChecker) altWatched() bool {
 	}
 	b, err := io.ReadAll(io.LimitReader(fdReader(fd), 1<<20+1))
 	unix.Close(fd)
-	return err == nil && len(b) <= 1<<20 && bytes.Contains(append([]byte("\n"), b...), []byte("\nPathChanged="+AlternativesDir+"\n"))
+	return err == nil && len(b) <= 1<<20 && bytes.Contains(append(append([]byte("\n"), b...), '\n'), []byte("\nPathChanged="+AlternativesDir+"\n"))
 }
 
 type fdReader int

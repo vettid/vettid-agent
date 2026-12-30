@@ -161,7 +161,7 @@ func TestJudgeLinksAlternativesNeedTheWatch(t *testing.T) {
 		if err := os.WriteFile(unit, []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := checkLink(t, c, actionsDir+"/x.policy").Status == PkgOK; got != want && text != "[Path]\nPathChanged=/etc/subgid\nPathChanged=/etc/alternatives" {
+		if got := checkLink(t, c, actionsDir+"/x.policy").Status == PkgOK; got != want {
 			t.Errorf("%q: counted %v", text, got)
 		}
 	}
@@ -173,6 +173,55 @@ func TestJudgeLinksAlternativesNeedTheWatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/x.policy")
+	if err := os.Chmod(unit, 0o646); err != nil { // others can write it
+		t.Fatal(err)
+	}
+	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/x.policy")
+	// a unit file that is a link is not followed
+	if err := os.Chmod(unit, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if g := checkLink(t, c, actionsDir+"/x.policy"); g.Status != PkgOK {
+		t.Fatalf("%q", g.Status)
+	}
+	real := unit + ".real"
+	if err := os.Rename(unit, real); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Base(real), unit); err != nil {
+		t.Fatal(err)
+	}
+	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/x.policy")
+}
+
+// The line may be the last one of the file with no newline after it (systemd
+// reads it), and only the whole line counts.
+func TestJudgeLinksAlternativesWatchLineWithoutNewline(t *testing.T) {
+	_, c := altFixture(t)
+	c.AltWatched = nil
+	unit := filepath.Join(c.Root, PolicyWatchUnit)
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for text, want := range map[string]bool{
+		"[Path]\nPathChanged=/etc/alternatives":                          true,
+		"PathChanged=/etc/alternatives":                                  true,
+		"[Path]\nPathChanged=/etc/subgid\nPathChanged=/etc/alternatives": true,
+		"[Path]\nPathChanged=/etc/alternatives2":                         false,
+		"[Path]\nPathChanged=/etc/alternatives/x":                        false,
+		"[Path]\nXPathChanged=/etc/alternatives":                         false,
+		"":                                                               false,
+	} {
+		if err := os.WriteFile(unit, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.altWatched(); got != want {
+			t.Errorf("%q: watched %v, want %v", text, got, want)
+		}
+		if got := checkLink(t, c, actionsDir+"/x.policy").Status == PkgOK; got != want {
+			t.Errorf("%q: counted %v, want %v", text, got, want)
+		}
+	}
 }
 
 // The file that is read is never in /etc/alternatives.
@@ -524,5 +573,65 @@ func TestPackagePolicyDetailGoesWithItsCode(t *testing.T) {
 	f.own("fw", actionsDir+"/z.policy", "", false)
 	if p = withBase([]string{CodePolicyCheck}, ""); p.Detail != "/usr/share/other/y.policy" {
 		t.Errorf("two outside: %q", p.Detail)
+	}
+}
+
+// Only one step in /etc/alternatives counts, however the chain winds: from
+// the actions folder into it, out again, and into it a second time.
+func TestJudgeLinksAlternativesOnlyOneStepEvenAfterReturning(t *testing.T) {
+	f, c := altFixture(t)
+	// actions/x.policy -> alt/x.policy -> actions/mid.policy -> alt/b -> actions/x.server.choice
+	if err := os.Remove(filepath.Join(f.root, altDir, "x.policy")); err != nil {
+		t.Fatal(err)
+	}
+	f.link(altDir+"/x.policy", actionsDir+"/mid.policy")
+	f.link(actionsDir+"/mid.policy", altDir+"/b")
+	f.link(altDir+"/b", actionsDir+"/x.server.choice")
+	f.own("fw", actionsDir+"/mid.policy", "", false)
+	wantOutside(t, checkLink(t, c, actionsDir+"/x.policy"), altDir+"/b")
+}
+
+// The two links of the chain are the only ones whose owner is waived: a third
+// link on the chain, unlisted, is "unowned".
+func TestJudgeLinksAlternativesWaiverIsForTwoLinksOnly(t *testing.T) {
+	f, c := altFixture(t)
+	// actions/x.policy -> alt/x.policy -> actions/third.link -> actions/x.server.choice
+	if err := os.Remove(filepath.Join(f.root, altDir, "x.policy")); err != nil {
+		t.Fatal(err)
+	}
+	f.link(altDir+"/x.policy", actionsDir+"/third.link")
+	f.link(actionsDir+"/third.link", actionsDir+"/x.server.choice")
+	if g := checkLink(t, c, actionsDir+"/x.policy"); g.Status != PkgUnowned {
+		t.Errorf("a third unlisted link: %q", g.Status)
+	}
+	// and the same with the third link listed: fine
+	f.own("fw", actionsDir+"/third.link", "", false)
+	if g := checkLink(t, c, actionsDir+"/x.policy"); g.Status != PkgOK {
+		t.Errorf("a third listed link: %q", g.Status)
+	}
+	// a leading link ahead of the one that leads into alternatives
+	f2, c2 := altFixture(t)
+	f2.link(actionsDir+"/front.policy", actionsDir+"/x.policy")
+	if g := checkLink(t, c2, actionsDir+"/front.policy"); g.Status != PkgUnowned {
+		t.Errorf("an unlisted link before the leading one: %q", g.Status)
+	}
+}
+
+// The link's target is read again on the descriptor and must be the one the
+// walk met.
+func TestJudgeLinksAlternativesTargetIsReadAgain(t *testing.T) {
+	_, c := altFixture(t)
+	good := linkStep{path: altDir + "/x.policy", target: actionsDir + "/x.server.choice"}
+	if !c.altCounts(good) {
+		t.Fatal("the link as it is was refused")
+	}
+	for _, tg := range []string{actionsDir + "/x.desktop.choice", "x.server.choice", actionsDir + "/x.server.choice/", ""} {
+		if c.altCounts(linkStep{path: good.path, target: tg}) {
+			t.Errorf("target %q counted though the link says otherwise", tg)
+		}
+	}
+	// a name that is not the one of an entry
+	if c.altCounts(linkStep{path: altDir + "/nothere", target: good.target}) {
+		t.Error("a link that is not there counted")
 	}
 }
