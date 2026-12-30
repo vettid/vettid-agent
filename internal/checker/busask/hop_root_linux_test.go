@@ -288,6 +288,10 @@ func (r *hopRig) managerPID(t *testing.T) int {
 func TestRootHopRuns(t *testing.T) {
 	r := newHopRig(t, true)
 	var times []time.Duration
+	// (the test's own systemctl --machine= opens a session of the member's
+	// for a moment; wait until the sessions stand still, and look at them
+	// before the next such call)
+	sessionsBefore := stableSessions(t, r.u.Uid)
 	for i := 0; i < 10; i++ {
 		res, err, d := r.start(t)
 		if err != nil {
@@ -299,6 +303,12 @@ func TestRootHopRuns(t *testing.T) {
 			continue
 		}
 		pid := res.Proc.PID
+		// no session was opened for the member by the hop: the sessions it
+		// has are those it had before (the manager's own, class manager or,
+		// on systemd 252, background, is opened by the lingering user@)
+		if now := memberSessions(t, r.u.Uid); !slices.Equal(now, sessionsBefore) {
+			t.Errorf("sessions of the member's: %v before the hop, %v with it", sessionsBefore, now)
+		}
 		// the waiting process
 		st, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 		if !strings.Contains(string(st), "NoNewPrivs:\t0") || !strings.Contains(string(st), "Uid:\t"+r.u.Uid+"\t"+r.u.Uid+"\t"+r.u.Uid+"\t"+r.u.Uid) {
@@ -334,15 +344,6 @@ func TestRootHopRuns(t *testing.T) {
 			hs["PrivateUsers"] != "no" || (hs["RestrictAddressFamilies"] != "" && hs["RestrictAddressFamilies"] != "~") || hs["TemporaryFileSystem"] != "" ||
 			hs["CollectMode"] != "inactive-or-failed" || hs["RuntimeMaxUSec"] != "30s" || hs["ActiveState"] != "active" {
 			t.Errorf("the hop unit: %v", hs)
-		}
-		// no session was opened for the member by the hop: the manager's own
-		// (class manager) is the only one
-		for _, ln := range strings.Split(sh(t, "loginctl", "list-sessions", "--no-legend"), "\n") {
-			if f := strings.Fields(ln); len(f) > 1 && f[1] == r.u.Uid {
-				if c := sh(t, "loginctl", "show-session", f[0], "-p", "Class", "--value"); !strings.HasPrefix(c, "manager") {
-					t.Errorf("a session of the member's, class %s", c)
-				}
-			}
 		}
 		// the hop's process: the member's, no capabilities
 		hpid, _ := strconv.Atoi(show("show", sys[0], "-p", "MainPID")["MainPID"])
@@ -881,4 +882,31 @@ func grepLines(s string, prefixes ...string) []string {
 		}
 	}
 	return l
+}
+
+// memberSessions lists the ids of the member's logind sessions.
+func memberSessions(t *testing.T, uid string) []string {
+	t.Helper()
+	var l []string
+	for _, ln := range strings.Split(sh(t, "loginctl", "list-sessions", "--no-legend"), "\n") {
+		if f := strings.Fields(ln); len(f) > 1 && f[1] == uid {
+			l = append(l, f[0])
+		}
+	}
+	slices.Sort(l)
+	return l
+}
+
+func stableSessions(t *testing.T, uid string) []string {
+	t.Helper()
+	last := memberSessions(t, uid)
+	for same := 0; same < 5; {
+		time.Sleep(200 * time.Millisecond)
+		if now := memberSessions(t, uid); slices.Equal(now, last) {
+			same++
+		} else {
+			last, same = now, 0
+		}
+	}
+	return last
 }
