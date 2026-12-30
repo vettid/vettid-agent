@@ -529,6 +529,16 @@ func TestClockErrorIsNotChecked(t *testing.T) {
 // The folder descriptors and the inotify descriptor are close-on-exec, so
 // none reaches a run.
 func TestDescriptorsAreCloexecDuringTheWait(t *testing.T) {
+	// Inotify descriptors that other tests of the process (an earlier round
+	// of -count, say) have left open are not this test's.
+	before := map[string]bool{}
+	if ents, err := os.ReadDir("/proc/self/fd"); err == nil {
+		for _, de := range ents {
+			if target, err := os.Readlink("/proc/self/fd/" + de.Name()); err == nil && target == "anon_inode:inotify" {
+				before[de.Name()] = true
+			}
+		}
+	}
 	e := newCenv(t)
 	e.client.wait = 600 * time.Millisecond
 	done := make(chan struct{})
@@ -552,7 +562,7 @@ func TestDescriptorsAreCloexecDuringTheWait(t *testing.T) {
 		switch {
 		case strings.HasPrefix(target, e.root):
 			kind = "folder"
-		case target == "anon_inode:inotify":
+		case target == "anon_inode:inotify" && !before[de.Name()]:
 			kind = "inotify"
 		default:
 			continue

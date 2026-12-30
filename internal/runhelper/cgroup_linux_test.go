@@ -3,10 +3,15 @@
 package runhelper
 
 import (
+	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -215,5 +220,196 @@ func TestKillFailedOnAClosedCgroupIsNotUnkillable(t *testing.T) {
 	}
 	if h.unkillable.Load() {
 		t.Error("the helper was marked unkillable")
+	}
+}
+
+// A kill that fails marks the run unkillable unless cgroup.events says the
+// held cgroup is gone: Close removes the folder before it marks the cgroup
+// closed, and a kill in between finds its files gone. A failed kill alone,
+// including an ENOENT from cgroup.kill or cgroup.procs, still marks.
+func TestKillFailedLiftsTheMarkOnlyForAGoneHeldCgroup(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		held       bool
+		set        func(t *testing.T, r *RunCgroup)
+		unkillable bool
+		result     string
+	}{
+		{"held, folder removed", true, func(t *testing.T, r *RunCgroup) {
+			if err := os.RemoveAll(r.path); err != nil {
+				t.Fatal(err)
+			}
+		}, false, ""},
+		{"not held, folder removed", false, func(t *testing.T, r *RunCgroup) {
+			if err := os.RemoveAll(r.path); err != nil {
+				t.Fatal(err)
+			}
+		}, true, ResultEventsOpenFailed},
+		{"held, kill fails, still populated", true, func(t *testing.T, r *RunCgroup) {
+			os.WriteFile(filepath.Join(r.path, "cgroup.events"), []byte("populated 1\nfrozen 1\n"), 0o644)
+		}, true, ResultKillFailed},
+		{"held, kill fails, not populated", true, func(t *testing.T, r *RunCgroup) {
+			os.WriteFile(filepath.Join(r.path, "cgroup.events"), []byte("populated 0\nfrozen 1\n"), 0o644)
+		}, true, ResultKillFailed},
+		{"held, kill fails, cgroup.events unreadable", true, func(t *testing.T, r *RunCgroup) {
+			r.events = func() (io.ReadCloser, error) {
+				return &errReader{text: "frozen 1\n", err: &os.PathError{Op: "read", Path: "cgroup.events", Err: unix.EIO}}, nil
+			}
+		}, true, ResultEventsReadFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testHelper(t)
+			lines := recordLog(h)
+			r, _ := fakeCgroup(t, map[int]string{10: "/unit/run-1"})
+			if err := os.Remove(filepath.Join(r.path, "cgroup.kill")); err != nil {
+				t.Fatal(err)
+			}
+			r.signal = func(int, unix.Signal) error { return unix.EPERM }
+			if tc.held {
+				fd, err := unix.Open(r.path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { unix.Close(fd) })
+				r.fd = fd
+			}
+			tc.set(t, r)
+			if got := h.killFailed(r); got != tc.unkillable {
+				t.Errorf("killFailed %v, want %v", got, tc.unkillable)
+			}
+			if got := h.unkillable.Load(); got != tc.unkillable {
+				t.Errorf("unkillable %v, want %v", got, tc.unkillable)
+			}
+			lines.want(t, MsgRunNotKilled, tc.result)
+		})
+	}
+}
+
+// A failure that is none of the named ones is "other", never its text.
+func TestEndResultOfAnUnknownErrorIsOther(t *testing.T) {
+	if got := endResult(errors.New("/sys/fs/cgroup/secret")); got != ResultOther {
+		t.Errorf("endResult %q, want %q", got, ResultOther)
+	}
+}
+
+// logRecord is the message and attributes of one logged line.
+type logRecord struct {
+	msg   string
+	attrs map[string]string
+}
+
+// logLines records what a helper logs.
+type logLines struct {
+	mu    sync.Mutex
+	lines []logRecord
+}
+
+func (l *logLines) Enabled(context.Context, slog.Level) bool { return true }
+func (l *logLines) WithAttrs([]slog.Attr) slog.Handler       { return l }
+func (l *logLines) WithGroup(string) slog.Handler            { return l }
+func (l *logLines) Handle(_ context.Context, r slog.Record) error {
+	rec := logRecord{msg: r.Message, attrs: map[string]string{}}
+	r.Attrs(func(a slog.Attr) bool { rec.attrs[a.Key] = a.Value.String(); return true })
+	l.mu.Lock()
+	l.lines = append(l.lines, rec)
+	l.mu.Unlock()
+	return nil
+}
+
+// recordLog makes h log to a recorder.
+func recordLog(h *Helper) *logLines {
+	l := &logLines{}
+	h.cfg.Log = slog.New(l)
+	return l
+}
+
+// want checks that the only line is msg with code hidden_path and the
+// result word, and no other attribute; with result "", that nothing was
+// logged.
+func (l *logLines) want(t *testing.T, msg, result string) {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if result == "" {
+		if len(l.lines) != 0 {
+			t.Errorf("logged %v, want nothing", l.lines)
+		}
+		return
+	}
+	if len(l.lines) != 1 {
+		t.Fatalf("logged %v, want one line", l.lines)
+	}
+	got := l.lines[0]
+	if got.msg != msg || len(got.attrs) != 2 || got.attrs["code"] != CodeHiddenPath || got.attrs["result"] != result {
+		t.Errorf("logged %q %v, want %q code=%s result=%s", got.msg, got.attrs, msg, CodeHiddenPath, result)
+	}
+}
+
+// errReader fails a read after the given text.
+type errReader struct {
+	text string
+	err  error
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	if e.text != "" {
+		n := copy(p, e.text)
+		e.text = e.text[n:]
+		return n, nil
+	}
+	return 0, e.err
+}
+func (e *errReader) Close() error { return nil }
+
+// A held cgroup folder that has been removed answers ENODEV at the open or
+// at the read of cgroup.events: it is not there, and the run is not marked
+// unkillable. Any other read error, a file without a populated line, and
+// ENODEV for a cgroup that is not held, are "could not be checked".
+func TestVerifyEndedENODEVIsNotThereOtherFailuresAreNot(t *testing.T) {
+	pathErr := func(e error) error { return &os.PathError{Op: "read", Path: "cgroup.events", Err: e} }
+	for _, tc := range []struct {
+		name       string
+		held       bool
+		open       func() (io.ReadCloser, error)
+		unkillable bool
+		result     string
+	}{
+		{"ENODEV at the open", true, func() (io.ReadCloser, error) { return nil, pathErr(unix.ENODEV) }, false, ""},
+		{"ENODEV at the read", true, func() (io.ReadCloser, error) {
+			return &errReader{text: "frozen 0\n", err: pathErr(unix.ENODEV)}, nil
+		}, false, ""},
+		{"EIO at the open", true, func() (io.ReadCloser, error) { return nil, pathErr(unix.EIO) }, true, ResultEventsOpenFailed},
+		{"EIO at the read", true, func() (io.ReadCloser, error) {
+			return &errReader{text: "frozen 0\n", err: pathErr(unix.EIO)}, nil
+		}, true, ResultEventsReadFailed},
+		{"no populated line", true, func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("frozen 0\n")), nil
+		}, true, ResultNoPopulatedLine},
+		{"ENODEV at the read, not held", false, func() (io.ReadCloser, error) {
+			return &errReader{err: pathErr(unix.ENODEV)}, nil
+		}, true, ResultEventsReadFailed},
+		{"still populated after the wait", true, func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("populated 1\n")), nil
+		}, true, ResultPopulated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testHelper(t)
+			r, _ := fakeCgroup(t, nil)
+			if tc.held {
+				fd, err := unix.Open(r.path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { unix.Close(fd) })
+				r.fd = fd
+			}
+			r.events = tc.open
+			lines := recordLog(h)
+			h.verifyEnded(r)
+			if got := h.unkillable.Load(); got != tc.unkillable {
+				t.Errorf("unkillable %v, want %v", got, tc.unkillable)
+			}
+			lines.want(t, MsgRunNotEnded, tc.result)
+		})
 	}
 }

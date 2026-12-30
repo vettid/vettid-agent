@@ -476,16 +476,25 @@ func endRunDir(c *Cleaner, rd *RunDir, made bool, between func()) (reasons []str
 // (cgroup.kill and the kill by pidfd both): the helper is then to exit with an
 // error, and the run's end skips every wait for what can't come.
 func (h *Helper) killFailed(cg *RunCgroup) bool {
-	if err := cg.FreezeKill(); err != nil {
-		if errors.Is(err, os.ErrClosed) {
-			// A cgroup the run's end has closed has nothing left.
-			return false
-		}
-		h.cfg.Log.Warn("a run that was to end at once could not be killed", "code", CodeHiddenPath)
-		h.unkillable.Store(true)
-		return true
+	err := cg.FreezeKill()
+	if err == nil || errors.Is(err, os.ErrClosed) {
+		// A cgroup the run's end has closed has nothing left.
+		return false
 	}
-	return false
+	// Close removes the folder before it marks the cgroup closed, so a kill
+	// in between finds the files gone. Only cgroup.events saying that the
+	// held cgroup is gone lifts the mark; a failed kill alone never does.
+	gone, gerr := cg.gone()
+	if gone {
+		return false
+	}
+	result := ResultKillFailed
+	if gerr != nil {
+		result = endResult(gerr)
+	}
+	h.cfg.Log.Warn(MsgRunNotKilled, "code", CodeHiddenPath, "result", result)
+	h.unkillable.Store(true)
+	return true
 }
 
 // endAtOnce is killFailed and, when the kill worked, the check that the
@@ -506,6 +515,22 @@ func (h *Helper) verifyEnded(cg *RunCgroup) {
 	if err == nil || errors.Is(err, os.ErrClosed) || errors.Is(err, os.ErrNotExist) {
 		return
 	}
-	h.cfg.Log.Warn("a run that was ended at once is still there", "code", CodeHiddenPath)
+	h.cfg.Log.Warn(MsgRunNotEnded, "code", CodeHiddenPath, "result", endResult(err))
 	h.unkillable.Store(true)
+}
+
+// endResult is the log's fixed word for why a run's end could not be
+// shown: never the error's text, which can name a path.
+func endResult(err error) string {
+	switch {
+	case errors.Is(err, errStillPopulated):
+		return ResultPopulated
+	case errors.Is(err, errEventsOpen):
+		return ResultEventsOpenFailed
+	case errors.Is(err, errEventsRead):
+		return ResultEventsReadFailed
+	case errors.Is(err, errNoPopulatedLine):
+		return ResultNoPopulatedLine
+	}
+	return ResultOther
 }
