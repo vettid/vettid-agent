@@ -220,6 +220,65 @@ func TestKillFailedOnAClosedCgroupIsNotUnkillable(t *testing.T) {
 	}
 }
 
+// A kill that fails marks the run unkillable unless cgroup.events says the
+// held cgroup is gone: Close removes the folder before it marks the cgroup
+// closed, and a kill in between finds its files gone. A failed kill alone,
+// including an ENOENT from cgroup.kill or cgroup.procs, still marks.
+func TestKillFailedLiftsTheMarkOnlyForAGoneHeldCgroup(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		held       bool
+		set        func(t *testing.T, r *RunCgroup)
+		unkillable bool
+	}{
+		{"held, folder removed", true, func(t *testing.T, r *RunCgroup) {
+			if err := os.RemoveAll(r.path); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"not held, folder removed", false, func(t *testing.T, r *RunCgroup) {
+			if err := os.RemoveAll(r.path); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"held, kill fails, still populated", true, func(t *testing.T, r *RunCgroup) {
+			os.WriteFile(filepath.Join(r.path, "cgroup.events"), []byte("populated 1\nfrozen 1\n"), 0o644)
+		}, true},
+		{"held, kill fails, not populated", true, func(t *testing.T, r *RunCgroup) {
+			os.WriteFile(filepath.Join(r.path, "cgroup.events"), []byte("populated 0\nfrozen 1\n"), 0o644)
+		}, true},
+		{"held, kill fails, cgroup.events unreadable", true, func(t *testing.T, r *RunCgroup) {
+			r.events = func() (io.ReadCloser, error) {
+				return &errReader{text: "frozen 1\n", err: &os.PathError{Op: "read", Path: "cgroup.events", Err: unix.EIO}}, nil
+			}
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testHelper(t)
+			r, _ := fakeCgroup(t, map[int]string{10: "/unit/run-1"})
+			if err := os.Remove(filepath.Join(r.path, "cgroup.kill")); err != nil {
+				t.Fatal(err)
+			}
+			r.signal = func(int, unix.Signal) error { return unix.EPERM }
+			if tc.held {
+				fd, err := unix.Open(r.path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { unix.Close(fd) })
+				r.fd = fd
+			}
+			tc.set(t, r)
+			if got := h.killFailed(r); got != tc.unkillable {
+				t.Errorf("killFailed %v, want %v", got, tc.unkillable)
+			}
+			if got := h.unkillable.Load(); got != tc.unkillable {
+				t.Errorf("unkillable %v, want %v", got, tc.unkillable)
+			}
+		})
+	}
+}
+
 // errReader fails a read after the given text.
 type errReader struct {
 	text string

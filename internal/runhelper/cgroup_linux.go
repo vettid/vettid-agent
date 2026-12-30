@@ -279,10 +279,11 @@ func (r *RunCgroup) killProcs() error {
 }
 
 // populated reads cgroup.events. A cgroup folder the helper holds that has
-// been removed answers ENODEV at the open or at the read of its files; that
-// is "not there" (os.ErrNotExist), as for a name that is gone. Any other
-// failure, and a file without a populated line, is an error that the cgroup
-// could not be checked.
+// been removed normally answers ENOENT at an open of its files, and ENODEV
+// at the read of one opened before the removal (or, in a narrow race, at
+// the open); both are "not there" (os.ErrNotExist), as for a name that is
+// gone. Any other failure, and a file without a populated line, is an error
+// that the cgroup could not be checked.
 func (r *RunCgroup) populated() (bool, error) {
 	r.mu.Lock()
 	held := !r.closed && r.fd >= 0
@@ -314,6 +315,28 @@ func (r *RunCgroup) populated() (bool, error) {
 		return false, gone(err)
 	}
 	return false, errors.New("cgroup.events has no populated line")
+}
+
+// gone reports whether the cgroup has nothing left because it is closed, or
+// because cgroup.events of the folder the helper holds open says that it
+// has been removed. A folder that is not held, a cgroup that is there
+// (populated or not), and a read that fails in another way are not gone;
+// the error is that of the read.
+func (r *RunCgroup) gone() (bool, error) {
+	r.mu.Lock()
+	closed, held := r.closed, !r.closed && r.fd >= 0
+	r.mu.Unlock()
+	if closed {
+		return true, nil
+	}
+	_, err := r.populated()
+	switch {
+	case errors.Is(err, os.ErrClosed):
+		return true, nil
+	case held && errors.Is(err, os.ErrNotExist):
+		return true, nil
+	}
+	return false, err
 }
 
 // Empty waits up to emptyWait for the cgroup to have no process.

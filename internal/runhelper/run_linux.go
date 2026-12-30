@@ -476,16 +476,24 @@ func endRunDir(c *Cleaner, rd *RunDir, made bool, between func()) (reasons []str
 // (cgroup.kill and the kill by pidfd both): the helper is then to exit with an
 // error, and the run's end skips every wait for what can't come.
 func (h *Helper) killFailed(cg *RunCgroup) bool {
-	if err := cg.FreezeKill(); err != nil {
-		if errors.Is(err, os.ErrClosed) {
-			// A cgroup the run's end has closed has nothing left.
-			return false
-		}
-		h.cfg.Log.Warn("a run that was to end at once could not be killed", "code", CodeHiddenPath)
-		h.unkillable.Store(true)
-		return true
+	err := cg.FreezeKill()
+	if err == nil || errors.Is(err, os.ErrClosed) {
+		// A cgroup the run's end has closed has nothing left.
+		return false
 	}
-	return false
+	// Close removes the folder before it marks the cgroup closed, so a kill
+	// in between finds the files gone. Only cgroup.events saying that the
+	// held cgroup is gone lifts the mark; a failed kill alone never does.
+	gone, gerr := cg.gone()
+	if gone {
+		return false
+	}
+	if gerr != nil {
+		err = errors.Join(err, gerr)
+	}
+	h.cfg.Log.Warn("a run that was to end at once could not be killed", "code", CodeHiddenPath, "error", err.Error())
+	h.unkillable.Store(true)
+	return true
 }
 
 // endAtOnce is killFailed and, when the kill worked, the check that the
