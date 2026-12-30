@@ -46,7 +46,7 @@ func TestRootPkgManagerIsDpkg(t *testing.T) {
 func TestRootPkgStockFilesCheckClean(t *testing.T) {
 	c := realDpkg(t)
 	c.AltWatched = func() bool { return true }
-	dirs := append(actionsDirs(DefaultInputs()), DefaultInputs().RulesDirs()...)
+	dirs := actionsDirs(DefaultInputs())
 	var in []PkgInput
 	for _, p := range PolkitdPrograms {
 		in = append(in, PkgInput{Path: p, Kind: PkgHelper})

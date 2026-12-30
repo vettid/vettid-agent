@@ -321,7 +321,10 @@ func (c *PkgChecker) PackageRound(ctx context.Context, in Inputs, helpers []stri
 		}
 	}
 	var inputs []PkgInput
-	linkDirs := append(actionsDirs(in), in.RulesDirs()...)
+	// A chain of links is followed only through the actions folders (and the
+	// one step in /etc/alternatives): no rules.d folder holds a `.policy`
+	// file that polkit reads.
+	linkDirs := actionsDirs(in)
 	for _, dir := range actionsDirs(in) {
 		stage("folder")
 		if ended() {

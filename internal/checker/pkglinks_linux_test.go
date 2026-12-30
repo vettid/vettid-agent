@@ -15,7 +15,7 @@ const (
 	altDir    = "/etc/alternatives"
 )
 
-var linkDirsT = []string{actionsDir, rulesDirT}
+var linkDirsT = []string{actionsDir}
 
 // altFixture is firewalld's layout on Debian: a link in the actions folder,
 // to a link in /etc/alternatives, to a file in the actions folder.
@@ -85,12 +85,13 @@ func TestJudgeLinksOutside(t *testing.T) {
 	if g := checkLink(t, f.checker(), actionsDir+"/ok.policy"); g.Status != PkgOK {
 		t.Errorf("%q", g.Status)
 	}
-	// a link between the two watched folders is fine
+	// a rules.d folder does not count: only the actions folders do
 	f.link(rulesDirT+"/r.policy", actionsDir+"/ok.policy")
 	f.own("fw", rulesDirT+"/r.policy", "", false)
-	if g := checkLink(t, f.checker(), rulesDirT+"/r.policy"); g.Status != PkgOK {
-		t.Errorf("%q", g.Status)
-	}
+	wantOutside(t, checkLink(t, f.checker(), rulesDirT+"/r.policy"), rulesDirT+"/r.policy")
+	f.link(actionsDir+"/torules.policy", rulesDirT+"/r.policy")
+	f.own("fw", actionsDir+"/torules.policy", "", false)
+	wantOutside(t, checkLink(t, f.checker(), actionsDir+"/torules.policy"), rulesDirT+"/r.policy")
 }
 
 // Two steps in /etc/alternatives never count.
