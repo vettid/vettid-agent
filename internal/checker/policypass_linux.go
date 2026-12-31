@@ -32,6 +32,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // Pairing is one pairing the pass listed, with its folder kept open.
@@ -65,6 +66,9 @@ type PassEnv struct {
 
 	// Times; zero is the spec's.
 	PassTime, LateTime, Gap, LockWait, PkgLockWait time.Duration
+	// RerunMin is the time left of the pass's deadline below which no rerun
+	// starts; zero is rerunMin.
+	RerunMin time.Duration
 	// Put writes admin.json (tests); nil is the real write.
 	Put func(tmpfd int, tmpName string, dstfd int, dstName string, data []byte, mode uint32, gid int) error
 	// Unlink removes admin.json (tests); nil is unlinkat.
@@ -186,14 +190,61 @@ func PartCounts(rec PassRecord, recErr error, marker bool, p AdminPolicy, boot s
 // systemd has ended the pass whatever it was doing.
 const PassRecordFresh = 720 * time.Second
 
-// Run makes one pass. root is the process's context (a signal ends it); the
-// pass's own deadline is made here.
+// PassReruns is how many times the pass runs again when what it read changed
+// while it ran (RUNTIME §11.4, "Limits of the pass"; the card's "at most
+// twice"): up to three runs in all, then the parts stay not checked.
+const PassReruns = 2
+
+// rerunMin is the least time left of the pass's deadline for a rerun to start
+// (chosen; not in the spec): a rerun that would only be cut short by the
+// deadline is not begun, and the parts are left not checked at once.
+const rerunMin = 30 * time.Second
+
+func (e *PassEnv) rerunMin() time.Duration {
+	if e.RerunMin != 0 {
+		return e.RerunMin
+	}
+	return rerunMin
+}
+
+// Run makes the pass. root is the process's context (a signal ends it); the
+// pass's own deadline is made here and is one for all the runs. At the end of
+// each run every file, link and folder listing it read is looked at again
+// (readlog): a change made during the run starts no pass after it, since the
+// service is activating, and the run saw only what it read after the change.
+// If anything differs the pass runs again, at most PassReruns more times;
+// if it still differs then, or no time is left, each pairing's part is
+// written "not checked" with policycheck:read_changed and its pending marker
+// stays, so that nothing that was read as it changed stands as a clear
+// (chosen; not in the spec).
 func (e *PassEnv) Run(root context.Context) PassSummary {
+	end := time.Now().Add(e.passTime())
+	for attempt := 0; ; attempt++ {
+		lg := readlog.Start()
+		sum := e.run(root, end, false)
+		changed := lg.Changed()
+		lg.Stop()
+		if len(changed) == 0 || sum.ListFailed || root.Err() != nil {
+			return sum
+		}
+		e.Logf("%d of the %d things the pass read changed while it ran (the first: %q)", len(changed), lg.Len(), SafeDetail(changed[0]))
+		if attempt < PassReruns && time.Until(end) >= e.rerunMin() {
+			e.Logf("the pass runs again")
+			continue
+		}
+		e.Logf("the pass keeps its parts not checked: policycheck:read_changed")
+		return e.run(root, end, true)
+	}
+}
+
+// run makes one run of the pass; with settle it checks nothing and writes
+// every pairing's part as not checked with CodePolicyReadChanged, its marker kept.
+func (e *PassEnv) run(root context.Context, end time.Time, settle bool) PassSummary {
 	var sum PassSummary
 	e.markerFailed = false
 	e.onDisk = map[string]bool{}
 	e.skippedFD = map[string]int{}
-	pass, cancel := context.WithTimeout(root, e.passTime())
+	pass, cancel := context.WithDeadline(root, end)
 	defer cancel()
 	ctx := WithLockBudget(pass, NewLockBudget(orDur(e.PkgLockWait, PassLockWait)))
 
@@ -308,11 +359,24 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 	}
 
 	var late []*Pairing
-	if len(pairings) > 0 { // no pairing, no package check
+	code := CodePolicyDeadline
+	switch {
+	case settle:
+		late, code = pairings, CodePolicyReadChanged
+	case len(pairings) > 0: // no pairing, no package check
 		failed = e.sweep(ctx, root, pairings, &sum, &late) || failed
 	}
 	if len(late) > 0 {
-		failed = e.lateRound(root, late, &sum) || failed
+		failed = e.lateRound(root, late, &sum, code) || failed
+	}
+	if settle {
+		// The marker is set again after each write, which clears it.
+		for _, n := range sum.Written {
+			if err := e.State.SetMarker(n); err != nil {
+				e.Logf("the marker of pairing %s can't be set: %v", n, err)
+				failed, e.markerFailed = true, true
+			}
+		}
 	}
 
 	if started && !failed && !e.markerFailed {
@@ -576,10 +640,10 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 // lateRound writes policycheck:deadline for the pairings the pass's deadline
 // reached, with one absolute end for all of them together: the pairings whose
 // lock is free first, then it goes round again for the others.
-func (e *PassEnv) lateRound(root context.Context, late []*Pairing, sum *PassSummary) (failed bool) {
+func (e *PassEnv) lateRound(root context.Context, late []*Pairing, sum *PassSummary, code string) (failed bool) {
 	ctx, cancel := context.WithTimeout(root, e.lateTime())
 	defer cancel()
-	g := NotCheckedAgreed(CodePolicyDeadline)
+	g := NotCheckedAgreed(code)
 	for len(late) > 0 && ctx.Err() == nil {
 		var left []*Pairing
 		for _, p := range late {
