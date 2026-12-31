@@ -676,7 +676,7 @@ func TestGroupSourcesKeptSubgidAnswer(t *testing.T) {
 	os.MkdirAll(filepath.Join(root, "etc"), 0o755)
 	os.WriteFile(filepath.Join(root, "etc/nsswitch.conf"), []byte("passwd: files\ngroup: files\n"), 0o644)
 	fx.sc.GroupsRoot = root
-	check := UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)
+	check := PolicyBaseScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)
 	if p := check(context.Background()); p.Scan.Verdict != ScanClean {
 		t.Fatalf("%+v", p.Scan)
 	}
@@ -693,7 +693,7 @@ func TestGroupSourcesRefusalCarriedOnByThePolicyPart(t *testing.T) {
 	fx := newScanFx(t, "alice:100000:10\n") // the scanner reads a passing root
 	in := InputsUnder(t.TempDir())
 	in.Root = gsRoot(t, "passwd: files\ngroup: files ldap\n")
-	p := UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)(context.Background())
+	p := PolicyBaseScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)(context.Background())
 	if p.Scan != UndecidedScan(ScanReasonGroupsSource) || !slicesHas(p.NotChecked, "subgid_groups_source") {
 		t.Errorf("%+v %v", p.Scan, p.NotChecked)
 	}

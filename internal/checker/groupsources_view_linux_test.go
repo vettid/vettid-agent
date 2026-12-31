@@ -281,12 +281,12 @@ func TestGroupSourcesRefusalBeforeAnyDigest(t *testing.T) {
 	}
 	fx := newScanFx(t, "alice:100000:10\n")
 	// Policycheck with the real folder (no view) over a refusing root too.
-	p := UnbuiltPolicyScan(InputsUnder(gsRootBare(t, "passwd: files\ngroup: files ldap\n")), fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, nil)(context.Background())
+	p := PolicyBaseScan(InputsUnder(gsRootBare(t, "passwd: files\ngroup: files ldap\n")), fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, nil)(context.Background())
 	if p.GroupSrc != "" {
 		t.Errorf("policycheck recorded %q from a refused reading", p.GroupSrc)
 	}
 	// And one that passes records it.
-	if q := UnbuiltPolicyScan(InputsUnder(gsRootBare(t, filesOnlyNss)), fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, nil)(context.Background()); q.GroupSrc == "" {
+	if q := PolicyBaseScan(InputsUnder(gsRootBare(t, filesOnlyNss)), fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, nil)(context.Background()); q.GroupSrc == "" {
 		t.Error("a reading that passes recorded no digest")
 	}
 }

@@ -8,9 +8,10 @@ package checker
 // check and the allowed helper programs' digests are PackagePolicy's
 // (pkgpolicy_linux.go, which wraps this); the subgid scan is
 // subgidscan_linux.go's and its verdict is the part's "subgid_scan"; the
-// member's service-manager subject is not built, so the part says "not
-// checked" with the spec's code external:policycheck, and (UnbuiltPolicy
-// alone) holds no files.
+// part PolicyBase gives is open: it holds no code for what it did not find
+// wrong, and PkgRound.Apply decides whether it is clear (decideClear). The
+// member's service-manager subject is the checker oneshot's, not this part's
+// (§11.4, "C7h"). PolicyBase alone holds no files.
 
 import (
 	"bytes"
@@ -105,27 +106,30 @@ const (
 	CodeNoNsswitch = CodeNoDigest + "nsswitch"
 )
 
-// UnbuiltPolicy is the policy check as built: it reads D, the scan of
-// polkit's rules and D again, and the two digests of the files, and answers
-// "not checked" with external:policycheck for the rest (and with the codes of
-// the digest's own failures, §3.2's, when one can't be read). It is never
-// clear.
-func UnbuiltPolicy(in Inputs, subgid, nsswitch string) func(context.Context) AdminPolicy {
-	return UnbuiltPolicyWith(in, subgid, nsswitch, polkitscan.OSSource{})
+// PolicyBase is the first part of the policy check: it reads D, the scan of
+// polkit's rules and D again, and the two digests of the files, and the group
+// sources' digest, and answers with the codes of the digest's own failures
+// (§3.2's) when one can't be read. What it gives is open: its result is "not
+// checked" with no code where nothing was found wrong, which is not a part
+// the format can hold. PkgRound.Apply finishes it (the package check, the
+// build, and the one place that decides clear, decideClear), so nothing but
+// Apply's answer is written.
+func PolicyBase(in Inputs, subgid, nsswitch string) func(context.Context) AdminPolicy {
+	return PolicyBaseWith(in, subgid, nsswitch, polkitscan.OSSource{})
 }
 
-// UnbuiltPolicyWith is UnbuiltPolicy with the source of the rules given
+// PolicyBaseWith is PolicyBase with the source of the rules given
 // (tests). The verdict of the scan is read between two readings of D, as the
 // checker's pass reads it: D hashes the four rules.d folders (InputsUnder
 // lists them, Inputs.RulesDirs is the same folders), so a verdict that D
 // held still around is a verdict about the content D names. If the two
 // readings differ, if either failed, or if the folders are not the four,
 // the verdict is "undecided".
-func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source) func(context.Context) AdminPolicy {
-	return UnbuiltPolicyScan(in, subgid, nsswitch, src, nil)
+func PolicyBaseWith(in Inputs, subgid, nsswitch string, src polkitscan.Source) func(context.Context) AdminPolicy {
+	return PolicyBaseScan(in, subgid, nsswitch, src, nil)
 }
 
-// UnbuiltPolicyScan is UnbuiltPolicyWith with the subgid scan (§11.4): the
+// PolicyBaseScan is PolicyBaseWith with the subgid scan (§11.4): the
 // scan runs once, on the first call, after the two digests are read, and the
 // answer is the part's "subgid_scan" with those digests (the scanner keeps it,
 // so the oneshot's second check does not scan again and a digest that changed
@@ -134,12 +138,12 @@ func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source
 // adds its code to the part's not-checked codes (chosen; not in the spec):
 // "subgid_overlap:<group>" with the group's name made safe for a code, or
 // "subgid_<word>" of the reason.
-func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, sc *SubgidScanner) func(context.Context) AdminPolicy {
+func PolicyBaseScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, sc *SubgidScanner) func(context.Context) AdminPolicy {
 	return func(ctx context.Context) AdminPolicy {
 		if ctx.Err() != nil {
 			return NotCheckedPolicy(CodePolicyDeadline)
 		}
-		p := AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}},
+		p := AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked},
 			Rules: UndecidedRules(RulesReasonNoDigest), Scan: UndecidedScan(ScanReasonUnset)}
 		start, err := policyClock()
 		if err != nil {

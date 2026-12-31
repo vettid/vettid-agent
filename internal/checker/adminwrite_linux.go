@@ -55,9 +55,6 @@ const (
 	// CodePolicyUnrecordable is a policy the format can't hold (chosen; not
 	// in the spec).
 	CodePolicyUnrecordable = "external:policy_unrecordable"
-	// CodePolicyCheck is the policy check that is not built (the same code
-	// as the run helper's hold, AGENT-LINUX-CHECKER §3.2).
-	CodePolicyCheck = "external:policycheck"
 )
 
 // Codes of the policy check's own, for the policy part's not-checked list
@@ -70,9 +67,6 @@ const (
 	// still did after the reruns (RUNTIME §11.4, "Limits of the pass"); its
 	// pending marker stays (chosen; not in the spec).
 	CodePolicyReadChanged = "policycheck:read_changed"
-	// CodePolicyManagerUnbuilt: the member's service-manager subject is not
-	// built, so the part can't be clear.
-	CodePolicyManagerUnbuilt = "policycheck:manager_unbuilt"
 	// CodePolicyConfig: a pairing's service.json can't be read, so what the
 	// pairing allows is not known.
 	CodePolicyConfig = "policycheck:config"
@@ -92,8 +86,7 @@ const (
 // checked: not checked with the one code, no digests and no files, the scan
 // of the rules and the subgid scan undecided. Never clear. For
 // CodePolicyDeadline the two reasons are the canceled ones (the scans were cut
-// short); for any other code they are the neutral "not read" ones. It drops
-// external:policycheck, which is harmless: the result is not clear.
+// short); for any other code they are the neutral "not read" ones.
 func NotCheckedPolicy(code string) AdminPolicy {
 	rules, scan := RulesReasonUnset, ScanReasonUnset
 	if code == CodePolicyDeadline {

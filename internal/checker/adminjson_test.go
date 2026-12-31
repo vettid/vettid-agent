@@ -11,6 +11,9 @@ import (
 
 const hexD = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
+// testBuild is the agent build the tests record.
+const testBuild = "test-build/0"
+
 func clearPart() AdminPart { return AdminPart{Made: 5, Result: ResultClear} }
 
 // A valid file with every kind of content.
@@ -304,7 +307,8 @@ func TestAdminMergeRanking(t *testing.T) {
 		f := sampleAdmin()
 		f.Policy.AdminPart = part(ResultClear, nil, nil)
 		f.Policy.Reported = nil
-		f.Policy.Scan = AdminScan{Verdict: ScanClean} // a clear policy part says it over a clean scan
+		f.Policy.Scan = AdminScan{Verdict: ScanClean}                              // a clear policy part says it over a clean scan,
+		f.Policy.Rules, f.Policy.Build = AdminRules{Verdict: RulesNone}, testBuild // rules that matter to none, and a build
 		f.Parts = AdminParts{Groups: clr, Kubernetes: clr, Pam: clr, Snapd: c.a, Sudo: c.b}
 		if got := f.Merge(); got != c.want {
 			t.Errorf("%s: %s", name, got)

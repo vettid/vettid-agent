@@ -106,7 +106,7 @@ func checks(ps ...AdminPolicy) (func(context.Context) AdminPolicy, *int) {
 }
 
 func clearPolicy(d string) AdminPolicy {
-	return AdminPolicy{AdminPart: AdminPart{Result: ResultClear}, D: d, M: hexD, Subgid: hexD, Nsswitch: hexD, GroupSrc: hexD, Scan: AdminScan{Verdict: ScanClean},
+	return AdminPolicy{AdminPart: AdminPart{Result: ResultClear}, D: d, M: hexD, Subgid: hexD, Nsswitch: hexD, GroupSrc: hexD, Build: testBuild, Rules: AdminRules{Verdict: RulesNone}, Scan: AdminScan{Verdict: ScanClean},
 		Files: []FileDigest{{Path: "/usr/bin/x", Digest: hexD}}}
 }
 
@@ -594,15 +594,15 @@ func TestNewAdminWriterRefusesABadName(t *testing.T) {
 
 // The unbuilt policy check records D and the two digests from real files and
 // says "not checked" with the spec's code; a digest it can't make says so.
-func TestUnbuiltPolicy(t *testing.T) {
+func TestPolicyBase(t *testing.T) {
 	root := t.TempDir()
 	polk := filepath.Join(root, "polk")
 	os.MkdirAll(filepath.Join(polk, "etc/polkit-1/rules.d"), 0o755)
 	os.WriteFile(filepath.Join(root, "subgid"), []byte("a:1:2\n"), 0o644)
 	gsPut(t, polk, "/etc/nsswitch.conf", "passwd: files\ngroup: files\n") // sources that pass: a refusal records no digest
 	in := InputsUnder(polk)
-	p := UnbuiltPolicy(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background())
-	if p.Result != ResultNotChecked || !reflect.DeepEqual(p.NotChecked, []string{CodePolicyCheck}) {
+	p := PolicyBase(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background())
+	if p.Result != ResultNotChecked || len(p.NotChecked) != 0 { // open: Apply decides
 		t.Fatalf("%+v", p)
 	}
 	if !digestRE.MatchString(p.D) || !digestRE.MatchString(p.Subgid) || p.Nsswitch != absentDigest || p.Subgid == p.Nsswitch {
@@ -612,24 +612,24 @@ func TestUnbuiltPolicy(t *testing.T) {
 	if p.GroupSrc != ReadGroupSources(polk, "").Digest || !digestRE.MatchString(p.GroupSrc) {
 		t.Fatalf("group sources: %+v", p)
 	}
-	q := UnbuiltPolicy(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background())
+	q := PolicyBase(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background())
 	if !agree(p, q) {
 		t.Fatal("two reads of an unchanged tree differ")
 	}
 	gsPut(t, polk, "/run/nscd/socket", "")
-	if r := UnbuiltPolicy(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background()); agree(p, r) || r.GroupSrc == p.GroupSrc {
+	if r := PolicyBase(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background()); agree(p, r) || r.GroupSrc == p.GroupSrc {
 		t.Fatal("a change in the group sources is not seen")
 	}
 	os.Remove(filepath.Join(polk, "run/nscd/socket"))
 	// A file whose content is the word "absent" is not an absent file.
 	os.WriteFile(filepath.Join(root, "word"), []byte("absent"), 0o644)
-	w := UnbuiltPolicy(in, filepath.Join(root, "subgid"), filepath.Join(root, "word"))(context.Background())
+	w := PolicyBase(in, filepath.Join(root, "subgid"), filepath.Join(root, "word"))(context.Background())
 	if w.Nsswitch == absentDigest || !digestRE.MatchString(w.Nsswitch) {
 		t.Fatalf("%+v", w)
 	}
 	// A folder where the file should be is a doubt.
 	os.Mkdir(filepath.Join(root, "nsswitch.conf"), 0o755)
-	p = UnbuiltPolicy(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background())
+	p = PolicyBase(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"))(context.Background())
 	if p.Nsswitch != "" || !slicesHas(p.NotChecked, CodeNoNsswitch) || slicesHas(p.NotChecked, CodeNoSubgid) {
 		t.Fatalf("%+v", p)
 	}
@@ -663,7 +663,15 @@ func TestAdminWriteLooksUpTheGroupOnce(t *testing.T) {
 	}
 }
 
-func withVerdict(p AdminPolicy, r AdminRules) AdminPolicy { p.Rules = r; return p }
+// withVerdict is p with the rules verdict r. A part whose rules are not "none"
+// is not clear (decideClear), so it is not checked with that one code.
+func withVerdict(p AdminPolicy, r AdminRules) AdminPolicy {
+	p.Rules = r
+	if r.Verdict != RulesNone && p.Result == ResultClear {
+		p.Result, p.NotChecked = ResultNotChecked, []string{CodePolicyRules}
+	}
+	return p
+}
 
 var (
 	rulesNone  = AdminRules{Verdict: RulesNone}
@@ -716,7 +724,7 @@ func TestAdminWriteVerdictOnlyWithTheDigestItWasReadUnder(t *testing.T) {
 	})
 	t.Run("a policy that was never given a verdict", func(t *testing.T) {
 		e := newAdminEnv(t)
-		check, _ := checks(clearPolicy(hexD))
+		check, _ := checks(withVerdict(clearPolicy(hexD), AdminRules{}))
 		if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
 			t.Fatal(err)
 		}
@@ -730,7 +738,7 @@ func TestAdminWriteVerdictOnlyWithTheDigestItWasReadUnder(t *testing.T) {
 // absence rule, with D beside it; the verdict is undecided when the rules
 // change while it is read, when the folders are not the four, and when D
 // can't be read.
-func TestUnbuiltPolicyRulesVerdict(t *testing.T) {
+func TestPolicyBaseRulesVerdict(t *testing.T) {
 	setup := func(t *testing.T, rule string) (root string, in Inputs) {
 		root = t.TempDir()
 		dir := filepath.Join(root, "etc/polkit-1/rules.d")
@@ -743,7 +751,7 @@ func TestUnbuiltPolicyRulesVerdict(t *testing.T) {
 		return root, InputsUnder(root)
 	}
 	run := func(in Inputs, root string, src polkitscan.Source) AdminPolicy {
-		return UnbuiltPolicyWith(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"), src)(context.Background())
+		return PolicyBaseWith(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"), src)(context.Background())
 	}
 	t.Run("none", func(t *testing.T) {
 		root, in := setup(t, plainRule)
@@ -932,11 +940,11 @@ func TestFileSumFollowsLinks(t *testing.T) {
 	}
 }
 
-func TestUnbuiltPolicyRecordsM(t *testing.T) {
+func TestPolicyBaseRecordsM(t *testing.T) {
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, "etc/polkit-1/rules.d"), 0o755)
 	in := InputsUnder(root)
-	p := UnbuiltPolicyWith(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"), &fileSource{})(context.Background())
+	p := PolicyBaseWith(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"), &fileSource{})(context.Background())
 	_, m, err := Digest(in, func() int64 { return 0 }, int64(time.Second))
 	if err != nil || p.M != m || !digestRE.MatchString(p.M) {
 		t.Fatalf("%v %s %s", err, p.M, m)
@@ -944,7 +952,7 @@ func TestUnbuiltPolicyRecordsM(t *testing.T) {
 	// Each file's own code when its digest can't be made.
 	os.Mkdir(filepath.Join(root, "subgid"), 0o755)
 	os.Mkdir(filepath.Join(root, "nsswitch.conf"), 0o755)
-	p = UnbuiltPolicyWith(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"), &fileSource{})(context.Background())
+	p = PolicyBaseWith(in, filepath.Join(root, "subgid"), filepath.Join(root, "nsswitch.conf"), &fileSource{})(context.Background())
 	if !slicesHas(p.NotChecked, CodeNoSubgid) || !slicesHas(p.NotChecked, CodeNoNsswitch) || slicesHas(p.NotChecked, CodeNoRecord) {
 		t.Fatalf("%v", p.NotChecked)
 	}

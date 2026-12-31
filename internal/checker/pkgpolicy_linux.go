@@ -4,10 +4,9 @@ package checker
 
 // The package check's part of the policy check (AGENT-LINUX-RUNTIME §11.4,
 // "Which default"): which files it covers, and what each verdict does to the
-// policy part of admin.json. PackagePolicy lifts only this part of what
-// UnbuiltPolicy leaves as external:policycheck; the member's service-manager
-// subject stays unbuilt, so the code stays and the part is never clear. The
-// subgid scan's verdict is the base's (UnbuiltPolicyScan), kept as it is.
+// policy part of admin.json, and with them whether the part is clear
+// (decideClear). The subgid scan's verdict is the base's (PolicyBaseScan),
+// kept as it is.
 
 import (
 	"bytes"
@@ -273,13 +272,12 @@ func actionsDirs(in Inputs) []string {
 	return out
 }
 
-// PackagePolicy is base (UnbuiltPolicy) with the package check's part built:
+// PackagePolicy is base (PolicyBase) with the package check's part built:
 // it checks every `.policy` file of the actions folders (§11.4: those whose
 // defaults include yes) and every allowed helper program against the
 // package database, records the digests and links of those that pass in
-// "files", and says what the rest mean. "external:policycheck" stays in the
-// part's not-checked codes, as three parts of the policy check are still not
-// built. A check that can't be made (the lock, the manager, the database)
+// "files", and says what the rest mean, and whether the part is clear
+// (decideClear). A check that can't be made (the lock, the manager, the database)
 // adds one code for it and records no files.
 //
 // This is the one code path of the package check: `install`, the elevated
@@ -463,7 +461,7 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 	// The format has an admin result hold reasons and no not-checked
 	// code, and a not-checked one hold none of the member's reasons
 	// (admincheck's outcome): so an admin result drops the not-checked
-	// codes (the unbuilt parts among them), and where it can't be
+	// codes, and where it can't be
 	// recorded the reasons are replaced by external:policy_unrecordable
 	// and the result stays not checked.
 	if len(p.Admin) > 0 {
@@ -473,7 +471,80 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 			p.Admin = nil
 			p.NotChecked = append(p.NotChecked, CodePolicyUnrecordable)
 		}
+		return p
 	}
+	return decideClear(p)
+}
+
+// The codes of a part that is not clear for a reason no other code names
+// (chosen; not in the spec, which has the part "not checked" and no code for
+// these).
+const (
+	// CodePolicyRules: polkit's rules were found to matter, or the scan of
+	// them is undecided (not read, or what it read changed).
+	CodePolicyRules = "policycheck:rules"
+	// CodePolicyScan: the subgid scan is not clean.
+	CodePolicyScan = "policycheck:scan"
+	// CodePolicyDigests: a digest the part is bound to is missing.
+	CodePolicyDigests = "policycheck:digests"
+	// CodePolicyBuild: the agent's build is not recorded (the part's "build"
+	// is empty or not one the format takes).
+	CodePolicyBuild = "policycheck:build"
+)
+
+// decideClear is the one place that makes a policy part clear (§11.4). p is
+// the part after the package check, with no member's admin reason (Apply
+// returns those before it). The part is clear only if every one of these
+// holds:
+//
+//  1. no not-checked code is in it: nothing the base or the package check
+//     could not read, and no code of a package check that was not made (the
+//     lock, the manager, the database, a folder) or of a file that could not
+//     be judged;
+//  2. no admin reason is in it;
+//  3. the rules verdict is "none": polkit's rules were scanned, and none
+//     matters ("found" and "undecided" are not clear), and it was read
+//     between two readings of D that agreed on D and M (the base's
+//     scanRulesAround), with D and M both in the part;
+//  4. the subgid scan is clean, bound to the subgid and nsswitch digests in
+//     the part (the scan is then not undecided or an overlap);
+//  5. D, M, the subgid, nsswitch and group sources' digests are all in the
+//     part (the format holds an empty digest only in a not-checked part);
+//  6. the agent's build is recorded (P2: non-empty, and one the format takes);
+//  7. the round it comes from did not end early (Apply returns the
+//     deadline's part first). A detail goes only with a not-checked code, so
+//     a clear part holds none.
+//
+// A part that fails any of them is "not checked". If nothing else in it names
+// why (condition 1), the first failed condition among 3 to 5 adds its code
+// (CodePolicyRules, CodePolicyScan, CodePolicyDigests), so that a part that
+// is not clear always has one; the build adds CodePolicyBuild whenever it
+// is not recorded. Two checks that both say clear are what AgreePolicy
+// compares, and the helper's own hold (external:policycheck, run helper) is
+// not decided here.
+func decideClear(p AdminPolicy) AdminPolicy {
+	if len(p.Admin) != 0 { // not reached from Apply, which keeps such a part admin
+		p.Result = ResultNotChecked
+		return p
+	}
+	if len(p.NotChecked) == 0 {
+		switch {
+		case p.Rules.Verdict != RulesNone || p.D == "" || p.M == "":
+			p.NotChecked = append(p.NotChecked, CodePolicyRules)
+		case p.Scan.Verdict != ScanClean:
+			p.NotChecked = append(p.NotChecked, CodePolicyScan)
+		case p.Subgid == "" || p.Nsswitch == "" || p.GroupSrc == "":
+			p.NotChecked = append(p.NotChecked, CodePolicyDigests)
+		}
+	}
+	if !validBuild(p.Build) {
+		p.NotChecked = append(p.NotChecked, CodePolicyBuild)
+	}
+	if len(p.NotChecked) != 0 {
+		p.Result = ResultNotChecked
+		return p
+	}
+	p.Result, p.Detail = ResultClear, ""
 	return p
 }
 

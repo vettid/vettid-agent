@@ -22,7 +22,7 @@ import (
 // service's trigger (systemd's own kill at 720 seconds is the only failure).
 func runPolicyCheck(args []string, _, stderr io.Writer) int {
 	return policyCheckWith(args, stderr, func() *checker.PassEnv {
-		return checker.ProdPassEnv(func(f string, a ...any) { fmt.Fprintf(stderr, "policycheck: "+f+"\n", a...) })
+		return checker.ProdPassEnv(buildString(readVersion()), func(f string, a ...any) { fmt.Fprintf(stderr, "policycheck: "+f+"\n", a...) })
 	})
 }
 

@@ -84,7 +84,7 @@ func TestRootPkgStockPolicyPartHasNoFinding(t *testing.T) {
 	c := realDpkg(t)
 	c.AltWatched = func() bool { return true } // install's unit has the line where /etc/alternatives is there
 	p := c.PackagePolicy(stubBase, DefaultInputs(), HelperPrograms())(context.Background())
-	if p.Result != ResultNotChecked || len(p.Admin) != 0 || len(p.Reported) != 0 || len(p.NotChecked) != 1 || p.NotChecked[0] != CodePolicyCheck {
+	if p.Result != ResultClear || len(p.Admin) != 0 || len(p.Reported) != 0 || len(p.NotChecked) != 0 {
 		t.Fatalf("%+v", p)
 	}
 	af := AdminFile{V: 1, Result: ResultNotChecked, Policy: p}

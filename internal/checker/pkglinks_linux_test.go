@@ -384,7 +384,7 @@ func TestPackagePolicyLinkOutsideCodeAndDetail(t *testing.T) {
 	// the detail goes with its code only
 	bad := af
 	bad.Policy.Detail = "/x"
-	bad.Policy.NotChecked = []string{CodePolicyCheck}
+	bad.Policy.NotChecked = []string{CodePolicyReadChanged}
 	if _, err := bad.Canon().Marshal(); err == nil {
 		t.Error("a detail without its code was accepted")
 	}
@@ -559,7 +559,7 @@ func TestPackagePolicyDetailGoesWithItsCode(t *testing.T) {
 		t.Errorf("reach without detail: %q", p.Detail)
 	}
 	// the link's code alone: its place is the detail
-	if p = withBase([]string{CodePolicyCheck}, ""); p.Detail != "/usr/share/other/y.policy" {
+	if p = withBase([]string{CodePolicyReadChanged}, ""); p.Detail != "/usr/share/other/y.policy" {
 		t.Errorf("link only: %q", p.Detail)
 	}
 	if err := valid(p); err != nil {
@@ -567,14 +567,14 @@ func TestPackagePolicyDetailGoesWithItsCode(t *testing.T) {
 	}
 	// a detail that came with the part and no rule-reach code to go with
 	// is not kept beside the link's code
-	if p = withBase([]string{CodePolicyCheck}, "/etc/foreign"); p.Detail != "/usr/share/other/y.policy" {
+	if p = withBase([]string{CodePolicyReadChanged}, "/etc/foreign"); p.Detail != "/usr/share/other/y.policy" {
 		t.Errorf("foreign detail: %q", p.Detail)
 	}
 	// two files outside: the first one's place
 	f.install("fw", "/usr/share/other/z.policy", policyXML("z.act", "no", "no", "yes"))
 	f.link(actionsDir+"/z.policy", "/usr/share/other/z.policy")
 	f.own("fw", actionsDir+"/z.policy", "", false)
-	if p = withBase([]string{CodePolicyCheck}, ""); p.Detail != "/usr/share/other/y.policy" {
+	if p = withBase([]string{CodePolicyReadChanged}, ""); p.Detail != "/usr/share/other/y.policy" {
 		t.Errorf("two outside: %q", p.Detail)
 	}
 }

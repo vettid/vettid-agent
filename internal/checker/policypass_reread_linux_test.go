@@ -171,7 +171,7 @@ func TestPassWritesNothingFromAReadThatChangedBeforeTheWrites(t *testing.T) {
 // the two checks of one run share a pairing's scanner, the next run's is
 // another, and another pairing's is its own.
 func TestProdPassEnvMakesNewScannersForEachRun(t *testing.T) {
-	env, scanners := prodPassEnv(func(string, ...any) {})
+	env, scanners := prodPassEnv("test-build", func(string, ...any) {})
 	if env.NewRun == nil {
 		t.Fatal("the production pass has no start of a run")
 	}

@@ -10,7 +10,7 @@ package checker
 //
 //	{"v":1,"made":<unix seconds>,"result":"clear"|"admin"|"not_checked",
 //	 "policy":{"made":..,"result":..,"admin":[..],"not_checked":[..],"reported":[..],
-//	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>","groupsrc":"<sha-256>",
+//	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>","groupsrc":"<sha-256>","build":"<text>",
 //	           "files":[{"path":"/..","digest":"<sha-256>","link":"<target>"},..]},
 //	 "parts":{"groups":{..},"kubernetes":{..},"pam":{..},"snapd":{..},"sudo":{..}}}
 //
@@ -20,10 +20,11 @@ package checker
 // findings of the other checks, each with the shape of a part's first five
 // keys. The top-level "result" is the merge of all six.
 //
-// The policy part's "result", "admin" and "not_checked" also carry the
-// member's service-manager subject's result (§11.4, "Who asks"), which is
-// not built, so today it comes in through the code external:policycheck. The
-// subgid scan's verdict (§11.4) has a field of its own, "subgid_scan"
+// The policy part's "result", "admin" and "not_checked" are the policy
+// check's own. The member's service-manager subject is the checker oneshot's,
+// asked at each run's request (§11.4, "C7h"), and the run helper's
+// external:policycheck hold is not written here. The policy part is clear
+// only where PkgRound.Apply's decideClear says so. The subgid scan's verdict (§11.4) has a field of its own, "subgid_scan"
 // (AdminScan; chosen, not in the spec), bound to the digests of /etc/subgid
 // and nsswitch.conf it was read under.
 //
@@ -56,6 +57,7 @@ const (
 	maxAdminFiles   = 2048    // entries of policy.files
 	maxAdminCodes   = 256     // codes in one list
 	maxAdminPathLen = 4096    // a path or a link's target (PATH_MAX)
+	maxBuildLen     = 128     // bytes of the agent's build
 )
 
 // ErrBadAdmin is any admin.json that is not exactly the format.
@@ -215,14 +217,19 @@ func (r AdminRules) valid() bool {
 // not-checked part may hold.
 type AdminPolicy struct {
 	AdminPart
-	D        string       `json:"d"`
-	M        string       `json:"m"`
-	Subgid   string       `json:"subgid"`
-	Nsswitch string       `json:"nsswitch"`
-	GroupSrc string       `json:"groupsrc"` // GroupSources.Digest
-	Files    []FileDigest `json:"files"`
-	Rules    AdminRules   `json:"rules"`
-	Scan     AdminScan    `json:"subgid_scan"`
+	D        string `json:"d"`
+	M        string `json:"m"`
+	Subgid   string `json:"subgid"`
+	Nsswitch string `json:"nsswitch"`
+	GroupSrc string `json:"groupsrc"` // GroupSources.Digest
+	// Build is the agent's own build, as `vettid-agent version` knows it
+	// (§11.4, "what each run's start compares": the agent's build; chosen
+	// layout, not in the spec). A clear part holds one; "" is a part
+	// written by something that did not know it.
+	Build string       `json:"build"`
+	Files []FileDigest `json:"files"`
+	Rules AdminRules   `json:"rules"`
+	Scan  AdminScan    `json:"subgid_scan"`
 	// Where and when the part was written (§11.4, "What an old clear stands
 	// for"; chosen; not in the spec's format): the boot's id, the time of the
 	// writing in CLOCK_BOOTTIME (nanoseconds), and the time of the last part
@@ -431,6 +438,20 @@ func (p AdminPart) valid() bool {
 	return len(p.NotChecked) > 0
 }
 
+// validBuild says whether b is a build the format takes: not empty, at most
+// maxBuildLen bytes, printable ASCII only (a space is allowed).
+func validBuild(b string) bool {
+	if b == "" || len(b) > maxBuildLen {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] < 0x20 || b[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 func plainText(s string) bool {
 	if len(s) > maxAdminPathLen || !utf8.ValidString(s) {
 		return false
@@ -465,13 +486,18 @@ func (f AdminFile) Validate() error {
 			return bad()
 		}
 	}
+	// The agent's build is recorded in a clear part; where there is one it is
+	// a build the format takes.
+	if f.Policy.Build != "" && !validBuild(f.Policy.Build) || f.Policy.Result == ResultClear && f.Policy.Build == "" {
+		return bad()
+	}
 	if !f.Policy.Rules.valid() || f.Policy.Rules.Verdict != RulesUndecided && (f.Policy.D == "" || f.Policy.M == "") {
 		return bad()
 	}
 	// The scan's verdict is bound to the two digests it was read under, and
 	// a policy that says clear says it only over a clean scan.
 	if !f.Policy.Scan.valid() || f.Policy.Scan.Verdict != ScanUndecided && (f.Policy.Subgid == "" || f.Policy.Nsswitch == "") ||
-		f.Policy.Result == ResultClear && f.Policy.Scan.Verdict != ScanClean {
+		f.Policy.Result == ResultClear && (f.Policy.Scan.Verdict != ScanClean || f.Policy.Rules.Verdict != RulesNone) {
 		return bad()
 	}
 	if f.Policy.BootID != "" && !bootIDRE.MatchString(f.Policy.BootID) || f.Policy.Written < 0 || f.Policy.Order < 0 {

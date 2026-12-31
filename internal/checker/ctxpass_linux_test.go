@@ -199,7 +199,7 @@ func deadlineOnly(t *testing.T, p AdminPolicy, what string) {
 func TestPackagePolicyEndedIsTheDeadlineAndHoldsNothing(t *testing.T) {
 	filled := func(context.Context) AdminPolicy { // a base that read everything
 		p := clearPolicy(hexD)
-		p.Result, p.NotChecked = ResultNotChecked, []string{CodePolicyCheck}
+		p.Result, p.NotChecked = ResultNotChecked, []string{CodePolicyReadChanged}
 		return p
 	}
 	newCase := func(t *testing.T) *PkgChecker {
@@ -274,7 +274,7 @@ func TestPackagePolicyEndedIsTheDeadlineAndHoldsNothing(t *testing.T) {
 	})
 }
 
-// UnbuiltPolicyScan with a context that ended reads nothing.
+// PolicyBaseScan with a context that ended reads nothing.
 func TestPolicyEndedBeforeItStartsReadsNothing(t *testing.T) {
 	root := t.TempDir()
 	reads := 0
@@ -283,7 +283,7 @@ func TestPolicyEndedBeforeItStartsReadsNothing(t *testing.T) {
 	defer func() { policyClock = old }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	p := UnbuiltPolicyScan(InputsUnder(root), filepath.Join(root, "subgid"), filepath.Join(root, "nss"), &countSource{cancel: func() {}}, nil)(ctx)
+	p := PolicyBaseScan(InputsUnder(root), filepath.Join(root, "subgid"), filepath.Join(root, "nss"), &countSource{cancel: func() {}}, nil)(ctx)
 	deadlineOnly(t, p, "start")
 	if reads != 0 {
 		t.Fatalf("%d clock reads", reads)
@@ -335,7 +335,7 @@ func TestPolicyEndedInTheSubgidScan(t *testing.T) {
 	fx.hook = func(int) { cancel() }
 	in := InputsUnder(polk)
 	in.Root = fx.sc.GroupsRoot // the group sources the scan reads, so it runs
-	p := UnbuiltPolicyScan(in, fx.path("subgid"), fx.path("nsswitch.conf"), &countSource{cancel: func() {}}, fx.sc)(ctx)
+	p := PolicyBaseScan(in, fx.path("subgid"), fx.path("nsswitch.conf"), &countSource{cancel: func() {}}, fx.sc)(ctx)
 	if len(fx.calls) == 0 {
 		t.Fatal("the scan did not run")
 	}
