@@ -76,8 +76,9 @@ func TestPassKeepsNotCheckedWhenItKeepsChanging(t *testing.T) {
 		}
 	}
 	eq(t, "markers", p.markers(), []string{"alpha", "bravo"})
-	// three runs, each with its own two rounds of the package check
-	if p.rounds != 2*(PassReruns+1) {
+	// three runs (the first and two reruns), each with its own two rounds of
+	// the package check
+	if p.rounds != 6 {
 		t.Errorf("rounds %d", p.rounds)
 	}
 	if !sum.Ended || !p.logged("keeps its parts not checked") {
