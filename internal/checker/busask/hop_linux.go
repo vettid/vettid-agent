@@ -75,11 +75,15 @@ type Hop struct {
 	Poll time.Duration
 }
 
-func (h *Hop) read(path string) ([]byte, error) {
+func (h *Hop) read(path string, max int) ([]byte, error) {
 	if h.ReadFile != nil {
-		return h.ReadFile(path)
+		b, err := h.ReadFile(path)
+		if err == nil && len(b) > max {
+			return nil, ErrTooLong
+		}
+		return b, err
 	}
-	return os.ReadFile(path)
+	return readBounded(path, max)
 }
 
 func (h *Hop) proc() string {
@@ -232,7 +236,7 @@ func (h *Hop) managerSELinuxContext(pid int, uid uint32) (string, error) {
 		return "", err
 	}
 	rd := func(name string) ([]byte, error) {
-		return h.read(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name))
+		return h.read(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name), ProcBound(name))
 	}
 	stat, err := rd("stat")
 	if err != nil {
@@ -513,7 +517,9 @@ func (h *Hop) waitProgram(ctx context.Context, pid int, exe string, until time.T
 		want = append(append(want, a...), 0)
 	}
 	for {
-		b, err := h.read(fmt.Sprintf("%s/%d/cmdline", h.proc(), pid))
+		// The command line is the member's to shape: at most one byte more
+		// than the one wanted is read, and a longer one is not the wanted.
+		b, err := h.read(fmt.Sprintf("%s/%d/cmdline", h.proc(), pid), len(want)+1)
 		if err == nil && bytes.Equal(b, want) {
 			return
 		}
@@ -541,7 +547,7 @@ func (h *Hop) waitProgram(ctx context.Context, pid int, exe string, until time.T
 // confirmations are C7g2b's.)
 func (h *Hop) confirm(pid int, uid uint32, id string) (Proc, *os.File, error) {
 	rd := func(name string) ([]byte, error) {
-		return h.read(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name))
+		return h.read(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name), ProcBound(name))
 	}
 	stat, err := rd("stat")
 	if err != nil {

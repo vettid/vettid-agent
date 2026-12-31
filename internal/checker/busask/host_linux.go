@@ -56,18 +56,10 @@ func (h *SysHost) proc() string {
 	return h.Proc
 }
 
+// readProc reads a file of /proc/<pid>/ within its bound (ProcBound); a
+// longer one is ErrTooLong, which every caller takes as "could not check".
 func (h *SysHost) readProc(pid int, name string) ([]byte, error) {
-	f, err := os.Open(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name))
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	b := make([]byte, 64<<10)
-	n, err := f.Read(b)
-	if err != nil && n == 0 {
-		return nil, err
-	}
-	return b[:n], nil
+	return readBounded(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name), ProcBound(name))
 }
 
 // ProcStartTicks is field 22 of /proc/<pid>/stat (§5.2 step 1).
@@ -322,7 +314,7 @@ func cgroupPath(cg string) string {
 // inOwnCgroup says the process is in the very cgroup the checker is in. Not
 // knowing either is "no".
 func (h *SysHost) inOwnCgroup(pid int) bool {
-	mine, err := os.ReadFile(h.proc() + "/self/cgroup")
+	mine, err := readBounded(h.proc()+"/self/cgroup", MaxProcCgroup)
 	if err != nil {
 		return false
 	}

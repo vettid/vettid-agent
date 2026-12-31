@@ -85,3 +85,51 @@ func readCgroupProcs(path string) ([]byte, error) {
 	}
 	return b, nil
 }
+
+// The bounds of the reads of /proc files whose content a member can shape,
+// each generous for real content. A file over its bound is "could not
+// check" (the same as an unreadable one), never read short and never a clear.
+const (
+	// MaxProcStat bounds /proc/<pid>/stat (about 400 bytes in practice).
+	MaxProcStat = 4096
+	// MaxProcStatus bounds /proc/<pid>/status: the lines before "Groups:"
+	// are about 1.5 KiB, and the groups line is at most 65536 gids.
+	MaxProcStatus = 1 << 20
+	// MaxProcCgroup bounds /proc/<pid>/cgroup (one line a hierarchy, each at
+	// most a path).
+	MaxProcCgroup = 16384
+	// MaxProcAttr bounds /proc/<pid>/attr/current (a security context).
+	MaxProcAttr = 4096
+)
+
+// ErrTooLong says a file is longer than its bound.
+var ErrTooLong = errors.New("the file is longer than its bound")
+
+// ProcBound is the bound of a file of /proc/<pid>/, by its name.
+func ProcBound(name string) int {
+	switch name {
+	case "status":
+		return MaxProcStatus
+	case "cgroup":
+		return MaxProcCgroup
+	default: // stat, attr/current, and any other
+		return MaxProcStat
+	}
+}
+
+// readBounded reads the file, at most max bytes; one more is ErrTooLong.
+func readBounded(path string, max int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > max {
+		return nil, ErrTooLong
+	}
+	return b, nil
+}
