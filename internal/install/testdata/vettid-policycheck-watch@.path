@@ -1,0 +1,11 @@
+[Unit]
+Description=VettID agent policy check trigger (%f)
+
+[Path]
+PathChanged=%f
+Unit=vettid-policycheck.service
+TriggerLimitIntervalSec=2s
+TriggerLimitBurst=200
+
+[Install]
+WantedBy=paths.target

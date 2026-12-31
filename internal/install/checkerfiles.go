@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/vettid/vettid-agent/internal/channel"
@@ -135,7 +136,7 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 	if !channel.ValidName(n) {
 		return nil, errors.New("not a valid pairing name")
 	}
-	watch, err := policyCheckWatchUnit()
+	watches, err := PolicyCheckWatchUnits()
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +147,7 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 		{UnitDir, CheckerServiceUnit(n), CheckerServiceText(n)},
 		{UnitDir, CheckerPathUnit(n), CheckerPathText(n)},
 		{UnitDir, PolicyCheckServiceUnit, PolicyCheckServiceText()},
-		{UnitDir, PolicyCheckPathUnit, watch},
+		{UnitDir, PolicyCheckWatchTemplate, PolicyCheckWatchText()},
 		{UnitDir, PolicyCheckReqPathUnit, PolicyCheckReqPathText()},
 		{UnitDir, PolicyCheckTimerUnit, PolicyCheckTimerText()},
 	} {
@@ -174,19 +175,105 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 	if err := h.run("systemctl", "enable", "--", CheckerPathUnit(n)); err != nil {
 		return replaced, err
 	}
-	if err := h.run("systemctl", "enable", "--", PolicyCheckTimerUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit); err != nil {
+	// The watches are enabled and started before the single unit of earlier
+	// builds goes (an upgrade), and the pass is started after it, so that no
+	// change falls between them (RUNTIME §2; CHECKER §3.6).
+	if err := h.run("systemctl", append([]string{"enable", "--", PolicyCheckTimerUnit, PolicyCheckReqPathUnit}, watches...)...); err != nil {
 		return replaced, err
 	}
 	if err := h.run("systemctl", "start", "--", CheckerPathUnit(n)); err != nil {
 		return replaced, err
 	}
-	if err := h.run("systemctl", "start", "--", PolicyCheckPathUnit, PolicyCheckReqPathUnit); err != nil {
+	if err := h.run("systemctl", append([]string{"start", "--", PolicyCheckReqPathUnit}, watches...)...); err != nil {
 		return replaced, err
 	}
-	// The timer is enabled for the next boot and not started: one enabled
-	// long after boot fires at once, and install starts the one pass itself
-	// (CHECKER §3.6), without waiting for it.
-	return replaced, h.run("systemctl", "start", "--no-block", "--", PolicyCheckServiceUnit)
+	if err := h.removeLegacyWatch(); err != nil {
+		return replaced, err
+	}
+	// One pass, started by install without waiting for it (CHECKER §3.6), and
+	// then the timer, which repeats it daily: its OnBootSec= is long past, so
+	// it fires at once and finds the pass running.
+	if err := h.run("systemctl", "start", "--no-block", "--", PolicyCheckServiceUnit); err != nil {
+		return replaced, err
+	}
+	return replaced, h.run("systemctl", "start", "--", PolicyCheckTimerUnit)
+}
+
+// removeLegacyWatch stops and removes vettid-policycheck.path, the one path
+// unit of builds up to 0.1.20 (an upgrade's), whatever its state: stopped and
+// disabled, then its file removed, with a daemon-reload after. Nothing is done
+// where no such unit or link is there.
+func (h Host) removeLegacyWatch() error {
+	_, err := os.Lstat(filepath.Join(h.path(UnitDir), PolicyCheckPathUnit))
+	_, werr := os.Lstat(filepath.Join(h.path(UnitDir), "paths.target.wants", PolicyCheckPathUnit))
+	if errors.Is(err, fs.ErrNotExist) && errors.Is(werr, fs.ErrNotExist) {
+		return nil
+	}
+	if err := h.stopUnit(PolicyCheckPathUnit); err != nil {
+		return err
+	}
+	if err := h.disablePath(PolicyCheckPathUnit, "paths.target"); err != nil {
+		return err
+	}
+	if err := h.remove(UnitDir, PolicyCheckPathUnit); err != nil {
+		return err
+	}
+	return h.run("systemctl", "daemon-reload")
+}
+
+// watchUnitsOnDisk are the instances of the watch template that are enabled
+// (a link in paths.target.wants), whether or not this build's list has them:
+// an uninstall stops and disables those too.
+func (h Host) watchUnitsOnDisk() ([]string, error) {
+	ents, err := os.ReadDir(filepath.Join(h.path(UnitDir), "paths.target.wants"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range ents {
+		if n := e.Name(); strings.HasPrefix(n, PolicyCheckWatchPrefix) && strings.HasSuffix(n, ".path") {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+// allWatchUnits is this build's instances and any other enabled ones.
+func (h Host) allWatchUnits() ([]string, error) {
+	units, err := PolicyCheckWatchUnits()
+	if err != nil {
+		return nil, err
+	}
+	more, err := h.watchUnitsOnDisk()
+	if err != nil {
+		return nil, err
+	}
+	for _, u := range more {
+		if !slices.Contains(units, u) {
+			units = append(units, u)
+		}
+	}
+	return units, nil
+}
+
+// PolicyWatchInactive names the watch units that are not active: each
+// instance of PolicyCheckWatchTemplate for this build's list, the request
+// watch and the timer. The elevated status reports them (CHECKER §3.6).
+func PolicyWatchInactive(h Host) ([]string, error) {
+	units, err := PolicyCheckWatchUnits()
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, u := range append(units, PolicyCheckReqPathUnit, PolicyCheckTimerUnit) {
+		if err := h.run("systemctl", "is-active", "--quiet", "--", u); err != nil {
+			out = append(out, u)
+		}
+	}
+	return out, nil
 }
 
 // pairingsLeft says whether a pairing other than n has checker files: a
@@ -253,7 +340,12 @@ func (h Host) stopAndDisable(n string) error {
 // stopAndDisablePolicyCheck is the same for the shared policy-check units:
 // both path units, then the service, then the disabling of all three.
 func (h Host) stopAndDisablePolicyCheck() error {
-	for _, u := range []string{PolicyCheckTimerUnit, PolicyCheckReqPathUnit, PolicyCheckPathUnit, PolicyCheckServiceUnit} {
+	watches, err := h.allWatchUnits()
+	if err != nil {
+		return err
+	}
+	stop := append([]string{PolicyCheckTimerUnit, PolicyCheckReqPathUnit, PolicyCheckPathUnit}, watches...)
+	for _, u := range append(stop, PolicyCheckServiceUnit) {
 		if err := h.stopUnit(u); err != nil {
 			return err
 		}
@@ -269,6 +361,18 @@ func (h Host) stopAndDisablePolicyCheck() error {
 		{PolicyCheckServiceUnit, "multi-user.target"}, // an earlier build enabled the service
 	} {
 		if err := h.disablePath(u.name, u.wants); err != nil {
+			return err
+		}
+	}
+	// The instances: disabled by name while the template's file is still
+	// there, and any link left in paths.target.wants taken away by hand.
+	if _, err := os.Lstat(filepath.Join(h.path(UnitDir), PolicyCheckWatchTemplate)); err == nil {
+		if err := h.run("systemctl", append([]string{"disable", "--"}, watches...)...); err != nil {
+			return err
+		}
+	}
+	for _, u := range watches {
+		if err := h.remove(UnitDir+"/paths.target.wants", u); err != nil {
 			return err
 		}
 	}
@@ -322,7 +426,7 @@ func RemoveChecker(h Host, n string) error {
 	}
 	if !others {
 		for _, f := range []struct{ dir, name string }{
-			{UnitDir, PolicyCheckTimerUnit}, {UnitDir, PolicyCheckReqPathUnit}, {UnitDir, PolicyCheckPathUnit}, {UnitDir, PolicyCheckServiceUnit},
+			{UnitDir, PolicyCheckTimerUnit}, {UnitDir, PolicyCheckReqPathUnit}, {UnitDir, PolicyCheckPathUnit}, {UnitDir, PolicyCheckWatchTemplate}, {UnitDir, PolicyCheckServiceUnit},
 			{TmpfilesDir, PolicyCheckTmpfiles}, {TmpfilesDir, CheckerSharedTmpfiles},
 		} {
 			if err := h.remove(f.dir, f.name); err != nil {

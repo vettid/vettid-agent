@@ -151,14 +151,22 @@ func (c *PkgChecker) altSafeDir(fd int) bool {
 	return unix.Fstat(fd, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR && st.Uid == c.AltOwner && st.Mode&0o022 == 0
 }
 
-// altWatched says whether the path unit watches /etc/alternatives: AltWatched
-// if set, else the unit's file says so (a regular file of AltOwner's that is
-// not writable by group or others, with the line; a last line with no newline
-// at the end of the file counts, as systemd reads it).
+// altWatched says whether /etc/alternatives is watched: AltWatched if set, else
+// the instance of the template for it is enabled (a link of AltOwner's in
+// paths.target.wants) and the template's file says that an instance watches
+// its own path (a regular file of AltOwner's that is not writable by group or
+// others, with the line PathChanged=%f; a last line with no newline at the end
+// of the file counts, as systemd reads it).
 func (c *PkgChecker) altWatched() bool {
 	if c.AltWatched != nil {
 		return c.AltWatched()
 	}
+	readlog.Entry(c.real(AlternativesWatchLink))
+	var ls unix.Stat_t
+	if unix.Lstat(c.real(AlternativesWatchLink), &ls) != nil || ls.Mode&unix.S_IFMT != unix.S_IFLNK || ls.Uid != c.AltOwner {
+		return false
+	}
+	readlog.File(c.real(PolicyWatchUnit))
 	fd, err := unix.Open(c.real(PolicyWatchUnit), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return false
@@ -170,7 +178,7 @@ func (c *PkgChecker) altWatched() bool {
 	}
 	b, err := io.ReadAll(io.LimitReader(fdReader(fd), 1<<20+1))
 	unix.Close(fd)
-	return err == nil && len(b) <= 1<<20 && bytes.Contains(append(append([]byte("\n"), b...), '\n'), []byte("\nPathChanged="+AlternativesDir+"\n"))
+	return err == nil && len(b) <= 1<<20 && bytes.Contains(append(append([]byte("\n"), b...), '\n'), []byte("\nPathChanged=%f\n"))
 }
 
 type fdReader int

@@ -36,7 +36,7 @@ func TestCheckerTextGoldens(t *testing.T) {
 		{"vettid-checker.conf", CheckerSharedTmpfilesText()},
 		{"vettid-policycheck.conf", PolicyCheckTmpfilesText()},
 		{"vettid-policycheck.service", PolicyCheckServiceText()},
-		{"vettid-policycheck.path", PolicyCheckWatchText()},
+		{"vettid-policycheck-watch@.path", PolicyCheckWatchText()},
 		{"vettid-policycheck.timer", PolicyCheckTimerText()},
 		{"vettid-policycheck-req.path", PolicyCheckReqPathText()},
 	} {
@@ -131,6 +131,17 @@ func (f *fakeHost) makeRun(t *testing.T, n string) {
 	}
 }
 
+// enabled is every unit named in a recorded `systemctl enable`.
+func (f *fakeHost) enabled() []string {
+	var out []string
+	for _, c := range f.calls {
+		if rest, ok := strings.CutPrefix(c, "systemctl enable -- "); ok {
+			out = append(out, strings.Fields(rest)...)
+		}
+	}
+	return out
+}
+
 func (f *fakeHost) names(t *testing.T) []string {
 	t.Helper()
 	var out []string
@@ -165,7 +176,7 @@ func wantFiles(n string) []string {
 		"etc/systemd/system/vettid-checker-" + n + ".path",
 		"etc/systemd/system/vettid-checker-" + n + ".service",
 		"etc/systemd/system/vettid-policycheck-req.path",
-		"etc/systemd/system/vettid-policycheck.path",
+		"etc/systemd/system/vettid-policycheck-watch@.path",
 		"etc/systemd/system/vettid-policycheck.service",
 		"etc/systemd/system/vettid-policycheck.timer",
 		"etc/tmpfiles.d/vettid-checker-" + n + ".conf",
@@ -183,15 +194,15 @@ func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 		t.Fatalf("files %v, want %v", got, want)
 	}
 	for file, want := range map[string]string{
-		"etc/systemd/system/vettid-checker-work.service": read(t, "vettid-checker-work.service"),
-		"etc/systemd/system/vettid-checker-work.path":    read(t, "vettid-checker-work.path"),
-		"etc/tmpfiles.d/vettid-checker-work.conf":        read(t, "vettid-checker-work.conf"),
-		"etc/tmpfiles.d/vettid-checker.conf":             read(t, "vettid-checker.conf"),
-		"etc/tmpfiles.d/vettid-policycheck.conf":         read(t, "vettid-policycheck.conf"),
-		"etc/systemd/system/vettid-policycheck.service":  read(t, "vettid-policycheck.service"),
-		"etc/systemd/system/vettid-policycheck.timer":    read(t, "vettid-policycheck.timer"),
-		"etc/systemd/system/vettid-policycheck.path":     read(t, "vettid-policycheck.path"),
-		"etc/systemd/system/vettid-policycheck-req.path": read(t, "vettid-policycheck-req.path"),
+		"etc/systemd/system/vettid-checker-work.service":    read(t, "vettid-checker-work.service"),
+		"etc/systemd/system/vettid-checker-work.path":       read(t, "vettid-checker-work.path"),
+		"etc/tmpfiles.d/vettid-checker-work.conf":           read(t, "vettid-checker-work.conf"),
+		"etc/tmpfiles.d/vettid-checker.conf":                read(t, "vettid-checker.conf"),
+		"etc/tmpfiles.d/vettid-policycheck.conf":            read(t, "vettid-policycheck.conf"),
+		"etc/systemd/system/vettid-policycheck.service":     read(t, "vettid-policycheck.service"),
+		"etc/systemd/system/vettid-policycheck.timer":       read(t, "vettid-policycheck.timer"),
+		"etc/systemd/system/vettid-policycheck-watch@.path": read(t, "vettid-policycheck-watch@.path"),
+		"etc/systemd/system/vettid-policycheck-req.path":    read(t, "vettid-policycheck-req.path"),
 	} {
 		b, err := os.ReadFile(filepath.Join(f.Root, file))
 		if err != nil || string(b) != want {
@@ -202,15 +213,26 @@ func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 		}
 	}
 	// The folders are made before anything is enabled or started.
+	watches, err := PolicyCheckWatchUnits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(watches) != 28+len(checker.HelperPrograms()) {
+		t.Fatalf("%d watch units", len(watches))
+	}
+	w := strings.Join(watches, " ")
 	want := []string{
 		"systemd-tmpfiles --create -- /etc/tmpfiles.d/vettid-checker.conf /etc/tmpfiles.d/vettid-policycheck.conf /etc/tmpfiles.d/vettid-checker-work.conf",
 		"systemctl daemon-reload",
 		"systemctl disable -- vettid-policycheck.service", // an earlier build's enabling of the service
 		"systemctl enable -- vettid-checker-work.path",
-		"systemctl enable -- vettid-policycheck.timer vettid-policycheck.path vettid-policycheck-req.path",
+		"systemctl enable -- vettid-policycheck.timer vettid-policycheck-req.path " + w,
 		"systemctl start -- vettid-checker-work.path",
-		"systemctl start -- vettid-policycheck.path vettid-policycheck-req.path",
-		"systemctl start --no-block -- vettid-policycheck.service", // install's own one pass; the timer is only enabled
+		"systemctl start -- vettid-policycheck-req.path " + w,
+		// the single unit of earlier builds goes only now (none here), and
+		// then the one pass, and the timer for the daily repeat
+		"systemctl start --no-block -- vettid-policycheck.service",
+		"systemctl start -- vettid-policycheck.timer",
 	}
 	if !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%s\nwant:\n%s", strings.Join(f.calls, "\n"), strings.Join(want, "\n"))
@@ -304,13 +326,23 @@ func TestRemoveCheckerKeepsTheSharedFilesUntilTheLast(t *testing.T) {
 			t.Errorf("a folder is left: %s", d)
 		}
 	}
-	if want := []string{
+	watches, err := PolicyCheckWatchUnits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
 		"systemctl stop -- vettid-checker-two.path", "systemctl stop -- vettid-checker-two.service", "systemctl disable -- vettid-checker-two.path",
-		"systemctl stop -- vettid-policycheck.timer", "systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service", "systemctl reset-failed -- vettid-policycheck.service",
-		"systemctl disable -- vettid-policycheck.timer", "systemctl disable -- vettid-policycheck-req.path", "systemctl disable -- vettid-policycheck.path",
+		"systemctl stop -- vettid-policycheck.timer", "systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path",
+	}
+	for _, u := range watches {
+		want = append(want, "systemctl stop -- "+u)
+	}
+	want = append(want, "systemctl stop -- vettid-policycheck.service", "systemctl reset-failed -- vettid-policycheck.service",
+		"systemctl disable -- vettid-policycheck.timer", "systemctl disable -- vettid-policycheck-req.path", // no file of the single unit: nothing to disable
 		"systemctl disable -- vettid-policycheck.service",
-		"systemctl daemon-reload",
-	}; !slices.Equal(f.calls, want) {
+		"systemctl disable -- "+strings.Join(watches, " "), // the instances, while the template's file is there
+		"systemctl daemon-reload")
+	if !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%v", f.calls)
 	}
 	// Again: nothing to do, no error.
@@ -513,11 +545,19 @@ func TestRemoveCheckerStopsBothUnitsAlways(t *testing.T) {
 	if err := RemoveChecker(f.Host, "work"); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{
+	want := []string{
 		"systemctl stop -- vettid-checker-work.path", "systemctl stop -- vettid-checker-work.service",
-		"systemctl stop -- vettid-policycheck.timer", "systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path", "systemctl stop -- vettid-policycheck.service", "systemctl reset-failed -- vettid-policycheck.service",
-		"systemctl daemon-reload",
-	}; !slices.Equal(f.calls, want) {
+		"systemctl stop -- vettid-policycheck.timer", "systemctl stop -- vettid-policycheck-req.path", "systemctl stop -- vettid-policycheck.path",
+	}
+	watches, err := PolicyCheckWatchUnits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range watches {
+		want = append(want, "systemctl stop -- "+u)
+	}
+	want = append(want, "systemctl stop -- vettid-policycheck.service", "systemctl reset-failed -- vettid-policycheck.service", "systemctl daemon-reload")
+	if !slices.Equal(f.calls, want) {
 		t.Errorf("commands:\n%s", strings.Join(f.calls, "\n"))
 	}
 	for _, p := range []string{UnitDir + "/paths.target.wants/" + CheckerPathUnit("work"), UnitDir + "/" + CheckerServiceUnit("work"), UnitDir + "/timers.target.wants/" + PolicyCheckTimerUnit} {
@@ -599,11 +639,11 @@ func TestAddAndRemoveCheckerFailedSteps(t *testing.T) {
 // written out, and §3.6's additions to the service.
 func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 	units := map[string]string{
-		PolicyCheckServiceUnit:  PolicyCheckServiceText(),
-		PolicyCheckPathUnit:     PolicyCheckWatchText(),
-		PolicyCheckReqPathUnit:  PolicyCheckReqPathText(),
-		PolicyCheckTimerUnit:    PolicyCheckTimerText(),
-		CheckerPathUnit("work"): CheckerPathText("work"), CheckerServiceUnit("work"): CheckerServiceText("work"),
+		PolicyCheckServiceUnit:   PolicyCheckServiceText(),
+		PolicyCheckWatchTemplate: PolicyCheckWatchText(),
+		PolicyCheckReqPathUnit:   PolicyCheckReqPathText(),
+		PolicyCheckTimerUnit:     PolicyCheckTimerText(),
+		CheckerPathUnit("work"):  CheckerPathText("work"), CheckerServiceUnit("work"): CheckerServiceText("work"),
 	}
 	files := map[string]string{
 		PolicyCheckTmpfiles: PolicyCheckTmpfilesText(), CheckerSharedTmpfiles: CheckerSharedTmpfilesText(), CheckerTmpfiles("work"): CheckerTmpfilesText("work"),
@@ -625,40 +665,28 @@ func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 			t.Errorf("%s makes something under polkit's folders", name)
 		}
 	}
-	for _, name := range []string{PolicyCheckPathUnit, PolicyCheckReqPathUnit} {
+	for _, name := range []string{PolicyCheckWatchTemplate, PolicyCheckReqPathUnit} {
 		if s := units[name]; !strings.Contains(s, "\nTriggerLimitIntervalSec=2s\nTriggerLimitBurst=200\n") || !strings.Contains(s, "\nWantedBy=paths.target\n") {
 			t.Errorf("%s:\n%s", name, s)
 		}
 	}
-	// The watch has the twelve polkit paths, the allowed helper programs, the
-	// alternatives folder, the two files and the thirteen group sources (§11.4 "Group sources"), and the
-	// request watch has its folder and its service.
-	watch := units[PolicyCheckPathUnit]
-	if n := strings.Count(watch, "\nPathChanged="); n != 28+len(checker.HelperPrograms()) {
-		t.Errorf("%d PathChanged= lines", n)
+	// The template watches one path, its instance's own, and starts the
+	// service; the paths are in PolicyCheckWatchPaths (policywatch_test.go).
+	watch := units[PolicyCheckWatchTemplate]
+	if n := strings.Count(watch, "\nPathChanged="); n != 1 || !strings.Contains(watch, "\nPathChanged=%f\n") || !strings.Contains(watch, "\nUnit=vettid-policycheck.service\n") {
+		t.Errorf("the template:\n%s", watch)
 	}
-	for _, base := range []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/polkit-1", "/usr/share/polkit-1"} {
-		for _, e := range []string{"actions", "rules.d", "polkitd.conf"} {
-			if !strings.Contains(watch, "\nPathChanged="+base+"/"+e+"\n") {
-				t.Errorf("no PathChanged= for %s/%s", base, e)
-			}
-		}
-	}
-	for _, p := range []string{"/etc/subgid", "/etc/nsswitch.conf"} {
-		if !strings.Contains(watch, "\nPathChanged="+p+"\n") {
-			t.Errorf("no PathChanged= for %s", p)
-		}
-	}
-	// The timer starts the service once, 2 minutes after boot, with no repeat.
+	// The timer starts the service 2 minutes after boot and every 24 hours
+	// after a start, with an hour of random delay, and no calendar time.
 	timer := units[PolicyCheckTimerUnit]
-	for _, l := range []string{"OnBootSec=2min", "WantedBy=timers.target"} {
+	for _, l := range []string{"OnBootSec=2min", "OnUnitActiveSec=24h", "RandomizedDelaySec=1h", "WantedBy=timers.target"} {
 		if !strings.Contains(timer, "\n"+l+"\n") {
 			t.Errorf("the timer has no %s", l)
 		}
 	}
-	for _, bad := range []string{"OnUnitActiveSec", "OnUnitInactiveSec", "OnCalendar", "Persistent", "OnActiveSec", "OnStartupSec"} {
+	for _, bad := range []string{"OnUnitInactiveSec", "OnCalendar", "Persistent", "OnActiveSec", "OnStartupSec"} {
 		if strings.Contains(timer, bad) {
-			t.Errorf("the timer repeats: %s", bad)
+			t.Errorf("the timer has %s", bad)
 		}
 	}
 	req := units[PolicyCheckReqPathUnit]
@@ -730,7 +758,7 @@ func TestSharedPolicyCheckUnitsAreTheSameForEveryPairing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, u := range []string{PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit, PolicyCheckTimerUnit} {
+	for _, u := range []string{PolicyCheckServiceUnit, PolicyCheckWatchTemplate, PolicyCheckReqPathUnit, PolicyCheckTimerUnit} {
 		if b, err := os.ReadFile(f.path(UnitDir + "/" + u)); err != nil || string(b) != read(t, u) {
 			t.Errorf("%s: %v", u, err)
 		}
@@ -924,35 +952,37 @@ func TestRemoveCheckerRemovesAnEarlierBuildsServiceLink(t *testing.T) {
 	}
 }
 
-// The policy check's path unit watches the group sources' folders (§2, §11.4
-// "Group sources"), whatever the golden file says.
+// The policy check watches the group sources' folders (§2, §11.4 "Group
+// sources"), one unit each, whatever the golden file says.
 func TestPolicyCheckWatchesTheGroupSources(t *testing.T) {
-	text := PolicyCheckWatchText()
+	paths := PolicyCheckWatchPaths()
 	for _, p := range []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/lib/userdb", "/usr/local/lib/userdb", "/var/lib/systemd/home",
 		"/run/systemd/userdb", "/run/nscd", "/var/run/nscd", "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss/mc", "/var/lib/sss/pipes"} {
-		if !strings.Contains(text, "\nPathChanged="+p+"\n") {
+		if !slices.Contains(paths, p) {
 			t.Errorf("%s is not watched", p)
 		}
 	}
 }
 
-// The path unit watches /etc/alternatives whether or not the folder is there
-// at install (systemd starts the unit only when the path itself appears).
+// The instance for /etc/alternatives is always there, whether or not the
+// folder is at install (systemd starts the unit only when the path itself
+// appears), and the package check finds its link and the template by the
+// paths it reads.
 func TestPolicyWatchAlternativesIsAlwaysThere(t *testing.T) {
 	f := newFakeHost(t)
-	line := "\nPathChanged=" + checker.AlternativesDir + "\n"
 	if _, err := AddChecker(f.Host, "one"); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(f.path(UnitDir + "/" + PolicyCheckPathUnit))
-	if err != nil {
-		t.Fatal(err)
+	b, err := os.ReadFile(f.path(UnitDir + "/" + PolicyCheckWatchTemplate))
+	if err != nil || string(b) != PolicyCheckWatchText() || string(b) != read(t, "vettid-policycheck-watch@.path") {
+		t.Errorf("the template: %v", err)
 	}
-	if !strings.Contains(string(b), line) || string(b) != PolicyCheckWatchText() || string(b) != read(t, "vettid-policycheck.path") {
-		t.Error("the line is not in the unit although the folder is not there")
+	u, err := PolicyCheckWatchUnit(checker.AlternativesDir)
+	if err != nil || !slices.Contains(f.enabled(), u) {
+		t.Errorf("%q is not enabled: %v", u, err)
 	}
-	// the package check reads this unit by this path
-	if checker.PolicyWatchUnit != UnitDir+"/"+PolicyCheckPathUnit {
-		t.Errorf("%s", checker.PolicyWatchUnit)
+	// the package check reads the template and the instance's link by these paths
+	if checker.PolicyWatchUnit != UnitDir+"/"+PolicyCheckWatchTemplate || checker.AlternativesWatchLink != UnitDir+"/paths.target.wants/"+u {
+		t.Errorf("%s %s", checker.PolicyWatchUnit, checker.AlternativesWatchLink)
 	}
 }
