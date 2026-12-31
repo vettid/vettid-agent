@@ -44,6 +44,9 @@ type SysHost struct {
 	// Hop makes the hop to the member's service manager; nil is the
 	// zero Hop (production), with Proc as the folder of /proc.
 	Hop *Hop
+	// ReadFile reads a file of /proc/<pid>/ (tests); nil reads the file
+	// itself, within its bound.
+	ReadFile func(path string) ([]byte, error)
 }
 
 // NewHost is the production Host.
@@ -59,7 +62,15 @@ func (h *SysHost) proc() string {
 // readProc reads a file of /proc/<pid>/ within its bound (ProcBound); a
 // longer one is ErrTooLong, which every caller takes as "could not check".
 func (h *SysHost) readProc(pid int, name string) ([]byte, error) {
-	return readBounded(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name), ProcBound(name))
+	path, max := fmt.Sprintf("%s/%d/%s", h.proc(), pid, name), ProcBound(name)
+	if h.ReadFile != nil {
+		b, err := h.ReadFile(path)
+		if err == nil && len(b) > max {
+			return nil, ErrTooLong
+		}
+		return b, err
+	}
+	return readBounded(path, max)
 }
 
 // ProcStartTicks is field 22 of /proc/<pid>/stat (§5.2 step 1).

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/checker"
@@ -550,6 +551,65 @@ func TestManagerStateChangedDuringThePass(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("hop_subject %d times: %v", count, got.NotChecked)
+	}
+	a.Close()
+}
+
+// MainPID is part of the comparison of the two readings: a manager that was
+// restarted looks unchanged in its state alone.
+func TestManagerMainPIDIsCompared(t *testing.T) {
+	b, h, a := managerEnv()
+	b.check = refuseAll
+	h.mgrRead = func(n int) (ManagerState, error) {
+		return ManagerState{Loaded: true, Active: "active", MainPID: uint32(700 + n)}, nil
+	}
+	got := a.Ask(context.Background(), member)
+	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) {
+		t.Errorf("%+v", got)
+	}
+	a.Close()
+}
+
+// The second reading that fails is "could not check", above all after a first
+// reading of "no such unit" (not asked): a manager that cannot be read at the
+// end has not been shown to be absent.
+func TestManagerSecondStateReadFails(t *testing.T) {
+	for name, first := range map[string]ManagerState{
+		"no unit first":  {},
+		"inactive first": {Loaded: true, Active: "inactive"},
+		"active first":   {Loaded: true, Active: "active", MainPID: 700},
+	} {
+		b, h, a := managerEnv()
+		b.check = refuseAll
+		h.mgrRead = func(n int) (ManagerState, error) {
+			if n == 0 {
+				return first, nil
+			}
+			return ManagerState{}, errors.New("bus")
+		}
+		got := a.Ask(context.Background(), member)
+		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) {
+			t.Errorf("%s: %+v", name, got)
+		}
+		a.Close()
+	}
+}
+
+// pastCtx is a context whose deadline has passed and whose timer has not yet
+// ended it: the budget is used up, but no call has noticed.
+type pastCtx struct{ context.Context }
+
+func (pastCtx) Deadline() (time.Time, bool) { return time.Now().Add(-time.Second), true }
+
+// No budget left for the hop: the subject is "could not check" with its code
+// and the time code, and nothing is started.
+func TestManagerNoBudgetLeft(t *testing.T) {
+	b, h, a := managerEnv()
+	b.check = refuseAll
+	got := a.Ask(pastCtx{context.Background()}, member)
+	if got.Result != checker.ResultNotChecked || h.hopStarted != 0 ||
+		!slices.Contains(got.NotChecked, checker.CodeHopSubject) || !slices.Contains(got.NotChecked, checker.CodeHopTime) {
+		t.Errorf("%+v, started %d", got, h.hopStarted)
 	}
 	a.Close()
 }
