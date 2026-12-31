@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,10 +24,17 @@ func realPath(t *testing.T, p string) string {
 	return r
 }
 
-// Each reader of the pass notes what it reads, so that a change made after the
-// read (in place, with the folder's time and inode unchanged) is seen at the
-// pass's end (RUNTIME §11.4, "Limits of the pass").
-func TestReadersNoteWhatTheyRead(t *testing.T) {
+type readerCase struct {
+	name   string
+	read   func()
+	change func()
+	want   string
+}
+
+// readerCases are the readers of the pass, each with what it reads, a change
+// to a path it noted, and that path, over a tree under a fresh root; reset
+// puts the tree back as it was.
+func readerCases(t *testing.T) (cases []readerCase, reset func()) {
 	root := realPath(t, t.TempDir())
 	must := func(err error) {
 		t.Helper()
@@ -45,12 +53,34 @@ func TestReadersNoteWhatTheyRead(t *testing.T) {
 	must(os.WriteFile(rule, []byte("// x\n"), 0o644))
 	in := InputsUnder(root)
 
-	for _, c := range []struct {
-		name   string
-		read   func()
-		change func()
-		want   string
-	}{
+	return []readerCase{
+		{"the account file of the subgid scan", func() {
+			must(os.WriteFile(filepath.Join(root, "etc/subgid"), []byte("member:100000:65536\n"), 0o644))
+			_, _ = LoadSubgid(filepath.Join(root, "etc/subgid"), filepath.Join(root, "etc/passwd"), 1000)
+		}, func() {
+			must(os.WriteFile(filepath.Join(root, "etc/passwd"), []byte("member:x:1000:1000::/:/bin/sh\n"), 0o644))
+		}, filepath.Join(root, "etc/passwd")},
+		{"a group folder behind a link", func() {
+			must(os.MkdirAll(filepath.Join(root, "etc/userdb-real"), 0o755))
+			_ = os.Symlink("userdb-real", filepath.Join(root, "etc/userdb")) // read again by the next run
+			if _, err := groupDirNames(filepath.Join(root, "etc/userdb")); err != nil {
+				t.Fatal(err)
+			}
+		}, func() {
+			must(os.WriteFile(filepath.Join(root, "etc/userdb-real/x.user"), nil, 0o644))
+		}, filepath.Join(root, "etc/userdb")},
+		{"a group folder that is not there", func() {
+			if _, err := groupDirNames(filepath.Join(root, "etc/userdb")); err != nil {
+				t.Fatal(err)
+			}
+		}, func() {
+			must(os.MkdirAll(filepath.Join(root, "etc/userdb"), 0o755))
+		}, filepath.Join(root, "etc/userdb")},
+		{"the link target's steps", func() { _, _ = resolveTarget(filepath.Join(actions, "b.policy"), "a.policy") }, func() {
+			must(os.RemoveAll(actions + "-x"))
+			must(os.Rename(actions, actions+"-x"))
+			must(os.Symlink(actions+"-x", actions))
+		}, actions},
 		{"D's file", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() { must(os.WriteFile(policy, []byte("<b/>"), 0o644)) }, policy},
 		{"D's folder listing", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() { must(os.WriteFile(filepath.Join(actions, "new.policy"), nil, 0o644)) }, actions},
 		{"D's link target", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() {
@@ -86,7 +116,15 @@ func TestReadersNoteWhatTheyRead(t *testing.T) {
 			must(os.WriteFile(filepath.Join(root, "etc/nsswitch.conf"), []byte("group: files\n"), 0o644))
 		}, filepath.Join(root, "etc/nsswitch.conf")},
 		{"a package-owned file", func() { _, _, _, _, err := digestFile(context.Background(), policy, "sha256", false); must(err) }, func() { must(os.WriteFile(policy, []byte("<c/>"), 0o644)) }, policy},
-	} {
+	}, func() {
+		if fi, err := os.Lstat(actions); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			must(os.Remove(actions))
+			must(os.Rename(actions+"-x", actions))
+		}
+		_ = os.RemoveAll(filepath.Join(root, "etc/userdb-real"))
+		_ = os.Remove(filepath.Join(root, "etc/userdb")) // a link
+		_ = os.Remove(filepath.Join(root, "etc/passwd"))
+		_ = os.Remove(filepath.Join(root, "etc/subgid"))
 		must(os.WriteFile(policy, []byte("<a/>"), 0o644))
 		must(os.WriteFile(rule, []byte("// x\n"), 0o644))
 		_ = os.Remove(filepath.Join(actions, "new.policy"))
@@ -95,6 +133,16 @@ func TestReadersNoteWhatTheyRead(t *testing.T) {
 		_ = os.Remove(filepath.Join(root, "etc/nsswitch.conf"))
 		_ = os.Remove(filepath.Join(actions, "b.policy"))
 		must(os.Symlink("a.policy", filepath.Join(actions, "b.policy")))
+	}
+}
+
+// Each reader of the pass notes what it reads, so that a change made after the
+// read (in place, with the folder's time and inode unchanged) is seen at the
+// pass's end (RUNTIME §11.4, "Limits of the pass").
+func TestReadersNoteWhatTheyRead(t *testing.T) {
+	cases, reset := readerCases(t)
+	for _, c := range cases {
+		reset()
 		l := readlog.Start()
 		c.read()
 		if got := l.Changed(); len(got) != 0 {
@@ -105,6 +153,41 @@ func TestReadersNoteWhatTheyRead(t *testing.T) {
 			t.Errorf("%s: %s is not among the changed: %v", c.name, c.want, got)
 		}
 		l.Stop()
+	}
+}
+
+// Every reader's noted path, changed once while a pass runs, holds that run:
+// no result of it is written, and the pass runs again.
+func TestPassIsHeldForEachReaderChange(t *testing.T) {
+	cases, reset := readerCases(t)
+	for _, c := range cases {
+		reset()
+		p := newPassT(t, "alpha")
+		p.env.Base = func(*Pairing) func(context.Context) AdminPolicy {
+			return func(context.Context) AdminPolicy { c.read(); return clearPolicy(hexD) }
+		}
+		changed := false
+		p.env.BeforeWrites = func() {
+			if !changed {
+				changed = true
+				c.change()
+			}
+		}
+		onDisk := false
+		logf := p.env.Logf
+		p.env.Logf = func(format string, a ...any) {
+			logf(format, a...)
+			if strings.Contains(format, "none is written") {
+				_, onDisk = p.admin("alpha")
+			}
+		}
+		p.run()
+		if !p.logged("none is written") || p.logged("keeps its parts") && p.rounds <= 2 {
+			t.Errorf("%s: the run was not held: %v", c.name, p.logs)
+		}
+		if onDisk {
+			t.Errorf("%s: a result of the held run was written", c.name)
+		}
 	}
 }
 
@@ -227,6 +310,20 @@ func TestRpmAndDpkgJournalAreNoted(t *testing.T) {
 	f.write("/var/lib/dpkg/updates/0001", "x")
 	if got := l.Changed(); !slices.Contains(got, realPath(t, f.root)+"/var/lib/dpkg/updates") {
 		t.Errorf("dpkg updates: %v", got)
+	}
+	l.Stop()
+
+	// an updates folder that is not there is noted by that: one that appears
+	// while the pass runs is a change
+	f = newFakeSys(t)
+	f.mkdir("var/lib/dpkg")
+	l = Start0(t)
+	if err := f.dpkg().quiet(); err != nil {
+		t.Fatal(err)
+	}
+	f.mkdir("var/lib/dpkg/updates")
+	if got := l.Changed(); !slices.Contains(got, realPath(t, f.root)+"/var/lib/dpkg/updates") {
+		t.Errorf("dpkg updates appearing: %v", got)
 	}
 	l.Stop()
 }

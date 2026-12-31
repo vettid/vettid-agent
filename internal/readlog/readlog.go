@@ -24,8 +24,10 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -38,7 +40,7 @@ const MaxHashed = 8 << 20
 // maxNames bounds a listing that is noted (chosen; not in the spec); a longer
 // one is noted by its count and its first MaxHashed bytes of names, and the
 // readers refuse such a folder in any case.
-const maxNames = 1 << 20
+var maxNames = 1 << 20
 
 type kind byte
 
@@ -60,6 +62,9 @@ type Log struct {
 	mu    sync.Mutex
 	seen  map[string]note // by kind and path
 	order []string
+	// unnoted: a read was made through a descriptor whose path could not be
+	// read, so it could not be noted; that counts as a change.
+	unnoted bool
 }
 
 var cur atomic.Pointer[Log]
@@ -100,6 +105,14 @@ func Entry(p string) { note1(kEntry, p) }
 // FileAt and DirAt are File and Dir for a name below an open folder.
 func FileAt(dirfd int, name string) { at(kFile, dirfd, name) }
 
+// DirAtName notes the names of the folder called name below an open folder,
+// before it is opened, so that a folder that is not there is noted as absent
+// and one that appears later is a change.
+func DirAtName(dirfd int, name string) { at(kDir, dirfd, name) }
+
+// UnnotedPath stands in Changed for a read that could not be noted.
+const UnnotedPath = "(a descriptor whose path can't be read)"
+
 // DirAt notes the names of the open folder.
 func DirAt(fd int) {
 	if cur.Load() == nil {
@@ -119,9 +132,21 @@ func at(k kind, dirfd int, name string) {
 	}
 }
 
+// fdPath is the path of an open descriptor. Where it can't be had (or is a
+// folder that was removed), what is read through it can't be looked at again,
+// and the log says changed at its end: what can't be noted counts as changed
+// (chosen; not in the spec).
 func fdPath(fd int) (string, bool) {
 	p, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
-	return p, err == nil && len(p) > 0 && p[0] == '/'
+	if err == nil && len(p) > 0 && p[0] == '/' && !strings.HasSuffix(p, " (deleted)") {
+		return p, true
+	}
+	if l := cur.Load(); l != nil {
+		l.mu.Lock()
+		l.unnoted = true
+		l.mu.Unlock()
+	}
+	return "", false
 }
 
 func note1(k kind, p string) {
@@ -149,12 +174,16 @@ func note1(k kind, p string) {
 // the order they were first read. Nothing is changed by looking.
 func (l *Log) Changed() []string {
 	l.mu.Lock()
+	unnoted := l.unnoted
 	notes := make([]note, 0, len(l.order))
 	for _, k := range l.order {
 		notes = append(notes, l.seen[k])
 	}
 	l.mu.Unlock()
 	var out []string
+	if unnoted {
+		out = append(out, UnnotedPath)
+	}
 	for _, n := range notes {
 		if sigOf(n.kind, n.path) != n.sig {
 			out = append(out, n.path)
@@ -164,7 +193,10 @@ func (l *Log) Changed() []string {
 }
 
 // sigOf is the state of p as a string: it differs when what a reader of that
-// kind sees differs.
+// kind sees differs. Whatever is there is led by its type, mode, owner and
+// group, so a chmod or chown is a change; a lookup that fails is noted by its
+// error, and an absence is its own state, so a path that is there later
+// differs from both.
 func sigOf(k kind, p string) string {
 	var st unix.Stat_t
 	if err := unix.Lstat(p, &st); err != nil {
@@ -173,43 +205,56 @@ func sigOf(k kind, p string) string {
 		}
 		return "error:" + err.Error()
 	}
+	m := metaOf(&st)
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFLNK:
 		t, err := os.Readlink(p)
 		if err != nil {
-			return "link-unread"
+			return m + "|link-unread"
 		}
-		if k == kFollow {
+		if k == kFollow || k == kDir {
 			var ts unix.Stat_t
 			if err := unix.Stat(p, &ts); err != nil {
-				return "link:" + t + "|unreachable"
+				return m + "|link:" + t + "|unreachable"
 			}
+			tm := metaOf(&ts)
 			switch ts.Mode & unix.S_IFMT {
 			case unix.S_IFREG:
-				return "link:" + t + "|" + fileSig(p, &ts, true)
+				if k == kFollow {
+					return m + "|link:" + t + "|" + tm + "|" + fileSig(p, true)
+				}
 			case unix.S_IFDIR:
-				return "link:" + t + "|dir"
+				if k == kDir {
+					return m + "|link:" + t + "|" + tm + "|" + dirSig(p, true)
+				}
+				return m + "|link:" + t + "|" + tm + "|dir"
 			}
 		}
-		return "link:" + t
+		return m + "|link:" + t
 	case unix.S_IFREG:
 		if k != kFile && k != kFollow {
-			return "file"
+			return m + "|file"
 		}
-		return fileSig(p, &st, false)
+		return m + "|" + fileSig(p, false)
 	case unix.S_IFDIR:
 		if k != kDir {
-			return "dir"
+			return m + "|dir"
 		}
-		return dirSig(p)
+		return m + "|" + dirSig(p, false)
 	}
-	return "type:" + strconv.FormatUint(uint64(st.Mode&unix.S_IFMT), 8)
+	return m + "|type"
 }
 
-func fileSig(p string, st *unix.Stat_t, follow bool) string {
-	if st.Size > MaxHashed {
-		return statSig(st)
-	}
+// metaOf is the type, mode, owner and group of a file.
+func metaOf(st *unix.Stat_t) string {
+	return strconv.FormatUint(uint64(st.Mode), 8) + ":" + strconv.FormatUint(uint64(st.Uid), 10) + ":" + strconv.FormatUint(uint64(st.Gid), 10)
+}
+
+// fileSig is the content of the file at p, read through the descriptor that
+// was opened, whose type is looked at before anything is read: what is not a
+// regular file is not read (a FIFO would block, a device would never end).
+// A file over MaxHashed is known by its size, inode and times (ctime too).
+func fileSig(p string, follow bool) string {
 	flags := unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
 	if !follow {
 		flags |= unix.O_NOFOLLOW
@@ -223,13 +268,23 @@ func fileSig(p string, st *unix.Stat_t, follow bool) string {
 	}
 	f := os.NewFile(uintptr(fd), p)
 	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return "file-unstatted"
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return "not-regular:" + strconv.FormatUint(uint64(st.Mode&unix.S_IFMT), 8)
+	}
+	if st.Size > MaxHashed {
+		return statSig(&st)
+	}
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, MaxHashed+1))
 	if err != nil {
 		return "file-unread"
 	}
 	if n > MaxHashed {
-		return statSig(st)
+		return statSig(&st)
 	}
 	return "file:" + hex.EncodeToString(h.Sum(nil))
 }
@@ -239,8 +294,15 @@ func statSig(st *unix.Stat_t) string {
 		strconv.FormatInt(st.Mtim.Nano(), 10) + ":" + strconv.FormatInt(st.Ctim.Nano(), 10)
 }
 
-func dirSig(p string) string {
-	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+// dirSig is the names in the folder at p (a link to a folder is followed
+// where follow). A listing cut at its limit is never the same twice, so it
+// counts as changed (chosen; not in the spec).
+func dirSig(p string, follow bool) string {
+	flags := unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
+	if !follow {
+		flags |= unix.O_NOFOLLOW
+	}
+	fd, err := unix.Open(p, flags, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return "absent"
@@ -252,6 +314,9 @@ func dirSig(p string) string {
 	names, err := f.Readdirnames(maxNames)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "dir-unread"
+	}
+	if len(names) >= maxNames {
+		return "dir-cut:" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	}
 	sort.Strings(names)
 	h := sha256.New()

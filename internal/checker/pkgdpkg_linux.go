@@ -386,6 +386,7 @@ func (d *Dpkg) quiet() error {
 		return errUnread
 	}
 	defer unix.Close(dfd)
+	readlog.DirAtName(dfd, "updates") // noted before it is opened: an absent one that appears is a change
 	ufd, err := unix.Openat(dfd, "updates", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {

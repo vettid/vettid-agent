@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -123,4 +124,261 @@ func TestAtNames(t *testing.T) {
 		t.Errorf("%v", got)
 	}
 	l.Stop()
+}
+
+// The mode, owner and group of what was read are part of what was seen.
+func TestModeIsPartOfTheSignature(t *testing.T) {
+	d := t.TempDir()
+	f, dir := filepath.Join(d, "f"), filepath.Join(d, "d")
+	write(t, f, "x")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	l := Start()
+	defer l.Stop()
+	File(f)
+	Dir(dir)
+	Entry(f)
+	if len(l.Changed()) != 0 {
+		t.Fatal(l.Changed())
+	}
+	if err := os.Chmod(f, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Changed(); len(got) != 3 {
+		t.Errorf("%v", got)
+	}
+	if os.Geteuid() == 0 {
+		g := filepath.Join(d, "g")
+		write(t, g, "y")
+		l2 := Start()
+		defer l2.Stop()
+		File(g)
+		if err := os.Chown(g, 12345, 12345); err != nil {
+			t.Fatal(err)
+		}
+		if got := l2.Changed(); !slices.Equal(got, []string{g}) {
+			t.Errorf("an owner change: %v", got)
+		}
+	}
+}
+
+// A file over MaxHashed is known by its size, inode and times, and its ctime
+// too: the same size and mtime put back by utimes is still a change.
+func TestBigFileIsKnownByItsStatIncludingCtime(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "big")
+	if err := os.WriteFile(f, make([]byte, MaxHashed+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := Start()
+	defer l.Stop()
+	File(f)
+	if len(l.Changed()) != 0 {
+		t.Fatal(l.Changed())
+	}
+	// same size, same mtime, other content: only the ctime tells
+	fh, err := os.OpenFile(f, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh.WriteAt([]byte{1}, 5); err != nil {
+		t.Fatal(err)
+	}
+	fh.Close()
+	mt := st.ModTime()
+	if err := os.Chtimes(f, mt, mt); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Changed(); !slices.Equal(got, []string{f}) {
+		t.Errorf("a big file rewritten with its times put back: %v", got)
+	}
+}
+
+// An error and an absence are not the same state: a path that is absent and
+// appears is a change, and a lookup that fails for another reason is its own
+// state, neither absent nor a file.
+func TestErrorAgainstAbsence(t *testing.T) {
+	d := t.TempDir()
+	a := filepath.Join(d, "a")
+	l := Start()
+	defer l.Stop()
+	File(a)
+	if len(l.Changed()) != 0 {
+		t.Fatal(l.Changed())
+	}
+	write(t, a, "now there")
+	if got := l.Changed(); !slices.Equal(got, []string{a}) {
+		t.Errorf("an absence then a file: %v", got)
+	}
+	long := filepath.Join(d, strings.Repeat("x", 300)) // ENAMETOOLONG: not ENOENT
+	sig := sigOf(kFile, long)
+	if sig == "absent" || !strings.HasPrefix(sig, "error:") {
+		t.Errorf("a failed lookup: %q", sig)
+	}
+	if sigOf(kFile, filepath.Join(d, "nope")) == sig {
+		t.Error("an error is the same as an absence")
+	}
+}
+
+// A link that is followed: the content of what it leads to is noted, and the
+// target changes too.
+func TestFollowedLinkContentAndTarget(t *testing.T) {
+	d := t.TempDir()
+	t1, t2, ln := filepath.Join(d, "t1"), filepath.Join(d, "t2"), filepath.Join(d, "ln")
+	write(t, t1, "one")
+	write(t, t2, "one")
+	if err := os.Symlink("t1", ln); err != nil {
+		t.Fatal(err)
+	}
+	l := Start()
+	defer l.Stop()
+	FollowFile(ln)
+	write(t, t1, "two")
+	if got := l.Changed(); !slices.Equal(got, []string{ln}) {
+		t.Errorf("the content behind a followed link: %v", got)
+	}
+	write(t, t1, "one")
+	if len(l.Changed()) != 0 {
+		t.Fatalf("%v", l.Changed())
+	}
+	if err := os.Remove(ln); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("t2", ln); err != nil { // another file with the same content
+		t.Fatal(err)
+	}
+	if got := l.Changed(); !slices.Equal(got, []string{ln}) {
+		t.Errorf("the link's target: %v", got)
+	}
+}
+
+// A folder is noted by its names, not by their number: a file renamed in it
+// is a change.
+func TestFolderNamesNotJustTheirNumber(t *testing.T) {
+	d := t.TempDir()
+	write(t, filepath.Join(d, "a"), "")
+	write(t, filepath.Join(d, "b"), "")
+	l := Start()
+	defer l.Stop()
+	Dir(d)
+	if err := os.Rename(filepath.Join(d, "a"), filepath.Join(d, "c")); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Changed(); !slices.Equal(got, []string{d}) {
+		t.Errorf("%v", got)
+	}
+}
+
+// A link to a folder is followed for its listing: a name added behind the
+// link is a change.
+func TestFolderBehindALink(t *testing.T) {
+	d := t.TempDir()
+	real := filepath.Join(d, "real")
+	if err := os.Mkdir(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ln := filepath.Join(d, "ln")
+	if err := os.Symlink("real", ln); err != nil {
+		t.Fatal(err)
+	}
+	l := Start()
+	defer l.Stop()
+	Dir(ln)
+	write(t, filepath.Join(real, "new"), "")
+	if got := l.Changed(); !slices.Equal(got, []string{ln}) {
+		t.Errorf("%v", got)
+	}
+}
+
+// Anything that is not a regular file is not read: a FIFO does not block the
+// look at it, and one swapped for a file is a change.
+func TestNotRegularIsNotRead(t *testing.T) {
+	d := t.TempDir()
+	p := filepath.Join(d, "p")
+	if err := unix.Mkfifo(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := Start()
+	defer l.Stop()
+	File(p)
+	FollowFile(p)
+	if len(l.Changed()) != 0 {
+		t.Fatalf("%v", l.Changed())
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	write(t, p, "x")
+	if len(l.Changed()) == 0 {
+		t.Error("a FIFO swapped for a file")
+	}
+}
+
+// A listing cut at its limit is never the same twice: it counts as changed.
+func TestCutListingIsChanged(t *testing.T) {
+	old := maxNames
+	maxNames = 3
+	defer func() { maxNames = old }()
+	d := t.TempDir()
+	for _, n := range []string{"a", "b", "c", "d"} {
+		write(t, filepath.Join(d, n), "")
+	}
+	l := Start()
+	defer l.Stop()
+	Dir(d)
+	if got := l.Changed(); !slices.Equal(got, []string{d}) {
+		t.Errorf("%v", got)
+	}
+}
+
+// A descriptor whose path can't be read can't be noted, which counts as a
+// change: a folder that was removed while it was open is one. A folder name
+// looked up before it is opened is noted by its absence.
+func TestDescriptorWithoutAPathIsChanged(t *testing.T) {
+	d := t.TempDir()
+	sub := filepath.Join(d, "gone")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(sub, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if err := os.Remove(sub); err != nil {
+		t.Fatal(err)
+	}
+	l := Start()
+	DirAt(fd)
+	FileAt(fd, "x")
+	got := l.Changed()
+	l.Stop()
+	if !slices.Equal(got, []string{UnnotedPath}) {
+		t.Errorf("%v", got)
+	}
+	l2 := Start()
+	defer l2.Stop()
+	pfd, err := unix.Open(d, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(pfd)
+	DirAtName(pfd, "updates")
+	if len(l2.Changed()) != 0 {
+		t.Fatal(l2.Changed())
+	}
+	if err := os.Mkdir(filepath.Join(d, "updates"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := l2.Changed(); !slices.Equal(got, []string{filepath.Join(d, "updates")}) {
+		t.Errorf("an absent folder that appears: %v", got)
+	}
 }

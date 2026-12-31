@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // The scan's constants. The batch of 4,096 gids and the two minutes for the
@@ -253,6 +254,7 @@ func LoadSubgid(subgid, passwd string, uid uint32) (SubgidState, error) {
 	}
 	var acc *admincheck.Accounts
 	if hasLine {
+		readlog.FollowFile(passwd) // the accounts the ranges are matched to
 		pw, err := readBounded(passwd, MaxSubgid)
 		if err != nil {
 			return SubgidState{}, subgidErr(ScanReasonUnread, "the account file can't be read")

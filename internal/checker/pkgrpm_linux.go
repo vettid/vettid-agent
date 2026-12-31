@@ -816,6 +816,7 @@ func (r *Rpm) lookup(ctx context.Context, paths []string) (map[string]PkgEntry, 
 func (r *Rpm) canon() func(string) string {
 	var pre []string
 	for a := range mergedAliases {
+		readlog.Entry(r.real(a))
 		if t, err := os.Readlink(r.real(a)); err == nil && t == "usr"+a {
 			pre = append(pre, a+"/")
 		}

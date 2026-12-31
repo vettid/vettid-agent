@@ -281,6 +281,7 @@ func (d *digester) hashFile(p string) (sum string, ok bool, err error) {
 func resolveTarget(p, target string) (string, error) {
 	cur := "/"
 	if !path.IsAbs(target) {
+		readlog.Entry(path.Dir(p)) // the folder the target is taken from
 		fd, err := unix.Open(path.Dir(p), unix.O_PATH|unix.O_DIRECTORY|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return "", err
@@ -303,6 +304,7 @@ func resolveTarget(p, target string) (string, error) {
 			cur = path.Dir(cur)
 		default:
 			cur = path.Join(cur, e)
+			readlog.Entry(cur) // whether a step is a link decides the answer
 			var st unix.Stat_t
 			if unix.Lstat(cur, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
 				sawLink = true
