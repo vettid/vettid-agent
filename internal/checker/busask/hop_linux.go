@@ -473,6 +473,12 @@ func (h *Hop) findWaiting(ctx context.Context, sd Systemd, unit string, uid uint
 		}
 		now := time.Now()
 		if !now.Before(until) {
+			// At the Start's own deadline it is a time error, whichever of
+			// the context's timer and this clock read comes first; only the
+			// poll's own bound, ended with time left, is "no pid".
+			if d, ok := ctx.Deadline(); ok && !now.Before(d) {
+				return 0, hopErr(checker.CodeHopTime)
+			}
 			return 0, hopErr(checker.CodeHopPidCount)
 		}
 		if !now.Before(nextLook) {

@@ -821,3 +821,29 @@ func TestHopPidMustBeThisPassesWaitingUnit(t *testing.T) {
 		r.checkEnded(t)
 	}
 }
+
+// lateCtx is a context whose deadline has passed while its own timer has not
+// yet ended it: the order in which a real clock and a context's timer can be
+// seen.
+type lateCtx struct {
+	context.Context
+	d time.Time
+}
+
+func (c lateCtx) Deadline() (time.Time, bool) { return c.d, true }
+
+// The poll that reaches Start's own deadline is a time error even before the
+// context says it ended; only the poll's own bound, ended with time left, is
+// "no pid".
+func TestHopPollAtTheDeadlineIsATimeError(t *testing.T) {
+	r := newRig(t)
+	past := time.Now().Add(-time.Millisecond)
+	_, err := r.h.findWaiting(lateCtx{context.Background(), past}, r.sd, "u.service", uid1, "0123456789abcdef0123456789abcdef", past)
+	if HopCode(err) != checker.CodeHopTime {
+		t.Errorf("at the deadline: %v", err)
+	}
+	_, err = r.h.findWaiting(lateCtx{context.Background(), time.Now().Add(time.Hour)}, r.sd, "u.service", uid1, "0123456789abcdef0123456789abcdef", past)
+	if HopCode(err) != checker.CodeHopPidCount {
+		t.Errorf("at the poll's own bound: %v", err)
+	}
+}
