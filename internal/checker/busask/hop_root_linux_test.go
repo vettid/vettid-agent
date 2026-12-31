@@ -663,7 +663,9 @@ func TestRootHopMemberDropins(t *testing.T) {
 		// program that is not the waiting program costs the whole 5 s bound
 		// of the wait for it
 		{"a long ExecStartPre", "[Service]\nExecStartPre=/bin/sleep 60\n", "any", 12 * time.Second},
-		{"another slice", "[Service]\nSlice=vettid-test.slice\n", checker.CodeHopPidCount, 9 * time.Second},
+		// no pid within the bound: "no pid", or a time error when a read or the
+		// state lookup of the last round comes back after the bound
+		{"another slice", "[Service]\nSlice=vettid-test.slice\n", "bound", 9 * time.Second},
 		{"the condition fails", "[Unit]\nConditionPathExists=/nonexistent-for-the-test\n", checker.CodeHop, 8 * time.Second},
 		{"another program, no run limit", "[Service]\nExecStart=\nExecStart=/bin/sleep 600\nRuntimeMaxSec=infinity\n", "", 8 * time.Second},
 		{"restarts at once", "[Service]\nExecStart=\nExecStart=/bin/true\nRestart=always\nRestartSec=50ms\nType=simple\n", "any", 8 * time.Second},
@@ -690,7 +692,11 @@ func TestRootHopMemberDropins(t *testing.T) {
 			}
 		default:
 			t.Logf("%s: code %s after %v", c.name, HopCode(err), d)
-			if c.code != "any" && HopCode(err) != c.code {
+			if c.code == "bound" {
+				if hc := HopCode(err); hc != checker.CodeHopPidCount && hc != checker.CodeHopTime {
+					t.Errorf("%s: code %q, want %q or %q", c.name, hc, checker.CodeHopPidCount, checker.CodeHopTime)
+				}
+			} else if c.code != "any" && HopCode(err) != c.code {
 				t.Errorf("%s: code %q, want %q", c.name, HopCode(err), c.code)
 			}
 			if HopCode(err) == "" {
