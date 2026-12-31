@@ -386,3 +386,31 @@ func TestAltWatchedNotesTheUnitAndItsLink(t *testing.T) {
 		t.Errorf("%v", got)
 	}
 }
+
+// The subgid scan notes the account file by each line's name, uid and gid:
+// a member's own real name changed during a pass is no change of what was read.
+func TestSubgidScanIgnoresARealNameChange(t *testing.T) {
+	d := realPath(t, t.TempDir())
+	sg, pw := filepath.Join(d, "subgid"), filepath.Join(d, "passwd")
+	if err := os.WriteFile(sg, []byte("member:100000:65536\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pw, []byte("member:x:1000:1000:Old:/home/member:/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := Start0(t)
+	defer l.Stop()
+	_, _ = LoadSubgid(sg, pw, 1000)
+	if err := os.WriteFile(pw, []byte("member:x:1000:1000:A New Name:/home/member:/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Changed(); len(got) != 0 {
+		t.Errorf("%v", got)
+	}
+	if err := os.WriteFile(pw, []byte("member:x:1001:1000:A New Name:/home/member:/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Changed(); !slices.Contains(got, pw) {
+		t.Errorf("%v", got)
+	}
+}
