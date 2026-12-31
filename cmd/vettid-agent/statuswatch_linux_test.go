@@ -112,7 +112,7 @@ func TestStatusPolicyWatchRecoveryQuotesEveryName(t *testing.T) {
 		inactive, disabled = u, ""
 		var out, errOut bytes.Buffer
 		c := statusPolicyWatch(&out, &errOut)
-		want := "The policy check's watch " + u + " is not active; a change it watches may start no check. To start it again run `systemctl reset-failed '" + u + "'` and then `systemctl start '" + u + "'`.\n" +
+		want := "The policy check's watch " + u + " is not active; a change it watches may start no check. To start it again run `systemctl reset-failed '" + u + "'; systemctl start '" + u + "'` (the first fails for a unit that is not loaded, which is all right).\n" +
 			"Changes made while a watch was down started no check. To check now run `systemctl start vettid-policycheck.service`.\n"
 		if c != 1 || out.String() != want {
 			t.Fatalf("%d\n%q\nwant\n%q", c, out.String(), want)
@@ -125,5 +125,27 @@ func TestStatusPolicyWatchRecoveryQuotesEveryName(t *testing.T) {
 	want := "The policy check's watch " + units[1] + " is not enabled; it will not come up again at boot. To enable it run `systemctl enable '" + units[1] + "'`.\n"
 	if c != 1 || out.String() != want {
 		t.Errorf("%d %q", c, out.String())
+	}
+}
+
+// A template that can't be looked at for another reason than its not being
+// there is not "not installed": it is said, and the status does not succeed.
+func TestStatusPolicyWatchTemplateLookupError(t *testing.T) {
+	root := t.TempDir()
+	oldHost, oldElev := statusWatchHost, statusWatchElevated
+	t.Cleanup(func() { statusWatchHost, statusWatchElevated = oldHost, oldElev })
+	statusWatchElevated = func() bool { return true }
+	statusWatchHost = install.Host{Root: root, Run: func(string, ...string) error { return errors.New("inactive") }}
+	// a file where the unit folder should be: Lstat of the template is ENOTDIR
+	if err := os.MkdirAll(filepath.Join(root, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "etc/systemd"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	c := statusPolicyWatch(&out, &errOut)
+	if c != 1 || !strings.Contains(errOut.String(), "could not be looked at") || !strings.Contains(out.String(), "is not active") {
+		t.Errorf("%d %q %q", c, out.String(), errOut.String())
 	}
 }

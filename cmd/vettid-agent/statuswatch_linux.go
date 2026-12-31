@@ -3,8 +3,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 
@@ -33,7 +35,8 @@ func shellQuote(s string) string {
 // named, with exit status 1 (the wording is chosen; not in the spec, which
 // names the recovery of a failed watch: `systemctl reset-failed` on the unit,
 // then `systemctl start`). A unit that is not active gets that recovery, with
-// its name in single quotes, and then the pass is started by hand
+// its name in single quotes, as `reset-failed ...; start ...` (reset-failed
+// fails for a unit that is not loaded, as an instance not yet started is), and then the pass is started by hand
 // (`systemctl start vettid-policycheck.service`), since a change made while
 // the watch was down started none; a unit that is not enabled gets
 // `systemctl enable`. An error in one lookup is said and the others still
@@ -43,10 +46,15 @@ func statusPolicyWatch(stdout, stderr io.Writer) int {
 	if !statusWatchElevated() {
 		return 0
 	}
-	if _, err := os.Lstat(statusWatchHost.Root + install.UnitDir + "/" + install.PolicyCheckWatchTemplate); err != nil {
-		return 0
-	}
 	code := 0
+	if _, err := os.Lstat(statusWatchHost.Root + install.UnitDir + "/" + install.PolicyCheckWatchTemplate); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0 // not installed
+		}
+		// another error is no answer: it is said, and the units are still asked
+		fmt.Fprintf(stderr, "vettid-agent status: the policy check's watch template could not be looked at: %v\n", err)
+		code = 1
+	}
 	down, err := install.PolicyWatchInactive(statusWatchHost)
 	if err != nil {
 		fmt.Fprintf(stderr, "vettid-agent status: the policy check's watch units could not all be looked at: %v\n", err)
@@ -60,7 +68,7 @@ func statusPolicyWatch(stdout, stderr io.Writer) int {
 	stdout = share.DisplayWriter(stdout)
 	for _, u := range down {
 		q := shellQuote(u)
-		fmt.Fprintf(stdout, "The policy check's watch %s is not active; a change it watches may start no check. To start it again run `systemctl reset-failed %s` and then `systemctl start %s`.\n", u, q, q)
+		fmt.Fprintf(stdout, "The policy check's watch %s is not active; a change it watches may start no check. To start it again run `systemctl reset-failed %s; systemctl start %s` (the first fails for a unit that is not loaded, which is all right).\n", u, q, q)
 		code = 1
 	}
 	for _, u := range off {

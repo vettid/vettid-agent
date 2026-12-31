@@ -164,6 +164,39 @@ func TestRemoveCheckerTakesAwayEveryInstance(t *testing.T) {
 	}
 }
 
+// An instance that systemd has loaded and running, which is neither in this
+// build's list nor enabled (one started by hand), is stopped and disabled by
+// the last uninstall too.
+func TestRemoveCheckerStopsALoadedInstanceThatIsNeitherListedNorEnabled(t *testing.T) {
+	f := newFakeHost(t)
+	if _, err := AddChecker(f.Host, "work"); err != nil {
+		t.Fatal(err)
+	}
+	loaded := `vettid-policycheck-watch@usr-libexec-by\x2dhand.path`
+	f.Out = func(name string, args ...string) ([]byte, error) {
+		if name == "systemctl" && args[0] == "list-units" {
+			return []byte("  " + loaded + " loaded active waiting VettID agent policy check trigger\n"), nil
+		}
+		return nil, nil
+	}
+	f.calls = nil
+	if err := RemoveChecker(f.Host, "work"); err != nil {
+		t.Fatal(err)
+	}
+	stopped, disabled := false, false
+	for _, c := range f.calls {
+		if c == "systemctl stop -- "+loaded {
+			stopped = true
+		}
+		if strings.HasPrefix(c, "systemctl disable --") && strings.Contains(c, loaded) {
+			disabled = true
+		}
+	}
+	if !stopped || !disabled {
+		t.Errorf("stopped %v disabled %v:\n%s", stopped, disabled, strings.Join(f.calls, "\n"))
+	}
+}
+
 // The elevated status names each watch unit that is not active.
 func TestPolicyWatchInactive(t *testing.T) {
 	f := newFakeHost(t)

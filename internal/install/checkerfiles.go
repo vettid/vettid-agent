@@ -33,6 +33,9 @@ type Host struct {
 	// Run runs a command (systemctl or systemd-tmpfiles) and gives its
 	// error; nil runs the real one, found in a fixed list of folders.
 	Run func(name string, args ...string) error
+	// Out runs a command and gives its output; nil runs the real one where
+	// Run is nil, and gives no output where Run is a test's.
+	Out func(name string, args ...string) ([]byte, error)
 }
 
 func (h Host) path(p string) string { return filepath.Join(h.Root, p) }
@@ -55,6 +58,47 @@ func (h Host) run(name string, args ...string) error {
 		}
 	}
 	return fmt.Errorf("%s not found", name)
+}
+
+// output is the standard output of a command.
+func (h Host) output(name string, args ...string) ([]byte, error) {
+	if h.Out != nil {
+		return h.Out(name, args...)
+	}
+	if h.Run != nil {
+		return nil, nil
+	}
+	for _, d := range []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
+		p := filepath.Join(d, name)
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			c := exec.Command(p, args...)
+			c.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"}
+			out, err := c.Output()
+			if err != nil {
+				return nil, fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+			}
+			return out, nil
+		}
+	}
+	return nil, fmt.Errorf("%s not found", name)
+}
+
+// loadedWatchUnits are the instances of the watch template that systemd has
+// loaded, whether enabled or not, listed or not: an instance started by hand
+// is neither in a .wants folder nor in this build's list, and runs.
+func (h Host) loadedWatchUnits() ([]string, error) {
+	out, err := h.output("systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager", PolicyCheckWatchPrefix+"*")
+	if err != nil {
+		return nil, err
+	}
+	var units []string
+	for _, ln := range strings.Split(string(out), "\n") {
+		f := strings.Fields(ln)
+		if len(f) > 0 && strings.HasPrefix(f[0], PolicyCheckWatchPrefix) && strings.HasSuffix(f[0], ".path") {
+			units = append(units, f[0])
+		}
+	}
+	return units, nil
 }
 
 // writeFile writes a root-readable file through a temporary file and a
@@ -284,7 +328,11 @@ func (h Host) allWatchUnits() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, u := range more {
+	loaded, err := h.loadedWatchUnits()
+	if err != nil {
+		return nil, err
+	}
+	for _, u := range append(more, loaded...) {
 		if !slices.Contains(units, u) {
 			units = append(units, u)
 		}
