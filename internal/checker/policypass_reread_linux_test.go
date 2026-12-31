@@ -563,3 +563,33 @@ func TestPassFirstMarkerThatFailsRemovesTheRecordBeforeAnyWrite(t *testing.T) {
 		}
 	}
 }
+
+// RUNTIME §11.4: the pairings whose lock is free are written first; a lock
+// that stays held does not use up the late time before the others. The
+// oldest pairing's lock is held for good and the pass's deadline passes
+// before the writes: the second pairing is still written, as the result.
+func TestPassFreeLocksAreWrittenBeforeALockedOneUsesTheTime(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo", "charlie")
+	p.seed("alpha", bootA, 100, 100) // the oldest: first in the order
+	p.seed("bravo", bootA, 200, 200)
+	p.seed("charlie", bootA, 300, 300)
+	p.env.PassTime = time.Second
+	p.env.LateTime = 400 * time.Millisecond
+	p.env.LockWait = 30 * time.Second
+	p.env.BeforeWrites = func(ctx context.Context) { <-ctx.Done() }
+	p.hold("alpha")
+	started := time.Now()
+	sum := p.run()
+	for _, n := range []string{"bravo", "charlie"} {
+		got, ok := p.admin(n)
+		if !ok || got.Result != ResultClear || !slices.Contains(sum.Written, n) {
+			t.Errorf("%s: %v %+v written %v", n, ok, got, sum.Written)
+		}
+	}
+	if slices.Contains(sum.Written, "alpha") {
+		t.Errorf("a held lock was written over: %v", sum.Written)
+	}
+	if d := time.Since(started); d > 1400*time.Millisecond+2*time.Second {
+		t.Errorf("took %v", d)
+	}
+}

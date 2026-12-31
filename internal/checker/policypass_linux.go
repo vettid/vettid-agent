@@ -722,23 +722,66 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 	}
 	// A result that is finished is written even if the pass's deadline
 	// comes first: under the late time's one end, not dropped (chosen; not
-	// in the spec).
+	// in the spec). The pairings whose lock is free are written first (a try
+	// with no wait), and then the locked ones are tried again round by round,
+	// so that a lock that stays held does not use up the time before the
+	// others are written.
+	var busy []result
 	for _, r := range results {
 		if root.Err() != nil {
 			return true, false
 		}
-		o := e.write(ctx, r.p, r.g, e.lockWait(), sum)
+		o := e.write(ctx, r.p, r.g, 0, sum)
 		if o == outDeadline {
-			// the pass's time ran out first: this result is finished, and
-			// is written under the late time's end
 			lc, lcancel := e.lateCtx(root)
-			o = e.write(lc, r.p, r.g, e.lockWait(), sum)
+			o = e.write(lc, r.p, r.g, 0, sum)
 			lcancel()
 		}
 		switch o {
+		case outBusy:
+			busy = append(busy, r)
 		case outDeadline:
 			*late = append(*late, r.p)
 		case outFailed:
+			failed = true
+		}
+	}
+	drain := func(c context.Context, busy []result) []result {
+		for len(busy) > 0 && c.Err() == nil {
+			var left []result
+			for _, r := range busy {
+				switch e.write(c, r.p, r.g, 0, sum) {
+				case outBusy, outDeadline:
+					left = append(left, r)
+				case outFailed:
+					failed = true
+				}
+			}
+			busy = left
+			if len(busy) > 0 && e.Wait(c, lockRetry) != nil {
+				break
+			}
+		}
+		return busy
+	}
+	if len(busy) > 0 {
+		pc, cancel := context.WithTimeout(ctx, e.lockWait())
+		busy = drain(pc, busy)
+		cancel()
+	}
+	if len(busy) > 0 && ctx.Err() != nil {
+		lc, cancel := e.lateCtx(root)
+		busy = drain(lc, busy)
+		cancel()
+	}
+	for _, r := range busy {
+		if ctx.Err() != nil {
+			*late = append(*late, r.p) // no time was left for it
+			continue
+		}
+		// the lock stayed held for the whole wait: a failed write, as when
+		// the wait is made in one go
+		if e.write(ctx, r.p, r.g, time.Millisecond, sum) == outFailed {
 			failed = true
 		}
 	}
