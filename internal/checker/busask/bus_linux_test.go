@@ -356,6 +356,39 @@ func TestDecodeUint32Prop(t *testing.T) {
 	}
 }
 
+type displayRow struct {
+	ID   string
+	Path dbus.ObjectPath
+}
+
+func TestDecodeDisplayProp(t *testing.T) {
+	for name, c := range map[string]struct {
+		row  displayRow
+		want string
+	}{
+		"a session": {displayRow{"c2", "/org/freedesktop/login1/session/_3c2"}, "c2"},
+		"none":      {displayRow{"", "/"}, ""},
+	} {
+		if got, err := decodeDisplayProp(roundTrip(t, dbus.MakeVariant(c.row))); err != nil || got != c.want {
+			t.Errorf("%s: %q %v", name, got, err)
+		}
+	}
+	for name, body := range map[string][]any{
+		"an id with no path": {dbus.MakeVariant(displayRow{"c2", "/"})},
+		"a path with no id":  {dbus.MakeVariant(displayRow{"", "/org/freedesktop/login1/session/_3c2"})},
+		"a path elsewhere":   {dbus.MakeVariant(displayRow{"c2", "/org/freedesktop/login1/user/_1000"})},
+		"a bad id":           {dbus.MakeVariant(displayRow{"c 2", "/org/freedesktop/login1/session/_3c2"})},
+		"a string":           {dbus.MakeVariant("c2")},
+		"not a variant":      {displayRow{"", "/"}},
+		"none":               nil,
+		"a struct of three":  {dbus.MakeVariant(struct{ A, B, C string }{"c2", "", ""})},
+	} {
+		if _, err := decodeDisplayProp(roundTrip(t, body...)); !errors.Is(err, ErrBadReply) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 // A long description (a translation) is allowed; a long id or annotation is
 // not.
 func TestActionTextLimits(t *testing.T) {

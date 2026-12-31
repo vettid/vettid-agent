@@ -98,6 +98,9 @@ type Bus interface {
 	SessionLeader(ctx context.Context, s Session) (uint32, error)
 	// UserActive is whether logind's State for the uid is "active".
 	UserActive(ctx context.Context, uid uint32) (bool, error)
+	// UserDisplay is the id of the member's display session, the User's
+	// Display property; "" when logind names none (or knows no such user).
+	UserDisplay(ctx context.Context, uid uint32) (string, error)
 	EnumerateActions(ctx context.Context) (map[string]admincheck.Action, error)
 	CheckAuthorization(ctx context.Context, s Subject, action string) (CheckReply, error)
 	Close()

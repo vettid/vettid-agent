@@ -33,6 +33,8 @@ type fakeBus struct {
 	class       func(s Session, n int) (string, error)
 	userActive  bool
 	userErr     error
+	display     func(n int) (string, error) // the nth read (from 0) of the display session; nil: none
+	displayCall int
 	actions     map[string]admincheck.Action
 	actionsErr  error
 	check       func(s Subject, action string) (CheckReply, error)
@@ -84,6 +86,16 @@ func (b *fakeBus) SessionLeader(context.Context, Session) (uint32, error) {
 	return b.leader, nil
 }
 func (b *fakeBus) UserActive(context.Context, uint32) (bool, error) { return b.userActive, b.userErr }
+func (b *fakeBus) UserDisplay(context.Context, uint32) (string, error) {
+	b.mu.Lock()
+	n := b.displayCall
+	b.displayCall++
+	b.mu.Unlock()
+	if b.display == nil {
+		return "", nil
+	}
+	return b.display(n)
+}
 func (b *fakeBus) EnumerateActions(context.Context) (map[string]admincheck.Action, error) {
 	return b.actions, b.actionsErr
 }

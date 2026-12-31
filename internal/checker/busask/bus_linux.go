@@ -296,6 +296,65 @@ func (b *dbusBus) UserActive(ctx context.Context, uid uint32) (bool, error) {
 	return state == "active", nil
 }
 
+// UserDisplay reads the User's Display property (the session logind names
+// as the member's display session) of the member's logind user. A uid logind
+// doesn't know is signed in nowhere, "" too.
+func (b *dbusBus) UserDisplay(ctx context.Context, uid uint32) (string, error) {
+	body, err := b.call(ctx, loginName, loginPath, loginManager+".GetUser", dbus.FlagNoAutoStart, uid)
+	if err != nil {
+		if errors.Is(err, ErrNoSuchUser) {
+			return "", nil
+		}
+		return "", err
+	}
+	if len(body) != 1 {
+		return "", ErrBadReply
+	}
+	p, ok := body[0].(dbus.ObjectPath)
+	if !ok || !strings.HasPrefix(string(p), userPfx) || !dbus.ObjectPath(p).IsValid() {
+		return "", ErrBadReply
+	}
+	body, err = b.call(ctx, loginName, string(p), propsGet, dbus.FlagNoAutoStart, "org.freedesktop.login1.User", "Display")
+	if err != nil {
+		if err = vanished(err, ErrNoSuchUser); errors.Is(err, ErrNoSuchUser) {
+			return "", nil
+		}
+		return "", err
+	}
+	return decodeDisplayProp(body)
+}
+
+// decodeDisplayProp is Properties.Get's reply for the User's Display, `(so)`:
+// the session's id and path, or "" and "/" for none.
+func decodeDisplayProp(body []any) (string, error) {
+	if len(body) != 1 {
+		return "", ErrBadReply
+	}
+	v, ok := body[0].(dbus.Variant)
+	if !ok {
+		return "", ErrBadReply
+	}
+	r, ok := v.Value().([]any)
+	if !ok || len(r) != 2 {
+		return "", ErrBadReply
+	}
+	id, ok1 := r[0].(string)
+	path, ok2 := r[1].(dbus.ObjectPath)
+	if !ok1 || !ok2 {
+		return "", ErrBadReply
+	}
+	if id == "" {
+		if path != "/" {
+			return "", ErrBadReply
+		}
+		return "", nil
+	}
+	if !okSessionID(id) || !strings.HasPrefix(string(path), sessionPfx) || !path.IsValid() || len(path) > 256 {
+		return "", ErrBadReply
+	}
+	return id, nil
+}
+
 func (b *dbusBus) EnumerateActions(ctx context.Context) (map[string]admincheck.Action, error) {
 	body, err := b.call(ctx, polkitName, polkitPath, polkitIface+".EnumerateActions", dbus.FlagNoAutoStart, "")
 	if err != nil {
