@@ -357,7 +357,8 @@ var errTooMany = errors.New("too many entries")
 
 // readRegularFile reads a file of at most limit bytes, following links,
 // without blocking: it is opened with O_NONBLOCK and must be a regular file
-// (a FIFO or a device is an error, never a hang).
+// (a FIFO or a device is an error, never a hang). Of a chain of links the
+// first link and the final file are noted (readlog.FollowFile), not each step.
 func readRegularFile(p string, limit int64) ([]byte, error) {
 	readlog.FollowFile(p)
 	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)

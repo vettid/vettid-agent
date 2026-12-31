@@ -93,7 +93,10 @@ func (l *Log) Len() int {
 func File(p string) { note1(kFile, p) }
 
 // FollowFile is File for a reader that follows links: where p is a link, the
-// content of the file it leads to is noted too.
+// content of the file it leads to is noted too. Of a chain of links only the
+// first link and the final file are noted, not each step between them: a step
+// in the middle that is changed to lead to the same file is not seen (chosen;
+// not in the spec).
 func FollowFile(p string) { note1(kFollow, p) }
 
 // Accounts notes the account file at p, to be read, by each line's name, uid
