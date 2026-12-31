@@ -22,7 +22,8 @@ var statusWatchElevated = func() bool { return os.Geteuid() == 0 }
 // watch units (AGENT-LINUX-RUNTIME §2): each instance of
 // vettid-policycheck-watch@.path, the request watch and the timer is asked
 // whether it is active, and each one that is not is named, with exit status 1
-// (the wording is chosen; not in the spec). Without the template's file
+// (the wording is chosen; not in the spec, which names the recovery of a failed
+// watch: `systemctl reset-failed` on the unit, then `systemctl start`). Without the template's file
 // nothing is installed and nothing is said; from an account that is not root's
 // nothing can be asked.
 func statusPolicyWatch(stdout, stderr io.Writer) int {
@@ -42,7 +43,7 @@ func statusPolicyWatch(stdout, stderr io.Writer) int {
 	}
 	stdout = share.DisplayWriter(stdout)
 	for _, u := range down {
-		fmt.Fprintf(stdout, "The policy check's watch %s is not active; a change it watches may start no check. Run `systemctl status %s`, and install again to start it.\n", u, u)
+		fmt.Fprintf(stdout, "The policy check's watch %s is not active; a change it watches may start no check. To start it again run `systemctl reset-failed %s` and then `systemctl start %s`.\n", u, u, u)
 	}
 	return 1
 }
