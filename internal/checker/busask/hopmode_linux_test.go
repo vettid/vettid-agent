@@ -350,3 +350,28 @@ func TestHopRunStopsTheUnitWhenTheCheckerIsGone(t *testing.T) {
 		t.Errorf("stopped %v", sd.stopped)
 	}
 }
+
+// A process that can't be made not dumpable ends the hop at once, with its
+// own code, having opened no bus and said nothing.
+func TestHopRunEndsWhenItCannotBeMadeUndumpable(t *testing.T) {
+	uid := os.Getuid()
+	sd := &userSD{fakeSD: newFakeSD()}
+	h, r, _ := hopRun(t, sd, uint32(uid), uid)
+	opened := false
+	h.Open = func(context.Context, uint32) (Systemd, error) { opened = true; return sd, nil }
+	h.Undumpable = func() error { return errors.New("denied") }
+	if c := h.Run(uint32(uid)); c != hopNoDump || opened || len(sd.started) != 0 {
+		t.Errorf("exit %d, bus opened %v, started %d", c, opened, len(sd.started))
+	}
+	_ = r.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if n, _ := r.Read(make([]byte, 8)); n != 0 {
+		t.Error("it said something")
+	}
+	// the call is made first, even for a hop that would refuse its uid
+	called := false
+	h2, _, _ := hopRun(t, sd, 0, uid)
+	h2.Undumpable = func() error { called = true; return nil }
+	if c := h2.Run(0); c != hopNoUID || !called {
+		t.Errorf("exit %d, called %v", c, called)
+	}
+}

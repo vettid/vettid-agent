@@ -33,6 +33,7 @@ const (
 	hopNoStart  = 4
 	hopNotReady = 5
 	hopNoReply  = 6
+	hopNoDump   = 7 // the process could not be made not dumpable
 )
 
 // HopWaitArgs is the waiting program's arguments in the unit mode (no
@@ -81,6 +82,9 @@ type HopRun struct {
 	// ID is the waiting unit's name's random part, chosen by the checker (a
 	// hop that picked its own would be the member's choice).
 	ID string
+	// Undumpable makes the process not dumpable; by default PR_SET_DUMPABLE=0
+	// (a seam of the tests).
+	Undumpable func() error
 	// StartBound is how long the member's manager has to run the waiting
 	// unit: WaitStartBound.
 	StartBound time.Duration
@@ -111,12 +115,24 @@ func waitUnitProps(exe string) []Prop {
 // member's (the same uid) can then not attach to it with ptrace or read its
 // memory while it holds the member's bus connection (chosen; not in the spec).
 func HopMain(uid uint32, id string, out *os.File) int {
-	_ = unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
 	return (&HopRun{Out: out, ID: id}).Run(uid)
 }
 
+// makeUndumpable is PR_SET_DUMPABLE=0.
+func makeUndumpable() error { return unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0) }
+
 // Run is the hop; it returns the exit code.
 func (r *HopRun) Run(told uint32) int {
+	// The first act: not dumpable (see HopMain). A call that fails ends the hop
+	// at once with hopNoDump, before any bus is opened; the checker then sees
+	// a hop that said nothing, "could not check".
+	dump := r.Undumpable
+	if dump == nil {
+		dump = makeUndumpable
+	}
+	if err := dump(); err != nil {
+		return hopNoDump
+	}
 	own := os.Getuid
 	if r.UID != nil {
 		own = r.UID
