@@ -102,13 +102,18 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 	if err != nil || f.Policy.Result == "" {
 		t.Fatalf("admin.json does not parse: %v", err)
 	}
-	// A pass that ran whole on a stock machine finds nothing: the policy part
-	// is clear, with the build recorded and no code. A sandbox fault (an
-	// unreadable folder, a deadline, a lock, a missing package record) has a
-	// code of its own and must not pass for it.
-	if f.Policy.Result != checker.ResultClear || len(f.Policy.Admin) != 0 || len(f.Policy.NotChecked) != 0 || f.Policy.Build == "" {
-		t.Errorf("the policy part: result %q, admin %v, not checked %v, build %q; want clear with a build", f.Policy.Result, f.Policy.Admin, f.Policy.NotChecked, f.Policy.Build)
+	// A pass that ran whole finds no administrator and records the build. The
+	// part is clear, or it is not checked for the one reason of the rules
+	// (policycheck:rules, with a verdict that is not "none": a desktop's stock
+	// rules.d files are rules the scan can find to matter or can't decide). A
+	// sandbox fault (an unreadable folder, a deadline, a lock, a missing
+	// package record) has a code of its own and must not pass for either.
+	clear := f.Policy.Result == checker.ResultClear && len(f.Policy.NotChecked) == 0
+	rules := f.Policy.Result == checker.ResultNotChecked && slices.Equal(f.Policy.NotChecked, []string{checker.CodePolicyRules}) && f.Policy.Rules.Verdict != checker.RulesNone
+	if len(f.Policy.Admin) != 0 || f.Policy.Build == "" || !clear && !rules {
+		t.Errorf("the policy part: result %q, admin %v, not checked %v, rules %+v, build %q", f.Policy.Result, f.Policy.Admin, f.Policy.NotChecked, f.Policy.Rules, f.Policy.Build)
 	}
+	t.Logf("the policy part: result %q, rules %+v", f.Policy.Result, f.Policy.Rules)
 	// the record has its end, and no marker is left
 	state := &checker.PassState{Chain: checker.StateChain()}
 	if rec, err := state.ReadRecord(); err != nil || !rec.Ended() {
