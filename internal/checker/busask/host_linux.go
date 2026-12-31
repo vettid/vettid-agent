@@ -35,7 +35,7 @@ type SysHost struct {
 	// Proc is the /proc folder ("/proc").
 	Proc string
 	// WaiterPath and WaiterArgs start the waiting program: by default
-	// /proc/self/exe, which is the very file of the checker, and WaitArgs.
+	// /proc/self/exe, the checker's own program, and WaitArgs.
 	WaiterPath string
 	WaiterArgs []string
 	// Groups gives the member's groups from the group database, the
@@ -264,9 +264,9 @@ func (w *childWaiter) Close() {
 // member's database groups (getgrouplist), its gid and uid, no capabilities,
 // in no session (the checker's own service is in none), in the checker's own cgroup, in a mode that only
 // waits; it sets NoNewPrivs itself and says when it has. The pid is then
-// confirmed here: the member's four uids, NoNewPrivs 1, no capabilities, the
-// very file of the checker's program, in no session and in the checker's own
-// cgroup. Close kills it and
+// confirmed here: the member's four uids, NoNewPrivs 1, no capabilities, in
+// no session and in the checker's own cgroup. Its program is not compared
+// with the checker's (see waiterOK). Close kills it and
 // reaps it, and the child also ends after WaitBound and when the checker
 // dies.
 func (h *SysHost) StartWaiter(uid uint32, ready time.Duration) (Waiter, error) {

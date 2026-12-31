@@ -26,8 +26,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The hop's exit codes. They tell the test and the journal nothing the
-// checker reads; the checker judges the reply and the unit's state alone.
+// The hop's exit codes. They tell the test and the journal what ended it;
+// the checker reads none of them: it finds the waiting process from its
+// unit's cgroup.procs and reads the hop unit's state, and the hop says
+// nothing to it.
 const (
 	hopOK       = 0
 	hopNoUID    = 2 // the uid it was told is not its own

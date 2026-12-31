@@ -97,9 +97,10 @@ func (h *Hop) proc() string {
 // of the member's (all four uids) that sat in the cgroup of the waiting unit
 // whose name the checker chose, at the moment Start looked, and had not yet
 // ended then (its pidfd was not readable). The program it runs, its
-// NoNewPrivs and its capabilities are not checked, nor is the unit's
+// NoNewPrivs and its capabilities are not checked here, nor is the unit's
 // properties or drop-ins; what the member runs there is the member's word.
-// C7g2b confirms the rest before it asks polkitd.
+// The caller confirms the rest through the pidfd (Host.ReadHop: NoNewPrivs,
+// no session, the cgroup, the uids) before and after it asks polkitd.
 type HopResult struct {
 	// Proc is the pid the hop named, with its start time, as described above.
 	Proc Proc
@@ -572,8 +573,8 @@ func (h *Hop) waitProgram(ctx context.Context, pid int, exe string, until time.T
 // the start time read again, then the status and the cgroup, and the pidfd
 // must still refer to a live process. A process of another uid, another
 // user's manager, the manager itself, another pass's waiting unit or a zombie
-// is refused. (The further
-// confirmations are C7g2b's.)
+// is refused. (The caller reads the rest through the pidfd, before and after
+// the question: Host.ReadHop.)
 func (h *Hop) confirm(pid int, uid uint32, id string) (Proc, *os.File, error) {
 	rd := func(name string) ([]byte, error) {
 		return h.read(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name), ProcBound(name))

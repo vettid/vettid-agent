@@ -59,9 +59,10 @@ type dbusBus struct {
 // OpenSystemBus connects, authenticates and says Hello, all under ctx: when
 // ctx ends the connection closes and every blocked call returns.
 //
-// The two calls that send a descriptor each use a connection of their own
-// that lives for that call (withDescriptors); every other connection doesn't
-// negotiate descriptor passing, this one included.
+// The one call that sends a descriptor, polkitd's CheckAuthorization with a
+// pidfd as the subject, uses a connection of its own that lives for that call
+// (withDescriptors); every other connection doesn't negotiate descriptor
+// passing, this one included. The hop's start passes none.
 func OpenSystemBus(ctx context.Context) (Bus, error) {
 	b, err := openBusAt(ctx, systemBusAddress, false)
 	if err != nil {

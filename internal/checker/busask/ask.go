@@ -230,8 +230,7 @@ type BusAsker struct {
 	// ManagerSubject asks the member's service-manager subject too
 	// (AGENT-LINUX-RUNTIME §11.4): a process of a transient unit of
 	// user@<uid>.service, reached by a hop (Host.StartManagerHop). Off by
-	// default. The policy-check oneshot, `install` and the elevated `status`
-	// are the callers that turn it on; no caller does yet.
+	// default; the checker oneshot's asker (newCheckerAsker) turns it on.
 	ManagerSubject bool
 
 	// mgrPlan is what this Ask does about the manager subject, from the
