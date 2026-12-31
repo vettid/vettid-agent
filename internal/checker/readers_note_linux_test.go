@@ -4,6 +4,7 @@ package checker
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/polkitscan"
 	"github.com/vettid/vettid-agent/internal/readlog"
@@ -36,7 +39,14 @@ type readerCase struct {
 // to a path it noted, and that path, over a tree under a fresh root; reset
 // puts the tree back as it was.
 func readerCases(t *testing.T) (cases []readerCase, reset func()) {
-	root := realPath(t, t.TempDir())
+	// a short path: a unix socket's path is limited to about 100 bytes, which
+	// the folder of a test with a long name does not leave room for
+	short, err := os.MkdirTemp("/tmp", "rc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(short) })
+	root := realPath(t, short)
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -64,9 +74,13 @@ func readerCases(t *testing.T) (cases []readerCase, reset func()) {
 			}, func() { must(os.Chmod(filepath.Join(root, "view"), 0o755)) }, filepath.Join(root, "view")},
 			{"a listed userdb socket", func() {
 				must(os.MkdirAll(filepath.Join(root, "sock"), 0o755))
-				if l, err := net.Listen("unix", filepath.Join(root, "sock/io.systemd.DynamicUser")); err == nil { // read again by the next run: it is there
+				l, err := net.Listen("unix", filepath.Join(root, "sock/io.systemd.DynamicUser"))
+				switch {
+				case err == nil: // read again by the next run: it is there
 					l.(*net.UnixListener).SetUnlinkOnClose(false)
 					defer l.Close()
+				case !errors.Is(err, unix.EADDRINUSE):
+					t.Fatalf("the socket can't be made: %v", err)
 				}
 				_ = sawSocket(filepath.Join(root, "sock"), "io.systemd.DynamicUser", []string{"io.systemd.DynamicUser"})
 			}, func() {
