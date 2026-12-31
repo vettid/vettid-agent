@@ -954,3 +954,38 @@ func stableSessions(t *testing.T, uid string) []string {
 	}
 	return last
 }
+
+// The program ends, or its time runs out, right after the start call went
+// out: nothing of root's stays (the units end by their own means), and what
+// the caller concludes is "could not check", never "not asked" and never a
+// result that was not made. The process cases end the caller at once after
+// the start begins; the others give Start a time that runs out during it.
+func TestRootHopCheckerEndsRightAfterTheStartCall(t *testing.T) {
+	r := newHopRig(t, true)
+	for i, d := range []time.Duration{0, 0, 2, 5, 10, 20, 35, 60} {
+		cmd, sc := r.caller(t)
+		sc.Scan() // begin
+		time.Sleep(d * time.Millisecond)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if dd, left := r.gone(t, 10*time.Second); left != nil {
+			t.Errorf("process end %d (%v): left after %v: %v", i, d*time.Millisecond, dd, left)
+		}
+	}
+	for _, d := range []time.Duration{1, 2, 3, 5, 8, 12, 20, 30} {
+		ctx, cancel := context.WithTimeout(context.Background(), d*time.Millisecond)
+		res, err := r.h.Start(ctx, r.uid)
+		cancel()
+		switch {
+		case res != nil:
+			res.Close() // it was quick enough: a real result
+		case errors.Is(err, ErrNoManager):
+			t.Errorf("%v: a manager that runs read as not asked", d*time.Millisecond)
+		case HopCode(err) != checker.CodeHop && HopCode(err) != checker.CodeHopTime:
+			t.Errorf("%v: %v", d*time.Millisecond, err)
+		}
+		if dd, left := r.gone(t, 10*time.Second); left != nil {
+			t.Errorf("time %v: left after %v: %v", d*time.Millisecond, dd, left)
+		}
+	}
+}

@@ -112,3 +112,85 @@ func (f *fdTarget) Fd(x dbus.UnixFD) *dbus.Error { f.arrived.Add(1); return nil 
 func (f *fdTarget) Plain(s string) *dbus.Error   { f.plain.Add(1); return nil }
 
 func strconvEuid() string { return strconv.Itoa(os.Geteuid()) }
+
+// The lasting connections never negotiate descriptor passing: the one
+// OpenSystemBus and the managers' make, and the one the sdClient and the
+// polkit client keep.
+func TestLastingConnectionsNegotiateNoDescriptors(t *testing.T) {
+	addr := privateBus(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b, err := openBusAt(ctx, addr, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if b.c.SupportsUnixFDs() {
+		t.Error("a lasting connection negotiated descriptors")
+	}
+	s, err := openBusAt(ctx, addr, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if !s.c.SupportsUnixFDs() {
+		t.Skip("the test bus passes no descriptors")
+	}
+}
+
+// Neither of the two calls that send a descriptor leaves its connection
+// open, and each uses a connection of its own, with descriptor passing, other
+// than the lasting one.
+func TestDescriptorCallsUseAConnectionOfTheirOwn(t *testing.T) {
+	addr := privateBus(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	f, err := os.Open("/dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var shorts []*dbusBus
+	onShortConn = func(b *dbusBus) { shorts = append(shorts, b) }
+	defer func() { onShortConn = nil }()
+
+	lasting, err := openBusAt(ctx, addr, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lasting.Close()
+
+	// the hop's start: a property that carries a descriptor
+	sd := &sdClient{lasting}
+	err = sd.StartTransient(ctx, "x.service", []Prop{{"StandardOutputFileDescriptor", dbus.MakeVariant(dbus.UnixFD(f.Fd()))}})
+	t.Logf("start on a bus without systemd: %v", err)
+	if len(shorts) != 1 || shorts[0] == lasting || !shorts[0].c.SupportsUnixFDs() {
+		t.Fatalf("the start did not use a connection of its own: %d", len(shorts))
+	}
+	// a start without a descriptor uses the lasting one
+	_ = sd.StartTransient(ctx, "x.service", []Prop{strProp("Type", "exec")})
+	if len(shorts) != 1 {
+		t.Error("a start without a descriptor made a connection")
+	}
+	// polkit's check with a pidfd
+	_, _ = lasting.CheckAuthorization(ctx, Subject{Pidfd: f, UID: 1}, "a.b.c")
+	if len(shorts) != 2 || shorts[1] == lasting || !shorts[1].c.SupportsUnixFDs() {
+		t.Fatalf("the check did not use a connection of its own: %d", len(shorts))
+	}
+	// and none outlives its call
+	for i, b := range shorts {
+		select {
+		case <-b.c.Context().Done():
+		default:
+			t.Errorf("connection %d is still open", i)
+		}
+	}
+	// a check without a pidfd uses the lasting connection
+	_, _ = lasting.CheckAuthorization(ctx, Subject{PID: 1, Start: 1, UID: 1}, "a.b.c")
+	if len(shorts) != 2 {
+		t.Error("a check without a pidfd made a connection")
+	}
+	if lasting.c.SupportsUnixFDs() {
+		t.Error("the lasting connection negotiated descriptors")
+	}
+}
