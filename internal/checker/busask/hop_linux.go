@@ -303,8 +303,21 @@ func (h *Hop) exe() (string, error) {
 // checker's choice, told to the hop, and the waiting process is found by
 // reading that unit's own cgroup.procs (§11.4 "C7h", point 1).
 func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
+	res, cleanup, err := h.StartDeferred(ctx, uid)
+	if cleanup != nil {
+		cleanup()
+	}
+	return res, err
+}
+
+// StartDeferred is Start, except that what an error leaves (the units it
+// started and the connection it opened) is not ended before it returns: the
+// cleanup, which takes up to five seconds, is returned for the caller to run
+// when it chooses, after its own result is written (§3.2 step 5). cleanup is
+// nil when nothing is left; it may be called once.
+func (h *Hop) StartDeferred(ctx context.Context, uid uint32) (res *HopResult, cleanup func(), err error) {
 	if uid == 0 {
-		return nil, hopErr(checker.CodeHop)
+		return nil, nil, hopErr(checker.CodeHop)
 	}
 	bound := h.Bound
 	if bound == 0 {
@@ -332,13 +345,23 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	sd, drop, err := openBounded(ctx, bound, open)
 	if err != nil {
 		dbg("open", err)
-		return nil, timeOr(checker.CodeHop)
+		return nil, nil, timeOr(checker.CodeHop)
 	}
 	ok := false
+	unitNamed := false
+	var unit string
 	defer func() {
 		if !ok {
-			sd.Close()
-			drop()
+			// What is left is ended by the cleanup, in this order: the unit
+			// by its own name (the waiting unit with it), then the
+			// connection.
+			cleanup = func() {
+				if unitNamed {
+					stopHopUnit(sd, unit)
+				}
+				sd.Close()
+				drop()
+			}
 		}
 	}()
 	// The manager: only while user@<uid>.service is already active; it is
@@ -346,29 +369,29 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	mgr, err := sd.State(ctx, "user@"+strconv.FormatUint(uint64(uid), 10)+".service")
 	switch {
 	case errors.Is(err, ErrNoUnit):
-		return nil, ErrNoManager
+		return nil, nil, ErrNoManager
 	case err != nil:
 		dbg("manager", err)
-		return nil, timeOr(checker.CodeHop)
+		return nil, nil, timeOr(checker.CodeHop)
 	case mgr.Active == "inactive" || mgr.Active == "failed":
 		// Not running: not asked (never started for this), even with a start
 		// queued.
-		return nil, ErrNoManager
+		return nil, nil, ErrNoManager
 	case mgr.Active != "active" || mgr.MainPID <= 1 || mgr.MainPID > maxPid:
 		// A manager that lives but is reloading, starting, stopping or has no
 		// usable main pid: it can be held in such a state by the member, so it
 		// is "could not check", never "not asked".
-		return nil, hopErr(checker.CodeHop)
+		return nil, nil, hopErr(checker.CodeHop)
 	}
 	selinux, err := h.managerSELinuxContext(int(mgr.MainPID), uid)
 	if err != nil {
 		dbg("selinux", err)
-		return nil, hopErr(checker.CodeHop)
+		return nil, nil, hopErr(checker.CodeHop)
 	}
 	exe, err := h.exe()
 	if err != nil {
 		dbg("exe", err)
-		return nil, hopErr(checker.CodeHop)
+		return nil, nil, hopErr(checker.CodeHop)
 	}
 	mkName := h.Name
 	if mkName == nil {
@@ -377,9 +400,9 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 			return p + s + ".service", err
 		}
 	}
-	unit, err := mkName(hopPrefix)
+	unit, err = mkName(hopPrefix)
 	if err != nil {
-		return nil, hopErr(checker.CodeHop)
+		return nil, nil, hopErr(checker.CodeHop)
 	}
 	newID := h.WaitID
 	if newID == nil {
@@ -387,20 +410,13 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	}
 	id, err := newID()
 	if err != nil || !OKWaitID(id) {
-		return nil, hopErr(checker.CodeHop)
+		return nil, nil, hopErr(checker.CodeHop)
 	}
-	defer func() {
-		if !ok {
-			// Whatever happened, the unit by its own name goes, and the
-			// waiting unit with it (the hop stops it; the limits end it
-			// otherwise).
-			stopHopUnit(sd, unit)
-		}
-	}()
+	unitNamed = true // whatever happens from here, the unit by its own name goes
 	err = sd.StartTransient(ctx, unit, hopUnitProps(uid, id, exe, selinux))
 	if err != nil {
 		dbg("start", err)
-		return nil, timeOr(checker.CodeHop)
+		return nil, nil, timeOr(checker.CodeHop)
 	}
 	// The bound of the wait counts from here, inside the hop's own.
 	pollBound := h.PollBound
@@ -413,7 +429,7 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	}
 	pid, err := h.findWaiting(ctx, sd, unit, uid, id, until)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// The pid can show in cgroup.procs before the program is executed; wait
 	// for it, within the same bound, so that what is read next is the
@@ -421,15 +437,15 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	h.waitProgram(ctx, pid, exe, until)
 	p, pfd, err := h.confirm(pid, uid, id)
 	if err != nil {
-		return nil, timeOr(checker.CodeHopPid)
+		return nil, nil, timeOr(checker.CodeHopPid)
 	}
 	if ctx.Err() != nil || !time.Now().Before(deadline) {
 		// The confirmations ran past Start's own deadline: no result.
 		pfd.Close()
-		return nil, hopErr(checker.CodeHopTime)
+		return nil, nil, hopErr(checker.CodeHopTime)
 	}
 	ok = true
-	return &HopResult{Proc: p, Pidfd: pfd, h: h, sd: sd, drop: drop, uid: uid, id: id, unit: unit}, nil
+	return &HopResult{Proc: p, Pidfd: pfd, h: h, sd: sd, drop: drop, uid: uid, id: id, unit: unit}, nil, nil
 }
 
 func (h *Hop) poll() time.Duration {

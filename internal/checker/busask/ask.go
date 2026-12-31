@@ -193,7 +193,9 @@ type Host interface {
 	// StartManagerHop makes the hop to the member's service manager
 	// (§11.4), within bound. ErrNoManager is "user@<uid>.service is not
 	// active": not asked, nothing started. Any other error is the hop's
-	// (HopCode gives its reason code, if it has one).
+	// (HopCode gives its reason code, if it has one). An error may come with
+	// a ManagerHop that holds only Close: what the failed start left, which
+	// the caller ends after its result is written.
 	StartManagerHop(uid uint32, bound time.Duration) (*ManagerHop, error)
 	// ReadHop reads the hop's process through its pidfd: its start time
 	// before and after, so that a reading of another process (a reused
@@ -239,6 +241,9 @@ type BusAsker struct {
 	// Close: the pass writes its result first and the hop's cleanup, which
 	// takes up to five seconds, comes after it (§3.2 step 5).
 	held *ManagerHop
+	// releasing: the cleanups of earlier hops that started and have not
+	// finished; Close waits for them.
+	releasing []chan struct{}
 
 	// displayRetried: the questions were already asked again once because
 	// the member's display session changed during them.
@@ -292,8 +297,14 @@ func (a *BusAsker) getBus() (Bus, error) {
 
 // Close ends the connection; the pass calls it at its end.
 func (a *BusAsker) Close() error {
-	a.releaseHop()
+	a.releaseHop(time.Hour) // after the result: not bounded by the budget
 	a.mu.Lock()
+	for _, d := range a.releasing {
+		a.mu.Unlock()
+		<-d
+		a.mu.Lock()
+	}
+	a.releasing = nil
 	defer a.mu.Unlock()
 	a.closed = true
 	if a.bus != nil {
@@ -471,13 +482,42 @@ func withCode(ans checker.Answer, code string) checker.Answer {
 	return ans
 }
 
-// releaseHop ends the hop of the last round, if one is held.
-func (a *BusAsker) releaseHop() {
-	if h := a.held; h != nil {
-		a.held = nil
-		if h.Close != nil {
-			h.Close()
-		}
+// hold keeps the hop of this round, a failed one's leftovers included,
+// until the next round starts or Close: the pass writes its result first and
+// the cleanup, which takes up to five seconds, comes after it (§3.2 step 5).
+func (a *BusAsker) hold(h *ManagerHop) {
+	if h != nil && h.Close != nil {
+		a.held = h
+	}
+}
+
+// releaseHop ends the hop of the last round, if one is held, and waits for
+// it at most wait. A repeated round needs the earlier hop gone before its own
+// starts, but not at the cost of the pass's budget: it waits at most what is
+// left of it, and what the cleanup has not finished by then goes on by itself
+// (the hop's own limits end the units) while Close waits for it.
+func (a *BusAsker) releaseHop(wait time.Duration) {
+	h := a.held
+	if h == nil {
+		return
+	}
+	a.held = nil
+	done := make(chan struct{})
+	a.mu.Lock()
+	a.releasing = append(a.releasing, done)
+	a.mu.Unlock()
+	go func() {
+		defer close(done)
+		h.Close()
+	}()
+	if wait <= 0 {
+		return
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
 	}
 }
 
@@ -667,8 +707,8 @@ type subj struct {
 // says the sessions changed during it.
 func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditions) (ans checker.Answer, again bool) {
 	// A repeated round starts a new hop and ends the earlier one (§11.4
-	// "C7h", point 1).
-	a.releaseHop()
+	// "C7h", point 1), waiting for that at most the budget left.
+	a.releaseHop(a.left())
 	before, code := a.readSessions(b, uid)
 	if code != "" {
 		return notCheckedAnswer("", code), false
@@ -757,7 +797,6 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 	switch {
 	case a.ManagerSubject && a.mgrPlan == planAsk:
 		if mgr = a.startManager(b, uid, ver, before, &codes); mgr != nil {
-			a.held = mgr.hop // ended by the next round or Close, after the result is written
 			subs = append(subs, mgr.sb)
 		}
 	case a.ManagerSubject && a.mgrPlan == planBad:
@@ -867,16 +906,12 @@ func (a *BusAsker) startManager(b Bus, uid uint32, ver int, before []session, co
 		if c := HopCode(err); c != "" {
 			codes.add(c)
 		}
-		if hop != nil && hop.Close != nil {
-			hop.Close()
-		}
+		a.hold(hop) // what the failed start left is ended after the result
 		return nil
 	}
+	a.hold(hop) // ended by the next round or Close, after the result is written
 	fail := func() *mgrSubj {
 		codes.add(checker.CodeHopSubject)
-		if hop.Close != nil {
-			hop.Close()
-		}
 		return nil
 	}
 	if hop.Pidfd == nil || hop.Close == nil {

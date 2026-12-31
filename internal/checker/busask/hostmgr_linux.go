@@ -22,8 +22,13 @@ func (h *SysHost) StartManagerHop(uid uint32, bound time.Duration) (*ManagerHop,
 		hop = *h.Hop
 	}
 	hop.Bound = bound
-	res, err := hop.Start(context.Background(), uid)
+	res, cleanup, err := hop.StartDeferred(context.Background(), uid)
 	if err != nil {
+		// What the failed start left is ended by the caller's Close, after
+		// the pass's result is written.
+		if cleanup != nil {
+			return &ManagerHop{Close: cleanup}, err
+		}
 		return nil, err
 	}
 	return &ManagerHop{Proc: res.Proc, Pidfd: res.Pidfd, Cgroup: waitCgroup(uid, res.id), Close: res.Close}, nil

@@ -145,8 +145,10 @@ type fakeHost struct {
 	hopStarted int
 	hopReads   int
 	hopClosed  int
-	hopBound   time.Duration
-	hopFds     []*os.File
+	// hopErrLeaves: a start that fails returns what it left, for Close.
+	hopErrLeaves bool
+	hopBound     time.Duration
+	hopFds       []*os.File
 	// onHopClose runs when the hop is closed
 	onHopClose func()
 	// the manager's state: the nth reading (from 0); nil: active, main pid 700
@@ -202,6 +204,18 @@ func (h *fakeHost) StartManagerHop(uid uint32, bound time.Duration) (*ManagerHop
 	h.hopStarted++
 	h.hopBound = bound
 	if h.hopErr != nil {
+		if h.hopErrLeaves {
+			// the failed start leaves its units: a cleanup, no process
+			return &ManagerHop{Close: func() {
+				h.mu.Lock()
+				h.hopClosed++
+				on := h.onHopClose
+				h.mu.Unlock()
+				if on != nil {
+					on()
+				}
+			}}, h.hopErr
+		}
 		return nil, h.hopErr
 	}
 	f, err := os.Open(os.DevNull)
