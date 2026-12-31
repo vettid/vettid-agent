@@ -196,21 +196,43 @@ func TestManagerSubjectFailureLeavesTheOthers(t *testing.T) {
 	}
 }
 
-// No manager: the subject is absent, which is no failure, and the others
-// are judged as before.
+// No manager (the first state read says it is inactive, or not loaded): the
+// subject is absent, which is no failure, and the others are judged as
+// before.
 func TestManagerSubjectAbsent(t *testing.T) {
+	for name, st := range map[string]ManagerState{"inactive": {Loaded: true, Active: "inactive"}, "not loaded": {}} {
+		b, h, a := managerEnv()
+		h.mgrRead = func(int) (ManagerState, error) { return st, nil }
+		b.check = refuseAll
+		got := a.Ask(context.Background(), member)
+		if got.Result != checker.ResultClear || len(got.NotChecked) != 0 || !slices.Equal(names(b), []string{"900"}) || h.hopStarted != 0 {
+			t.Errorf("%s: %+v, asked %v", name, got, names(b))
+		}
+		b, h, a = managerEnv()
+		h.mgrRead = func(int) (ManagerState, error) { return st, nil }
+		b.check = func(s Subject, _ string) (CheckReply, error) { return CheckReply{Authorized: s.PID == 900}, nil }
+		if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+// A manager that the first read says is active is asked; a hop that then
+// finds none is "could not check", never "not asked": a clear answer becomes
+// not checked with the subject's code, and an admin answer stays admin.
+func TestManagerAskedThenAbsentIsNotChecked(t *testing.T) {
 	b, h, a := managerEnv()
 	h.hopErr = ErrNoManager
 	b.check = refuseAll
 	got := a.Ask(context.Background(), member)
-	if got.Result != checker.ResultClear || len(got.NotChecked) != 0 || !slices.Equal(names(b), []string{"900"}) {
-		t.Errorf("%+v, asked %v", got, names(b))
+	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) || h.hopStarted != 1 {
+		t.Errorf("%+v, started %d", got, h.hopStarted)
 	}
 	b, h, a = managerEnv()
 	h.hopErr = ErrNoManager
 	b.check = func(s Subject, _ string) (CheckReply, error) { return CheckReply{Authorized: s.PID == 900}, nil }
 	if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
-		t.Errorf("%+v", got)
+		t.Errorf("admin: %+v", got)
 	}
 }
 

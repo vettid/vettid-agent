@@ -844,8 +844,10 @@ func displayKind(disp string, sessions []session) admincheck.Kind {
 // startManager makes the hop, confirms its process through the pidfd (the
 // cgroup, the uids, NoNewPrivs 0 between two readings of the start time, no
 // session) and reads the display session, all before the question
-// (§11.4). nil is no subject: ErrNoManager is not a failure, anything else
-// is CodeHopSubject with the hop's own code, and the other subjects stand.
+// (§11.4). nil is no subject: only called where the manager's state at the
+// start was active, so any failure, ErrNoManager (the manager has gone since)
+// included, is CodeHopSubject (with the hop's own code, if it has one), and
+// the other subjects stand.
 func (a *BusAsker) startManager(b Bus, uid uint32, ver int, before []session, codes *codeSet) *mgrSubj {
 	bound := min(managerHopBound, a.left())
 	if bound <= 0 {
@@ -855,6 +857,9 @@ func (a *BusAsker) startManager(b Bus, uid uint32, ver int, before []session, co
 	}
 	hop, err := a.Host.StartManagerHop(uid, bound)
 	if errors.Is(err, ErrNoManager) {
+		// The state read at the start said it is active (planAsk): a manager
+		// that is gone now is not "not asked", it is "could not check".
+		codes.add(checker.CodeHopSubject)
 		return nil
 	}
 	if err != nil || hop == nil {
