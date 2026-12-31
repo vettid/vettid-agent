@@ -49,6 +49,7 @@ const (
 	kDir    kind = 'd' // the names in a folder
 	kEntry  kind = 'e' // the type of the entry, and a link's target; a folder's names are not read
 	kFollow kind = 'F' // as kFile, and where p is a link, the content of what it leads to
+	kAccts  kind = 'a' // an account file (passwd): each line's name, uid and gid only
 )
 
 type note struct {
@@ -94,6 +95,12 @@ func File(p string) { note1(kFile, p) }
 // FollowFile is File for a reader that follows links: where p is a link, the
 // content of the file it leads to is noted too.
 func FollowFile(p string) { note1(kFollow, p) }
+
+// Accounts notes the account file at p, to be read, by each line's name, uid
+// and gid and nothing else: a member changing their own real name (chfn)
+// rewrites the file and is not a change of what was read (chosen; not in the
+// spec). A link is followed.
+func Accounts(p string) { note1(kAccts, p) }
 
 // Dir notes the names of the folder at p, to be listed.
 func Dir(p string) { note1(kDir, p) }
@@ -324,4 +331,30 @@ func dirSig(p string, follow bool) string {
 		h.Write([]byte(strconv.Itoa(len(n)) + ":" + n + "\n"))
 	}
 	return "dir:" + strconv.Itoa(len(names)) + ":" + hex.EncodeToString(h.Sum(nil))
+}
+
+// acctsSig is the state of an account file as the ranges read it: the name,
+// uid and gid of each line (the fields after the password and the gecos are
+// not part of it).
+func acctsSig(p string) string {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return "absent"
+		}
+		return "accounts-unread:" + err.Error()
+	}
+	h := sha256.New()
+	for _, ln := range strings.Split(string(b), "\n") {
+		if ln == "" || ln[0] == '#' {
+			continue
+		}
+		f := strings.Split(ln, ":")
+		if len(f) < 4 {
+			h.Write([]byte("?" + ln + "\n"))
+			continue
+		}
+		h.Write([]byte(f[0] + ":" + f[2] + ":" + f[3] + "\n"))
+	}
+	return "accounts:" + hex.EncodeToString(h.Sum(nil))
 }

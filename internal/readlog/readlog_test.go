@@ -382,3 +382,27 @@ func TestDescriptorWithoutAPathIsChanged(t *testing.T) {
 		t.Errorf("an absent folder that appears: %v", got)
 	}
 }
+
+// An account file is noted by each line's name, uid and gid: a member's own
+// real name changed (chfn) holds no pass; a uid changed does.
+func TestAccountsIgnoreTheRealName(t *testing.T) {
+	d := t.TempDir()
+	f := filepath.Join(d, "passwd")
+	write(t, f, "root:x:0:0:root:/root:/bin/sh\nmember:x:1000:1000:Old Name:/home/member:/bin/sh\n")
+	l := Start()
+	defer l.Stop()
+	Accounts(f)
+	write(t, f, "root:x:0:0:root:/root:/bin/sh\nmember:x:1000:1000:New Name,,,:/home/member:/bin/bash\n")
+	if got := l.Changed(); len(got) != 0 {
+		t.Errorf("a real-name and shell change: %v", got)
+	}
+	write(t, f, "root:x:0:0:root:/root:/bin/sh\nmember:x:1001:1000:New Name:/home/member:/bin/sh\n")
+	if got := l.Changed(); !slices.Equal(got, []string{f}) {
+		t.Errorf("a uid change: %v", got)
+	}
+	write(t, f, "root:x:0:0:root:/root:/bin/sh\nmember:x:1000:1000:Old Name:/home/member:/bin/sh\n")
+	write(t, f, "root:x:0:0:root:/root:/bin/sh\nother:x:1000:1000:Old Name:/home/member:/bin/sh\n")
+	if got := l.Changed(); !slices.Equal(got, []string{f}) {
+		t.Errorf("a name change: %v", got)
+	}
+}
