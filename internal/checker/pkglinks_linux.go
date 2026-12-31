@@ -134,7 +134,6 @@ func (c *PkgChecker) altCounts(s linkStep) bool {
 		return false
 	}
 	name := path.Base(s.path)
-	readlog.FileAt(ad, name)
 	var st unix.Stat_t
 	if unix.Fstatat(ad, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&unix.S_IFMT != unix.S_IFLNK || st.Uid != c.AltOwner {
 		return false
