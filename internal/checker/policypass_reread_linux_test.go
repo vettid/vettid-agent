@@ -4,6 +4,7 @@ package checker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -514,5 +515,44 @@ func TestPassHeldRunWritesNoLateResultEither(t *testing.T) {
 	got, ok := p.admin("alpha")
 	if !ok || !slices.Contains(got.NotChecked, CodePolicyDeadline) && !slices.Contains(got.NotChecked, CodePolicyReadChanged) {
 		t.Errorf("%v %+v", ok, got)
+	}
+}
+
+// RUNTIME §11.4, "When nothing can be written": at the first pending marker
+// that can't be set, before any write, last-pass is removed (a missing record
+// counts as a marker for every pairing), so that a clear written beside the
+// marker that failed does not stand under a record that is young and has no
+// end. The disk takes admin.json here and refuses the markers.
+func TestPassFirstMarkerThatFailsRemovesTheRecordBeforeAnyWrite(t *testing.T) {
+	for _, settle := range []bool{false, true} {
+		p := newPassT(t, "alpha", "bravo")
+		f := filepath.Join(p.root, "input")
+		if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if settle {
+			p.readsAndChanges(f, 100)
+		}
+		p.failPut = func(name string) error {
+			if strings.HasPrefix(name, PendingPrefix) {
+				return unix.ENOSPC
+			}
+			return nil
+		}
+		writes, recordAtWrite := 0, 0
+		p.failAdm = func() error {
+			writes++
+			if _, err := p.record(); errors.Is(err, ErrNoRecord) {
+				recordAtWrite++
+			}
+			return nil
+		}
+		sum := p.run()
+		if writes == 0 || recordAtWrite != writes {
+			t.Errorf("settle %v: the record was missing at %d of %d writes", settle, recordAtWrite, writes)
+		}
+		if _, err := p.record(); !errors.Is(err, ErrNoRecord) || sum.Ended {
+			t.Errorf("settle %v: record %v, ended %v", settle, err, sum.Ended)
+		}
 	}
 }

@@ -93,6 +93,7 @@ type PassEnv struct {
 	budget  *LockBudget
 	lateEnd time.Time
 
+	recordGone   bool // last-pass was removed in this run because a marker could not be set
 	markerFailed bool // a marker could not be set in this pass: its record gets no end
 	// onDisk is, by pairing name, whether its marker is known to be on disk
 	// (found there at the start, or set and not removed): a pairing whose
@@ -301,6 +302,7 @@ func (e *PassEnv) run(root context.Context, end time.Time, settle bool, lg *read
 		e.NewRun()
 	}
 	e.markerFailed = false
+	e.recordGone = false
 	e.onDisk = map[string]bool{}
 	e.skippedFD = map[string]int{}
 	pass, cancel := context.WithDeadline(root, end)
@@ -429,6 +431,12 @@ func (e *PassEnv) run(root context.Context, end time.Time, settle bool, lg *read
 		failed = f || failed
 	}
 	sum.Held = held
+	if settle {
+		// every pairing is marked before the first of the settled writes
+		for _, p := range pairings {
+			e.mark(p)
+		}
+	}
 	if len(late) > 0 && !held {
 		failed = e.lateRound(root, late, &sum, code) || failed
 	}
@@ -742,11 +750,26 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 // tries its own.
 func (e *PassEnv) mark(p *Pairing) {
 	if err := e.State.SetMarker(p.Name); err != nil {
-		e.Logf("pairing %s: the marker can't be set; the write is still tried", p.Name)
-		e.markerFailed = true
+		e.markerCantBeSet(p.Name)
 		return
 	}
 	e.onDisk[p.Name] = true
+}
+
+// markerCantBeSet is what the pass does at the first pending marker that can't
+// be set, which is before any result of the run is written (a marker is set
+// before its write): last-pass is removed, and a missing record counts as a
+// marker for every pairing, which a full disk does not stop (RUNTIME §11.4,
+// "When nothing can be written"). Without it a clear that is written beside
+// the marker that failed would stand until the last comparison, under a record
+// with no end that is of this boot and young. The record gets no end.
+func (e *PassEnv) markerCantBeSet(name string) {
+	e.Logf("pairing %s: the marker can't be set; the write is still tried", name)
+	e.markerFailed = true
+	if !e.recordGone {
+		e.recordGone = true
+		e.removeRecord()
+	}
 }
 
 // lateRound writes policycheck:deadline for the pairings the pass's deadline
@@ -808,12 +831,9 @@ func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait ti
 	if marked {
 		e.onDisk[p.Name] = true
 	}
-	if !marked {
-		e.Logf("pairing %s: the marker can't be set; the write is still tried", p.Name)
-	}
 	markFailed := !marked
 	if markFailed {
-		e.markerFailed = true
+		e.markerCantBeSet(p.Name)
 	}
 	w := e.writer(p)
 	w.Lock = func(c context.Context) (func(), error) {
@@ -825,6 +845,10 @@ func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait ti
 			e.Logf("pairing %s: the marker can't be set after the lock", p.Name)
 			markFailed = true
 			e.markerFailed = true
+			if !e.recordGone {
+				e.recordGone = true
+				e.removeRecord()
+			}
 		} else {
 			marked = true
 			e.onDisk[p.Name] = true

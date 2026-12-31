@@ -618,8 +618,9 @@ func TestPassStartCannotBeWritten(t *testing.T) {
 	eq(t, "written", sum.Written, []string{"alpha"})
 }
 
-// A marker that can't be set: the write is still tried, it is logged, and the
-// record is left without an end.
+// A marker that can't be set: the write is still tried, it is logged, and
+// last-pass is removed (a missing record counts as a marker for every
+// pairing), so it has no end.
 func TestPassMarkerCannotBeSet(t *testing.T) {
 	p := newPassT(t, "alpha")
 	_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 1, End: 2})
@@ -634,8 +635,8 @@ func TestPassMarkerCannotBeSet(t *testing.T) {
 	if got, _ := p.admin("alpha"); got.Result != ResultClear {
 		t.Errorf("%+v", got)
 	}
-	if rec, _ := p.record(); rec.Ended() || sum.Ended || !p.logged("marker can't be set") {
-		t.Errorf("record %+v, logs %v", rec, p.logs)
+	if _, err := p.record(); !errors.Is(err, ErrNoRecord) || sum.Ended || !p.logged("marker can't be set") {
+		t.Errorf("record %v, logs %v", err, p.logs)
 	}
 }
 
