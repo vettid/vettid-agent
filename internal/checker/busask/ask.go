@@ -126,6 +126,37 @@ type Waiter interface {
 	Close()
 }
 
+// ManagerHop is a hop to the member's service manager that succeeded
+// (AGENT-LINUX-RUNTIME §11.4): a live process of the member's that sat in
+// the waiting unit's own cgroup when the hop looked.
+type ManagerHop struct {
+	// Proc is the process with its start time, and Pidfd refers to it; the
+	// hop owns the pidfd and closes it in Close.
+	Proc  Proc
+	Pidfd *os.File
+	// Cgroup is the cgroup the process must be in, the waiting unit's own,
+	// exactly.
+	Cgroup string
+	// Close ends the hop's units and closes the pidfd; it may be called twice.
+	Close func()
+}
+
+// HopFacts is what one reading of the hop's process through its pidfd found
+// (Host.ReadHop).
+type HopFacts struct {
+	// Start is the start time, read before and after the other fields.
+	Start uint64
+	// Cgroup is the process's cgroup path ("" if none), and Session the
+	// logind session that cgroup puts it in ("" if none).
+	Cgroup, Session string
+	// Uids: all four uids are the member's.
+	Uids bool
+	// NoNewPrivs is the process's flag, and Known says the line was found.
+	NoNewPrivs, Known bool
+	// Ended: the pidfd says the process has ended (a zombie too).
+	Ended bool
+}
+
 // Host is what the checker reads or does on the computer itself.
 type Host interface {
 	// ProcStartTicks is polkitd's start time, field 22 of its stat.
@@ -146,6 +177,16 @@ type Host interface {
 	// StartWaiter forks the checker's program as the member, in no session,
 	// and waits at most ready for it to say it is ready.
 	StartWaiter(uid uint32, ready time.Duration) (Waiter, error)
+	// StartManagerHop makes the hop to the member's service manager
+	// (§11.4), within bound. ErrNoManager is "user@<uid>.service is not
+	// active": not asked, nothing started. Any other error is the hop's
+	// (HopCode gives its reason code, if it has one).
+	StartManagerHop(uid uint32, bound time.Duration) (*ManagerHop, error)
+	// ReadHop reads the hop's process through its pidfd: its start time
+	// before and after, so that a reading of another process (a reused
+	// pid) is an error, its uids, NoNewPrivs, cgroup and session, and
+	// whether the pidfd says it has ended.
+	ReadHop(h *ManagerHop, uid uint32) (HopFacts, error)
 	// Conditions reads the allowlist's conditions, fresh.
 	Conditions() (admincheck.Conditions, error)
 }

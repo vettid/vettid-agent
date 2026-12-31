@@ -21,10 +21,6 @@ import (
 // collected is not loaded any more).
 var ErrNoUnit = errors.New("no such unit")
 
-// ErrNoManager: user@<uid>.service is not active, so there is no manager of
-// the member's to hop to; it is never started for this.
-var ErrNoManager = errors.New("the member's service manager is not running")
-
 // Prop is one property of a transient unit, (sv) on the bus.
 type Prop struct {
 	Name  string

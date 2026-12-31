@@ -41,6 +41,9 @@ type SysHost struct {
 	// Groups gives the member's groups from the group database, the
 	// primary gid first (getgrouplist); nil uses os/user.
 	Groups func(uid uint32) (gid uint32, groups []uint32, err error)
+	// Hop makes the hop to the member's service manager; nil is the
+	// zero Hop (production), with Proc as the folder of /proc.
+	Hop *Hop
 }
 
 // NewHost is the production Host.

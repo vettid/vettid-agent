@@ -137,6 +137,23 @@ type fakeHost struct {
 	waiterUp   *bool // nil: alive; else the waiter's answer to Alive
 	waiterMove *bool // nil: in the checker's cgroup; else true: moved out of it
 	readyAsked time.Duration
+
+	// the manager subject: the hop's process, its error, and the readings
+	hopProc    Proc
+	hopErr     error
+	hopRead    func(n int) (HopFacts, error) // the nth reading (from 0); nil: as meant
+	hopStarted int
+	hopReads   int
+	hopClosed  int
+	hopBound   time.Duration
+	hopFds     []*os.File
+}
+
+const hopCgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/vettid-checker-wait-00.service"
+
+// goodHopFacts is a reading of the process as the hop named it.
+func goodHopFacts(p Proc) HopFacts {
+	return HopFacts{Start: p.Start, Cgroup: hopCgroup, Uids: true, Known: true}
 }
 
 func (h *fakeHost) ProcStartTicks(int) (uint64, error) { return h.ticks, h.ticksErr }
@@ -173,6 +190,31 @@ func (h *fakeHost) StartWaiter(_ uint32, ready time.Duration) (Waiter, error) {
 		return nil, h.waiterErr
 	}
 	return fakeWaiter{h.waiterProc, h.waiterUp, h.waiterMove}, nil
+}
+func (h *fakeHost) StartManagerHop(uid uint32, bound time.Duration) (*ManagerHop, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hopStarted++
+	h.hopBound = bound
+	if h.hopErr != nil {
+		return nil, h.hopErr
+	}
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		return nil, err
+	}
+	h.hopFds = append(h.hopFds, f)
+	return &ManagerHop{Proc: h.hopProc, Pidfd: f, Cgroup: hopCgroup, Close: func() { h.hopClosed++; f.Close() }}, nil
+}
+func (h *fakeHost) ReadHop(*ManagerHop, uint32) (HopFacts, error) {
+	h.mu.Lock()
+	n := h.hopReads
+	h.hopReads++
+	h.mu.Unlock()
+	if h.hopRead != nil {
+		return h.hopRead(n)
+	}
+	return goodHopFacts(h.hopProc), nil
 }
 func (h *fakeHost) Conditions() (admincheck.Conditions, error) {
 	return h.conds, h.condsErr

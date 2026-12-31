@@ -43,14 +43,6 @@ import (
 	"github.com/vettid/vettid-agent/internal/checker"
 )
 
-// HopError is a hop that could not be made: Code is the checker's reason
-// code, and nothing else (no text from the bus or the hop) is kept.
-type HopError struct{ Code string }
-
-func (e *HopError) Error() string { return e.Code }
-
-func hopErr(code string) error { return &HopError{code} }
-
 // hopDebug is set by tests to see the cause behind a code; never in production.
 var hopDebug func(stage string, err error)
 
@@ -58,16 +50,6 @@ func dbg(stage string, err error) {
 	if hopDebug != nil {
 		hopDebug(stage, err)
 	}
-}
-
-// HopCode is the reason code of an error from Start; "" for ErrNoManager,
-// which is not "could not check" but "not asked".
-func HopCode(err error) string {
-	var h *HopError
-	if errors.As(err, &h) {
-		return h.Code
-	}
-	return ""
 }
 
 // Hop makes the hop. The zero value of each field is the production one.
