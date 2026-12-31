@@ -374,11 +374,15 @@ func PolicyCheckServiceText() string {
 
 // PolicyCheckTimerText is vettid-policycheck.timer (CHECKER §3.6): it starts
 // the service 2 minutes after boot, so that nothing waits for the pass, and
-// again 24 hours after each start, with up to an hour of random delay: a
-// daily net under the watches, for a change they do not see (RUNTIME §11.4,
-// "What the watches don't see"). The values are the owner's card's (chosen;
-// not in the spec); install starts the timer after the first pass, which the
-// timer's own elapsed OnBootSec= then finds running.
+// again 24 hours after each start of the service, with up to an hour of
+// random delay: a daily net under the watches, for a change they do not see
+// (RUNTIME §11.4, "What the watches don't see"). The values are the owner's
+// card's (chosen; not in the spec). RandomizedDelaySec= applies to
+// OnBootSec= as well, so the pass at boot may come up to an hour after the
+// 2 minutes; the watches and the helper's requests start a pass sooner where
+// one is needed. Install starts the timer, after its own pass, so that the
+// daily repeat runs without a reboot (measured: a timer started long after
+// boot is next due within the hour, not at once).
 func PolicyCheckTimerText() string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }

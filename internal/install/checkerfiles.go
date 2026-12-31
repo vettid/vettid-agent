@@ -191,8 +191,7 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 		return replaced, err
 	}
 	// One pass, started by install without waiting for it (CHECKER §3.6), and
-	// then the timer, which repeats it daily: its OnBootSec= is long past, so
-	// it fires at once and finds the pass running.
+	// then the timer, which repeats it daily.
 	if err := h.run("systemctl", "start", "--no-block", "--", PolicyCheckServiceUnit); err != nil {
 		return replaced, err
 	}
