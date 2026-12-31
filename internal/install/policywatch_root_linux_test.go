@@ -35,18 +35,19 @@ func startToken(t *testing.T) string {
 // program that ends at once (the test binary), all watches active and the
 // pass install started over.
 type watchRoot struct {
-	t *testing.T
-	h Host
+	t      *testing.T
+	h      Host
+	dropin string
 }
 
 func newWatchRoot(t *testing.T) *watchRoot {
 	t.Helper()
-	h, _, _ := setupPolicyCheckRoot(t)
+	h, _, dropin := setupPolicyCheckRoot(t)
 	waitFor(t, "the pass install started is over", 30*time.Second, func() bool {
 		st := show(t, PolicyCheckServiceUnit, "ActiveState")
 		return st == "inactive" || st == "failed"
 	})
-	w := &watchRoot{t: t, h: h}
+	w := &watchRoot{t: t, h: h, dropin: dropin}
 	w.wantAllActive()
 	return w
 }
@@ -208,20 +209,50 @@ func TestRootPolicyWatchRetargetedAlternativesLink(t *testing.T) {
 	w.wantAllActive()
 }
 
-// A burst of 300 changes leaves every watch unit active, and a change after it
-// still starts the service.
+// A burst of 300 `update-alternatives --set` (and then 1000 retargetings of a
+// link in /etc/alternatives) leaves every watch unit active, and a change after
+// it still starts the service. The service takes two seconds here, as a pass
+// takes some time: triggers during it are not queued, and the service has no
+// start limit that could stop the watches (CHECKER §3.6).
 func TestRootPolicyWatchBurstLeavesEveryUnitActive(t *testing.T) {
 	w := newWatchRoot(t)
 	if isAbsent(checker.AlternativesDir) {
 		t.Skip("no /etc/alternatives")
 	}
+	mustWrite(t, w.dropin+"/slow.conf", []byte("[Service]\nExecStartPre=/bin/sleep 2\n"), 0o644)
+	systemctl(t, "daemon-reload")
 	link := checker.AlternativesDir + "/vettid-roottest-burst"
 	t.Cleanup(func() { os.Remove(link); os.Remove(link + ".new") })
 	if err := os.Symlink("/bin/true", link); err != nil {
 		t.Fatal(err)
 	}
-	w.starts("the burst", func() {
-		for i := 0; i < 300; i++ {
+	const name = "vettid-roottest-alt"
+	if _, err := exec.LookPath("update-alternatives"); err == nil {
+		gen := "/usr/local/bin/" + name
+		t.Cleanup(func() { _ = exec.Command("update-alternatives", "--remove-all", name).Run() })
+		w.starts("update-alternatives --install", func() {
+			for _, args := range [][]string{{"--install", gen, name, "/bin/true", "10"}, {"--install", gen, name, "/bin/false", "5"}} {
+				if out, err := exec.Command("update-alternatives", args...).CombinedOutput(); err != nil {
+					t.Fatalf("update-alternatives %v: %v\n%s", args, err, out)
+				}
+			}
+		})
+		w.starts("300 update-alternatives --set", func() {
+			for i := 0; i < 300; i++ {
+				target := "/bin/false"
+				if i%2 == 1 {
+					target = "/bin/true"
+				}
+				if out, err := exec.Command("update-alternatives", "--set", name, target).CombinedOutput(); err != nil {
+					t.Fatalf("update-alternatives --set: %v\n%s", err, out)
+				}
+			}
+		})
+		waitFor(t, "the service ends", 30*time.Second, func() bool { return show(t, PolicyCheckServiceUnit, "ActiveState") == "inactive" })
+		w.wantAllActive()
+	}
+	w.starts("1000 retargetings of a link", func() {
+		for i := 0; i < 1000; i++ {
 			target := "/bin/false"
 			if i%2 == 1 {
 				target = "/bin/true"
@@ -234,7 +265,7 @@ func TestRootPolicyWatchBurstLeavesEveryUnitActive(t *testing.T) {
 			}
 		}
 	})
-	waitFor(t, "the service ends", 30*time.Second, func() bool { return show(t, PolicyCheckServiceUnit, "ActiveState") != "activating" })
+	waitFor(t, "the service ends", 30*time.Second, func() bool { return show(t, PolicyCheckServiceUnit, "ActiveState") == "inactive" })
 	w.wantAllActive()
 	for _, u := range policyCheckUnits[3:] {
 		if res := show(t, u, "Result"); res != "success" {
@@ -287,5 +318,40 @@ func TestRootPolicyWatchNamesAreSystemdsAndWatchTheirPath(t *testing.T) {
 		if show(t, u, "Unit") != PolicyCheckServiceUnit {
 			t.Errorf("%s: Unit=%s", u, show(t, u, "Unit"))
 		}
+	}
+}
+
+// An upgrade over a build with the one path unit: it is enabled and running,
+// install enables the instances, then removes it, and starts one pass. The
+// single unit's file, its link and its unit are gone and every instance is
+// active (RUNTIME §2).
+func TestRootPolicyWatchUpgradeRemovesTheSingleUnit(t *testing.T) {
+	h := rootCheckerTest(t, "vtcg")
+	cleanupChecker(t, h, "vtcg")
+	legacy := UnitDir + "/" + PolicyCheckPathUnit
+	t.Cleanup(func() {
+		_ = exec.Command("systemctl", "disable", "--now", "--", PolicyCheckPathUnit).Run()
+		_ = os.Remove(legacy)
+		_ = exec.Command("systemctl", "daemon-reload").Run()
+	})
+	mustWrite(t, legacy, []byte("[Unit]\nDescription=VettID agent policy check triggers\n\n[Path]\nPathChanged=/etc/subgid\nPathChanged=/etc/vettid-roottest-absent\nUnit=vettid-policycheck.service\n\n[Install]\nWantedBy=paths.target\n"), 0o644)
+	// the earlier build's service, which the install replaces
+	mustWrite(t, UnitDir+"/"+PolicyCheckServiceUnit, []byte("[Service]\nType=oneshot\nExecStart=/bin/true\n"), 0o644)
+	systemctl(t, "daemon-reload")
+	systemctl(t, "enable", "--now", "--", PolicyCheckPathUnit)
+	if show(t, PolicyCheckPathUnit, "ActiveState") != "active" {
+		t.Fatal("the single unit is not active")
+	}
+	if _, err := AddChecker(h, "vtcg"); err != nil {
+		t.Fatal(err)
+	}
+	gone(t, legacy)
+	gone(t, UnitDir+"/paths.target.wants/"+PolicyCheckPathUnit)
+	if l, a := show(t, PolicyCheckPathUnit, "LoadState"), show(t, PolicyCheckPathUnit, "ActiveState"); l != "not-found" || a != "inactive" {
+		t.Errorf("the single unit after the upgrade: %s, %s", l, a)
+	}
+	down, err := PolicyWatchInactive(h)
+	if err != nil || len(down) != 0 {
+		t.Errorf("not active after the upgrade: %v %v", down, err)
 	}
 }
