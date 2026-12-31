@@ -10,11 +10,14 @@ package checker
 //     (policycheck:deadline) one absolute end of PolicyNotCheckedWriteTime;
 //   - the package check is made once for all pairings (PkgRound), twice for
 //     the two agreeing checks, and each pairing's own parts beside it;
-//   - the pairings go by order_boottime, oldest first, and each is written as
-//     soon as its own parts are done;
+//   - the pairings go by order_boottime, oldest first; every result of a run
+//     is worked out first, and none is written if what the run read has
+//     changed (the run is held, and the pass runs again or settles);
 //   - the record of the pass and the pending markers (policystate_linux.go)
 //     keep a failed write, or a pass that dies, from hiding behind an old
-//     clear;
+//     clear: every pairing to be written is marked before the first write,
+//     and a marker is taken away only after the last comparison of what the
+//     pass read found no change;
 //   - a pairing's folder is kept open from the listing to the write, and
 //     checked under its lock, so nothing is written into a pairing that was
 //     removed, or removed and installed again.
@@ -796,8 +799,8 @@ const (
 )
 
 // write records g for pairing p: the marker first, then the lock (with the
-// marker again once it is taken), the write, and the marker removed after
-// a good one. A result that isn't clear that can be neither marked nor
+// marker again once it is taken) and the write. The marker stays after a
+// good one: Run takes it away after the last comparison. A result that isn't clear that can be neither marked nor
 // written has its admin.json removed (§11.4, "When nothing can be written").
 func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait time.Duration, sum *PassSummary) outcome {
 	marked := e.State.SetMarker(p.Name) == nil

@@ -37,9 +37,9 @@ import (
 // the spec).
 const MaxHashed = 8 << 20
 
-// maxNames bounds a listing that is noted (chosen; not in the spec); a longer
-// one is noted by its count and its first MaxHashed bytes of names, and the
-// readers refuse such a folder in any case.
+// maxNames bounds a listing that is noted (chosen; not in the spec); a
+// listing that reaches it is cut, never the same twice, and so counts as
+// changed.
 var maxNames = 1 << 20
 
 type kind byte

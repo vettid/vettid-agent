@@ -120,11 +120,13 @@ func (h Host) writeFile(dir, name, text string) (wasLink bool, err error) {
 // shared files: the tmpfiles.d files and the policy-check units (the same
 // text each time, so the first install adds them and the others leave them
 // as they are). It makes the /run folders with systemd-tmpfiles, and then
-// enables the request watches and the policy-check timer, starts the
-// watches (§2: "install runs systemd-tmpfiles --create on its own file
-// once", and the folders exist before the path units start) and starts one
-// pass of the policy-check service without waiting for it. The timer is
-// enabled for the boot and not started. A failure leaves what was written;
+// enables the request watches, the instances of the policy-check watch
+// template and the timer, starts the watches (§2: "install runs
+// systemd-tmpfiles --create on its own file once", and the folders exist
+// before the path units start), takes away the single path unit of earlier
+// builds and any instance this build's list does not have, stops a pass of an
+// earlier build that is running, starts one pass of the policy-check service
+// without waiting for it, and then starts the timer. A failure leaves what was written;
 // RemoveChecker takes it away.
 //
 // A destination that is a link (an administrator's mask of a unit, a link

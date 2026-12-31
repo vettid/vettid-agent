@@ -46,7 +46,8 @@ const (
 	// once the instances of PolicyCheckWatchTemplate are enabled.
 	PolicyCheckPathUnit    = "vettid-policycheck.path"
 	PolicyCheckReqPathUnit = "vettid-policycheck-req.path"
-	// PolicyCheckTimerUnit starts the service once at boot (CHECKER §3.6).
+	// PolicyCheckTimerUnit starts the service two minutes after boot and then
+	// every 24 hours of running time (CHECKER §3.6).
 	PolicyCheckTimerUnit = "vettid-policycheck.timer"
 )
 
@@ -287,8 +288,9 @@ func escapePath(p string) (string, bool) {
 //
 // The sandbox is what the pass needs and no more (RUNTIME §2):
 //   - TimeoutStartSec=720 is 600 + 60 + 60 seconds: the pass, the late
-//     writes, and a margin so that systemd's kill never comes before the
-//     pass's own end;
+//     writes (one end for the whole pass, the reruns included: 660 seconds
+//     at most), and a margin of 60 so that systemd's kill never comes before
+//     the pass's own end;
 //   - CAP_DAC_READ_SEARCH to read polkit's folders where a distribution makes
 //     them polkitd's, and CAP_CHOWN because the write of admin.json sets the
 //     file's group;
