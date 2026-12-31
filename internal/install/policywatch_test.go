@@ -188,3 +188,49 @@ func TestPolicyWatchInactive(t *testing.T) {
 		t.Errorf("%v %v, want %v", got, err, want)
 	}
 }
+
+// An upgrade stops the pass of the earlier build that is running before it
+// starts its own (a start of a unit that is activating joins the old process),
+// and takes away the enabled instances its list no longer has, once the new
+// ones are running.
+func TestAddCheckerUpgradeStopsTheOldPassAndTakesAwayObsoleteInstances(t *testing.T) {
+	f := newFakeHost(t)
+	obsolete := PolicyCheckWatchPrefix + `usr-libexec-gone\x2dhelper.path`
+	f.plant(t, UnitDir+"/paths.target.wants/"+obsolete)
+	if _, err := AddChecker(f.Host, "work"); err != nil {
+		t.Fatal(err)
+	}
+	at := func(c string) int {
+		for i, x := range f.calls {
+			if x == c {
+				return i
+			}
+		}
+		t.Fatalf("no %q in\n%s", c, strings.Join(f.calls, "\n"))
+		return -1
+	}
+	startNew := -1
+	for i, c := range f.calls {
+		if strings.HasPrefix(c, "systemctl start -- vettid-policycheck-req.path") {
+			startNew = i
+		}
+	}
+	stopObs := at("systemctl stop -- " + obsolete)
+	stopPass := at("systemctl stop -- vettid-policycheck.service")
+	pass := at("systemctl start --no-block -- vettid-policycheck.service")
+	if !(startNew >= 0 && startNew < stopObs && startNew < stopPass && stopPass < pass) {
+		t.Errorf("order %d %d %d %d:\n%s", startNew, stopObs, stopPass, pass, strings.Join(f.calls, "\n"))
+	}
+	if _, err := os.Lstat(f.path(UnitDir + "/paths.target.wants/" + obsolete)); err == nil {
+		t.Error("the obsolete instance's link is left")
+	}
+	// this build's instances are not touched
+	units, _ := PolicyCheckWatchUnits()
+	for _, u := range units {
+		for _, c := range f.calls {
+			if c == "systemctl stop -- "+u {
+				t.Errorf("%s was stopped", u)
+			}
+		}
+	}
+}

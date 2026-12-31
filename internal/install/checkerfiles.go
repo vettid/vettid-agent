@@ -190,8 +190,19 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 	if err := h.removeLegacyWatch(); err != nil {
 		return replaced, err
 	}
-	// One pass, started by install without waiting for it (CHECKER §3.6), and
-	// then the timer, which repeats it daily.
+	// The instances of an earlier build's list that this build has not are
+	// taken away now that the new ones run (chosen; not in the spec).
+	if err := h.removeObsoleteWatches(watches); err != nil {
+		return replaced, err
+	}
+	// A pass of an earlier build that is still running is stopped first:
+	// starting a unit that is activating joins the old process, with the old
+	// binary and the old list (chosen; not in the spec). The pass is then
+	// started by install without waiting for it (CHECKER §3.6), and then the
+	// timer, which repeats it daily.
+	if err := h.stopUnit(PolicyCheckServiceUnit); err != nil {
+		return replaced, err
+	}
 	if err := h.run("systemctl", "start", "--no-block", "--", PolicyCheckServiceUnit); err != nil {
 		return replaced, err
 	}
@@ -218,6 +229,27 @@ func (h Host) removeLegacyWatch() error {
 		return err
 	}
 	return h.run("systemctl", "daemon-reload")
+}
+
+// removeObsoleteWatches stops and disables the enabled instances of the watch
+// template that are not in keep, this build's list.
+func (h Host) removeObsoleteWatches(keep []string) error {
+	on, err := h.watchUnitsOnDisk()
+	if err != nil {
+		return err
+	}
+	for _, u := range on {
+		if slices.Contains(keep, u) {
+			continue
+		}
+		if err := h.stopUnit(u); err != nil {
+			return err
+		}
+		if err := h.disablePath(u, "paths.target"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // watchUnitsOnDisk are the instances of the watch template that are enabled

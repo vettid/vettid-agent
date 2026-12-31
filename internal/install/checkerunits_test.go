@@ -231,6 +231,7 @@ func TestAddCheckerWritesAndStartsInOrder(t *testing.T) {
 		"systemctl start -- vettid-policycheck-req.path " + w,
 		// the single unit of earlier builds goes only now (none here), and
 		// then the one pass, and the timer for the daily repeat
+		"systemctl stop -- vettid-policycheck.service",
 		"systemctl start --no-block -- vettid-policycheck.service",
 		"systemctl start -- vettid-policycheck.timer",
 	}
