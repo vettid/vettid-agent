@@ -207,8 +207,8 @@ func TestJudgeLinksAlternativesWatchLineWithoutNewline(t *testing.T) {
 	}
 	enableAltWatch(t, c)
 	for text, want := range map[string]bool{
-		"[Path]\nPathChanged=%f":                          true,
-		"PathChanged=%f":                                  true,
+		"[Path]\nPathChanged=%f": true,
+		"PathChanged=%f":         true,
 		"[Path]\nPathChanged=/etc/subgid\nPathChanged=%f": true,
 		"[Path]\nPathChanged=%f2":                         false,
 		"[Path]\nPathChanged=%f/x":                        false,

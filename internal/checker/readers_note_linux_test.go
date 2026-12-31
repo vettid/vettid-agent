@@ -55,145 +55,145 @@ func readerCases(t *testing.T) (cases []readerCase, reset func()) {
 	in := InputsUnder(root)
 
 	return []readerCase{
-		{"the userdb view's folders", func() {
-			must(os.MkdirAll(filepath.Join(root, "view/userdb"), 0o700))
-			old := viewRootUID
-			viewRootUID = uint32(os.Geteuid())
-			defer func() { viewRootUID = old }()
-			_ = checkUserdbView(filepath.Join(root, "view/userdb"))
-		}, func() { must(os.Chmod(filepath.Join(root, "view"), 0o755)) }, filepath.Join(root, "view")},
-		{"a listed userdb socket", func() {
-			must(os.MkdirAll(filepath.Join(root, "sock"), 0o755))
-			if l, err := net.Listen("unix", filepath.Join(root, "sock/io.systemd.DynamicUser")); err == nil { // read again by the next run: it is there
-				l.(*net.UnixListener).SetUnlinkOnClose(false)
-				defer l.Close()
-			}
-			_ = sawSocket(filepath.Join(root, "sock"), "io.systemd.DynamicUser", []string{"io.systemd.DynamicUser"})
+			{"the userdb view's folders", func() {
+				must(os.MkdirAll(filepath.Join(root, "view/userdb"), 0o700))
+				old := viewRootUID
+				viewRootUID = uint32(os.Geteuid())
+				defer func() { viewRootUID = old }()
+				_ = checkUserdbView(filepath.Join(root, "view/userdb"))
+			}, func() { must(os.Chmod(filepath.Join(root, "view"), 0o755)) }, filepath.Join(root, "view")},
+			{"a listed userdb socket", func() {
+				must(os.MkdirAll(filepath.Join(root, "sock"), 0o755))
+				if l, err := net.Listen("unix", filepath.Join(root, "sock/io.systemd.DynamicUser")); err == nil { // read again by the next run: it is there
+					l.(*net.UnixListener).SetUnlinkOnClose(false)
+					defer l.Close()
+				}
+				_ = sawSocket(filepath.Join(root, "sock"), "io.systemd.DynamicUser", []string{"io.systemd.DynamicUser"})
+			}, func() {
+				must(os.Remove(filepath.Join(root, "sock/io.systemd.DynamicUser")))
+				must(os.WriteFile(filepath.Join(root, "sock/io.systemd.DynamicUser"), nil, 0o644))
+			}, filepath.Join(root, "sock/io.systemd.DynamicUser")},
+			{"a userdb entry that is identified", func() {
+				must(os.MkdirAll(filepath.Join(root, "ent"), 0o755))
+				if _, err := os.Lstat(filepath.Join(root, "ent/io.systemd.Other")); err != nil {
+					must(os.WriteFile(filepath.Join(root, "ent/io.systemd.Other"), nil, 0o644))
+				}
+				_ = entryIdentified(filepath.Join(root, "ent"), "io.systemd.Other")
+			}, func() {
+				must(os.Remove(filepath.Join(root, "ent/io.systemd.Other")))
+				must(os.Symlink("x", filepath.Join(root, "ent/io.systemd.Other")))
+			}, filepath.Join(root, "ent/io.systemd.Other")},
+			{"the presence of a path", func() { _ = presence(filepath.Join(root, "etc/maybe")) }, func() {
+				must(os.WriteFile(filepath.Join(root, "etc/maybe"), nil, 0o644))
+			}, filepath.Join(root, "etc/maybe")},
+			{"a polkit base folder", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() {
+				must(os.MkdirAll(in.Folders[1], 0o755)) // /run/polkit-1 under the root: not there at the read
+			}, in.Folders[1]},
+			{"a link in the rules folder", func() {
+				_ = os.Symlink("50.rules", filepath.Join(rules, "link.rules")) // read again by the next run
+				f, err := polkitscan.OSSource{}.OpenDir(rules)
+				must(err)
+				defer f.Close()
+				_, _ = f.ReadFile("link.rules", 1<<20)
+			}, func() { must(os.WriteFile(rule, []byte("// other\n"), 0o644)) }, rule},
+			{"the account file of the subgid scan", func() {
+				must(os.WriteFile(filepath.Join(root, "etc/subgid"), []byte("member:100000:65536\n"), 0o644))
+				_, _ = LoadSubgid(filepath.Join(root, "etc/subgid"), filepath.Join(root, "etc/passwd"), 1000)
+			}, func() {
+				must(os.WriteFile(filepath.Join(root, "etc/passwd"), []byte("member:x:1000:1000::/:/bin/sh\n"), 0o644))
+			}, filepath.Join(root, "etc/passwd")},
+			{"a group folder behind a link", func() {
+				must(os.MkdirAll(filepath.Join(root, "etc/userdb-real"), 0o755))
+				_ = os.Symlink("userdb-real", filepath.Join(root, "etc/userdb")) // read again by the next run
+				if _, err := groupDirNames(filepath.Join(root, "etc/userdb")); err != nil {
+					t.Fatal(err)
+				}
+			}, func() {
+				must(os.WriteFile(filepath.Join(root, "etc/userdb-real/x.user"), nil, 0o644))
+			}, filepath.Join(root, "etc/userdb")},
+			{"a group folder that is not there", func() {
+				if _, err := groupDirNames(filepath.Join(root, "etc/userdb")); err != nil {
+					t.Fatal(err)
+				}
+			}, func() {
+				must(os.MkdirAll(filepath.Join(root, "etc/userdb"), 0o755))
+			}, filepath.Join(root, "etc/userdb")},
+			{"the link target's steps", func() { _, _ = resolveTarget(filepath.Join(actions, "b.policy"), "a.policy") }, func() {
+				must(os.Remove(policy))
+				must(os.Symlink("elsewhere", policy)) // a step that is a link now
+			}, policy},
+			{"the link target's folder", func() { _, _ = resolveTarget(filepath.Join(actions, "b.policy"), "a.policy") }, func() {
+				must(os.RemoveAll(actions + "-x"))
+				must(os.Rename(actions, actions+"-x"))
+				must(os.Symlink(actions+"-x", actions))
+			}, actions},
+			{"rpm's merged-/usr aliases", func() {
+				must(os.MkdirAll(filepath.Join(root, "usr/bin"), 0o755))
+				_ = os.Symlink("usr/bin", filepath.Join(root, "bin"))
+				(&Rpm{Root: root}).canon()
+			}, func() {
+				must(os.Remove(filepath.Join(root, "bin")))
+				must(os.Mkdir(filepath.Join(root, "bin"), 0o755))
+			}, filepath.Join(root, "bin")},
+			{"D's file", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() { must(os.WriteFile(policy, []byte("<b/>"), 0o644)) }, policy},
+			{"D's folder listing", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() { must(os.WriteFile(filepath.Join(actions, "new.policy"), nil, 0o644)) }, actions},
+			{"D's link target", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() {
+				must(os.Remove(filepath.Join(actions, "b.policy")))
+				must(os.Symlink("new.policy", filepath.Join(actions, "b.policy")))
+			}, filepath.Join(actions, "b.policy")},
+			{"the scan of the rules", func() {
+				f, err := polkitscan.OSSource{}.OpenDir(rules)
+				must(err)
+				defer f.Close()
+				if _, err := f.Names(); err != nil {
+					t.Fatal(err)
+				}
+				_, _ = f.ReadFile("50.rules", 1<<20) // refused as not root's here: noted before it is judged
+			}, func() { must(os.WriteFile(rule, []byte("// y\n"), 0o644)) }, rule},
+			{"the scan's folder listing", func() {
+				f, err := polkitscan.OSSource{}.OpenDir(rules)
+				must(err)
+				defer f.Close()
+				if _, err := f.Names(); err != nil {
+					t.Fatal(err)
+				}
+			}, func() { must(os.WriteFile(filepath.Join(rules, "60.rules"), nil, 0o644)) }, rules},
+			{"a group source's folder", func() {
+				must(os.MkdirAll(filepath.Join(root, "etc/userdb"), 0o755))
+				if _, err := groupDirNames(filepath.Join(root, "etc/userdb")); err != nil {
+					t.Fatal(err)
+				}
+			}, func() {
+				must(os.WriteFile(filepath.Join(root, "etc/userdb/x.user"), nil, 0o644))
+			}, filepath.Join(root, "etc/userdb")},
+			{"nsswitch.conf", func() { _, _ = readRegularFile(filepath.Join(root, "etc/nsswitch.conf"), 1<<16) }, func() {
+				must(os.WriteFile(filepath.Join(root, "etc/nsswitch.conf"), []byte("group: files\n"), 0o644))
+			}, filepath.Join(root, "etc/nsswitch.conf")},
+			{"a package-owned file", func() { _, _, _, _, err := digestFile(context.Background(), policy, "sha256", false); must(err) }, func() { must(os.WriteFile(policy, []byte("<c/>"), 0o644)) }, policy},
 		}, func() {
-			must(os.Remove(filepath.Join(root, "sock/io.systemd.DynamicUser")))
-			must(os.WriteFile(filepath.Join(root, "sock/io.systemd.DynamicUser"), nil, 0o644))
-		}, filepath.Join(root, "sock/io.systemd.DynamicUser")},
-		{"a userdb entry that is identified", func() {
-			must(os.MkdirAll(filepath.Join(root, "ent"), 0o755))
-			if _, err := os.Lstat(filepath.Join(root, "ent/io.systemd.Other")); err != nil {
-				must(os.WriteFile(filepath.Join(root, "ent/io.systemd.Other"), nil, 0o644))
+			if fi, err := os.Lstat(actions); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				must(os.Remove(actions))
+				must(os.Rename(actions+"-x", actions))
 			}
-			_ = entryIdentified(filepath.Join(root, "ent"), "io.systemd.Other")
-		}, func() {
-			must(os.Remove(filepath.Join(root, "ent/io.systemd.Other")))
-			must(os.Symlink("x", filepath.Join(root, "ent/io.systemd.Other")))
-		}, filepath.Join(root, "ent/io.systemd.Other")},
-		{"the presence of a path", func() { _ = presence(filepath.Join(root, "etc/maybe")) }, func() {
-			must(os.WriteFile(filepath.Join(root, "etc/maybe"), nil, 0o644))
-		}, filepath.Join(root, "etc/maybe")},
-		{"a polkit base folder", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() {
-			must(os.MkdirAll(in.Folders[1], 0o755)) // /run/polkit-1 under the root: not there at the read
-		}, in.Folders[1]},
-		{"a link in the rules folder", func() {
-			_ = os.Symlink("50.rules", filepath.Join(rules, "link.rules")) // read again by the next run
-			f, err := polkitscan.OSSource{}.OpenDir(rules)
-			must(err)
-			defer f.Close()
-			_, _ = f.ReadFile("link.rules", 1<<20)
-		}, func() { must(os.WriteFile(rule, []byte("// other\n"), 0o644)) }, rule},
-		{"the account file of the subgid scan", func() {
-			must(os.WriteFile(filepath.Join(root, "etc/subgid"), []byte("member:100000:65536\n"), 0o644))
-			_, _ = LoadSubgid(filepath.Join(root, "etc/subgid"), filepath.Join(root, "etc/passwd"), 1000)
-		}, func() {
-			must(os.WriteFile(filepath.Join(root, "etc/passwd"), []byte("member:x:1000:1000::/:/bin/sh\n"), 0o644))
-		}, filepath.Join(root, "etc/passwd")},
-		{"a group folder behind a link", func() {
-			must(os.MkdirAll(filepath.Join(root, "etc/userdb-real"), 0o755))
-			_ = os.Symlink("userdb-real", filepath.Join(root, "etc/userdb")) // read again by the next run
-			if _, err := groupDirNames(filepath.Join(root, "etc/userdb")); err != nil {
-				t.Fatal(err)
+			_ = os.Remove(policy)
+			for _, d := range []string{"view", "sock", "ent", "etc/maybe", "run/polkit-1", "etc/polkit-1/rules.d/link.rules"} {
+				_ = os.RemoveAll(filepath.Join(root, d))
 			}
-		}, func() {
-			must(os.WriteFile(filepath.Join(root, "etc/userdb-real/x.user"), nil, 0o644))
-		}, filepath.Join(root, "etc/userdb")},
-		{"a group folder that is not there", func() {
-			if _, err := groupDirNames(filepath.Join(root, "etc/userdb")); err != nil {
-				t.Fatal(err)
-			}
-		}, func() {
-			must(os.MkdirAll(filepath.Join(root, "etc/userdb"), 0o755))
-		}, filepath.Join(root, "etc/userdb")},
-		{"the link target's steps", func() { _, _ = resolveTarget(filepath.Join(actions, "b.policy"), "a.policy") }, func() {
-			must(os.Remove(policy))
-			must(os.Symlink("elsewhere", policy)) // a step that is a link now
-		}, policy},
-		{"the link target's folder", func() { _, _ = resolveTarget(filepath.Join(actions, "b.policy"), "a.policy") }, func() {
-			must(os.RemoveAll(actions + "-x"))
-			must(os.Rename(actions, actions+"-x"))
-			must(os.Symlink(actions+"-x", actions))
-		}, actions},
-		{"rpm's merged-/usr aliases", func() {
-			must(os.MkdirAll(filepath.Join(root, "usr/bin"), 0o755))
-			_ = os.Symlink("usr/bin", filepath.Join(root, "bin"))
-			(&Rpm{Root: root}).canon()
-		}, func() {
-			must(os.Remove(filepath.Join(root, "bin")))
-			must(os.Mkdir(filepath.Join(root, "bin"), 0o755))
-		}, filepath.Join(root, "bin")},
-		{"D's file", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() { must(os.WriteFile(policy, []byte("<b/>"), 0o644)) }, policy},
-		{"D's folder listing", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() { must(os.WriteFile(filepath.Join(actions, "new.policy"), nil, 0o644)) }, actions},
-		{"D's link target", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() {
-			must(os.Remove(filepath.Join(actions, "b.policy")))
-			must(os.Symlink("new.policy", filepath.Join(actions, "b.policy")))
-		}, filepath.Join(actions, "b.policy")},
-		{"the scan of the rules", func() {
-			f, err := polkitscan.OSSource{}.OpenDir(rules)
-			must(err)
-			defer f.Close()
-			if _, err := f.Names(); err != nil {
-				t.Fatal(err)
-			}
-			_, _ = f.ReadFile("50.rules", 1<<20) // refused as not root's here: noted before it is judged
-		}, func() { must(os.WriteFile(rule, []byte("// y\n"), 0o644)) }, rule},
-		{"the scan's folder listing", func() {
-			f, err := polkitscan.OSSource{}.OpenDir(rules)
-			must(err)
-			defer f.Close()
-			if _, err := f.Names(); err != nil {
-				t.Fatal(err)
-			}
-		}, func() { must(os.WriteFile(filepath.Join(rules, "60.rules"), nil, 0o644)) }, rules},
-		{"a group source's folder", func() {
-			must(os.MkdirAll(filepath.Join(root, "etc/userdb"), 0o755))
-			if _, err := groupDirNames(filepath.Join(root, "etc/userdb")); err != nil {
-				t.Fatal(err)
-			}
-		}, func() {
-			must(os.WriteFile(filepath.Join(root, "etc/userdb/x.user"), nil, 0o644))
-		}, filepath.Join(root, "etc/userdb")},
-		{"nsswitch.conf", func() { _, _ = readRegularFile(filepath.Join(root, "etc/nsswitch.conf"), 1<<16) }, func() {
-			must(os.WriteFile(filepath.Join(root, "etc/nsswitch.conf"), []byte("group: files\n"), 0o644))
-		}, filepath.Join(root, "etc/nsswitch.conf")},
-		{"a package-owned file", func() { _, _, _, _, err := digestFile(context.Background(), policy, "sha256", false); must(err) }, func() { must(os.WriteFile(policy, []byte("<c/>"), 0o644)) }, policy},
-	}, func() {
-		if fi, err := os.Lstat(actions); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-			must(os.Remove(actions))
-			must(os.Rename(actions+"-x", actions))
+			_ = os.RemoveAll(filepath.Join(root, "bin"))
+			_ = os.Remove(policy)
+			_ = os.RemoveAll(filepath.Join(root, "etc/userdb-real"))
+			_ = os.Remove(filepath.Join(root, "etc/userdb")) // a link
+			_ = os.Remove(filepath.Join(root, "etc/passwd"))
+			_ = os.Remove(filepath.Join(root, "etc/subgid"))
+			must(os.WriteFile(policy, []byte("<a/>"), 0o644))
+			must(os.WriteFile(rule, []byte("// x\n"), 0o644))
+			_ = os.Remove(filepath.Join(actions, "new.policy"))
+			_ = os.Remove(filepath.Join(rules, "60.rules"))
+			_ = os.RemoveAll(filepath.Join(root, "etc/userdb"))
+			_ = os.Remove(filepath.Join(root, "etc/nsswitch.conf"))
+			_ = os.Remove(filepath.Join(actions, "b.policy"))
+			must(os.Symlink("a.policy", filepath.Join(actions, "b.policy")))
 		}
-		_ = os.Remove(policy)
-		for _, d := range []string{"view", "sock", "ent", "etc/maybe", "run/polkit-1", "etc/polkit-1/rules.d/link.rules"} {
-			_ = os.RemoveAll(filepath.Join(root, d))
-		}
-		_ = os.RemoveAll(filepath.Join(root, "bin"))
-		_ = os.Remove(policy)
-		_ = os.RemoveAll(filepath.Join(root, "etc/userdb-real"))
-		_ = os.Remove(filepath.Join(root, "etc/userdb")) // a link
-		_ = os.Remove(filepath.Join(root, "etc/passwd"))
-		_ = os.Remove(filepath.Join(root, "etc/subgid"))
-		must(os.WriteFile(policy, []byte("<a/>"), 0o644))
-		must(os.WriteFile(rule, []byte("// x\n"), 0o644))
-		_ = os.Remove(filepath.Join(actions, "new.policy"))
-		_ = os.Remove(filepath.Join(rules, "60.rules"))
-		_ = os.RemoveAll(filepath.Join(root, "etc/userdb"))
-		_ = os.Remove(filepath.Join(root, "etc/nsswitch.conf"))
-		_ = os.Remove(filepath.Join(actions, "b.policy"))
-		must(os.Symlink("a.policy", filepath.Join(actions, "b.policy")))
-	}
 }
 
 // Each reader of the pass notes what it reads, so that a change made after the
