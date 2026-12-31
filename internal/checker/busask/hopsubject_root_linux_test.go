@@ -217,3 +217,41 @@ func TestRootUserDisplay(t *testing.T) {
 		}
 	}
 }
+
+// The whole of checker.Run with the manager subject on, in the checker's own
+// unit, with the member lingering: the manager's subject is asked beside the
+// no-session subject, and the result file says clear with no codes.
+func TestRootRunWithTheManagerSubjectWritesAClearResult(t *testing.T) {
+	u := testMember(t)
+	if inCheckerUnit(t) {
+		return
+	}
+	r := newHopRig(t, true)
+	e := rootEnv(t)
+	e.cfg.Inputs = checker.DefaultInputs()
+	uid := uidOf(t, u)
+	e.cfg.Member = func() (uint32, error) { return uid, nil }
+	e.cfg.Boot = checker.BootID
+	for pass := 0; pass < 2; pass++ {
+		a := managerAsker(t, r)
+		rb := recorded(a)
+		e.cfg.Asker, e.cfg.Polkit = a, a
+		id := e.request()
+		checker.Run(e.cfg) // Run closes the asker after the result is written
+		res, ok := e.result(id)
+		if !ok {
+			t.Fatalf("pass %d: no result file", pass)
+		}
+		t.Logf("pass %d: %+v asked %v", pass, res, rb.asked())
+		if !isClear(res) {
+			t.Errorf("pass %d: the result file: %+v", pass, res)
+		}
+		// the no-session subject and the manager's: two processes
+		if l := rb.asked(); len(l) != 2 {
+			t.Errorf("pass %d: asked about %v, want the no-session subject and the manager's", pass, l)
+		}
+		if left := systemUnits(t); len(left) != 0 {
+			t.Errorf("pass %d: units left after the pass: %v", pass, left)
+		}
+	}
+}
