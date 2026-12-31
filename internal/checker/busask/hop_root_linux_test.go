@@ -154,6 +154,9 @@ func listUnitsWith(t *testing.T, name string, args []string, prefix string) []st
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+	if err != nil && name == "setpriv" && strings.Contains(string(out), "Failed to connect") {
+		return nil // the member's manager is gone: it has no units
+	}
 	if err != nil {
 		t.Errorf("systemctl %v list-units: %v: %s", args, err, out)
 	}
