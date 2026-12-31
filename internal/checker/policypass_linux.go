@@ -173,10 +173,12 @@ func (e *PassEnv) startUnended(haveClock bool, boot string, startT int64) bool {
 
 // removeRecord removes last-pass: the strictest state, which a full disk
 // does not stop, and which no part lifts.
-func (e *PassEnv) removeRecord() {
+func (e *PassEnv) removeRecord() bool {
 	if err := e.State.RemoveRecord(); err != nil {
 		e.Logf("the record can't be removed: %v", err)
+		return false
 	}
+	return true
 }
 
 // PartCounts is the one reading of the pass's record and the pending marker
@@ -796,8 +798,11 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 		}
 		// the lock stayed held for the whole wait: a failed write, as when
 		// the wait is made in one go
-		if e.write(ctx, r.p, r.g, time.Millisecond, sum) == outFailed {
+		switch e.write(ctx, r.p, r.g, time.Millisecond, sum) {
+		case outFailed:
 			failed = true
+		case outDeadline:
+			*late = append(*late, r.p) // the deadline came during this last try
 		}
 	}
 	return failed, false
@@ -821,14 +826,24 @@ func (e *PassEnv) mark(p *Pairing) {
 // "When nothing can be written"). Without it a clear that is written beside
 // the marker that failed would stand until the last comparison, under a record
 // with no end that is of this boot and young. The record gets no end.
-func (e *PassEnv) markerCantBeSet(name string) {
+//
+// The record counts as gone only when its removal worked, so the next marker
+// that fails tries again. It returns true when last-pass is still there: then
+// nothing stands for the pairing (no marker, no missing record), and it gets no
+// clear in this run; a result that is not clear is still written (chosen; not
+// in the spec).
+func (e *PassEnv) markerCantBeSet(name string) (recordStays bool) {
 	e.Logf("pairing %s: the marker can't be set; the write is still tried", name)
 	e.markerFailed = true
 	if !e.recordGone {
-		e.recordGone = true
-		e.removeRecord()
+		e.recordGone = e.removeRecord()
 	}
+	return !e.recordGone
 }
+
+// errNoClear is a clear result that is not written because its marker can't
+// be set and last-pass can't be removed.
+var errNoClear = errors.New("a clear result is not written: the marker can't be set and the record can't be removed")
 
 // lateRound writes policycheck:deadline for the pairings the pass's deadline
 // reached, with one absolute end for all of them together: the pairings whose
@@ -890,10 +905,15 @@ func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait ti
 		e.onDisk[p.Name] = true
 	}
 	markFailed := !marked
-	if markFailed {
-		e.markerCantBeSet(p.Name)
-	}
 	w := e.writer(p)
+	if markFailed && e.markerCantBeSet(p.Name) && g.Policy().Result == ResultClear {
+		e.Logf("pairing %s: no clear is written: the marker can't be set and the record can't be removed", p.Name)
+		if rerr := w.RemoveFile(); rerr != nil {
+			e.Logf("pairing %s: admin.json could not be removed (%v), so it is not known to be gone", p.Name, rerr)
+		}
+		sum.Failed = append(sum.Failed, p.Name)
+		return outFailed
+	}
 	w.Lock = func(c context.Context) (func(), error) {
 		rel, err := e.lockPinned(c, p, wait)
 		if err != nil {
@@ -902,10 +922,9 @@ func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait ti
 		if err := e.State.SetMarker(p.Name); err != nil {
 			e.Logf("pairing %s: the marker can't be set after the lock", p.Name)
 			markFailed = true
-			e.markerFailed = true
-			if !e.recordGone {
-				e.recordGone = true
-				e.removeRecord()
+			if e.markerCantBeSet(p.Name) && g.Policy().Result == ResultClear {
+				rel()
+				return nil, errNoClear
 			}
 		} else {
 			marked = true
