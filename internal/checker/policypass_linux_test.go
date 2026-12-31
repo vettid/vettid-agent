@@ -392,6 +392,9 @@ func TestPassDeadlineLateWritesOneEndAndKeepsTheOrder(t *testing.T) {
 	p.seed("bravo", bootA, 200, 200)
 	p.seed("charlie", bootA, 300, 300)
 	p.env.PassTime = 50 * time.Millisecond
+	// a late time that a stall of the computer does not use up: the late end
+	// is never past the pass's start plus its time and the late time
+	p.env.LateTime = 10 * time.Second
 	p.round = func(ctx context.Context) *PkgRound {
 		<-ctx.Done() // the package check runs out of the pass's time
 		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
