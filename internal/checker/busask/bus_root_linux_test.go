@@ -95,6 +95,13 @@ func inUnitWith(t *testing.T, prop string) bool {
 // inUnitProps is inUnit with the unit's properties given.
 func inUnitProps(t *testing.T, props ...string) bool {
 	t.Helper()
+	return inUnitPropsEnv(t, nil, props...)
+}
+
+// inUnitPropsEnv is inUnitProps with more environment (NAME=value) for the
+// test inside.
+func inUnitPropsEnv(t *testing.T, env []string, props ...string) bool {
+	t.Helper()
 	if os.Getenv("VETTID_TEST_CHECKER_IN_UNIT") == "1" {
 		return false
 	}
@@ -107,6 +114,9 @@ func inUnitProps(t *testing.T, props ...string) bool {
 		"VETTID_TEST_CHECKER_SESSIONS", "VETTID_TEST_CHECKER_PASSES"} {
 		args = append(args, "-E", k+"="+os.Getenv(k))
 	}
+	for _, e := range env {
+		args = append(args, "-E", e)
+	}
 	args = append(args, os.Args[0], "-test.run", "^"+t.Name()+"$", "-test.v", "-test.timeout", "55m")
 	if testing.CoverMode() != "" {
 		t.Skip("not under coverage")
@@ -117,6 +127,26 @@ func inUnitProps(t *testing.T, props ...string) bool {
 		t.Fatalf("the test in its own unit: %v", err)
 	}
 	return true
+}
+
+// installUnitProps are the lines of install.CheckerServiceText(name)'s
+// [Service] section but Type and ExecStart, unchanged: the unit as the checker
+// runs, with its own ReadWritePaths=.
+func installUnitProps(t *testing.T, name string) []string {
+	t.Helper()
+	var props []string
+	in := false
+	for _, ln := range strings.Split(install.CheckerServiceText(name), "\n") {
+		switch {
+		case ln == "[Service]":
+			in = true
+		case strings.HasPrefix(ln, "["):
+			in = false
+		case in && ln != "" && !strings.HasPrefix(ln, "Type=") && !strings.HasPrefix(ln, "ExecStart="):
+			props = append(props, ln)
+		}
+	}
+	return props
 }
 
 // checkerUnitProps are the properties of the checker oneshot's real unit

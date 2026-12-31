@@ -16,6 +16,7 @@ package busask
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -221,17 +222,43 @@ func TestRootUserDisplay(t *testing.T) {
 // The whole of checker.Run with the manager subject on, in the checker's own
 // unit, with the member lingering: the manager's subject is asked beside the
 // no-session subject, and the result file says clear with no codes.
+//
+// The unit has exactly the checker unit's own lines, ReadWritePaths= included
+// (the pairing's folder): the set-up that writes elsewhere (the member's
+// lingering, the program the hop runs, the pairing's folders) is made outside
+// it, by the first run of the test.
 func TestRootRunWithTheManagerSubjectWritesAClearResult(t *testing.T) {
 	u := testMember(t)
-	if inCheckerUnit(t) {
-		return
+	const pairing = "test"
+	dir := checker.Dir(pairing)
+	exe := os.Getenv("VETTID_TEST_HOP_EXE")
+	if os.Getenv("VETTID_TEST_CHECKER_IN_UNIT") != "1" {
+		if _, err := os.Lstat(dir); err == nil {
+			t.Skipf("%s exists", dir)
+		}
+		r := newHopRig(t, true)
+		for _, d := range []string{checker.BaseDir, dir} {
+			if err := os.Mkdir(d, 0o700); err != nil && !os.IsExist(err) {
+				t.Fatal(err)
+			}
+		}
+		t.Cleanup(func() { os.RemoveAll(dir); _ = os.Remove(checker.BaseDir) })
+		for _, d := range []string{"tmp", "req", "res", "state", "state/quarantine"} {
+			if err := os.Mkdir(filepath.Join(dir, d), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if inUnitPropsEnv(t, []string{"VETTID_TEST_HOP_EXE=" + r.exe}, installUnitProps(t, pairing)...) {
+			return
+		}
 	}
-	r := newHopRig(t, true)
-	e := rootEnv(t)
-	e.cfg.Inputs = checker.DefaultInputs()
-	uid := uidOf(t, u)
-	e.cfg.Member = func() (uint32, error) { return uid, nil }
-	e.cfg.Boot = checker.BootID
+	r := &hopRig{u: u, uid: uidOf(t, u), exe: exe, h: &Hop{Exe: exe}}
+	rel := strings.Split(strings.TrimPrefix(dir, "/"), "/")
+	e := &env{t: t, root: dir, sub: ".", chain: checker.Chain{Start: "/", Rel: rel, Owner: 0}, clock: &fakeClock{ns: 1e12}}
+	e.cfg = checker.Config{
+		Chain: e.chain, Member: func() (uint32, error) { return r.uid, nil }, Boot: checker.BootID,
+		Clock: e.clock, Wall: time.Now, Inputs: checker.DefaultInputs(), Groups: groupsClean{},
+	}
 	for pass := 0; pass < 2; pass++ {
 		a := managerAsker(t, r)
 		rb := recorded(a)
