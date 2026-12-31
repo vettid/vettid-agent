@@ -66,6 +66,14 @@ func TestReadersNoteWhatTheyRead(t *testing.T) {
 			}
 			_, _ = f.ReadFile("50.rules", 1<<20) // refused as not root's here: noted before it is judged
 		}, func() { must(os.WriteFile(rule, []byte("// y\n"), 0o644)) }, rule},
+		{"the scan's folder listing", func() {
+			f, err := polkitscan.OSSource{}.OpenDir(rules)
+			must(err)
+			defer f.Close()
+			if _, err := f.Names(); err != nil {
+				t.Fatal(err)
+			}
+		}, func() { must(os.WriteFile(filepath.Join(rules, "60.rules"), nil, 0o644)) }, rules},
 		{"a group source's folder", func() {
 			must(os.MkdirAll(filepath.Join(root, "etc/userdb"), 0o755))
 			if _, err := groupDirNames(filepath.Join(root, "etc/userdb")); err != nil {
@@ -82,6 +90,7 @@ func TestReadersNoteWhatTheyRead(t *testing.T) {
 		must(os.WriteFile(policy, []byte("<a/>"), 0o644))
 		must(os.WriteFile(rule, []byte("// x\n"), 0o644))
 		_ = os.Remove(filepath.Join(actions, "new.policy"))
+		_ = os.Remove(filepath.Join(rules, "60.rules"))
 		_ = os.RemoveAll(filepath.Join(root, "etc/userdb"))
 		_ = os.Remove(filepath.Join(root, "etc/nsswitch.conf"))
 		_ = os.Remove(filepath.Join(actions, "b.policy"))
