@@ -534,7 +534,9 @@ func TestPassFirstMarkerThatFailsRemovesTheRecordBeforeAnyWrite(t *testing.T) {
 			p.readsAndChanges(f, 100)
 		}
 		p.failPut = func(name string) error {
-			if strings.HasPrefix(name, PendingPrefix) {
+			// only the second pairing's marker fails: the record is gone
+			// before the first pairing is written
+			if name == PendingPrefix+"bravo" {
 				return unix.ENOSPC
 			}
 			return nil
