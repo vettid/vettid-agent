@@ -197,6 +197,8 @@ func TestAddCheckerUpgradeStopsTheOldPassAndTakesAwayObsoleteInstances(t *testin
 	f := newFakeHost(t)
 	obsolete := PolicyCheckWatchPrefix + `usr-libexec-gone\x2dhelper.path`
 	f.plant(t, UnitDir+"/paths.target.wants/"+obsolete)
+	current, _ := PolicyCheckWatchUnits()
+	f.plant(t, UnitDir+"/paths.target.wants/"+current[0])
 	if _, err := AddChecker(f.Host, "work"); err != nil {
 		t.Fatal(err)
 	}
