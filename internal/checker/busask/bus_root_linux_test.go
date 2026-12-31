@@ -76,12 +76,13 @@ func testMember(t *testing.T) *user.User {
 	return u
 }
 
-// inUnit re-runs the test as a transient service, in no session and with
-// NoNewPrivileges as the checker's own unit has, and reports whether it did
-// (the caller then returns). Already in no session, it runs in place.
+// inUnit re-runs the test as a transient service with the checker oneshot's
+// own sandbox and capability set (inCheckerUnit), in no session, and reports
+// whether it did (the caller then returns). Already in no session, it runs in
+// place. Every root test that makes a claim about a pass runs this way.
 func inUnit(t *testing.T) bool {
 	t.Helper()
-	return inUnitWith(t, "NoNewPrivileges=yes")
+	return inCheckerUnit(t)
 }
 
 // inUnitWith is inUnit with the unit's one property given: a test of what
@@ -622,9 +623,12 @@ func TestRootAskWaiterKilledDuringThePass(t *testing.T) {
 
 // The waiting child as /proc shows it: only the standard descriptors, the
 // member's groups, NoNewPrivs, no capabilities, not in a session.
+// This one reads the child's descriptor links, which another uid's need
+// CAP_SYS_PTRACE (the checker's unit has none), so it runs in a unit with
+// NoNewPrivileges only; it claims nothing about a pass.
 func TestRootWaiterProcess(t *testing.T) {
 	u := testMember(t)
-	if inUnit(t) {
+	if inUnitWith(t, "NoNewPrivileges=yes") {
 		return
 	}
 	w, err := NewHost().StartWaiter(uidOf(t, u), 2*time.Second)
