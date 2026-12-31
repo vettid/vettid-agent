@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -518,11 +519,15 @@ func TestHopDeadlines(t *testing.T) {
 	r = newRig(t)
 	r.h.Bound = 300 * time.Millisecond
 	r.h.PollBound = 5 * time.Second
+	var late sync.WaitGroup
+	rl := r // the goroutine's own: r is assigned again below
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+		late.Add(1)
 		go func() {
+			defer late.Done()
 			time.Sleep(700 * time.Millisecond)
-			r.putProcs(t, procsLine(os.Getpid()))
+			rl.putProcs(t, procsLine(os.Getpid()))
 		}()
 		return nil
 	}
@@ -530,6 +535,7 @@ func TestHopDeadlines(t *testing.T) {
 		t.Errorf("late: %v %v", res, err)
 	}
 	r.checkEnded(t)
+	late.Wait()
 
 	// an ended context before the start
 	r = newRig(t)
@@ -885,4 +891,68 @@ func TestHopLateReadIsATimeError(t *testing.T) {
 		t.Errorf("took %v", d)
 	}
 	r.checkEnded(t)
+}
+
+// Start gives no result past its own deadline, even when every step found
+// what it looked for: the confirmations that run past it are a time error.
+func TestHopNoResultPastTheDeadline(t *testing.T) {
+	r := newRig(t)
+	r.h.Bound = 400 * time.Millisecond
+	r.h.PollBound = 5 * time.Second
+	r.putProcs(t, procsLine(os.Getpid()))
+	r.h.ReadFile = func(p string) ([]byte, error) {
+		if filepath.Base(p) == "status" {
+			time.Sleep(600 * time.Millisecond) // the confirmation takes longer than Start's bound
+		}
+		return os.ReadFile(p)
+	}
+	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+		return nil
+	}
+	res, err := r.h.Start(context.Background(), uid1)
+	if res != nil || HopCode(err) != checker.CodeHopTime {
+		if res != nil && res.Pidfd != nil {
+			res.Pidfd.Close()
+		}
+		t.Fatalf("%v %v", res, err)
+	}
+	r.checkEnded(t)
+}
+
+// The command line of the waiting process is read with a bound of one byte
+// more than the program's own, and the other files with their own bounds.
+func TestHopReadBoundsAsked(t *testing.T) {
+	r := newRig(t)
+	got := map[string]int{}
+	var mu sync.Mutex
+	r.h.OnRead = func(path string, max int) {
+		mu.Lock()
+		got[filepath.Base(path)] = max
+		mu.Unlock()
+	}
+	pdir := filepath.Join(r.h.Proc, fmt.Sprint(os.Getpid()))
+	if err := os.WriteFile(filepath.Join(pdir, "cmdline"), []byte(testWaitCmdline), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.putProcs(t, procsLine(os.Getpid()))
+	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+		return nil
+	}
+	res, err := r.h.Start(context.Background(), uid1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Pidfd.Close()
+	res.Pidfd = nil
+	res.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]int{"cmdline": len(testWaitCmdline) + 1, "stat": MaxProcStat, "status": MaxProcStatus, "cgroup": MaxProcCgroup}
+	for name, max := range want {
+		if got[name] != max {
+			t.Errorf("%s was read with a bound of %d, want %d", name, got[name], max)
+		}
+	}
 }

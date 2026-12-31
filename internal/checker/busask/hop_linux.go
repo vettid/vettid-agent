@@ -64,6 +64,9 @@ type Hop struct {
 	PollBound time.Duration
 	// Bound is HopBound.
 	Bound time.Duration
+	// OnRead, if set, is told each read of a /proc file with its bound
+	// (tests).
+	OnRead func(path string, max int)
 	// ReadFile reads a file of /proc; os.ReadFile by default.
 	ReadFile func(path string) ([]byte, error)
 	// Name makes the hop unit's name from its prefix.
@@ -76,6 +79,9 @@ type Hop struct {
 }
 
 func (h *Hop) read(path string, max int) ([]byte, error) {
+	if h.OnRead != nil {
+		h.OnRead(path, max)
+	}
 	if h.ReadFile != nil {
 		b, err := h.ReadFile(path)
 		if err == nil && len(b) > max {
