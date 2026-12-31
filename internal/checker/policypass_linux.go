@@ -92,6 +92,12 @@ type PassEnv struct {
 	// not in the spec).
 	budget  *LockBudget
 	lateEnd time.Time
+	// hardEnd is the pass's start plus its time and the late time: the late
+	// end is never after it (660 seconds of the 720 of the unit), so that the
+	// time of the comparisons falls in the margin (chosen; not in the spec).
+	hardEnd time.Time
+	// lateStart is the clock of the late end's first use (tests); nil is now.
+	lateStart func() time.Time
 
 	recordGone   bool // last-pass was removed in this run because a marker could not be set
 	markerFailed bool // a marker could not be set in this pass: its record gets no end
@@ -240,7 +246,9 @@ func (e *PassEnv) rerunMin() time.Duration {
 // stays, so that nothing that was read as it changed stands as a clear
 // (chosen; not in the spec).
 func (e *PassEnv) Run(root context.Context) PassSummary {
-	end := time.Now().Add(e.passTime())
+	start := time.Now()
+	end := start.Add(e.passTime())
+	e.hardEnd = end.Add(e.lateTime())
 	e.budget = NewLockBudget(orDur(e.PkgLockWait, PassLockWait))
 	e.lateEnd = time.Time{}
 	for attempt := 0; ; attempt++ {
@@ -289,7 +297,14 @@ func (e *PassEnv) clearWritten(sum *PassSummary) {
 // the late time from its first use, for all the runs together.
 func (e *PassEnv) lateCtx(root context.Context) (context.Context, context.CancelFunc) {
 	if e.lateEnd.IsZero() {
-		e.lateEnd = time.Now().Add(e.lateTime())
+		now := time.Now()
+		if e.lateStart != nil {
+			now = e.lateStart()
+		}
+		e.lateEnd = now.Add(e.lateTime())
+		if !e.hardEnd.IsZero() && e.lateEnd.After(e.hardEnd) {
+			e.lateEnd = e.hardEnd
+		}
 	}
 	return context.WithDeadline(root, e.lateEnd)
 }

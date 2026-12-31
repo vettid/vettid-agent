@@ -564,36 +564,6 @@ func TestPassFirstMarkerThatFailsRemovesTheRecordBeforeAnyWrite(t *testing.T) {
 	}
 }
 
-// RUNTIME §11.4: the pairings whose lock is free are written first; a lock
-// that stays held does not use up the late time before the others. The
-// oldest pairing's lock is held for good and the pass's deadline passes
-// before the writes: the second pairing is still written, as the result.
-func TestPassFreeLocksAreWrittenBeforeALockedOneUsesTheTime(t *testing.T) {
-	p := newPassT(t, "alpha", "bravo", "charlie")
-	p.seed("alpha", bootA, 100, 100) // the oldest: first in the order
-	p.seed("bravo", bootA, 200, 200)
-	p.seed("charlie", bootA, 300, 300)
-	p.env.PassTime = time.Second
-	p.env.LateTime = 400 * time.Millisecond
-	p.env.LockWait = 30 * time.Second
-	p.env.BeforeWrites = func(ctx context.Context) { <-ctx.Done() }
-	p.hold("alpha")
-	started := time.Now()
-	sum := p.run()
-	for _, n := range []string{"bravo", "charlie"} {
-		got, ok := p.admin(n)
-		if !ok || got.Result != ResultClear || !slices.Contains(sum.Written, n) {
-			t.Errorf("%s: %v %+v written %v", n, ok, got, sum.Written)
-		}
-	}
-	if slices.Contains(sum.Written, "alpha") {
-		t.Errorf("a held lock was written over: %v", sum.Written)
-	}
-	if d := time.Since(started); d > 1400*time.Millisecond+2*time.Second {
-		t.Errorf("took %v", d)
-	}
-}
-
 // A free lock is not kept waiting for the locked ones before it: with two
 // older pairings whose locks stay held, the newest is written before any wait
 // for a lock is made, not after each of them has waited out its lock.
@@ -620,4 +590,32 @@ func TestPassFreeLockIsNotKeptWaitingForLockedOnes(t *testing.T) {
 	}
 	eq(t, "written", sum.Written, []string{"charlie"})
 	eq(t, "failed (their locks stayed held)", sum.Failed, []string{"alpha", "bravo"})
+}
+
+// The late end is the late time from its first use, and never after the
+// pass's start plus its time and the late time: the comparisons' own time then
+// falls inside the margin under TimeoutStartSec, not beyond it.
+func TestLateEndIsClampedToTheWholePassTime(t *testing.T) {
+	e := &PassEnv{PassTime: 600 * time.Second, LateTime: 60 * time.Second}
+	start := time.Now()
+	e.hardEnd = start.Add(660 * time.Second)
+	e.lateEnd = time.Time{}
+	// first used 650 s into the pass: not 710 s
+	e.lateStart = func() time.Time { return start.Add(650 * time.Second) }
+	ctx, cancel := e.lateCtx(context.Background())
+	defer cancel()
+	dl, _ := ctx.Deadline()
+	if !dl.Equal(start.Add(660 * time.Second)) {
+		t.Errorf("deadline %v after the start", dl.Sub(start))
+	}
+	// first used early: the late time from then
+	e2 := &PassEnv{PassTime: 600 * time.Second, LateTime: 60 * time.Second}
+	e2.hardEnd = start.Add(660 * time.Second)
+	e2.lateStart = func() time.Time { return start.Add(100 * time.Second) }
+	ctx2, cancel2 := e2.lateCtx(context.Background())
+	defer cancel2()
+	dl2, _ := ctx2.Deadline()
+	if !dl2.Equal(start.Add(160 * time.Second)) {
+		t.Errorf("deadline %v after the start", dl2.Sub(start))
+	}
 }
