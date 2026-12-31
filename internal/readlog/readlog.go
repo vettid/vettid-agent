@@ -212,6 +212,9 @@ func sigOf(k kind, p string) string {
 		}
 		return "error:" + err.Error()
 	}
+	if k == kAccts {
+		return acctsSig(p)
+	}
 	m := metaOf(&st)
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFLNK:
