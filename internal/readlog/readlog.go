@@ -367,9 +367,6 @@ func acctsSig(p string) string {
 		return "accounts-not-regular:" + strconv.FormatUint(uint64(st.Mode&unix.S_IFMT), 8)
 	}
 	meta := metaOf(&st) + "|"
-	if st.Size > MaxAccounts {
-		return meta + statSig(&st)
-	}
 	b, err := io.ReadAll(io.LimitReader(f, MaxAccounts+1))
 	if err != nil {
 		return meta + "accounts-unread"
