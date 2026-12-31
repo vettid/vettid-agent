@@ -595,8 +595,8 @@ func TestPassFreeLocksAreWrittenBeforeALockedOneUsesTheTime(t *testing.T) {
 }
 
 // A free lock is not kept waiting for the locked ones before it: with two
-// older pairings whose locks stay held, the newest is written at once, not
-// after each of them has waited out its lock.
+// older pairings whose locks stay held, the newest is written before any wait
+// for a lock is made, not after each of them has waited out its lock.
 func TestPassFreeLockIsNotKeptWaitingForLockedOnes(t *testing.T) {
 	p := newPassT(t, "alpha", "bravo", "charlie")
 	p.seed("alpha", bootA, 100, 100)
@@ -605,17 +605,18 @@ func TestPassFreeLockIsNotKeptWaitingForLockedOnes(t *testing.T) {
 	p.env.LockWait = 600 * time.Millisecond
 	p.hold("alpha")
 	p.hold("bravo")
-	started := time.Now()
-	var charlieAt time.Duration
+	waitsAt := func() int { p.mu.Lock(); defer p.mu.Unlock(); return len(p.waits) }
+	base, atFirstWrite := -1, -1
+	p.env.BeforeWrites = func(context.Context) { base = waitsAt() }
 	p.failAdm = func() error {
-		if charlieAt == 0 {
-			charlieAt = time.Since(started) // the first write made is the free one
+		if atFirstWrite < 0 {
+			atFirstWrite = waitsAt() // the first write made is the free one
 		}
 		return nil
 	}
 	sum := p.run()
-	if charlieAt == 0 || charlieAt > 300*time.Millisecond {
-		t.Errorf("the free pairing was written after %v", charlieAt)
+	if base < 0 || atFirstWrite != base {
+		t.Errorf("waits for a lock before the free pairing was written: %d before the writes, %d at the first", base, atFirstWrite)
 	}
 	eq(t, "written", sum.Written, []string{"charlie"})
 	eq(t, "failed (their locks stayed held)", sum.Failed, []string{"alpha", "bravo"})
