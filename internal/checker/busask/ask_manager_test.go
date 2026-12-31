@@ -235,6 +235,18 @@ func TestManagerAskedThenAbsentIsNotChecked(t *testing.T) {
 	if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
 		t.Errorf("admin: %+v", got)
 	}
+	// what the start left before it found the manager gone is ended at Close
+	b, h, a = managerEnv()
+	h.hopErr = ErrNoManager
+	h.hopErrLeaves = true
+	b.check = refuseAll
+	if got := a.Ask(context.Background(), member); !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) || h.hopClosed != 0 {
+		t.Errorf("left: %+v, closed %d before Close", got, h.hopClosed)
+	}
+	a.Close()
+	if h.hopClosed != 1 {
+		t.Errorf("left: closed %d after Close", h.hopClosed)
+	}
 }
 
 // The display session changing during the question asks the whole attempt

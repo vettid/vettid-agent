@@ -894,6 +894,9 @@ func (a *BusAsker) startManager(b Bus, uid uint32, ver int, before []session, co
 		return nil
 	}
 	hop, err := a.Host.StartManagerHop(uid, bound)
+	// Whatever the start left, failed or not, is ended by the next round or
+	// Close, after the result is written.
+	a.hold(hop)
 	if errors.Is(err, ErrNoManager) {
 		// The state read at the start said it is active (planAsk): a manager
 		// that is gone now is not "not asked", it is "could not check".
@@ -905,10 +908,8 @@ func (a *BusAsker) startManager(b Bus, uid uint32, ver int, before []session, co
 		if c := HopCode(err); c != "" {
 			codes.add(c)
 		}
-		a.hold(hop) // what the failed start left is ended after the result
 		return nil
 	}
-	a.hold(hop) // ended by the next round or Close, after the result is written
 	fail := func() *mgrSubj {
 		codes.add(checker.CodeHopSubject)
 		return nil
