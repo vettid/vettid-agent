@@ -642,13 +642,15 @@ func TestRootHopMemberDropins(t *testing.T) {
 	}{
 		{"the program fails at once", "[Service]\nExecStart=\nExecStart=/bin/false\n", "any", 8 * time.Second},
 		// the ExecStartPre process is in the unit's own cgroup, so a pid is
-		// found: the checker can't tell it from the waiter (§11.4 "C7h")
+		// found: the checker can't tell it from the waiter (§11.4 "C7h"); a
+		// program that is not the waiting program costs the whole 5 s bound
+		// of the wait for it
 		{"a long ExecStartPre", "[Service]\nExecStartPre=/bin/sleep 60\n", "any", 12 * time.Second},
 		{"another slice", "[Service]\nSlice=vettid-test.slice\n", checker.CodeHopPidCount, 9 * time.Second},
 		{"the condition fails", "[Unit]\nConditionPathExists=/nonexistent-for-the-test\n", checker.CodeHop, 8 * time.Second},
-		{"another program, no run limit", "[Service]\nExecStart=\nExecStart=/bin/sleep 600\nRuntimeMaxSec=infinity\n", "", 5 * time.Second},
+		{"another program, no run limit", "[Service]\nExecStart=\nExecStart=/bin/sleep 600\nRuntimeMaxSec=infinity\n", "", 8 * time.Second},
 		{"restarts at once", "[Service]\nExecStart=\nExecStart=/bin/true\nRestart=always\nRestartSec=50ms\nType=simple\n", "any", 8 * time.Second},
-		{"a unit that ignores SIGTERM, with a long stop", "[Service]\nExecStart=\nExecStart=/bin/sh -c 'trap \"\" TERM; exec sleep 600'\nExecStop=/bin/sleep 600\nTimeoutStopSec=infinity\nRuntimeMaxSec=infinity\nKillMode=process\n", "", 8 * time.Second},
+		{"a unit that ignores SIGTERM, with a long stop", "[Service]\nExecStart=\nExecStart=/bin/sh -c 'trap \"\" TERM; exec sleep 600'\nExecStop=/bin/sleep 600\nTimeoutStopSec=infinity\nRuntimeMaxSec=infinity\nKillMode=process\n", "", 10 * time.Second},
 		{"an invalid unit", "[Service]\nExecStart=\nExecStart=\nType=nonsense\n", "any", 8 * time.Second},
 		{"asks to run before a masked unit", "[Unit]\nRequires=masked-by-the-member.service\nAfter=masked-by-the-member.service\n", "any", 8 * time.Second},
 	}
@@ -772,16 +774,18 @@ func TestRootHopManagerHung(t *testing.T) {
 func TestRootHopHostileWaiters(t *testing.T) {
 	r := newHopRig(t, true)
 	mp := r.managerPID(t)
+	// The member's drop-in replaces the waiting program (the hop itself is
+	// the real one).
 	cases := []struct {
-		name, body string
-		want       []string // codes allowed; "" for a pid
+		name, program string
+		want          []string // codes allowed; "" for a pid
 	}{
-		{"a replaced waiter", "exec sleep 100", []string{""}},
-		{"a waiter that runs another program in the background", "sleep 100 & exec sleep 100", []string{"", checker.CodeHopPidCount}},
-		{"a waiter that ends at once", "true", []string{"", checker.CodeHop, checker.CodeHopPidCount, checker.CodeHopPid}},
+		{"a replaced waiter", "/bin/sleep 100", []string{""}},
+		{"a waiter that runs another program in the background", "/bin/sh -c 'sleep 100 & exec sleep 100'", []string{"", checker.CodeHopPidCount}},
+		{"a waiter that ends at once", "/bin/true", []string{"", checker.CodeHop, checker.CodeHopPidCount, checker.CodeHopPid}},
 	}
 	for _, k := range cases {
-		r.script(t, k.body)
+		r.dropin(t, "[Service]\nExecStart=\nExecStart="+k.program+"\nKillMode=control-group\n")
 		res, err, d := r.start(t)
 		code := ""
 		if err != nil {
