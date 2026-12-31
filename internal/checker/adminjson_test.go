@@ -541,6 +541,14 @@ func TestAdminBuildRules(t *testing.T) {
 			}
 		}
 	}
+	// a clear part holds the rules verdict "none" only
+	for _, r := range []AdminRules{rulesFoundSample, UndecidedRules(RulesReasonChanged)} {
+		f := allClear(AdminScan{Verdict: ScanClean})
+		f.Policy.Rules = r
+		if _, err := f.Marshal(); err == nil {
+			t.Errorf("clear over the rules verdict %+v written", r)
+		}
+	}
 	// "build" is a field of its own, in the canonical form
 	b := mustMarshal(t, allClear(AdminScan{Verdict: ScanClean}))
 	if !strings.Contains(string(b), `"groupsrc":"`+hexD+`","build":"`+testBuild+`","files":`) {
@@ -557,3 +565,5 @@ func TestAdminBuildRules(t *testing.T) {
 		}
 	}
 }
+
+var rulesFoundSample = AdminRules{Verdict: RulesFound, Reason: "polkitscan:absence_grant"}
