@@ -232,7 +232,9 @@ func TestPassHardEndIsSetByRun(t *testing.T) {
 	p.env.PassTime = 50 * time.Millisecond
 	p.env.LateTime = 300 * time.Millisecond
 	p.env.lateStart = func() time.Time { return time.Now().Add(3 * time.Second) }
+	var inRound atomic.Int64 // the time of the first package round, just after Run's start
 	p.round = func(ctx context.Context) *PkgRound {
+		inRound.CompareAndSwap(0, time.Now().UnixNano())
 		<-ctx.Done()
 		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
 	}
@@ -240,7 +242,7 @@ func TestPassHardEndIsSetByRun(t *testing.T) {
 	before := time.Now()
 	sum := p.run()
 	after := time.Now()
-	if he := p.env.hardEnd; he.Before(before.Add(350*time.Millisecond)) || he.After(after.Add(350*time.Millisecond)) {
+	if he := p.env.hardEnd; he.Before(before.Add(350*time.Millisecond)) || he.After(time.Unix(0, inRound.Load()).Add(350*time.Millisecond)) {
 		t.Errorf("hard end %v after the start, want 350ms", he.Sub(before))
 	}
 	if d := after.Sub(before); d > 2*time.Second {
