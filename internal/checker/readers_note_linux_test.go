@@ -166,6 +166,10 @@ func TestPackageCheckNotesItsRecords(t *testing.T) {
 		{"the info folder's listing", func(f *fakeSys) { f.write("/var/lib/dpkg/info/new.list", "/x\n") }, "/var/lib/dpkg/info"},
 		{"the status file", func(f *fakeSys) { f.write("/var/lib/dpkg/status", "Package: other\n") }, "/var/lib/dpkg/status"},
 		{"the policy file", func(f *fakeSys) { f.write(actionsDir+"/x.server.choice", "<changed/>") }, actionsDir + "/x.server.choice"},
+		{"a link in the actions folder", func(f *fakeSys) {
+			_ = os.Remove(filepath.Join(f.root, actionsDir+"/x.policy"))
+			f.link(actionsDir+"/x.policy", "x.desktop.choice")
+		}, actionsDir + "/x.policy"},
 		{"the alternatives link", func(f *fakeSys) {
 			_ = os.Remove(filepath.Join(f.root, altDir+"/x.policy"))
 			f.link(altDir+"/x.policy", actionsDir+"/x.desktop.choice")
@@ -236,6 +240,37 @@ func TestPackageRoundNotesTheActionsListing(t *testing.T) {
 	_ = ck.PackageRound(context.Background(), InputsUnder(""), nil)
 	f.write(actionsDir+"/extra.policy", "<a/>")
 	if got := l.Changed(); !slices.Contains(got, realPath(t, f.root)+actionsDir) {
+		t.Errorf("%v", got)
+	}
+}
+
+// The template of the watch units and the link that enables the instance for
+// /etc/alternatives are noted when the package check reads them.
+func TestAltWatchedNotesTheUnitAndItsLink(t *testing.T) {
+	_, c := altFixture(t)
+	c.AltWatched = nil
+	unit := filepath.Join(c.Root, PolicyWatchUnit)
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unit, []byte("[Path]\nPathChanged=%f\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	enableAltWatch(t, c)
+	l := Start0(t)
+	defer l.Stop()
+	if !c.altWatched() {
+		t.Fatal("not watched")
+	}
+	if err := os.WriteFile(unit, []byte("[Path]\nPathChanged=%f\n# x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(c.Root, AlternativesWatchLink)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	got := l.Changed()
+	if !slices.Contains(got, realPath(t, filepath.Dir(unit))+"/"+filepath.Base(unit)) || !slices.Contains(got, realPath(t, filepath.Dir(link))+"/"+filepath.Base(link)) {
 		t.Errorf("%v", got)
 	}
 }
