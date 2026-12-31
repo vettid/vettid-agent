@@ -7,10 +7,12 @@ package busask
 // with User=<member>, so it runs as the member, in no session. It connects
 // to /run/user/<uid>/bus, asks the member's manager to start the waiting
 // program as an ordinary transient user service (no NoNewPrivileges), waits
-// for it to run, says its pid on its standard output, and then waits for
-// the checker to go: when the channel has no reader any more, or on SIGTERM,
-// it stops the waiting unit and ends. It runs as the member, so what it does
-// and says is the member's word; the checker trusts none of it for the uid.
+// for it to run, and then waits: on SIGTERM (the checker stops the hop by
+// name), or when its waiting unit has ended, which it looks at once a second,
+// it stops the waiting unit and ends. It says nothing to the checker and is
+// passed no descriptor: the checker finds the waiting process itself (§11.4
+// "C7h", point 1). It runs as the member, so what it does is the member's
+// word; the checker trusts none of it for the uid.
 
 import (
 	"context"
@@ -32,7 +34,6 @@ const (
 	hopNoBus    = 3
 	hopNoStart  = 4
 	hopNotReady = 5
-	hopNoReply  = 6
 	hopNoDump   = 7 // the process could not be made not dumpable
 )
 
@@ -71,8 +72,6 @@ func WaitUnit() int {
 
 // HopRun is the hop's body; the fields are the seams of the tests.
 type HopRun struct {
-	// Out is the reply channel (the standard output).
-	Out *os.File
 	// Open connects to the member's own manager.
 	Open func(ctx context.Context, uid uint32) (Systemd, error)
 	// Exe is the program the waiting unit runs; by default this one.
@@ -88,6 +87,9 @@ type HopRun struct {
 	// StartBound is how long the member's manager has to run the waiting
 	// unit: WaitStartBound.
 	StartBound time.Duration
+	// Look is how often the waiting unit is looked at while the hop holds
+	// (one second).
+	Look time.Duration
 }
 
 // waitUnitProps is the waiting unit's properties: an ordinary transient
@@ -114,8 +116,8 @@ func waitUnitProps(exe string) []Prop {
 // Its first act is to make the process not dumpable: another process of the
 // member's (the same uid) can then not attach to it with ptrace or read its
 // memory while it holds the member's bus connection (chosen; not in the spec).
-func HopMain(uid uint32, id string, out *os.File) int {
-	return (&HopRun{Out: out, ID: id}).Run(uid)
+func HopMain(uid uint32, id string) int {
+	return (&HopRun{ID: id}).Run(uid)
 }
 
 // makeUndumpable is PR_SET_DUMPABLE=0.
@@ -142,9 +144,6 @@ func (r *HopRun) Run(told uint32) int {
 	if told == 0 || uint32(own()) != told || uint32(os.Geteuid()) != told || !OKWaitID(r.ID) {
 		return hopNoUID
 	}
-	// A checker that is gone before the hop writes must give EPIPE, not a
-	// SIGPIPE that ends the hop before it stops the waiting unit.
-	signal.Ignore(syscall.SIGPIPE)
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer signal.Stop(sigs)
@@ -210,15 +209,11 @@ func (r *HopRun) Run(told uint32) int {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	pid, ok := r.waitRunning(ctx, sd, unit)
-	if !ok {
+	if _, ok := r.waitRunning(ctx, sd, unit); !ok {
 		return hopNotReady
 	}
-	if n, err := r.Out.Write(HopReplyLine(pid)); err != nil || n != len(HopReplyLine(pid)) {
-		return hopNoReply
-	}
-	// Wait for the checker to go (the channel has no reader: POLLERR), for a
-	// stop, or for the waiting unit to end.
+	// Wait for a stop (the checker stops the hop by name) or for the waiting
+	// unit to end.
 	r.hold(stopped, sd, unit)
 	return hopOK
 }
@@ -260,29 +255,24 @@ func (r *HopRun) waitRunning(ctx context.Context, sd Systemd, unit string) (int,
 	}
 }
 
-// hold returns when the checker has gone (no reader on the channel), when a
-// stop signal comes, or when the waiting unit is no longer there.
+// hold returns when a stop signal comes, or when the waiting unit is no
+// longer there, which it looks at once a second.
 func (r *HopRun) hold(stopped chan struct{}, sd Systemd, unit string) {
-	last := time.Now()
+	look := r.Look
+	if look == 0 {
+		look = time.Second
+	}
 	for {
 		select {
 		case <-stopped:
 			return
-		default:
+		case <-time.After(look):
 		}
-		pfd := []unix.PollFd{{Fd: int32(r.Out.Fd()), Events: 0}}
-		n, err := unix.Poll(pfd, 100)
-		if err == nil && n > 0 && pfd[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+		ctx, c := context.WithTimeout(context.Background(), stopBound)
+		st, err := sd.State(ctx, unit)
+		c()
+		if err != nil || (st.Active != "active" && st.Active != "activating" && !st.Pending()) {
 			return
-		}
-		if time.Since(last) >= time.Second {
-			last = time.Now()
-			ctx, c := context.WithTimeout(context.Background(), stopBound)
-			st, err := sd.State(ctx, unit)
-			c()
-			if err != nil || (st.Active != "active" && st.Active != "activating" && !st.Pending()) {
-				return
-			}
 		}
 	}
 }

@@ -5,24 +5,19 @@ package busask
 // The checker's half of the hop to the member's service manager
 // (AGENT-LINUX-RUNTIME §11.4, "while the member's service manager runs, a
 // transient unit of it"): a transient system service as the member, which
-// runs this program in the hop mode (hopmode_linux.go) and says the pid of
-// the waiting unit it asked the member's manager to start. The hop happens
-// outside the checker's sandbox, since the checker's own unit can't reach
-// the member's bus.
+// runs this program in the hop mode (hopmode_linux.go) and asks the member's
+// manager to start the waiting unit under the name the checker chose. The hop
+// happens outside the checker's sandbox, since the checker's own unit can't
+// reach the member's bus.
 //
-// Everything the hop says is the member's word. The uid is the caller's and
-// nothing the hop or the bus says changes it; the reply is one short line
-// read with a deadline; the pid it names leads to nothing here but a pidfd,
-// after the process is found to be the member's and to sit in the waiting
-// unit's own cgroup. That is all Start says of it: see HopResult. The policy
-// question about the process, its further confirmations and the stored
-// result are C7g2b's.
-//
-// Open (not for this change): nothing calls this yet. The checker's own unit
-// has no AF_UNIX and no /run/dbus, so it can't make this hop as it is; the
-// change that wires it in brings a small component that may talk to the bus,
-// or a stated change to the hardening, and a test under the real unit.
-// Until then the answer stays manager_unbuilt.
+// Everything the hop does is the member's word, and it says nothing: no
+// descriptor, no pipe and no reply pass between it and the checker (§11.4
+// "C7h", point 1). The checker finds the waiting process itself, in the
+// waiting unit's own cgroup (cgroup.procs), and the pid it finds leads to
+// nothing here but a pidfd, after the process is found to be the member's and
+// to sit in the waiting unit's own cgroup. That is all Start says of it: see
+// HopResult. The further confirmations, before the policy question and
+// after, are the asker's (ask.go).
 
 import (
 	"bytes"
@@ -31,12 +26,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
@@ -61,8 +54,14 @@ type Hop struct {
 	// Exe is the path of this program, which both units run; by default
 	// os.Executable.
 	Exe string
-	// NewChan makes the reply channel.
-	NewChan func() (replyChan, error)
+	// CgroupFS is "/sys/fs/cgroup".
+	CgroupFS string
+	// ReadProcs reads a cgroup.procs file: at most MaxCgroupProcs+1 bytes,
+	// nil for a file that is not there (not yet); readCgroupProcs by default.
+	ReadProcs func(path string) ([]byte, error)
+	// PollBound is how long the waiting process is looked for, counted from
+	// the return of the start call: WaitStartBound.
+	PollBound time.Duration
 	// Bound is HopBound.
 	Bound time.Duration
 	// ReadFile reads a file of /proc; os.ReadFile by default.
@@ -72,6 +71,8 @@ type Hop struct {
 	// WaitID makes the waiting unit's name's random part (32 lowercase hex
 	// digits): the checker's choice, told to the hop.
 	WaitID func() (string, error)
+	// Poll is how often cgroup.procs is read (procsPoll).
+	Poll time.Duration
 }
 
 func (h *Hop) read(path string) ([]byte, error) {
@@ -107,7 +108,6 @@ type HopResult struct {
 	uid  uint32
 	id   string
 	unit string
-	ch   replyChan
 	done bool
 }
 
@@ -139,14 +139,14 @@ func stopHopUnit(sd Systemd, unit string) {
 // then SIGKILL). It is safe to call twice. The waiting process is not
 // signalled (chosen; not in the spec: a signal by pidfd to a process that may
 // have run another program since the check is not worth it). What ends the
-// waiting unit when the hop could not stop it (killed, say) is its own limit,
-// and that is true of the hop unit's limit only: the waiting program ends
-// after WaitBound (25 s) and the unit after UnitRunMax (30 s) as the checker
-// sets them, but a drop-in of the member's, which its own manager reads, can
-// swap the waiting program and lift the limit. The member then keeps a
-// process of their own, in their own manager, and root holds nothing of it:
-// no pidfd, no unit and no wait. The checker's own death does the same
-// without this: the hop sees the channel close.
+// waiting unit when the hop could not stop it (killed, say) is its own limit:
+// the waiting program ends after WaitBound (25 s) and the unit after
+// UnitRunMax (30 s) as the checker sets them, but a drop-in of the member's,
+// which its own manager reads, can swap the waiting program and lift the
+// limit. The member then keeps a process of their own, in their own manager,
+// and root holds nothing of it: no pidfd, no unit and no wait. A checker that
+// is killed leaves both units, which end by their own limits (§11.4 "C7h",
+// point 3): the hop notices its waiting unit gone once a second.
 func (r *HopResult) Close() {
 	if r == nil || r.done {
 		return
@@ -156,7 +156,6 @@ func (r *HopResult) Close() {
 	if r.Pidfd != nil {
 		r.Pidfd.Close()
 	}
-	r.ch.Close()
 	r.sd.Close()
 	r.drop()
 }
@@ -164,8 +163,8 @@ func (r *HopResult) Close() {
 // hopUnitProps is the hop unit's properties (§11.4): the member's uid as
 // User=, no PAMName (no session, no PAM stack), and none of ProtectHome=, a
 // tmpfs over /run, PrivateUsers= or an address-family restriction without
-// AF_UNIX, each of which would hide or block the member's bus. Its standard
-// output is the reply channel; its input and error are none. It ends by
+// AF_UNIX, each of which would hide or block the member's bus. It is passed
+// no descriptor, and its input, output and error are none. It ends by
 // itself after UnitRunMax, or TimeoutStart if it never starts, and is
 // collected when it is inactive or failed. It holds nothing that the member
 // could use: no capability, no new privileges, at most hopTasksMax tasks and
@@ -173,7 +172,7 @@ func (r *HopResult) Close() {
 // SELinuxContext was measured to work on Fedora 45 (enforcing): the hop still
 // reaches the member's bus. (The waiting unit has none: it is the member's
 // own user service, which sets nothing of the kind.)
-func hopUnitProps(uid uint32, id, exe string, out *os.File, selinux string) []Prop {
+func hopUnitProps(uid uint32, id, exe string, selinux string) []Prop {
 	u := strconv.FormatUint(uint64(uid), 10)
 	props := []Prop{
 		strProp("Description", "VettID agent checker hop"),
@@ -188,7 +187,7 @@ func hopUnitProps(uid uint32, id, exe string, out *os.File, selinux string) []Pr
 		usecProp("CapabilityBoundingSet", 0),
 		boolProp("NoNewPrivileges", true),
 		strProp("StandardInput", "null"),
-		Prop{"StandardOutputFileDescriptor", dbus.MakeVariant(dbus.UnixFD(out.Fd()))},
+		strProp("StandardOutput", "null"),
 		strProp("StandardError", "null"),
 		strProp("WorkingDirectory", "/"),
 		execProp(exe, append([]string{exe}, HopArgs(uid, id)...)...),
@@ -295,6 +294,10 @@ func (h *Hop) exe() (string, error) {
 // state of a manager that lives is "could not check"), and otherwise either a result or a
 // *HopError with its code. Every unit it started is ended on every error
 // return.
+//
+// The hop's start passes no descriptor. The waiting unit's name is the
+// checker's choice, told to the hop, and the waiting process is found by
+// reading that unit's own cgroup.procs (§11.4 "C7h", point 1).
 func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	if uid == 0 {
 		return nil, hopErr(checker.CodeHop)
@@ -304,9 +307,9 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 		bound = HopBound
 	}
 	// One deadline for the whole of Start, the caller's cancellation
-	// included: opening, the manager's state, the start, the reply and the
-	// pid's confirmation. Ending the units on an error takes up to 5 s more
-	// (stopBound and goneBound), under contexts of their own.
+	// included: opening, the manager's state, the start, the wait for the
+	// waiting process and its confirmation. Ending the units on an error takes
+	// up to 5 s more (stopBound and goneBound), under contexts of their own.
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
@@ -363,15 +366,6 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 		dbg("exe", err)
 		return nil, hopErr(checker.CodeHop)
 	}
-	newChan := h.NewChan
-	if newChan == nil {
-		newChan = newPipe
-	}
-	ch, err := newChan()
-	if err != nil {
-		dbg("channel", err)
-		return nil, hopErr(checker.CodeHop)
-	}
 	mkName := h.Name
 	if mkName == nil {
 		mkName = func(p string) (string, error) {
@@ -381,7 +375,6 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	}
 	unit, err := mkName(hopPrefix)
 	if err != nil {
-		ch.Close()
 		return nil, hopErr(checker.CodeHop)
 	}
 	newID := h.WaitID
@@ -390,89 +383,146 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	}
 	id, err := newID()
 	if err != nil || !OKWaitID(id) {
-		ch.Close()
 		return nil, hopErr(checker.CodeHop)
 	}
-	var res *HopResult
 	defer func() {
 		if !ok {
 			// Whatever happened, the unit by its own name goes, and the
 			// waiting unit with it (the hop stops it; the limits end it
 			// otherwise).
 			stopHopUnit(sd, unit)
-			ch.Close()
 		}
 	}()
-	err = sd.StartTransient(ctx, unit, hopUnitProps(uid, id, exe, ch.Peer(), selinux))
-	runtime.KeepAlive(ch)
-	ch.ClosePeer()
+	err = sd.StartTransient(ctx, unit, hopUnitProps(uid, id, exe, selinux))
 	if err != nil {
 		dbg("start", err)
 		return nil, timeOr(checker.CodeHop)
 	}
-	pid, err := h.readReply(ctx, sd, ch, unit)
+	// The bound of the wait counts from here, inside the hop's own.
+	pollBound := h.PollBound
+	if pollBound == 0 {
+		pollBound = WaitStartBound
+	}
+	until := time.Now().Add(pollBound)
+	if until.After(deadline) {
+		until = deadline
+	}
+	pid, err := h.findWaiting(ctx, sd, unit, uid, id, until)
 	if err != nil {
 		return nil, err
 	}
+	// The pid can show in cgroup.procs before the program is executed; wait
+	// for it, within the same bound, so that what is read next is the
+	// program's (§11.4 "C7h", point 1).
+	h.waitProgram(ctx, pid, exe, until)
 	p, pfd, err := h.confirm(pid, uid, id)
 	if err != nil {
-		return nil, hopErr(checker.CodeHopPid)
+		return nil, timeOr(checker.CodeHopPid)
 	}
 	ok = true
-	res = &HopResult{Proc: p, Pidfd: pfd, h: h, sd: sd, drop: drop, uid: uid, id: id, unit: unit, ch: ch}
-	return res, nil
+	return &HopResult{Proc: p, Pidfd: pfd, h: h, sd: sd, drop: drop, uid: uid, id: id, unit: unit}, nil
 }
 
-// readReply reads the hop's one line within ctx, and between reads looks at
-// the hop unit: one that ended, or is not running, ends the wait. Nothing is
-// read past MaxHopReply+1 bytes.
-func (h *Hop) readReply(ctx context.Context, sd Systemd, ch replyChan, unit string) (int, error) {
-	var buf []byte
-	tmp := make([]byte, MaxHopReply+1)
+func (h *Hop) poll() time.Duration {
+	if h.Poll > 0 {
+		return h.Poll
+	}
+	return procsPoll
+}
+
+// procsPath is the waiting unit's cgroup.procs.
+func (h *Hop) procsPath(uid uint32, id string) string {
+	fs := h.CgroupFS
+	if fs == "" {
+		fs = "/sys/fs/cgroup"
+	}
+	return fs + waitCgroup(uid, id) + "/cgroup.procs"
+}
+
+// findWaiting polls the waiting unit's cgroup.procs until it holds a pid,
+// until the bound, and ends early when the hop unit has ended. A missing or
+// empty file is "not yet"; exactly one pid is judged at the first read that
+// isn't empty (ParseCgroupProcs). None within the bound is "could not check"
+// with CodeHopPidCount, as is more than one.
+func (h *Hop) findWaiting(ctx context.Context, sd Systemd, unit string, uid uint32, id string, until time.Time) (int, error) {
+	read := h.ReadProcs
+	if read == nil {
+		read = readCgroupProcs
+	}
+	path := h.procsPath(uid, id)
+	nextLook := time.Now().Add(hopLook)
 	for {
-		if i := bytes.IndexByte(buf, '\n'); i >= 0 {
-			if i != len(buf)-1 {
-				return 0, hopErr(checker.CodeHopReply) // bytes after the line
-			}
-			break
+		b, err := read(path)
+		if err != nil {
+			dbg("procs", err)
+			return 0, hopErr(checker.CodeHop)
 		}
-		if len(buf) > MaxHopReply {
-			return 0, hopErr(checker.CodeHopReply)
+		if len(b) > 0 {
+			pid, res := ParseCgroupProcs(b)
+			switch res {
+			case ProcsOne:
+				return pid, nil
+			case ProcsMany:
+				return 0, hopErr(checker.CodeHopPidCount)
+			default:
+				return 0, hopErr(checker.CodeHopPid)
+			}
 		}
 		if ctx.Err() != nil {
 			return 0, hopErr(checker.CodeHopTime)
 		}
-		dl := time.Now().Add(replyPoll)
-		if d, ok := ctx.Deadline(); ok && d.Before(dl) {
-			dl = d
+		now := time.Now()
+		if !now.Before(until) {
+			return 0, hopErr(checker.CodeHopPidCount)
 		}
-		_ = ch.SetReadDeadline(dl)
-		n, err := ch.Read(tmp[:MaxHopReply+1-len(buf)])
-		buf = append(buf, tmp[:n]...)
-		if n > 0 {
-			continue
-		}
-		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
-			return 0, hopErr(checker.CodeHop)
-		}
-		// Nothing came: the hop unit must still be starting or running.
-		st, serr := sd.State(ctx, unit)
-		if ctx.Err() == nil && (serr != nil || st.Ended() || (st.Active != "active" && st.Active != "activating" && !st.Pending())) {
-			// The hop unit ended (or can't be read): one more read, for a
-			// line written just before, and then no more waiting.
-			_ = ch.SetReadDeadline(time.Now())
-			n, _ := ch.Read(tmp[:MaxHopReply+1-len(buf)])
-			buf = append(buf, tmp[:n]...)
-			if bytes.IndexByte(buf, '\n') < 0 {
+		if !now.Before(nextLook) {
+			nextLook = now.Add(hopLook)
+			st, serr := sd.State(ctx, unit)
+			if ctx.Err() != nil {
+				return 0, hopErr(checker.CodeHopTime)
+			}
+			if serr != nil || st.Ended() || (st.Active != "active" && st.Active != "activating" && !st.Pending()) {
+				// The hop ended (or can't be read): no more waiting.
 				return 0, hopErr(checker.CodeHop)
 			}
 		}
+		select {
+		case <-ctx.Done():
+			return 0, hopErr(checker.CodeHopTime)
+		case <-time.After(h.poll()):
+		}
 	}
-	pid, err := ParseHopReply(buf)
-	if err != nil {
-		return 0, hopErr(checker.CodeHopReply)
+}
+
+// waitProgram waits until the process's command line is the waiting
+// program's (the checker's own program in the waiting mode), within the same
+// bound; before that the process is the manager's fork, not yet executed. A
+// process that never shows it, because the member replaced the program, is
+// not refused here (the confirmations say nothing of the program: §11.4 "The
+// hop as built"); what the member does after the check is read again after
+// the question (chosen; not in the spec).
+func (h *Hop) waitProgram(ctx context.Context, pid int, exe string, until time.Time) {
+	want := append([]byte(exe), 0)
+	for _, a := range HopWaitArgs {
+		want = append(append(want, a...), 0)
 	}
-	return pid, nil
+	for {
+		b, err := h.read(fmt.Sprintf("%s/%d/cmdline", h.proc(), pid))
+		if err == nil && bytes.Equal(b, want) {
+			return
+		}
+		if err != nil && errors.Is(err, os.ErrNotExist) {
+			return // gone: the confirmation says so
+		}
+		if ctx.Err() != nil || !time.Now().Before(until) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(h.poll()):
+		}
+	}
 }
 
 // confirm turns the pid the hop named into a pidfd of a process that is the

@@ -22,9 +22,11 @@ const (
 	// a few threads.
 	hopTasksMax  = 64
 	hopMemoryMax = 256 << 20
-	// replyPoll is how often the reply is read between looks at the hop
-	// unit.
-	replyPoll = 100 * time.Millisecond
+	// procsPoll is how often the waiting unit's cgroup.procs is read, and
+	// hopLook how often the hop unit is looked at between reads (chosen; not
+	// in the spec).
+	procsPoll = 10 * time.Millisecond
+	hopLook   = 100 * time.Millisecond
 )
 
 // hopPrefix and waitPrefix begin the names of the two units; the rest is 128
@@ -33,3 +35,6 @@ const (
 	hopPrefix  = "vettid-checker-hop-"
 	waitPrefix = "vettid-checker-wait-"
 )
+
+// maxPid is the kernel's largest pid_max (2^22).
+const maxPid = 1 << 22

@@ -54,7 +54,7 @@ func TestMain(m *testing.M) {
 		if err != nil {
 			os.Exit(2)
 		}
-		os.Exit(HopMain(uint32(n), os.Args[5], os.Stdout))
+		os.Exit(HopMain(uint32(n), os.Args[5]))
 	}
 	if len(os.Args) >= 3 && os.Args[1] == "checker" && os.Args[2] == "--hop-wait" {
 		os.Exit(WaitUnit())

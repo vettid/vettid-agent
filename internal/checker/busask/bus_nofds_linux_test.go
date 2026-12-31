@@ -162,21 +162,17 @@ func TestDescriptorCallsUseAConnectionOfTheirOwn(t *testing.T) {
 	}
 	defer lasting.Close()
 
-	// the hop's start: a property that carries a descriptor
+	// the hop's start passes no descriptor (§11.4 "C7h", point 1): it uses
+	// the lasting connection
 	sd := &sdClient{lasting}
-	err = sd.StartTransient(ctx, "x.service", []Prop{{"StandardOutputFileDescriptor", dbus.MakeVariant(dbus.UnixFD(f.Fd()))}})
+	err = sd.StartTransient(ctx, "x.service", []Prop{strProp("Type", "exec")})
 	t.Logf("start on a bus without systemd: %v", err)
-	if len(shorts) != 1 || shorts[0] == lasting || !shorts[0].c.SupportsUnixFDs() {
-		t.Fatalf("the start did not use a connection of its own: %d", len(shorts))
+	if len(shorts) != 0 {
+		t.Fatalf("the start made a connection: %d", len(shorts))
 	}
-	// a start without a descriptor uses the lasting one
-	_ = sd.StartTransient(ctx, "x.service", []Prop{strProp("Type", "exec")})
-	if len(shorts) != 1 {
-		t.Error("a start without a descriptor made a connection")
-	}
-	// polkit's check with a pidfd
+	// polkit's check with a pidfd: the one call that sends a descriptor
 	_, _ = lasting.CheckAuthorization(ctx, Subject{Pidfd: f, UID: 1}, "a.b.c")
-	if len(shorts) != 2 || shorts[1] == lasting || !shorts[1].c.SupportsUnixFDs() {
+	if len(shorts) != 1 || shorts[0] == lasting || !shorts[0].c.SupportsUnixFDs() {
 		t.Fatalf("the check did not use a connection of its own: %d", len(shorts))
 	}
 	// and none outlives its call
@@ -189,7 +185,7 @@ func TestDescriptorCallsUseAConnectionOfTheirOwn(t *testing.T) {
 	}
 	// a check without a pidfd uses the lasting connection
 	_, _ = lasting.CheckAuthorization(ctx, Subject{PID: 1, Start: 1, UID: 1}, "a.b.c")
-	if len(shorts) != 2 {
+	if len(shorts) != 1 {
 		t.Error("a check without a pidfd made a connection")
 	}
 	if lasting.c.SupportsUnixFDs() {

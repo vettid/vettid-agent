@@ -49,6 +49,10 @@ type fakeProc struct {
 	start               int
 }
 
+// testWaitCmdline is the waiting program's command line as the rig's hop
+// starts it: the program, then its arguments, each ended by NUL.
+const testWaitCmdline = "/usr/local/bin/vettid-agent\x00checker\x00--hop-wait\x00"
+
 func fakeProcFS(t *testing.T, procs map[int]fakeProc) *SysHost {
 	t.Helper()
 	root := t.TempDir()
@@ -65,6 +69,8 @@ func fakeProcFS(t *testing.T, procs map[int]fakeProc) *SysHost {
 			"status": "Name:\tx\nUid:\t" + p.uids + "\nGid:\t1\t1\t1\t1\n",
 			"stat":   fmt.Sprintf("%d (a) b) %s 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 1 1", pid, state, p.start),
 			"cgroup": p.cgroup,
+			// the waiting program once it is executed
+			"cmdline": testWaitCmdline,
 		}
 		for n, c := range files {
 			if err := os.WriteFile(filepath.Join(d, n), []byte(c), 0o644); err != nil {

@@ -29,8 +29,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/vettid/vettid-agent/internal/checker"
 )
 
@@ -322,15 +320,6 @@ func TestRootHopRuns(t *testing.T) {
 	// for a moment; wait until the sessions stand still, and look at them
 	// before the next such call)
 	sessionsBefore := stableSessions(t, r.u.Uid)
-	var lives []time.Duration
-	onShortEnd = func(d time.Duration) { lives = append(lives, d) }
-	defer func() { onShortEnd = nil }()
-	defer func() {
-		slices.Sort(lives)
-		if len(lives) > 0 {
-			t.Logf("the connection of the start call lived: min %v median %v max %v (%d calls)", lives[0], lives[len(lives)/2], lives[len(lives)-1], len(lives))
-		}
-	}()
 	for i := 0; i < 10; i++ {
 		res, err, d := r.start(t)
 		if err != nil {
@@ -500,14 +489,18 @@ func (r *hopRig) killHopUnit(t *testing.T) {
 	}
 }
 
-// Twenty runs ended early in six ways: the checker killed at different
-// moments, the hop killed, a hop that never replies, a waiting program
-// that never runs. Afterwards nothing of either unit is left.
+// Twenty runs ended early in five ways: the hop killed, the hop and the
+// checker killed, a waiting unit that never runs, a waiting unit that is
+// somewhere else than the checker looks, and (last, since it leaves both
+// units to their own limits) the checker killed at different moments: the
+// hop no longer sees a checker go (§11.4 "C7h", point 3), so both units stay
+// until the waiting program ends at 25 s and the hop sees that. Afterwards
+// nothing of either unit is left.
 func TestRootHopAbortedRuns(t *testing.T) {
 	r := newHopRig(t, true)
-	modes := []string{"killed-early", "killed-after-start", "hop-killed", "hop-and-checker-killed", "no-reply", "killed-early",
-		"killed-after-start", "hop-killed", "hop-and-checker-killed", "no-reply", "killed-early", "killed-after-start", "hop-killed",
-		"hop-and-checker-killed", "never-ready", "killed-early", "no-reply", "hop-killed", "never-ready", "hop-and-checker-killed"}
+	modes := []string{"hop-killed", "no-pid", "never-ready", "hop-killed", "hop-and-checker-killed", "no-pid", "hop-killed",
+		"never-ready", "hop-and-checker-killed", "no-pid", "hop-killed", "never-ready", "hop-and-checker-killed",
+		"killed-early", "killed-after-start", "killed-early", "killed-after-start", "killed-early", "killed-after-start", "killed-early"}
 	worst := map[string]time.Duration{}
 	delays := []time.Duration{0, 4 * time.Millisecond, 12 * time.Millisecond, 25 * time.Millisecond, 40 * time.Millisecond}
 	var fdsBefore int
@@ -516,6 +509,10 @@ func TestRootHopAbortedRuns(t *testing.T) {
 	}
 	immediate := 0
 	lingering := map[string]bool{} // waiting units that only their own limit ends
+	// The hop units of the killed checkers stay with them; the wait for
+	// "nothing left" of the later modes would see them, so those modes go
+	// first and these last.
+	killedCheckers := false
 	for i, mode := range modes {
 		note := func(d time.Duration) {
 			if d > worst[mode] {
@@ -524,28 +521,20 @@ func TestRootHopAbortedRuns(t *testing.T) {
 		}
 		switch mode {
 		case "killed-early":
+			killedCheckers = true
 			cmd, sc := r.caller(t)
 			sc.Scan() // begin
 			time.Sleep(delays[i%len(delays)])
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
-			d, left := r.goneExcept(t, 8*time.Second, lingering)
-			if left != nil {
-				t.Errorf("run %d %s: left after %v: %v", i, mode, d, left)
-			}
-			note(d)
 		case "killed-after-start":
+			killedCheckers = true
 			cmd, sc := r.caller(t)
 			if !sc.Scan() || sc.Text() != "begin" || !sc.Scan() || !strings.HasPrefix(sc.Text(), "started") {
 				t.Fatalf("run %d: %q", i, sc.Text())
 			}
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
-			d, left := r.goneExcept(t, 8*time.Second, lingering)
-			if left != nil {
-				t.Errorf("run %d %s: left after %v: %v", i, mode, d, left)
-			}
-			note(d)
 		case "hop-killed":
 			res, err, _ := r.start(t)
 			if err != nil {
@@ -579,25 +568,33 @@ func TestRootHopAbortedRuns(t *testing.T) {
 			for _, u := range unitNames(usr) {
 				lingering[u] = true
 			}
-		case "no-reply":
-			r.h.Exe = r.exe
-			r.script(t, "exec sleep 100")
-			r.h.Bound = 2 * time.Second
+		case "no-pid":
+			// the waiting unit runs, but in a slice other than the one the
+			// checker reads: no pid within the bound
+			r.dropin(t, "[Service]\nSlice=vettid-test.slice\n")
 			res, err, d := r.start(t)
-			r.h.Bound = 0
-			r.h.Exe = r.exe
-			if res != nil || HopCode(err) != checker.CodeHopTime {
+			if res != nil || HopCode(err) != checker.CodeHopPidCount {
 				t.Errorf("run %d: %v %v", i, res, err)
 			}
-			note(d)
-			if d, left := r.goneExcept(t, 8*time.Second, lingering); left != nil {
-				t.Errorf("run %d %s: left after %v: %v", i, mode, d, left)
+			if d < WaitStartBound-200*time.Millisecond || d > WaitStartBound+2*time.Second {
+				t.Errorf("run %d: the bound is %v, the run took %v", i, WaitStartBound, d)
 			}
+			note(d)
+			if d2, left := r.goneExcept(t, 8*time.Second, lingering); left != nil {
+				t.Errorf("run %d %s: left after %v: %v", i, mode, d2, left)
+			}
+			os.RemoveAll(filepath.Join(r.u.HomeDir, ".config", "systemd"))
+			_, _ = r.userSystemctl("daemon-reload")
 		case "never-ready":
-			r.dropin(t, "[Service]\nExecStartPre=/bin/sleep 60\n")
+			// the unit's condition fails: it is skipped and never runs, the
+			// hop ends, and the wait ends with it
+			r.dropin(t, "[Unit]\nConditionPathExists=/nonexistent-for-the-test\n")
 			res, err, d := r.start(t)
 			if res != nil || HopCode(err) != checker.CodeHop {
 				t.Errorf("run %d: %v %v", i, res, err)
+			}
+			if d > WaitStartBound {
+				t.Errorf("run %d: the wait did not end with the hop: %v", i, d)
 			}
 			note(d)
 			if d2, left := r.goneExcept(t, 8*time.Second, lingering); left != nil {
@@ -607,16 +604,19 @@ func TestRootHopAbortedRuns(t *testing.T) {
 			os.RemoveAll(filepath.Join(r.u.HomeDir, ".config", "systemd"))
 			_, _ = r.userSystemctl("daemon-reload")
 		}
-		if d, left := r.goneExcept(t, 0, lingering); d >= 0 && left != nil {
-			immediate++
+		if !killedCheckers {
+			if d, left := r.goneExcept(t, 0, lingering); d >= 0 && left != nil {
+				immediate++
+			}
 		}
 	}
-	t.Logf("runs with a unit or process of theirs left right after the run (not counting the %d waiting units of the runs whose hop and checker were both killed): %d of 20", len(lingering), immediate)
+	t.Logf("runs with a unit or process of theirs left right after the run (not counting the %d waiting units of the runs whose hop and checker were both killed): %d", len(lingering), immediate)
 	for m, d := range worst {
 		t.Logf("worst time to end, %s: %v", m, d)
 	}
 	// What only a limit can end: the waiting unit of a run whose hop and
-	// checker were both killed. Both limits are 30 s.
+	// checker were both killed, and both units of a killed checker. Both
+	// limits are 30 s.
 	d, left := r.gone(t, UnitRunMax+10*time.Second)
 	t.Logf("20 aborted runs: %d units or processes left after %v (%v)", len(left), d, left)
 	if left != nil {
@@ -631,7 +631,8 @@ func TestRootHopAbortedRuns(t *testing.T) {
 
 // A drop-in of the member's, for every waiting unit, shapes the unit; each
 // ends in a result within the time limit, with no root process waiting and
-// the hop unit gone.
+// the hop unit gone. A pid found is the member's own process in the waiting
+// unit's own place, whatever program it is.
 func TestRootHopMemberDropins(t *testing.T) {
 	r := newHopRig(t, true)
 	cases := []struct {
@@ -639,8 +640,12 @@ func TestRootHopMemberDropins(t *testing.T) {
 		code       string        // "" for a pid
 		limit      time.Duration // from the call to its end, Close included
 	}{
-		{"the program fails at once", "[Service]\nExecStart=\nExecStart=/bin/false\n", checker.CodeHop, 4 * time.Second},
-		{"a long ExecStartPre", "[Service]\nExecStartPre=/bin/sleep 60\n", checker.CodeHop, 8 * time.Second},
+		{"the program fails at once", "[Service]\nExecStart=\nExecStart=/bin/false\n", "any", 8 * time.Second},
+		// the ExecStartPre process is in the unit's own cgroup, so a pid is
+		// found: the checker can't tell it from the waiter (§11.4 "C7h")
+		{"a long ExecStartPre", "[Service]\nExecStartPre=/bin/sleep 60\n", "any", 12 * time.Second},
+		{"another slice", "[Service]\nSlice=vettid-test.slice\n", checker.CodeHopPidCount, 9 * time.Second},
+		{"the condition fails", "[Unit]\nConditionPathExists=/nonexistent-for-the-test\n", checker.CodeHop, 8 * time.Second},
 		{"another program, no run limit", "[Service]\nExecStart=\nExecStart=/bin/sleep 600\nRuntimeMaxSec=infinity\n", "", 5 * time.Second},
 		{"restarts at once", "[Service]\nExecStart=\nExecStart=/bin/true\nRestart=always\nRestartSec=50ms\nType=simple\n", "any", 8 * time.Second},
 		{"a unit that ignores SIGTERM, with a long stop", "[Service]\nExecStart=\nExecStart=/bin/sh -c 'trap \"\" TERM; exec sleep 600'\nExecStop=/bin/sleep 600\nTimeoutStopSec=infinity\nRuntimeMaxSec=infinity\nKillMode=process\n", "", 8 * time.Second},
@@ -704,7 +709,8 @@ func TestRootHopMemberDropins(t *testing.T) {
 // unit.
 func TestRootHopManagerStopped(t *testing.T) {
 	r := newHopRig(t, true)
-	r.dropin(t, "[Service]\nExecStartPre=/bin/sleep 20\n")
+	// no pid shows where the checker reads, so the wait lasts
+	r.dropin(t, "[Service]\nSlice=vettid-test.slice\n")
 	go func() {
 		time.Sleep(1200 * time.Millisecond)
 		_ = exec.Command("systemctl", "stop", "user@"+r.u.Uid+".service").Run()
@@ -732,7 +738,9 @@ func TestRootHopManagerHung(t *testing.T) {
 	cont := func() { _ = syscall.Kill(mp, syscall.SIGCONT) }
 	t.Cleanup(cont)
 	res, err, d := r.start(t)
-	if res != nil || HopCode(err) != checker.CodeHopTime {
+	// the hop's call to the member's bus is never answered, so the waiting
+	// unit is never started and no pid shows within the bound
+	if res != nil || (HopCode(err) != checker.CodeHopPidCount && HopCode(err) != checker.CodeHopTime) {
 		t.Errorf("%v %v", res, err)
 	}
 	end := time.Now()
@@ -752,168 +760,54 @@ func TestRootHopManagerHung(t *testing.T) {
 	}
 }
 
-// ---- a hop that lies ----
+// ---- a waiter that is not the program ----
 
-// The hop runs as the member, so its word is the member's: a pid of root's,
-// of another member's, of the member's own outside its manager, or in any
-// other form is refused; the checker's own uid is not the hop's to change.
-func TestRootHopHostileReplies(t *testing.T) {
+// The hop and the waiting program run as the member, so what they do is the
+// member's word. The checker reads the waiting unit's own cgroup.procs, and
+// what it finds there it confirms as before: a process of the member's in
+// that exact cgroup, whatever program it runs. A replaced waiter is found
+// (it can't be told apart, §11.4 "C7h"); a unit placed elsewhere is not; a
+// waiter that forks at once shows one pid or two, and two are "could not
+// check".
+func TestRootHopHostileWaiters(t *testing.T) {
 	r := newHopRig(t, true)
-	rootSleep := exec.Command("sleep", "120")
-	if err := rootSleep.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = rootSleep.Process.Kill(); _ = rootSleep.Wait() })
-	// the member's own process outside its manager: a system service as it
-	unit := fmt.Sprintf("vettid-hoptest-%d", time.Now().UnixNano())
-	sh(t, "systemd-run", "--collect", "--quiet", "--unit", unit, "-p", "User="+r.u.Username, "-p", "StandardInput=null", "/bin/sleep", "120")
-	t.Cleanup(func() { _ = exec.Command("systemctl", "stop", unit+".service").Run() })
-	outside, _ := strconv.Atoi(sh(t, "systemctl", "show", "-p", "MainPID", "--value", unit+".service"))
 	mp := r.managerPID(t)
-
-	type c struct {
-		name, body, code string
-	}
-	cases := []c{
-		{"root's process", fmt.Sprintf("echo 'pid %d'", rootSleep.Process.Pid), checker.CodeHopPid},
-		{"the member's own process, outside its manager", fmt.Sprintf("echo 'pid %d'", outside), checker.CodeHopPid},
-		{"pid 1", "echo 'pid 1'", checker.CodeHopReply},
-		{"a pid that is not there", "echo 'pid 4194303'", checker.CodeHopPid},
-		{"nothing, then the end", "true", checker.CodeHop},
-		{"a text", "echo 'hello'", checker.CodeHopReply},
-		{"the right form, then more", fmt.Sprintf("printf 'pid %d\\nmore'", mp), checker.CodeHopReply},
-		{"a long line", "head -c 5000 /dev/zero | tr '\\0' a", checker.CodeHopReply},
-		{"a long line never ended", "head -c 5000 /dev/zero | tr '\\0' a; sleep 100", checker.CodeHopReply},
-		{"a negative pid", "echo 'pid -7'", checker.CodeHopReply},
-		{"a zero pid", "echo 'pid 0'", checker.CodeHopReply},
-		{"dribbles one byte a second", "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do printf p; sleep 1; done", checker.CodeHopTime},
-		{"says a pid after the time limit", fmt.Sprintf("sleep 14; echo 'pid %d'", mp), checker.CodeHopTime},
-	}
-	// another member's manager
-	if name := os.Getenv("VETTID_TEST_CHECKER_MEMBER2"); name != "" {
-		u2, err := user.Lookup(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sh(t, "loginctl", "enable-linger", name)
-		t.Cleanup(func() {
-			_ = exec.Command("loginctl", "disable-linger", name).Run()
-			_ = exec.Command("systemctl", "stop", "user@"+u2.Uid+".service").Run()
-		})
-		var p2 int
-		for i := 0; i < 100 && p2 <= 1; i++ {
-			p2, _ = UserManagerPID(context.Background(), uidOf(t, u2))
-			time.Sleep(100 * time.Millisecond)
-		}
-		if p2 <= 1 {
-			t.Fatal("the second member's manager is not running")
-		}
-		cases = append(cases, c{"another member's manager process", fmt.Sprintf("echo 'pid %d'", p2), checker.CodeHopPid})
-		// its waiting-like unit in its own manager
-		sh(t, "systemd-run", "--machine="+name+"@.host", "--user", "--collect", "--quiet", "--unit", "vettid-checker-wait-"+strings.Repeat("a", 32), "/bin/sleep", "120")
-		var p3 int
-		for i := 0; i < 50 && p3 <= 1; i++ {
-			out, _ := exec.Command("systemctl", "--machine="+name+"@.host", "--user", "show", "-p", "MainPID", "--value", "vettid-checker-wait-"+strings.Repeat("a", 32)+".service").Output()
-			p3, _ = strconv.Atoi(strings.TrimSpace(string(out)))
-			time.Sleep(100 * time.Millisecond)
-		}
-		cases = append(cases, c{"another member's waiting unit", fmt.Sprintf("echo 'pid %d'", p3), checker.CodeHopPid})
+	cases := []struct {
+		name, body string
+		want       []string // codes allowed; "" for a pid
+	}{
+		{"a replaced waiter", "exec sleep 100", []string{""}},
+		{"a waiter that runs another program in the background", "sleep 100 & exec sleep 100", []string{"", checker.CodeHopPidCount}},
+		{"a waiter that ends at once", "true", []string{"", checker.CodeHop, checker.CodeHopPidCount, checker.CodeHopPid}},
 	}
 	for _, k := range cases {
 		r.script(t, k.body)
-		start := time.Now()
 		res, err, d := r.start(t)
+		code := ""
+		if err != nil {
+			code = HopCode(err)
+			if code == "" {
+				t.Errorf("%s: %v is no code", k.name, err)
+			}
+		}
+		if !slices.Contains(k.want, code) {
+			t.Errorf("%s: code %q (%v), want one of %q", k.name, code, err, k.want)
+		}
+		t.Logf("%s: code %q after %v", k.name, code, d)
 		if res != nil {
+			// the process is the member's own, in the waiting unit's place
+			if cg, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", res.Proc.PID)); cgroupPath(string(cg)) != waitCgroup(res.uid, res.id) {
+				t.Errorf("%s: cgroup %s", k.name, cg)
+			}
 			res.Close()
 		}
-		if res != nil || HopCode(err) != k.code {
-			t.Errorf("%s: %v %v, want %s", k.name, res, err, k.code)
-		}
-		t.Logf("%s: code %s after %v", k.name, HopCode(err), d)
-		if d2, left := r.gone(t, 8*time.Second); left != nil {
+		if d2, left := r.gone(t, 12*time.Second); left != nil {
 			t.Errorf("%s: left after %v: %v", k.name, d2, left)
 		}
-		_ = start
 	}
-	// the manager's own process is the member's, in a cgroup under its
-	// manager, but it is not this pass's waiting unit: refused, and never
-	// killed by the checker's end
-	r.script(t, fmt.Sprintf("echo 'pid %d'; sleep 100", mp))
-	if res, err, _ := r.start(t); res != nil || HopCode(err) != checker.CodeHopPid {
-		t.Errorf("the manager's own pid: %v %v", res, err)
-	}
+	// whatever the waiter does, the member's manager is not touched
 	if syscall.Kill(mp, 0) != nil {
 		t.Error("the member's manager was killed")
-	}
-	// another pass's waiting process (a real one, from a pass of its own
-	// that is still running): refused, and not killed by this pass's end
-	r.h.Exe = r.exe
-	b, err, _ := r.start(t)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.script(t, fmt.Sprintf("echo 'pid %d'; sleep 100", b.Proc.PID))
-	if res, err, _ := r.start(t); res != nil || HopCode(err) != checker.CodeHopPid {
-		t.Errorf("another pass's waiting process: %v %v", res, err)
-	}
-	time.Sleep(700 * time.Millisecond)
-	if syscall.Kill(b.Proc.PID, 0) != nil {
-		t.Error("another pass's waiting process was killed")
-	}
-	// ... even by a pass that holds its pidfd and is closed: it is not in
-	// this pass's unit
-	r.h.Exe = r.exe
-	a, err, _ := r.start(t)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.Pidfd.Close()
-	pfd, err := pidfdOf(b.Proc.PID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.Proc, a.Pidfd = b.Proc, pfd
-	a.Close()
-	if syscall.Kill(b.Proc.PID, 0) != nil {
-		t.Error("another pass's waiting process was killed by this pass's Close")
-	}
-	b.Close()
-}
-
-func pidfdOf(pid int) (*os.File, error) {
-	fd, err := unix.PidfdOpen(pid, 0)
-	if err != nil {
-		return nil, err
-	}
-	return os.NewFile(uintptr(fd), "pidfd"), nil
-}
-
-// A checker that is gone before the hop writes: the hop (as the member,
-// really run) does not die of SIGPIPE; it ends by itself with its code and
-// the waiting unit is stopped.
-func TestRootHopCheckerGoneBeforeTheWrite(t *testing.T) {
-	r := newHopRig(t, true)
-	r.dropin(t, "[Service]\nExecStartPre=/bin/sleep 1\n")
-	id, _ := randHex(16)
-	cmd := exec.Command(r.exe, HopArgs(r.uid, id)...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: r.uid, Gid: uint32(mustAtoi(t, r.u.Gid))}}
-	rd, wr, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd.Stdout = wr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	wr.Close()
-	rd.Close() // the checker is gone: nothing reads
-	err = cmd.Wait()
-	ee, _ := err.(*exec.ExitError)
-	if ee == nil || ee.ExitCode() != hopNoReply {
-		t.Errorf("the hop ended with %v (signal: %v)", err, ee != nil && ee.Sys().(syscall.WaitStatus).Signaled())
-	}
-	if d, left := r.gone(t, 5*time.Second); left != nil {
-		t.Errorf("left after %v: %v", d, left)
 	}
 }
 
@@ -971,13 +865,15 @@ func stableSessions(t *testing.T, uid string) []string {
 // the start begins; the others give Start a time that runs out during it.
 func TestRootHopCheckerEndsRightAfterTheStartCall(t *testing.T) {
 	r := newHopRig(t, true)
-	for i, d := range []time.Duration{0, 0, 2, 5, 10, 20, 35, 60} {
+	for i, d := range []time.Duration{0, 5, 20, 60} {
 		cmd, sc := r.caller(t)
 		sc.Scan() // begin
 		time.Sleep(d * time.Millisecond)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		if dd, left := r.gone(t, 10*time.Second); left != nil {
+		// the checker's end leaves both units to their own limits (about 26
+		// s; §11.4 "C7h", point 3)
+		if dd, left := r.gone(t, UnitRunMax+10*time.Second); left != nil {
 			t.Errorf("process end %d (%v): left after %v: %v", i, d*time.Millisecond, dd, left)
 		}
 	}

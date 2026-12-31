@@ -65,7 +65,7 @@ func endedChild(t *testing.T) int {
 func TestHopConfirmStartTimeReads(t *testing.T) {
 	r := newRig(t)
 	r.h.ReadFile = readerChangingStart(1)
-	r.replyWith(t, HopReplyLine(os.Getpid()))
+	r.procsWith(t, procsLine(os.Getpid()))
 	if res, err := r.h.Start(context.Background(), uid1); res != nil || HopCode(err) != checker.CodeHopPid {
 		t.Errorf("%v %v", res, err)
 	}
@@ -80,7 +80,7 @@ func TestHopConfirmStartTimeReads(t *testing.T) {
 			}
 			return os.ReadFile(p)
 		}
-		r.replyWith(t, HopReplyLine(os.Getpid()))
+		r.procsWith(t, procsLine(os.Getpid()))
 		if _, err := r.h.Start(context.Background(), uid1); HopCode(err) != checker.CodeHopPid {
 			t.Errorf("garbage stat after %d: %v", n, err)
 		}
@@ -95,7 +95,7 @@ func TestHopConfirmEndedProcess(t *testing.T) {
 	pid := endedChild(t)
 	r := newRig(t)
 	r.h.Proc = fakeProcFS(t, map[int]fakeProc{pid: {uidsOf(uid1), "S", cg(uid1), 555}}).Proc
-	r.replyWith(t, HopReplyLine(pid))
+	r.procsWith(t, procsLine(pid))
 	if res, err := r.h.Start(context.Background(), uid1); res != nil || HopCode(err) != checker.CodeHopPid {
 		t.Errorf("%v %v", res, err)
 	}
@@ -108,7 +108,7 @@ func TestHopSELinuxReads(t *testing.T) {
 	ctxText := "unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023"
 	r, _ := selinuxRig(t, ctxText)
 	r.h.ReadFile = readerChangingStart(1)
-	r.replyWith(t, HopReplyLine(os.Getpid()))
+	r.procsWith(t, procsLine(os.Getpid()))
 	if _, err := r.h.Start(context.Background(), uid1); HopCode(err) != checker.CodeHop || len(r.sd.started) != 0 {
 		t.Errorf("another start time: %v", err)
 	}
@@ -139,7 +139,7 @@ func TestHopSELinuxReads(t *testing.T) {
 	// and a selinuxfs that is not there at all is "off": the hop starts
 	r4 := newRig(t)
 	r4.h.SELinuxFS = filepath.Join(t.TempDir(), "absent")
-	r4.replyWith(t, HopReplyLine(os.Getpid()))
+	r4.procsWith(t, procsLine(os.Getpid()))
 	res, err := r4.h.Start(context.Background(), uid1)
 	if err != nil {
 		t.Fatal(err)
@@ -152,18 +152,17 @@ func TestHopSELinuxReads(t *testing.T) {
 	}
 }
 
-// A hop unit that is queued (inactive with a job) is not ended: the reply is
+// A hop unit that is queued (inactive with a job) is not ended: the pid is
 // waited for within the bound. Without a job it has ended.
 func TestHopQueuedHopUnit(t *testing.T) {
 	r := newRig(t)
+	r.h.PollBound = 3 * time.Second
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		f.set(name, UnitState{Active: "inactive", Sub: "dead", Job: 9})
-		n, _ := unix.Dup(int(outFD(props)))
 		go func() {
 			time.Sleep(400 * time.Millisecond)
 			f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
-			_, _ = unix.Write(n, HopReplyLine(os.Getpid()))
-			unix.Close(n)
+			r.putProcs(t, procsLine(os.Getpid()))
 		}()
 		return nil
 	}
@@ -177,8 +176,6 @@ func TestHopQueuedHopUnit(t *testing.T) {
 
 	r = newRig(t)
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
-		n, _ := unix.Dup(int(outFD(props)))
-		t.Cleanup(func() { unix.Close(n) })
 		f.set(name, UnitState{Active: "inactive", Sub: "dead"})
 		return nil
 	}
@@ -256,19 +253,23 @@ func TestHopRunWaitsForAQueuedStart(t *testing.T) {
 	sd := &userSD{fakeSD: newFakeSD(), waitStates: []UnitState{
 		{Active: "inactive", Sub: "dead", Job: 3}, {Active: "inactive", Sub: "dead", Job: 3},
 		{Active: "activating", Sub: "start", Job: 3}, {Active: "active", Sub: "running", MainPID: 88}}}
-	h, r, _ := hopRun(t, sd, uint32(uid), uid)
+	h := hopRun(t, sd, uint32(uid), uid)
+	h.Look = time.Hour
 	done := make(chan int, 1)
 	go func() { done <- h.Run(uint32(uid)) }()
-	_ = r.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 64)
-	if n, err := r.Read(buf); err != nil || string(buf[:n]) != "pid 88\n" {
-		t.Fatalf("%q %v", buf[:n], err)
+	// it holds once the unit runs: the first look comes an hour later
+	select {
+	case c := <-done:
+		t.Fatalf("the hop ended (exit %d) before its unit ran", c)
+	case <-time.After(200 * time.Millisecond):
 	}
-	r.Close()
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
 	<-done
-	// a job that never finishes: the bound ends it, nothing is said
+	// a job that never finishes: the bound ends it
 	sd = &userSD{fakeSD: newFakeSD(), waitStates: []UnitState{{Active: "inactive", Sub: "dead", Job: 3}}}
-	h, _, _ = hopRun(t, sd, uint32(uid), uid)
+	h = hopRun(t, sd, uint32(uid), uid)
 	start := time.Now()
 	if c := h.Run(uint32(uid)); c != hopNotReady || time.Since(start) > 2*time.Second {
 		t.Errorf("exit %d after %v", c, time.Since(start))
@@ -291,13 +292,9 @@ func TestHopRunEndsWhenTheUnitIsGoneOrOnSIGTERM(t *testing.T) {
 		"inactive": {{Active: "active", Sub: "running", MainPID: 5}, {Active: "inactive", Sub: "dead"}},
 	} {
 		sd := &userSD{fakeSD: newFakeSD(), waitStates: states}
-		h, r, _ := hopRun(t, sd, uint32(uid), uid)
+		h := hopRun(t, sd, uint32(uid), uid)
 		done := make(chan int, 1)
 		go func() { done <- h.Run(uint32(uid)) }()
-		_ = r.SetReadDeadline(time.Now().Add(2 * time.Second))
-		if n, err := r.Read(make([]byte, 64)); err != nil || n == 0 {
-			t.Fatalf("%s: %v", name, err)
-		}
 		select {
 		case c := <-done:
 			if c != hopOK {
@@ -308,14 +305,16 @@ func TestHopRunEndsWhenTheUnitIsGoneOrOnSIGTERM(t *testing.T) {
 		}
 	}
 	sd := &userSD{fakeSD: newFakeSD(), waitStates: []UnitState{{Active: "active", Sub: "running", MainPID: 5}}}
-	h, r, _ := hopRun(t, sd, uint32(uid), uid)
+	h := hopRun(t, sd, uint32(uid), uid)
+	h.Look = time.Hour // nothing but the signal ends it
 	done := make(chan int, 1)
 	go func() { done <- h.Run(uint32(uid)) }()
-	_ = r.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if n, err := r.Read(make([]byte, 64)); err != nil || n == 0 {
-		t.Fatal(err)
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case c := <-done:
+		t.Fatalf("the hop ended by itself (exit %d)", c)
+	default:
 	}
-	time.Sleep(100 * time.Millisecond)
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}

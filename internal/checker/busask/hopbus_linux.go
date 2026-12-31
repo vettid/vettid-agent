@@ -182,30 +182,9 @@ func vanishedUnit(err error) error {
 	return err
 }
 
-// hasDescriptor says a property carries a unix descriptor.
-func hasDescriptor(props []Prop) bool {
-	for _, p := range props {
-		if _, ok := p.Value.Value().(dbus.UnixFD); ok {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *sdClient) StartTransient(ctx context.Context, name string, props []Prop) error {
-	start := func(b *dbusBus) ([]any, error) {
-		return b.call(ctx, sdName, sdPath, sdMgr+".StartTransientUnit", dbus.FlagNoAutoStart,
-			name, "fail", props, []auxUnit{})
-	}
-	var body []any
-	var err error
-	if hasDescriptor(props) {
-		// the one call that sends a descriptor: a connection of its own, which
-		// lives for that call; the waiting and stopping stay on this one
-		body, err = c.b.withDescriptors(ctx, start)
-	} else {
-		body, err = start(c.b)
-	}
+	body, err := c.b.call(ctx, sdName, sdPath, sdMgr+".StartTransientUnit", dbus.FlagNoAutoStart,
+		name, "fail", props, []auxUnit{})
 	if err != nil {
 		return err
 	}

@@ -44,7 +44,7 @@ func runChecker(args []string, _, stderr io.Writer) int {
 		return busask.WaitUnit()
 	}
 	if *hopUID != 0 && *hopUID <= math.MaxUint32 && fs.NArg() == 0 && *name == "" && !*wait && !*hopWait {
-		return busask.HopMain(uint32(*hopUID), *hopID, os.Stdout)
+		return busask.HopMain(uint32(*hopUID), *hopID)
 	}
 	if fs.NArg() != 0 || !channel.ValidName(*name) {
 		fs.Usage()
