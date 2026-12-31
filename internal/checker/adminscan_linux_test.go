@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -224,5 +225,58 @@ func TestRecordPolicyReplacesAnOlderFile(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("logged %d times: %v", n, e.events)
+	}
+}
+
+// An admin.json from before "build" is refused once too: logged, replaced.
+func TestRecordPolicyReplacesAFileWithoutABuild(t *testing.T) {
+	e := newAdminEnv(t)
+	e.w.Logf = e.log
+	f := sampleAdmin()
+	b := mustMarshal(t, f)
+	old := strings.Replace(string(b), `"build":"`+f.Policy.Build+`",`, ``, 1)
+	if old == string(b) || strings.Contains(old, `"build"`) {
+		t.Fatalf("no change: %q", f.Policy.Build)
+	}
+	if _, err := ParseAdmin([]byte(old)); err == nil {
+		t.Fatal("a file without the build field is read")
+	}
+	if err := os.WriteFile(e.path(), []byte(old), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(e.path(), AdminMode)
+	check, _ := checks(clearPolicy(hexD), clearPolicy(hexD))
+	if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+		t.Fatal(err)
+	}
+	got := e.read()
+	if got.Policy.Build != testBuild || got.Parts.Sudo.Result != ResultNotChecked {
+		t.Fatalf("%+v", got)
+	}
+	n := 0
+	for _, ev := range e.events {
+		if ev == LogFileFormat {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("the refusal was logged %d times", n)
+	}
+}
+
+// The build of the two rounds is compared: a build that changed between them
+// is a change (external:policy_changed), not a clear.
+func TestAgreePolicyComparesTheBuild(t *testing.T) {
+	a, b := clearPolicy(hexD), clearPolicy(hexD)
+	b.Build = "test-build/1"
+	if agree(a, b) {
+		t.Fatal("two builds agreed")
+	}
+	g, ok := AgreePolicy(ran(a), ran(b))
+	if ok || g.Policy().Result != ResultNotChecked || !slices.Equal(g.Policy().NotChecked, []string{CodePolicyChanged}) {
+		t.Fatalf("%v %+v", ok, g.Policy())
+	}
+	if c := clearPolicy(hexD); !agree(a, c) {
+		t.Fatal("the same build did not agree")
 	}
 }

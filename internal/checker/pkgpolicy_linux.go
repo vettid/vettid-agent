@@ -476,23 +476,6 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 	return decideClear(p)
 }
 
-// The codes of a part that is not clear for a reason no other code names
-// (chosen; not in the spec, which has the part "not checked" and no code for
-// these).
-const (
-	// CodePolicyRules: polkit's rules were found to matter, or the scan of
-	// them is undecided (not read, or what it read changed).
-	CodePolicyRules = "policycheck:rules"
-	// CodePolicyScan: the subgid scan is not clean.
-	CodePolicyScan = "policycheck:scan"
-	// CodePolicyDigests: the group sources' digest is missing (a missing D or M
-	// is the rules verdict's, a missing subgid or nsswitch digest the scan's).
-	CodePolicyDigests = "policycheck:digests"
-	// CodePolicyBuild: the agent's build is not recorded (the part's "build"
-	// is empty or not one the format takes).
-	CodePolicyBuild = "policycheck:build"
-)
-
 // decideClear is the one place that makes a policy part clear (§11.4). p is
 // the part after the package check, with no member's admin reason (Apply
 // returns those before it). The part is clear only if every one of these

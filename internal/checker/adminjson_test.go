@@ -500,3 +500,60 @@ func TestAdminPolicyDetailPkgLocked(t *testing.T) {
 		t.Error("a lock file in a clear part")
 	}
 }
+
+// The build of the policy part: a clear part holds one; where there is one it
+// is printable ASCII of at most maxBuildLen bytes, in any part.
+func TestAdminBuildRules(t *testing.T) {
+	for name, c := range map[string]struct {
+		build string
+		clear bool
+		ok    bool
+	}{
+		"clear with a build":        {"v1.2.3/abc", true, true},
+		"clear with spaces":         {"v 1/a b", true, true},
+		"clear at the limit":        {strings.Repeat("x", maxBuildLen), true, true},
+		"clear over the limit":      {strings.Repeat("x", maxBuildLen+1), true, false},
+		"clear with no build":       {"", true, false},
+		"clear with a newline":      {"v1\nx", true, false},
+		"clear with a tab":          {"v1\tx", true, false},
+		"clear with a DEL":          {"v1\x7fx", true, false},
+		"clear with a non-ASCII":    {"v1/é", true, false},
+		"not clear with no build":   {"", false, true},
+		"not clear with a build":    {"v1/abc", false, true},
+		"not clear, a bad build":    {"v1\n", false, false},
+		"not clear over the limit":  {strings.Repeat("x", maxBuildLen+1), false, false},
+		"not clear with a non-UTF8": {"v1\xff", false, false},
+	} {
+		f := allClear(AdminScan{Verdict: ScanClean})
+		if !c.clear {
+			f.Policy.AdminPart = AdminPart{Made: 9, Result: ResultNotChecked, NotChecked: []string{CodePolicyBuild}}
+			f.Result = ResultNotChecked
+		}
+		f.Policy.Build = c.build
+		b, err := f.Marshal()
+		if (err == nil) != c.ok {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if err == nil {
+			if got, err := ParseAdmin(b); err != nil || got.Policy.Build != c.build {
+				t.Errorf("%s: read back %v", name, err)
+			}
+		}
+	}
+	// "build" is a field of its own, in the canonical form
+	b := mustMarshal(t, allClear(AdminScan{Verdict: ScanClean}))
+	if !strings.Contains(string(b), `"groupsrc":"`+hexD+`","build":"`+testBuild+`","files":`) {
+		t.Errorf("%s", b)
+	}
+	// a file with the field missing, or in another case, is refused
+	for name, s := range map[string]string{
+		"missing":     strings.Replace(string(b), `"build":"`+testBuild+`",`, ``, 1),
+		"capitalized": strings.Replace(string(b), `"build"`, `"Build"`, 1),
+		"repeated":    strings.Replace(string(b), `"build":"`+testBuild+`",`, `"build":"`+testBuild+`","build":"`+testBuild+`",`, 1),
+	} {
+		if _, err := ParseAdmin([]byte(s)); err == nil {
+			t.Errorf("%s: read", name)
+		}
+	}
+}

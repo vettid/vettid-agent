@@ -1519,3 +1519,20 @@ func TestPassTraceByRecordKind(t *testing.T) {
 		})
 	}
 }
+
+// A pass with no build to record (the empty PassEnv.Build) writes a part that
+// is not clear, with policycheck:build; with one, a clear part carrying it.
+func TestPassRecordsTheBuild(t *testing.T) {
+	p := newPassT(t, "alpha")
+	p.run()
+	if got, ok := p.admin("alpha"); !ok || got.Result != ResultClear || got.Build != testBuild {
+		t.Fatalf("%v %+v", ok, got)
+	}
+	q := newPassT(t, "alpha")
+	q.env.Build = ""
+	q.run()
+	got, ok := q.admin("alpha")
+	if !ok || got.Result != ResultNotChecked || !slices.Equal(got.NotChecked, []string{CodePolicyBuild}) || got.Build != "" {
+		t.Fatalf("%v %+v", ok, got)
+	}
+}

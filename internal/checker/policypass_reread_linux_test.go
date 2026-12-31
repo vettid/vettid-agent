@@ -175,6 +175,9 @@ func TestProdPassEnvMakesNewScannersForEachRun(t *testing.T) {
 	if env.NewRun == nil {
 		t.Fatal("the production pass has no start of a run")
 	}
+	if env.Build != "test-build" {
+		t.Errorf("the production pass records the build %q", env.Build)
+	}
 	a, b := &Pairing{Name: "alpha", Member: 1001}, &Pairing{Name: "bravo", Member: 1002}
 	env.NewRun()
 	first := scanners.For(a)
