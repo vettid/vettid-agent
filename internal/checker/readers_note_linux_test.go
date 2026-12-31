@@ -66,7 +66,12 @@ func TestReadersNoteWhatTheyRead(t *testing.T) {
 			}
 			_, _ = f.ReadFile("50.rules", 1<<20) // refused as not root's here: noted before it is judged
 		}, func() { must(os.WriteFile(rule, []byte("// y\n"), 0o644)) }, rule},
-		{"a group source's folder", func() { _, _ = groupDirNames(filepath.Join(root, "etc/userdb")); must(os.MkdirAll(filepath.Join(root, "etc/userdb"), 0o755)) }, func() {
+		{"a group source's folder", func() {
+			must(os.MkdirAll(filepath.Join(root, "etc/userdb"), 0o755))
+			if _, err := groupDirNames(filepath.Join(root, "etc/userdb")); err != nil {
+				t.Fatal(err)
+			}
+		}, func() {
 			must(os.WriteFile(filepath.Join(root, "etc/userdb/x.user"), nil, 0o644))
 		}, filepath.Join(root, "etc/userdb")},
 		{"nsswitch.conf", func() { _, _ = readRegularFile(filepath.Join(root, "etc/nsswitch.conf"), 1<<16) }, func() {

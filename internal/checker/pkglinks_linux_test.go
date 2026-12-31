@@ -153,7 +153,7 @@ func TestJudgeLinksAlternativesNeedTheWatch(t *testing.T) {
 	}
 	enableAltWatch(t, c)
 	for text, want := range map[string]bool{
-		"[Path]\nPathChanged=/etc/subgid\n":                              false,
+		"[Path]\nPathChanged=/etc/subgid\n":               false,
 		"[Path]\nPathChanged=%f\n":                        true,
 		"[Path]\nPathChanged=%f2\n":                       false,
 		"[Path]\nPathChanged=%f/x\n":                      false,
@@ -213,7 +213,7 @@ func TestJudgeLinksAlternativesWatchLineWithoutNewline(t *testing.T) {
 		"[Path]\nPathChanged=%f2":                         false,
 		"[Path]\nPathChanged=%f/x":                        false,
 		"[Path]\nXPathChanged=%f":                         false,
-		"":                                                               false,
+		"":                                                false,
 	} {
 		if err := os.WriteFile(unit, []byte(text), 0o644); err != nil {
 			t.Fatal(err)
