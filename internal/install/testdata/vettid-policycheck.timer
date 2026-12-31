@@ -4,7 +4,6 @@ Description=VettID agent policy check at boot and daily
 [Timer]
 OnBootSec=2min
 OnUnitActiveSec=24h
-RandomizedDelaySec=1h
 
 [Install]
 WantedBy=timers.target

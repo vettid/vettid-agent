@@ -677,14 +677,15 @@ func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 		t.Errorf("the template:\n%s", watch)
 	}
 	// The timer starts the service 2 minutes after boot and every 24 hours
-	// after a start, with an hour of random delay, and no calendar time.
+	// after a start, with no random delay (it would delay the boot pass too)
+	// and no calendar time.
 	timer := units[PolicyCheckTimerUnit]
-	for _, l := range []string{"OnBootSec=2min", "OnUnitActiveSec=24h", "RandomizedDelaySec=1h", "WantedBy=timers.target"} {
+	for _, l := range []string{"OnBootSec=2min", "OnUnitActiveSec=24h", "WantedBy=timers.target"} {
 		if !strings.Contains(timer, "\n"+l+"\n") {
 			t.Errorf("the timer has no %s", l)
 		}
 	}
-	for _, bad := range []string{"OnUnitInactiveSec", "OnCalendar", "Persistent", "OnActiveSec", "OnStartupSec"} {
+	for _, bad := range []string{"OnUnitInactiveSec", "OnCalendar", "Persistent", "OnActiveSec", "OnStartupSec", "RandomizedDelaySec"} {
 		if strings.Contains(timer, bad) {
 			t.Errorf("the timer has %s", bad)
 		}
