@@ -387,7 +387,16 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 		p.NotChecked = append(p.NotChecked, CodePkgFolder)
 	}
 	if r.err != nil {
-		p.NotChecked = append(p.NotChecked, pkgErrCode(r.err))
+		code := pkgErrCode(r.err)
+		p.NotChecked = append(p.NotChecked, code)
+		// The lock file of pkg_locked is the detail only where no other
+		// code has one: the order of precedence is the rule-reach detail
+		// (kept above, with its code), then the place of a link outside
+		// (not reached here, the round gave an error), then the lock file.
+		// The file is one of PkgLockFiles, else none.
+		if code == CodePkgLocked && !reaches {
+			p.Detail = PkgLockDetail(pkgLockedFile(r.err))
+		}
 		return p
 	}
 	{

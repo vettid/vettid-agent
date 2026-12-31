@@ -441,3 +441,58 @@ func TestAdminPolicyDetail(t *testing.T) {
 		t.Error("a non-canonical detail was read")
 	}
 }
+
+// The detail of pkg_locked is the lock file that was held, one of the fixed
+// list exactly: written beside the code, read back, and refused for any other
+// text or beside another code.
+func TestAdminPolicyDetailPkgLocked(t *testing.T) {
+	const locked = "pkg_locked" // the code is the checker's on Linux (locked)
+	with := func(detail string, nc ...string) AdminFile {
+		f := sampleAdmin()
+		f.Policy.NotChecked = nc
+		f.Policy.Detail = detail
+		return f
+	}
+	for _, file := range PkgLockFiles {
+		f := with(file, locked, "external:policycheck")
+		b := mustMarshal(t, f)
+		if !strings.Contains(string(b), `"detail":"`+file+`"`) {
+			t.Errorf("%s: %s", file, b)
+		}
+		if g, err := ParseAdmin(b); err != nil || g.Policy.Detail != file {
+			t.Errorf("%s: %v", file, err)
+		}
+	}
+	// the exact bytes of the part
+	b := string(mustMarshal(t, with("/var/lib/dpkg/lock-frontend", locked)))
+	if !strings.Contains(b, `"not_checked":["pkg_locked"],`) || !strings.Contains(b, `"detail":"/var/lib/dpkg/lock-frontend"`) {
+		t.Errorf("%s", b)
+	}
+	if len(PkgLockFiles) != 5 || PkgLockDetail("/var/lib/pacman/db.lck") == "" || PkgLockDetail("/var/lib/pacman2/db.lck") != "" ||
+		PkgLockDetail("/var/lib/dpkg/lock-frontend ") != "" || PkgLockDetail("") != "" {
+		t.Errorf("the list: %v", PkgLockFiles)
+	}
+	for name, f := range map[string]AdminFile{
+		"a path outside the list":     with("/var/lib/pacman2/db.lck", locked),
+		"a text":                      with("busy", locked),
+		"a rule path":                 with("/etc/a.rules:1", locked),
+		"a lock file, another code":   with("/var/lib/dpkg/lock", "external:policycheck"),
+		"a lock file, no codes":       with("/var/lib/dpkg/lock"),
+		"a lock file, the checker's ": with("/var/lib/dpkg/lock", CodeRuleReachesProcess),
+	} {
+		if _, err := f.Marshal(); err == nil {
+			t.Errorf("%s: written", name)
+		}
+	}
+	// the other two codes still take their free text beside pkg_locked
+	if _, err := with("/etc/polkit-1/rules.d/a.rules:3", locked, CodePolicyRuleReachesProcess).Marshal(); err != nil {
+		t.Error(err)
+	}
+	// not in a clear part
+	clear := sampleAdmin()
+	clear.Policy = AdminPolicy{AdminPart: AdminPart{Result: ResultClear}, D: hexD, M: hexD, Subgid: hexD, Nsswitch: hexD,
+		Scan: AdminScan{Verdict: ScanClean}, Detail: "/var/lib/dpkg/lock"}
+	if _, err := clear.Marshal(); err == nil {
+		t.Error("a lock file in a clear part")
+	}
+}

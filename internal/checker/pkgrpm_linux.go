@@ -314,7 +314,7 @@ func (r *Rpm) WaitLock(ctx context.Context) error {
 			return clockErr(err)
 		}
 		if now-start >= int64(limit) {
-			return fmt.Errorf("%w: %s is held", ErrPkgLocked, r.lockText())
+			return fmt.Errorf("%w: %s is held", &PkgLockedError{File: r.lockText()}, r.lockText())
 		}
 		if err := r.Sleep(ctx, min(r.Poll, time.Duration(int64(limit)-(now-start)))); err != nil {
 			return err
@@ -331,7 +331,7 @@ func (r *Rpm) LockFree() error {
 		return err
 	}
 	if held {
-		return fmt.Errorf("%w: %s is held", ErrPkgLocked, r.lockText())
+		return fmt.Errorf("%w: %s is held", &PkgLockedError{File: r.lockText()}, r.lockText())
 	}
 	return nil
 }
