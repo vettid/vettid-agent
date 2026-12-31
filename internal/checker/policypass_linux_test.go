@@ -398,7 +398,14 @@ func TestPassDeadlineLateWritesOneEndAndKeepsTheOrder(t *testing.T) {
 	}
 	rel := p.hold("alpha") // the oldest, whose lock is held until after the first try
 	started := time.Now()
-	go func() { time.Sleep(120 * time.Millisecond); rel() }()
+	// the lock is let go at the first wait of the late round, which comes after
+	// the first try of each pairing: the order does not depend on a time
+	p.onWait = func() {
+		if rel != nil {
+			rel()
+			rel = nil
+		}
+	}
 	sum := p.run()
 	eq(t, "written (free locks first, then the others)", sum.Written, []string{"bravo", "charlie", "alpha"})
 	eq(t, "all as deadline", sum.Deadline, sum.Written)

@@ -72,6 +72,8 @@ type PassEnv struct {
 	// BeforeWrites, when set (tests only; nil in production), is called after
 	// every result of a run is worked out and before the run's log is looked at.
 	BeforeWrites func()
+	// NewRun, when set, is called at the start of each run of the pass.
+	NewRun func()
 	// Put writes admin.json (tests); nil is the real write.
 	Put func(tmpfd int, tmpName string, dstfd int, dstName string, data []byte, mode uint32, gid int) error
 	// Unlink removes admin.json (tests); nil is unlinkat.
@@ -244,6 +246,9 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 // every pairing's part as not checked with CodePolicyReadChanged, its marker kept.
 func (e *PassEnv) run(root context.Context, end time.Time, settle bool, lg *readlog.Log) PassSummary {
 	var sum PassSummary
+	if e.NewRun != nil {
+		e.NewRun()
+	}
 	e.markerFailed = false
 	e.onDisk = map[string]bool{}
 	e.skippedFD = map[string]int{}

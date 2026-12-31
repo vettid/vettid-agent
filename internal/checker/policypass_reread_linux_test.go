@@ -161,3 +161,43 @@ func TestPassWritesNothingFromAReadThatChangedBeforeTheWrites(t *testing.T) {
 	}
 	eq(t, "markers", p.markers(), nil)
 }
+
+// RUNTIME §11.4: a rerun reads the subgid and group files again, so the
+// subgid scanners are made new for each run, and the production wiring says so:
+// the two checks of one run share a pairing's scanner, the next run's is
+// another, and another pairing's is its own.
+func TestProdPassEnvMakesNewScannersForEachRun(t *testing.T) {
+	env, scanners := prodPassEnv(func(string, ...any) {})
+	if env.NewRun == nil {
+		t.Fatal("the production pass has no start of a run")
+	}
+	a, b := &Pairing{Name: "alpha", Member: 1001}, &Pairing{Name: "bravo", Member: 1002}
+	env.NewRun()
+	first := scanners.For(a)
+	if scanners.For(a) != first {
+		t.Error("the two checks of a run have different scanners")
+	}
+	if scanners.For(b) == first || scanners.For(b).UID != 1002 {
+		t.Error("another pairing shares the scanner or its member")
+	}
+	env.NewRun()
+	if scanners.For(a) == first {
+		t.Error("the next run reuses the first run's scanner")
+	}
+}
+
+// Each run of the pass, a rerun included, starts with NewRun.
+func TestPassCallsNewRunForEachRun(t *testing.T) {
+	p := newPassT(t, "alpha")
+	f := filepath.Join(p.root, "input")
+	if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.readsAndChanges(f, 1)
+	n := 0
+	p.env.NewRun = func() { n++ }
+	p.run()
+	if n != 2 {
+		t.Errorf("%d runs began", n)
+	}
+}
