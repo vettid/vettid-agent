@@ -161,7 +161,12 @@ func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
 	hex := func(c string) string { return strings.Repeat(c, 32) }
 	invocation := func() string { return show(t, PolicyCheckServiceUnit, "InvocationID") }
 	pathsActive := func() bool {
-		return show(t, PolicyCheckReqPathUnit, "ActiveState") == "active" && show(t, PolicyCheckPathUnit, "ActiveState") == "active"
+		for _, u := range policyCheckUnits[1:] {
+			if u != PolicyCheckTimerUnit && show(t, u, "ActiveState") != "active" {
+				return false
+			}
+		}
+		return true
 	}
 	idle := func() bool {
 		return len(listDir(t, req)) == 0 && show(t, PolicyCheckServiceUnit, "ActiveState") == "inactive"

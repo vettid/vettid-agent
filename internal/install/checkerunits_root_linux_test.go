@@ -37,7 +37,15 @@ func pairingPaths(n string) []string {
 
 // policyCheckUnits are the shared policy-check units, which the first
 // pairing adds and the last takes away.
-var policyCheckUnits = []string{PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit, PolicyCheckTimerUnit}
+// With them go the instances of the watch template, one for each watched
+// path.
+var policyCheckUnits = func() []string {
+	w, err := PolicyCheckWatchUnits()
+	if err != nil {
+		panic(err)
+	}
+	return append([]string{PolicyCheckServiceUnit, PolicyCheckReqPathUnit, PolicyCheckTimerUnit}, w...)
+}()
 
 // sharedUnitPaths are the places the shared units leave files: each unit's
 // file, its enabling link and a drop-in folder.
@@ -53,6 +61,8 @@ func sharedUnitPaths() []string {
 		}
 		out = append(out, UnitDir+"/"+u, UnitDir+"/"+wants+u, UnitDir+"/"+u+".d")
 	}
+	// the template's file, and the single unit of earlier builds
+	out = append(out, UnitDir+"/"+PolicyCheckWatchTemplate, UnitDir+"/"+PolicyCheckWatchTemplate+".d", UnitDir+"/"+PolicyCheckPathUnit, UnitDir+"/paths.target.wants/"+PolicyCheckPathUnit)
 	return out
 }
 
@@ -162,7 +172,9 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 	dir := t.TempDir()
 	for name, text := range map[string]string{
 		CheckerServiceUnit("vtca"): CheckerServiceText("vtca"), CheckerPathUnit("vtca"): CheckerPathText("vtca"),
-		PolicyCheckServiceUnit: PolicyCheckServiceText(), PolicyCheckPathUnit: PolicyCheckWatchText(), PolicyCheckReqPathUnit: PolicyCheckReqPathText(), PolicyCheckTimerUnit: PolicyCheckTimerText(),
+		PolicyCheckServiceUnit: PolicyCheckServiceText(), PolicyCheckReqPathUnit: PolicyCheckReqPathText(), PolicyCheckTimerUnit: PolicyCheckTimerText(),
+		// the template's text, in a file of one instance's name
+		policyCheckUnits[3]: PolicyCheckWatchText(),
 	} {
 		text = strings.ReplaceAll(text, ProgramPath, "/usr/bin/true")
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
@@ -170,7 +182,7 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 		}
 	}
 	vf := []string{"verify", filepath.Join(dir, CheckerServiceUnit("vtca")), filepath.Join(dir, CheckerPathUnit("vtca"))}
-	for _, u := range policyCheckUnits {
+	for _, u := range policyCheckUnits[:4] {
 		vf = append(vf, filepath.Join(dir, u))
 	}
 	// verify also loads the machine's other units and may warn about them
@@ -212,7 +224,11 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 	// waiting, the timer enabled for the boot and not started, the service
 	// with no [Install] ("static") and not running (install's own pass has
 	// run, and ended, or failed with the program not there).
-	for u, text := range map[string]string{PolicyCheckServiceUnit: PolicyCheckServiceText(), PolicyCheckPathUnit: PolicyCheckWatchText(), PolicyCheckReqPathUnit: PolicyCheckReqPathText(), PolicyCheckTimerUnit: PolicyCheckTimerText()} {
+	shared := map[string]string{PolicyCheckServiceUnit: PolicyCheckServiceText(), PolicyCheckReqPathUnit: PolicyCheckReqPathText(), PolicyCheckTimerUnit: PolicyCheckTimerText()}
+	for _, u := range policyCheckUnits[3:] {
+		shared[u] = PolicyCheckWatchText() // each instance is the template
+	}
+	for u, text := range shared {
 		if got := show(t, u, "LoadState"); got != "loaded" {
 			t.Errorf("%s: LoadState %s", u, got)
 		}
@@ -224,7 +240,7 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 		case PolicyCheckServiceUnit:
 			wantActive, wantFile = "inactive", "static"
 		case PolicyCheckTimerUnit:
-			wantActive = "inactive"
+			wantActive = "active" // started by install, for the daily repeat
 		}
 		a, e := show(t, u, "ActiveState"), show(t, u, "UnitFileState")
 		if u == PolicyCheckServiceUnit && a == "failed" {
@@ -266,12 +282,14 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 	if show(t, CheckerPathUnit("vtcb"), "ActiveState") != "active" {
 		t.Error("the first uninstall stopped a unit that stays")
 	}
-	for _, u := range []string{PolicyCheckPathUnit, PolicyCheckReqPathUnit, PolicyCheckTimerUnit} {
-		if u != PolicyCheckTimerUnit && show(t, u, "ActiveState") != "active" || show(t, u, "UnitFileState") != "enabled" {
+	for _, u := range policyCheckUnits[1:] {
+		if show(t, u, "ActiveState") != "active" || show(t, u, "UnitFileState") != "enabled" {
 			t.Errorf("the first uninstall stopped or disabled %s, which stays", u)
 		}
-		if _, err := os.Lstat(UnitDir + "/" + u); err != nil {
-			t.Errorf("the first uninstall removed %s", u)
+	}
+	for _, f := range []string{PolicyCheckReqPathUnit, PolicyCheckTimerUnit, PolicyCheckWatchTemplate} {
+		if _, err := os.Lstat(UnitDir + "/" + f); err != nil {
+			t.Errorf("the first uninstall removed %s", f)
 		}
 	}
 	for _, p := range []string{UnitDir + "/" + CheckerPathUnit("vtcb"), TmpfilesDir + "/" + CheckerTmpfiles("vtcb"),
@@ -308,7 +326,7 @@ func TestRootCheckerUnitsInstallAndUninstall(t *testing.T) {
 func TestRootCheckerRemoveAfterAPartialAdd(t *testing.T) {
 	h := rootCheckerTest(t, "vtcp")
 	cleanupChecker(t, h, "vtcp")
-	for _, failAt := range []string{"systemd-tmpfiles", "systemctl enable", "systemctl start", "systemctl enable -- vettid-policycheck", "systemctl start -- vettid-policycheck", "systemctl start --no-block"} {
+	for _, failAt := range []string{"systemd-tmpfiles", "systemctl enable", "systemctl start", "systemctl enable -- vettid-policycheck", "systemctl start -- vettid-policycheck", "systemctl start --no-block", "systemctl start -- vettid-policycheck.timer"} {
 		inj := h
 		inj.Run = func(name string, args ...string) error {
 			if strings.HasPrefix(name+" "+strings.Join(args, " "), failAt) {
