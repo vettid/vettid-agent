@@ -137,7 +137,30 @@ func RulesFrom(v polkitscan.Verdict, r polkitscan.Reason) AdminRules {
 			return AdminRules{Verdict: string(v), Reason: string(r)}
 		}
 	}
-	return AdminRules{Verdict: RulesUndecided, Reason: string(polkitscan.ReasonRead)}
+	return AdminRules{Verdict: RulesUndecided, Reason: string(polkitscan.ReasonInternal)}
+}
+
+// Completed says whether the scan of the rules ran to its end over the files
+// it was given, so that its verdict, whatever it is, is the scan's own answer
+// and stands in a clear part (§11.4: "found" and "undecided" are the exact
+// group rule's to handle, and the files that can reach the process are
+// refused beside it, by CodePolicyRuleReachesProcess). A scan that was not
+// completed is one that was not read, has no digest, whose files changed, that
+// was canceled or never set (the reasons "external:..."), or that failed
+// itself (polkitscan:internal). A scan that ran but met a folder or file it
+// could not read or trust (polkitscan:read, :untrusted and the like) is
+// completed: it says so as its verdict, and the same file is a rules file that
+// can reach the process (CodePolicyRuleReachesProcess), which is refused beside
+// it. "none" is always completed.
+func (r AdminRules) Completed() bool {
+	switch r.Verdict {
+	case RulesNone:
+		return true
+	case RulesFound, RulesUndecided:
+		return strings.HasPrefix(r.Reason, "polkitscan:") &&
+			r.Reason != string(polkitscan.ReasonInternal)
+	}
+	return false
 }
 
 // Undecided is the field for a verdict nobody can rely on, with the reason.
@@ -252,14 +275,18 @@ type AdminPolicy struct {
 // (chosen; not in the spec, which has the part "not checked" and no code for
 // these).
 const (
-	// CodePolicyRules: polkit's rules were found to matter, or the scan of
-	// them is undecided (not read, or what it read changed).
+	// CodePolicyRules: the scan of polkit's rules was not completed (not read,
+	// no D or M, what it read changed, canceled, or failed itself;
+	// AdminRules.Completed).
 	CodePolicyRules = "policycheck:rules"
 	// CodePolicyScan: the subgid scan is not clean.
 	CodePolicyScan = "policycheck:scan"
 	// CodePolicyDigests: the group sources' digest is missing (a missing D or M
 	// is the rules verdict's, a missing subgid or nsswitch digest the scan's).
 	CodePolicyDigests = "policycheck:digests"
+	// CodePolicyStamp: the boot's id or the time could not be read when the
+	// part was written, so it has no stamp a run start can compare.
+	CodePolicyStamp = "policycheck:stamp"
 	// CodePolicyBuild: the agent's build is not recorded (the part's "build"
 	// is empty or not one the format takes).
 	CodePolicyBuild = "policycheck:build"
@@ -514,7 +541,12 @@ func (f AdminFile) Validate() error {
 	// The scan's verdict is bound to the two digests it was read under, and
 	// a policy that says clear says it only over a clean scan.
 	if !f.Policy.Scan.valid() || f.Policy.Scan.Verdict != ScanUndecided && (f.Policy.Subgid == "" || f.Policy.Nsswitch == "") ||
-		f.Policy.Result == ResultClear && (f.Policy.Scan.Verdict != ScanClean || f.Policy.Rules.Verdict != RulesNone) {
+		f.Policy.Result == ResultClear && (f.Policy.Scan.Verdict != ScanClean || !f.Policy.Rules.Completed()) {
+		return bad()
+	}
+	// A clear part is written with both stamps: the run start decides by the
+	// boot's id whether M is compared (§11.4).
+	if f.Policy.Result == ResultClear && (f.Policy.BootID == "" || f.Policy.Written <= 0) {
 		return bad()
 	}
 	if f.Policy.BootID != "" && !bootIDRE.MatchString(f.Policy.BootID) || f.Policy.Written < 0 || f.Policy.Order < 0 {

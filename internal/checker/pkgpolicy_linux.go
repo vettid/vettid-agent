@@ -280,9 +280,10 @@ func actionsDirs(in Inputs) []string {
 // (decideClear). A check that can't be made (the lock, the manager, the database)
 // adds one code for it and records no files.
 //
-// This is the one code path of the package check: `install`, the elevated
-// `status` and the policy-check oneshot all call it (§11.4), so they judge
-// alike.
+// This is the package check as one function over a base. Only tests call
+// it today: the policy-check oneshot goes through PassEnv (Round and Apply),
+// and `install` and the elevated `status` are to call the same code (§11.4),
+// so that they judge alike.
 func (c *PkgChecker) PackagePolicy(base func(context.Context) AdminPolicy, in Inputs, helpers []string) func(context.Context) AdminPolicy {
 	return func(ctx context.Context) AdminPolicy {
 		p := base(ctx)
@@ -486,27 +487,41 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 //     lock, the manager, the database, a folder) or of a file that could not
 //     be judged;
 //  2. no admin reason is in it;
-//  3. the rules verdict is "none": polkit's rules were scanned, and none
-//     matters ("found" and "undecided" are not clear), and it was read
-//     between two readings of D that agreed on D and M (the base's
-//     scanRulesAround), with D and M both in the part;
-//  4. the subgid scan is clean, bound to the subgid and nsswitch digests in
+//  3. the scan of polkit's rules was completed (AdminRules.Completed) and
+//     bound to D and M, both in the part: it was read between two readings of
+//     D and M that agreed (the base's scanRulesAround), and its verdict,
+//     "none", "found" or "undecided" with the scan's own reason, stands as it
+//     is recorded (the run start gives the exact group rule for the last
+//     two, §11.4). A scan that was not read, has no digest, whose files
+//     changed, that was canceled or never set does not stand;
+//  4. no rules file can reach the process: the code
+//     CodePolicyRuleReachesProcess, with its detail, is not in the part (the
+//     base writes it from the same scan; a file that is untrusted, gone,
+//     unreadable or too large is one of them);
+//  5. the subgid scan is clean, bound to the subgid and nsswitch digests in
 //     the part (the scan is then not undecided or an overlap);
-//  5. D, M, the subgid, nsswitch and group sources' digests are all in the
+//  6. D, M, the subgid, nsswitch and group sources' digests are all in the
 //     part (the format holds an empty digest only in a not-checked part);
-//  6. the agent's build is recorded (non-empty, and one the format takes);
-//  7. the round it comes from did not end early (Apply returns the
+//  7. the agent's build is recorded (non-empty, and one the format takes);
+//  8. the round it comes from did not end early (Apply returns the
 //     deadline's part first). A detail goes only with a not-checked code, so
 //     a clear part holds none.
 //
+// The boot stamps are not decided here: the writer sets them, and a part
+// whose stamps could not be made is written not checked with CodePolicyStamp
+// (AdminWriter.WritePolicy).
+//
 // A part that fails any of them is "not checked". If nothing else in it names
-// why (condition 1), the first failed condition among 3 to 5 adds its code
+// why (condition 1), the first failed condition among 3, 5 and 6 adds its code
 // (CodePolicyRules, CodePolicyScan, CodePolicyDigests), so that a part that
 // is not clear always has one; the build adds CodePolicyBuild whenever it
-// is not recorded. A rules verdict or a scan without the digests it is bound
+// is not recorded. A rules verdict or scan without the digests it is bound
 // to is made undecided first. Two checks that both say clear are what
-// AgreePolicy compares (and the build with them), and the helper's own hold (external:policycheck, run helper) is
-// not decided here.
+// AgreePolicy compares (and the build with them), and the helper's own hold
+// (external:policycheck, run helper) is not decided here. The build is named
+// only in the parts that come through here: the parts for the deadline, a
+// config that can't be read, a disagreement between rounds or a read that
+// changed hold none.
 func decideClear(p AdminPolicy) AdminPolicy {
 	if len(p.Admin) != 0 { // not reached from Apply, which keeps such a part admin
 		p.Result = ResultNotChecked
@@ -520,9 +535,10 @@ func decideClear(p AdminPolicy) AdminPolicy {
 	if (p.Subgid == "" || p.Nsswitch == "") && p.Scan.Verdict != ScanUndecided {
 		p.Scan = UndecidedScan(ScanReasonNoDigest)
 	}
+	reaches := slices.Contains(p.NotChecked, CodePolicyRuleReachesProcess)
 	if len(p.NotChecked) == 0 {
 		switch {
-		case p.Rules.Verdict != RulesNone || p.D == "" || p.M == "":
+		case !p.Rules.Completed() || p.D == "" || p.M == "":
 			p.NotChecked = append(p.NotChecked, CodePolicyRules)
 		case p.Scan.Verdict != ScanClean:
 			p.NotChecked = append(p.NotChecked, CodePolicyScan)
@@ -534,7 +550,7 @@ func decideClear(p AdminPolicy) AdminPolicy {
 		p.Build = "" // a text the format does not take is not written
 		p.NotChecked = append(p.NotChecked, CodePolicyBuild)
 	}
-	if len(p.NotChecked) != 0 {
+	if len(p.NotChecked) != 0 || reaches {
 		p.Result = ResultNotChecked
 		return p
 	}

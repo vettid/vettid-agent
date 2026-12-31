@@ -253,9 +253,9 @@ func (w *AdminWriter) readIn(dirfd int, gid uint32) (AdminFile, bool, error) {
 	}
 	f, err := ParseAdmin(b)
 	if err != nil {
-		// An admin.json written before "subgid_scan" was added has no such
-		// field and is refused here like any file not in the format: it is
-		// replaced and the other parts read "not checked" once. That is
+		// An admin.json written before "subgid_scan" or "build" was added has
+		// no such field and is refused here like any file not in the format:
+		// it is replaced and the other parts read "not checked" once. That is
 		// intended (chosen; not in the spec): nothing reads admin.json in
 		// production yet, and refusing fails closed. "v" is not bumped.
 		w.logf(LogFileFormat)
@@ -349,7 +349,7 @@ func AgreePolicy(a, b CheckedPolicy) (AgreedPolicy, bool) {
 // is recorded at once). A clear or admin result is false here: it needs
 // AgreePolicy.
 func SettledPolicy(c CheckedPolicy) (AgreedPolicy, bool) {
-	if c.run == 0 || c.p.Result != ResultNotChecked {
+	if c.run == 0 || c.p.Result != ResultNotChecked || len(c.p.NotChecked) == 0 {
 		return AgreedPolicy{}, false
 	}
 	return AgreedPolicy{c.p}, true
@@ -427,6 +427,11 @@ func (w *AdminWriter) writePolicy(ctx context.Context, policy AdminPolicy) (Admi
 	}
 	policy.Made = now
 	policy = w.stamp(policy, prev.Policy, found)
+	// A part with no stamp can't say which boot it is from, so it is not
+	// clear (chosen; not in the spec).
+	if policy.Result == ResultClear && (policy.BootID == "" || policy.Written <= 0) {
+		policy.Result, policy.NotChecked, policy.Detail = ResultNotChecked, append(slices.Clone(policy.NotChecked), CodePolicyStamp), ""
+	}
 	next.Policy = policy
 	next.Result = next.Canon().Merge()
 	data, err := next.Marshal()

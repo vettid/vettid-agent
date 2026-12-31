@@ -61,7 +61,7 @@ type PassEnv struct {
 	Member       func(n string) (uint32, error)                     // the member's uid from service.json
 	Base         func(p *Pairing) func(context.Context) AdminPolicy // a pairing's own parts of one check
 	Round        func(ctx context.Context) *PkgRound                // one reading of the package records
-	Build        string                                             // the agent's own build (§11.4), recorded in every part
+	Build        string                                             // the agent's own build (§11.4), put in the parts that come through Apply (see decideClear)
 	Boot         func() (string, error)
 	BootNow      func() (int64, error)
 	Wall         func() time.Time

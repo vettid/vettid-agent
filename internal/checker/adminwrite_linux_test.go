@@ -62,6 +62,9 @@ func newAdminEnv(t *testing.T) *adminEnv {
 		Now:  func() time.Time { return time.Unix(e.now, 0) },
 		Gap:  3 * time.Second,
 		Wait: func(_ context.Context, d time.Duration) error { e.log("wait " + d.String()); return nil },
+		// the stamps of §11.4, which a clear part needs
+		Boot:    func() (string, error) { return testBootID, nil },
+		BootNow: func() (int64, error) { return 5_000_000_000, nil },
 	}
 	return e
 }
@@ -106,7 +109,7 @@ func checks(ps ...AdminPolicy) (func(context.Context) AdminPolicy, *int) {
 }
 
 func clearPolicy(d string) AdminPolicy {
-	return AdminPolicy{AdminPart: AdminPart{Result: ResultClear}, D: d, M: hexD, Subgid: hexD, Nsswitch: hexD, GroupSrc: hexD, Build: testBuild, Rules: AdminRules{Verdict: RulesNone}, Scan: AdminScan{Verdict: ScanClean},
+	return AdminPolicy{AdminPart: AdminPart{Result: ResultClear}, D: d, M: hexD, Subgid: hexD, Nsswitch: hexD, GroupSrc: hexD, BootID: testBootID, Written: 1, Build: testBuild, Rules: AdminRules{Verdict: RulesNone}, Scan: AdminScan{Verdict: ScanClean},
 		Files: []FileDigest{{Path: "/usr/bin/x", Digest: hexD}}}
 }
 
@@ -734,7 +737,7 @@ func TestAdminWriteVerdictOnlyWithTheDigestItWasReadUnder(t *testing.T) {
 	})
 }
 
-// UnbuiltPolicy over a test root: none with a plain rule, found with an
+// PolicyBase over a test root: none with a plain rule, found with an
 // absence rule, with D beside it; the verdict is undecided when the rules
 // change while it is read, when the folders are not the four, and when D
 // can't be read.
@@ -818,7 +821,7 @@ func TestPolicyBaseRulesVerdict(t *testing.T) {
 		if len(in.RulesDirs()) != 3 {
 			t.Fatal("setup")
 		}
-		if p := run(in, root, &fileSource{}); p.Rules != UndecidedRules("polkitscan:read") {
+		if p := run(in, root, &fileSource{}); p.Rules != UndecidedRules(RulesReasonUnset) {
 			t.Fatalf("%+v", p.Rules)
 		}
 	})
@@ -829,7 +832,7 @@ func TestPolicyBaseRulesVerdict(t *testing.T) {
 				in.Inputs[i].Path = "/elsewhere/rules.d"
 			}
 		}
-		if p := run(in, root, &fileSource{}); p.Rules != UndecidedRules("polkitscan:read") {
+		if p := run(in, root, &fileSource{}); p.Rules != UndecidedRules(RulesReasonUnset) {
 			t.Fatalf("%+v", p.Rules)
 		}
 	})

@@ -93,15 +93,17 @@ func (v versionInfo) String() string {
 }
 
 // buildString is the agent's build as the policy part records it (§11.4;
-// chosen; not in the spec): the version and the commit, with "/modified" for
-// a tree with uncommitted changes and "/devstack" for a build that is never a
-// release. It is printable ASCII, or empty for a version that is not (the
-// part is then not clear).
+// chosen; not in the spec): the version and the commit, with "/devstack" for
+// a build that is never a release. It names a build only if the build is one
+// thing: an unknown commit (a build with no stamp or VCS information) or a
+// tree with uncommitted changes can be two different programs under one name,
+// so for them it is empty and the part is not clear. It is empty too for text
+// that is not printable ASCII or is over 128 bytes.
 func buildString(v versionInfo) string {
-	s := v.Version + "/" + v.Commit
-	if v.Modified {
-		s += "/modified"
+	if v.Commit == "" || v.Commit == "unknown" || v.Modified {
+		return ""
 	}
+	s := v.Version + "/" + v.Commit
 	if v.Devstack {
 		s += "/devstack"
 	}

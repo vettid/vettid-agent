@@ -168,7 +168,17 @@ func PolicyBaseScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, s
 			p.NotChecked = append(p.NotChecked, CodeNoRecord)
 		default:
 			p.D, p.M = d, m
-			p.Rules = scanRulesAround(ctx, in, src, d, m, now)
+			var reach polkitscan.ReachResult
+			p.Rules, reach = scanRulesAround(ctx, in, src, d, m, now)
+			// A rules file that can reach the process (§11.4, "Rules that
+			// reach the process"): its code, with the first file and line as
+			// the detail. It is made only from a scan that was completed and
+			// read between two readings of D and M that agreed, so it is
+			// bound to them as the verdict is.
+			if p.Rules.Completed() && !reach.OK {
+				p.NotChecked = append(p.NotChecked, CodePolicyRuleReachesProcess)
+				p.Detail = ReachDetail(reach.Path, reach.Line)
+			}
 		}
 		if ctx.Err() != nil { // the deadline or a cancel: nothing after it is read
 			return NotCheckedPolicy(CodePolicyDeadline)
@@ -210,27 +220,30 @@ func PolicyBaseScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, s
 }
 
 // scanRulesAround scans the rules after D was read as d and reads D again:
-// the verdict stands only if D is d still.
+// the verdict stands only if D is d still. It gives the scan's reach result
+// beside it (polkitscan.ScanRulesBoth), which is meaningful only when the
+// verdict is a completed one (AdminRules.Completed); in every other case it
+// is the zero value, which says nothing.
 //
 // ctx is checked before each folder and each file the scan reads (the source
 // is wrapped, as ScanRules takes no context), so a canceled ctx stops the
 // scan at the next one and the verdict is undecided.
-func scanRulesAround(ctx context.Context, in Inputs, src polkitscan.Source, d, m string, now func() int64) AdminRules {
+func scanRulesAround(ctx context.Context, in Inputs, src polkitscan.Source, d, m string, now func() int64) (AdminRules, polkitscan.ReachResult) {
 	dirs := in.RulesDirs()
 	if !standardRulesDirs(dirs) {
-		return RulesFrom(polkitscan.Undecided, polkitscan.ReasonRead)
+		return UndecidedRules(RulesReasonUnset), polkitscan.ReachResult{} // the folders are not the four: nothing was read
 	}
-	v, r := polkitscan.ScanRules(ctxSource{ctx, src}, dirs)
+	v, r, reach := polkitscan.ScanRulesBoth(ctxSource{ctx, src}, dirs)
 	if ctx.Err() != nil {
-		return UndecidedRules(RulesReasonCanceled)
+		return UndecidedRules(RulesReasonCanceled), polkitscan.ReachResult{}
 	}
 	// D and M both held still: a file written and put back while it was
 	// scanned has the same D but not the same M.
 	again, mAgain, err := Digest(in, now, int64(time.Second))
 	if err != nil || again != d || mAgain != m {
-		return UndecidedRules(RulesReasonChanged)
+		return UndecidedRules(RulesReasonChanged), polkitscan.ReachResult{}
 	}
-	return RulesFrom(v, r)
+	return RulesFrom(v, r), reach
 }
 
 // ctxSource is a polkitscan.Source whose every folder opened and every file

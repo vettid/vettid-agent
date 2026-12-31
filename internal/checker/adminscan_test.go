@@ -138,5 +138,6 @@ func allClear(s AdminScan) AdminFile {
 	f.Parts.Sudo = clearPart()
 	f.Policy.Scan = s
 	f.Policy.Rules, f.Policy.Build = AdminRules{Verdict: RulesNone}, testBuild
+	f.Policy.BootID, f.Policy.Written = testBootID, 1
 	return f
 }
