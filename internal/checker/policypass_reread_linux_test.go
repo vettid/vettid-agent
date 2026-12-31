@@ -501,8 +501,7 @@ func TestPassHeldRunWritesNoLateResultEither(t *testing.T) {
 	logf := p.env.Logf
 	p.env.Logf = func(format string, a ...any) {
 		logf(format, a...)
-		if strings.Contains(format, "none is written") {
-			p.env.Logf = logf
+		if strings.Contains(format, "keeps its parts not checked") { // after the held run, before the settled one
 			_, onDisk = p.admin("alpha")
 		}
 	}
