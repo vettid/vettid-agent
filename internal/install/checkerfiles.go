@@ -258,21 +258,43 @@ func (h Host) allWatchUnits() ([]string, error) {
 	return units, nil
 }
 
-// PolicyWatchInactive names the watch units that are not active: each
-// instance of PolicyCheckWatchTemplate for this build's list, the request
-// watch and the timer. The elevated status reports them (CHECKER §3.6).
-func PolicyWatchInactive(h Host) ([]string, error) {
+// policyWatchAll is every unit of the policy check's watching: each instance
+// of PolicyCheckWatchTemplate for this build's list, the request watch and the
+// timer. A name that can't be made is an error, and the others are still
+// returned, so that one lookup that fails does not silence the rest.
+func policyWatchAll() ([]string, error) {
 	units, err := PolicyCheckWatchUnits()
-	if err != nil {
-		return nil, err
-	}
+	return append(units, PolicyCheckReqPathUnit, PolicyCheckTimerUnit), err
+}
+
+// PolicyWatchInactive names the watch units that are not active (see
+// policyWatchAll). The elevated status reports them (CHECKER §3.6). Where
+// the list of instances can't be made, the error comes with the units of the
+// others.
+func PolicyWatchInactive(h Host) ([]string, error) {
+	all, err := policyWatchAll()
 	var out []string
-	for _, u := range append(units, PolicyCheckReqPathUnit, PolicyCheckTimerUnit) {
-		if err := h.run("systemctl", "is-active", "--quiet", "--", u); err != nil {
+	for _, u := range all {
+		if h.run("systemctl", "is-active", "--quiet", "--", u) != nil {
 			out = append(out, u)
 		}
 	}
-	return out, nil
+	return out, err
+}
+
+// PolicyWatchNotEnabled names the watch units that are not enabled (so that
+// they would not come up at boot, or with paths.target). A unit may be
+// active and not enabled, or enabled and not active; the elevated status
+// says each (chosen; not in the spec).
+func PolicyWatchNotEnabled(h Host) ([]string, error) {
+	all, err := policyWatchAll()
+	var out []string
+	for _, u := range all {
+		if h.run("systemctl", "is-enabled", "--quiet", "--", u) != nil {
+			out = append(out, u)
+		}
+	}
+	return out, err
 }
 
 // pairingsLeft says whether a pairing other than n has checker files: a

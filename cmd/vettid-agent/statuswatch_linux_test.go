@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -57,5 +58,72 @@ func TestStatusPolicyWatch(t *testing.T) {
 	statusWatchElevated = func() bool { return false }
 	if c := statusPolicyWatch(&out, &errOut); c != 0 || out.Len() != 0 {
 		t.Errorf("not root: %d %q", c, out.String())
+	}
+}
+
+// The recovery text names each unit in single quotes, so a shell hands the
+// name on as it is: 23 of the 39 watches have a backslash in their names
+// (`\x2d`), which a shell without quotes drops, and `start` would then start
+// another path's watch. The text is checked exactly for each one, and a shell
+// is asked what the quoted name is.
+func TestStatusPolicyWatchRecoveryQuotesEveryName(t *testing.T) {
+	units, err := install.PolicyCheckWatchUnits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	escaped := 0
+	for _, u := range units {
+		if strings.Contains(u, `\`) {
+			escaped++
+		}
+		out, err := exec.Command("/bin/sh", "-c", "printf %s "+shellQuote(u)).Output()
+		if err != nil || string(out) != u {
+			t.Errorf("%q through a shell: %q %v", u, out, err)
+		}
+	}
+	if escaped != 23 {
+		t.Errorf("%d names with a backslash", escaped)
+	}
+
+	root := t.TempDir()
+	oldHost, oldElev := statusWatchHost, statusWatchElevated
+	t.Cleanup(func() { statusWatchHost, statusWatchElevated = oldHost, oldElev })
+	tmpl := filepath.Join(root, install.UnitDir, install.PolicyCheckWatchTemplate)
+	if err := os.MkdirAll(filepath.Dir(tmpl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmpl, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	statusWatchElevated = func() bool { return true }
+	var inactive, disabled string
+	statusWatchHost = install.Host{Root: root, Run: func(name string, args ...string) error {
+		switch {
+		case args[0] == "is-active" && args[len(args)-1] == inactive,
+			args[0] == "is-enabled" && args[len(args)-1] == disabled:
+			return errors.New("no")
+		}
+		return nil
+	}}
+	for _, u := range units {
+		if !strings.Contains(u, `\`) {
+			continue
+		}
+		inactive, disabled = u, ""
+		var out, errOut bytes.Buffer
+		c := statusPolicyWatch(&out, &errOut)
+		want := "The policy check's watch " + u + " is not active; a change it watches may start no check. To start it again run `systemctl reset-failed '" + u + "'` and then `systemctl start '" + u + "'`.\n" +
+			"Changes made while a watch was down started no check. To check now run `systemctl start vettid-policycheck.service`.\n"
+		if c != 1 || out.String() != want {
+			t.Fatalf("%d\n%q\nwant\n%q", c, out.String(), want)
+		}
+	}
+	// active and not enabled, said on its own
+	inactive, disabled = "", units[1]
+	var out, errOut bytes.Buffer
+	c := statusPolicyWatch(&out, &errOut)
+	want := "The policy check's watch " + units[1] + " is not enabled; it will not come up again at boot. To enable it run `systemctl enable '" + units[1] + "'`.\n"
+	if c != 1 || out.String() != want {
+		t.Errorf("%d %q", c, out.String())
 	}
 }
