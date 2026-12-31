@@ -302,7 +302,7 @@ func TestHelperHoldStaysWhileAdminJSONIsClear(t *testing.T) {
 	d := strings.Repeat("a", 64)
 	clearPart := checker.AdminPart{Made: 1, Result: checker.ResultClear}
 	f := checker.AdminFile{V: 1, Made: 1, Result: checker.ResultClear,
-		Policy: checker.AdminPolicy{AdminPart: clearPart, D: d, M: d, Subgid: d, Nsswitch: d, GroupSrc: d, Build: "v/c",
+		Policy: checker.AdminPolicy{AdminPart: clearPart, D: d, M: d, Subgid: d, Nsswitch: d, GroupSrc: d, Build: "v/c", BootID: "11111111-1111-1111-1111-111111111111", Written: 1,
 			Rules: checker.AdminRules{Verdict: checker.RulesNone}, Scan: checker.AdminScan{Verdict: checker.ScanClean}},
 		Parts: checker.AdminParts{Groups: clearPart, Kubernetes: clearPart, Pam: clearPart, Snapd: clearPart, Sudo: clearPart}}
 	b, err := f.Marshal()

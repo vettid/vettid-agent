@@ -96,9 +96,8 @@ func (c *checkerClient) External(ctx context.Context) admincheck.ExternalResult 
 // CodePolicyCheck is the code of the hold of holdPolicyCheck.
 const CodePolicyCheck = admincheck.NExternal + ":" + admincheck.NPolicyCheck
 
-// holdPolicyCheck holds the checker's answer until the policy-check oneshot
-// lands (AGENT-LINUX-CHECKER §3.6): the helper's own build hold, in place
-// until the list in AGENT-LINUX-RUNTIME §11.4, "Before `external:policycheck`
+// holdPolicyCheck holds the checker's answer (AGENT-LINUX-CHECKER §3.2,
+// §3.6): the helper's own build hold, in place until the list in AGENT-LINUX-RUNTIME §11.4, "Before `external:policycheck`
 // is lifted", is done, whatever admin.json says. No result of the checker is
 // clear: one that is becomes not checked with external:policycheck (chosen;
 // not in the spec). An admin result stays admin, and another not-checked
