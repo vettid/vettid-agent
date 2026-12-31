@@ -17,7 +17,7 @@ import (
 	"io"
 	"os"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -56,28 +56,6 @@ const (
 // NewPkgChecker is the production package check: dpkg, pacman and rpm.
 func NewPkgChecker() *PkgChecker {
 	return &PkgChecker{Backends: []PkgBackend{NewDpkg(), NewPacman(), NewRpm()}, Polkitd: PolkitdPrograms}
-}
-
-// HelperPrograms are the allowed helper programs of §11.4: each program on
-// the `exec.path` allowlist, each allowed with an action's id, and the
-// helpers allowed under a gate (the lists admincheck holds). Sorted.
-func HelperPrograms() []string {
-	set := map[string]bool{}
-	for p := range admincheck.ExecPathAllow {
-		set[p] = true
-	}
-	for _, p := range admincheck.ExecActionPaths() {
-		set[p] = true
-	}
-	for p := range admincheck.ExecPathIf {
-		set[p] = true
-	}
-	out := make([]string, 0, len(set))
-	for p := range set {
-		out = append(out, p)
-	}
-	sort.Strings(out)
-	return out
 }
 
 // polkit's own parser (src/polkitbackend/polkitbackendactionpool.c, _start,
@@ -344,6 +322,10 @@ func (c *PkgChecker) PackageRound(ctx context.Context, in Inputs, helpers []stri
 		}
 	}
 	var inputs []PkgInput
+	// A chain of links is followed only through the actions folders (and the
+	// one step in /etc/alternatives): no rules.d folder holds a `.policy`
+	// file that polkit reads.
+	linkDirs := actionsDirs(in)
 	for _, dir := range actionsDirs(in) {
 		stage("folder")
 		if ended() {
@@ -361,7 +343,7 @@ func (c *PkgChecker) PackageRound(ctx context.Context, in Inputs, helpers []stri
 		}
 		for _, e := range ents {
 			if strings.HasSuffix(e.Name(), ".policy") && !e.IsDir() {
-				inputs = append(inputs, PkgInput{Path: path.Join(dir, e.Name()), Kind: PkgPolicy, Keep: true})
+				inputs = append(inputs, PkgInput{Path: path.Join(dir, e.Name()), Kind: PkgPolicy, Keep: true, LinkDirs: linkDirs})
 			}
 		}
 	}
@@ -389,6 +371,18 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 	if r.ended || ended() {
 		return NotCheckedPolicy(CodePolicyDeadline)
 	}
+	// The part's detail belongs to one code, and admin.json's format pairs it
+	// with either of two (the reach of a rule, the place of a link outside),
+	// so a detail is written only together with the code it describes. The
+	// rule: the detail is the first code's that has one. A detail that came
+	// with the part is the rule-reach one and stands only beside that code (it
+	// is dropped otherwise, as the format would pair it with another code);
+	// the place of a link outside is written only where that code is not in
+	// the part, so a rule-reach code with no detail never carries it.
+	reaches := slices.Contains(p.NotChecked, CodePolicyRuleReachesProcess)
+	if !reaches {
+		p.Detail = ""
+	}
 	if r.folderErr {
 		p.NotChecked = append(p.NotChecked, CodePkgFolder)
 	}
@@ -408,7 +402,13 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 				continue
 			}
 			// A `.policy` file that was read and holds no yes is not
-			// checked; one that couldn't be read can't be told, and is.
+			// checked, wherever its chain leads; one that couldn't be read
+			// can't be told, and is. A file outside the watched folders is
+			// read for this and gets no record in Files, but its content is
+			// in the digest D (the digester follows each link to the file,
+			// wherever it is), so a yes written into it later changes D,
+			// which the helper compares at each run's start: the skip
+			// depends on that.
 			if f.Content != nil && !policyHasYes(f.Content) {
 				continue
 			}
@@ -428,6 +428,11 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 				p.Admin = append(p.Admin, CodePkgUnowned+":"+name)
 			case PkgChanged:
 				p.Admin = append(p.Admin, CodePkgChanged+":"+name)
+			case PkgLinkOutside:
+				p.NotChecked = append(p.NotChecked, CodePkgLinkOutside)
+				if p.Detail == "" && !reaches { // the first code's detail stands
+					p.Detail = SafeDetail(f.Detail)
+				}
 			default:
 				p.NotChecked = append(p.NotChecked, CodePkgFilePrefix+string(f.Status)+":"+name)
 			}
@@ -452,7 +457,7 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 	// and the result stays not checked.
 	if len(p.Admin) > 0 {
 		if p.D != "" && p.M != "" && p.Subgid != "" && p.Nsswitch != "" {
-			p.Result, p.NotChecked = ResultAdmin, nil
+			p.Result, p.NotChecked, p.Detail = ResultAdmin, nil, ""
 		} else {
 			p.Admin = nil
 			p.NotChecked = append(p.NotChecked, CodePolicyUnrecordable)

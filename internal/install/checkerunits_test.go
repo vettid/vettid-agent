@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/checker"
 )
 
 // The goldens are written from AGENT-LINUX-CHECKER §2, §3.5, §3.6 and §7,
@@ -629,11 +630,11 @@ func TestPolicyCheckTextKeepsItsRules(t *testing.T) {
 			t.Errorf("%s:\n%s", name, s)
 		}
 	}
-	// The watch has the twelve polkit paths, the two files and the thirteen group
-	// sources (§11.4 "Group sources"), and the
+	// The watch has the twelve polkit paths, the allowed helper programs, the
+	// alternatives folder, the two files and the thirteen group sources (§11.4 "Group sources"), and the
 	// request watch has its folder and its service.
 	watch := units[PolicyCheckPathUnit]
-	if n := strings.Count(watch, "\nPathChanged="); n != 27 {
+	if n := strings.Count(watch, "\nPathChanged="); n != 28+len(checker.HelperPrograms()) {
 		t.Errorf("%d PathChanged= lines", n)
 	}
 	for _, base := range []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/polkit-1", "/usr/share/polkit-1"} {
@@ -932,5 +933,26 @@ func TestPolicyCheckWatchesTheGroupSources(t *testing.T) {
 		if !strings.Contains(text, "\nPathChanged="+p+"\n") {
 			t.Errorf("%s is not watched", p)
 		}
+	}
+}
+
+// The path unit watches /etc/alternatives whether or not the folder is there
+// at install (systemd starts the unit only when the path itself appears).
+func TestPolicyWatchAlternativesIsAlwaysThere(t *testing.T) {
+	f := newFakeHost(t)
+	line := "\nPathChanged=" + checker.AlternativesDir + "\n"
+	if _, err := AddChecker(f.Host, "one"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(f.path(UnitDir + "/" + PolicyCheckPathUnit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), line) || string(b) != PolicyCheckWatchText() || string(b) != read(t, "vettid-policycheck.path") {
+		t.Error("the line is not in the unit although the folder is not there")
+	}
+	// the package check reads this unit by this path
+	if checker.PolicyWatchUnit != UnitDir+"/"+PolicyCheckPathUnit {
+		t.Errorf("%s", checker.PolicyWatchUnit)
 	}
 }

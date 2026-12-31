@@ -246,6 +246,11 @@ type AdminPolicy struct {
 // in the spec beyond the name.
 const CodePolicyRuleReachesProcess = "policycheck:rule_reaches_process"
 
+// CodePkgLinkOutside: a `.policy` file's chain of links leaves the folders the
+// policy check's path unit watches (judgeLinks), so the action is "could not
+// check"; the place is in the part's detail (chosen; not in the spec).
+const CodePkgLinkOutside = "pkg_link_outside"
+
 // AdminParts are the findings of the other checks, which the policy-check
 // oneshot carries forward and never writes (§11.4). The names are those of
 // §11.4's list: "the snapd and Kubernetes items, the sudo, PAM and group
@@ -451,10 +456,11 @@ func (f AdminFile) Validate() error {
 	if f.Policy.BootID != "" && !bootIDRE.MatchString(f.Policy.BootID) || f.Policy.Written < 0 || f.Policy.Order < 0 {
 		return bad()
 	}
-	// A detail is the safe text of ReachDetail, and goes only with the code
-	// that it is about, in a not-checked part.
+	// A detail is the safe text of ReachDetail (or the place a link leads
+	// outside, CodePkgLinkOutside), and goes only with the code that it is
+	// about, in a not-checked part.
 	if d := f.Policy.Detail; d != "" && (d != SafeDetail(d) || f.Policy.Result != ResultNotChecked ||
-		!slices.Contains(f.Policy.NotChecked, CodePolicyRuleReachesProcess)) {
+		!slices.Contains(f.Policy.NotChecked, CodePolicyRuleReachesProcess) && !slices.Contains(f.Policy.NotChecked, CodePkgLinkOutside)) {
 		return bad()
 	}
 	if len(f.Policy.Files) > maxAdminFiles {
