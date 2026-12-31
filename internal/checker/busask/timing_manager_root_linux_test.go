@@ -75,14 +75,10 @@ func TestRootPassTimingManager(t *testing.T) {
 	if os.Getenv("VETTID_TEST_CHECKER_TIMING") != "1" {
 		t.Skip("set VETTID_TEST_CHECKER_TIMING=1")
 	}
-	// The unit keeps NoNewPrivileges as the checker's own has. The context
-	// of the unit is the member-less unconfined one, since the hop's start
-	// passes a pipe that a service domain may not.
-	props := []string{"NoNewPrivileges=yes"}
-	if _, err := os.Stat("/sys/fs/selinux/enforce"); err == nil {
-		props = append(props, "SELinuxContext=unconfined_u:unconfined_r:unconfined_t:s0")
-	}
-	if inUnitProps(t, props...) {
+	// The unit keeps NoNewPrivileges as the checker's own has, and on an
+	// SELinux host the default service domain: the hop's start passes no
+	// descriptor, so no override of the context is needed.
+	if inUnitProps(t, "NoNewPrivileges=yes") {
 		return
 	}
 	sessions := envInt("VETTID_TEST_CHECKER_SESSIONS", 2)

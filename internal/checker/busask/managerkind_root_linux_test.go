@@ -141,13 +141,9 @@ func installKinds(t *testing.T) {
 func TestRootManagerSubjectMatchesItsKind(t *testing.T) {
 	testMember(t)
 	// The unit is the timing test's: no session, NoNewPrivileges, and on an
-	// SELinux host the member-less unconfined context, since the hop's
-	// start passes a pipe that a service domain may not.
-	props := []string{"NoNewPrivileges=yes"}
-	if _, err := os.Stat("/sys/fs/selinux/enforce"); err == nil {
-		props = append(props, "SELinuxContext=unconfined_u:unconfined_r:unconfined_t:s0")
-	}
-	if inUnitProps(t, props...) {
+	// SELinux host the default service domain (the hop's start passes no
+	// descriptor, so no override of the context is needed).
+	if inUnitProps(t, "NoNewPrivileges=yes") {
 		return
 	}
 	r := newHopRig(t, true)
