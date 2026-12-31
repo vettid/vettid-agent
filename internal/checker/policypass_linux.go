@@ -81,6 +81,14 @@ type PassEnv struct {
 	// ListDir lists the pairings' folder (tests); nil is readDirFD.
 	ListDir func(fd int) ([]os.DirEntry, error)
 
+	// budget is the pass's one allowance for waiting for the package lock,
+	// and lateEnd the one absolute end of every late write (the first use
+	// sets it): both are for the whole pass, not for each run, so that the
+	// reruns and the settling together stay within TimeoutStartSec (chosen;
+	// not in the spec).
+	budget  *LockBudget
+	lateEnd time.Time
+
 	markerFailed bool // a marker could not be set in this pass: its record gets no end
 	// onDisk is, by pairing name, whether its marker is known to be on disk
 	// (found there at the start, or set and not removed): a pairing whose
@@ -112,6 +120,10 @@ type PassSummary struct {
 	Failed   []string // not written: the lock, the folder or the disk
 	Gone     []string // removed, or replaced, after the listing: nothing written
 	Ended    bool     // the record got its end
+	// Held: what the run read changed before any result was written, so the
+	// run wrote none (not even a late one) and left its record open; Run
+	// treats it as a change and runs again or settles.
+	Held bool
 	// ListFailed: the pairings' folder could not be opened or listed (it is
 	// not simply absent), so the pass did nothing: no marker, no record, no
 	// write (§11.4: only a folder that is not there means no pairings).
@@ -224,12 +236,26 @@ func (e *PassEnv) rerunMin() time.Duration {
 // (chosen; not in the spec).
 func (e *PassEnv) Run(root context.Context) PassSummary {
 	end := time.Now().Add(e.passTime())
+	e.budget = NewLockBudget(orDur(e.PkgLockWait, PassLockWait))
+	e.lateEnd = time.Time{}
 	for attempt := 0; ; attempt++ {
 		lg := readlog.Start()
 		sum := e.run(root, end, false, lg)
 		changed := lg.Changed()
 		lg.Stop()
-		if len(changed) == 0 || sum.ListFailed || root.Err() != nil {
+		if sum.Held && len(changed) == 0 {
+			// one decision for the run: a run that held its results back
+			// for a change is a changed run, though what changed is back as
+			// it was
+			changed = []string{"(a read that changed before the writes)"}
+		}
+		if sum.ListFailed || root.Err() != nil {
+			return sum
+		}
+		if len(changed) == 0 {
+			// nothing read changed from the first read to now: the results
+			// stand, and the pending markers that stood for them go
+			e.clearWritten(&sum)
 			return sum
 		}
 		e.Logf("%d of the %d things the pass read changed while it ran (the first: %q)", len(changed), lg.Len(), SafeDetail(changed[0]))
@@ -240,6 +266,27 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 		e.Logf("the pass keeps its parts not checked: policycheck:read_changed")
 		return e.run(root, end, true, nil)
 	}
+}
+
+// clearWritten takes away the pending markers of the results this run wrote:
+// they were kept from the first write to the last comparison, so that a pass
+// that died in between, or a result made from reads that changed, was never
+// standing as a clear.
+func (e *PassEnv) clearWritten(sum *PassSummary) {
+	for _, n := range sum.Written {
+		if err := e.State.ClearMarker(n); err != nil {
+			e.Logf("pairing %s: the marker can't be removed: %v", n, err)
+		}
+	}
+}
+
+// lateCtx is the context of every late write of the pass: one absolute end,
+// the late time from its first use, for all the runs together.
+func (e *PassEnv) lateCtx(root context.Context) (context.Context, context.CancelFunc) {
+	if e.lateEnd.IsZero() {
+		e.lateEnd = time.Now().Add(e.lateTime())
+	}
+	return context.WithDeadline(root, e.lateEnd)
 }
 
 // run makes one run of the pass; with settle it checks nothing and writes
@@ -254,7 +301,7 @@ func (e *PassEnv) run(root context.Context, end time.Time, settle bool, lg *read
 	e.skippedFD = map[string]int{}
 	pass, cancel := context.WithDeadline(root, end)
 	defer cancel()
-	ctx := WithLockBudget(pass, NewLockBudget(orDur(e.PkgLockWait, PassLockWait)))
+	ctx := WithLockBudget(pass, e.budget)
 
 	boot, bootErr := e.Boot()
 	startT, clkErr := e.BootNow()
@@ -377,17 +424,9 @@ func (e *PassEnv) run(root context.Context, end time.Time, settle bool, lg *read
 		f, held = e.sweep(ctx, root, pairings, &sum, &late, lg)
 		failed = f || failed
 	}
-	if len(late) > 0 {
+	sum.Held = held
+	if len(late) > 0 && !held {
 		failed = e.lateRound(root, late, &sum, code) || failed
-	}
-	if settle {
-		// The marker is set again after each write, which clears it.
-		for _, n := range sum.Written {
-			if err := e.State.SetMarker(n); err != nil {
-				e.Logf("the marker of pairing %s can't be set: %v", n, err)
-				failed, e.markerFailed = true, true
-			}
-		}
 	}
 
 	if started && !failed && !e.markerFailed && !held {
@@ -659,11 +698,36 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 		e.Logf("what the run read changed before its results were written; none is written")
 		return false, true
 	}
+	// Every pairing this run will write has its pending marker before the
+	// first result is written, and keeps it until Run has found, at the end,
+	// that nothing read changed: a pass that dies between two writes leaves
+	// no result standing as a clear (chosen; not in the spec).
+	for _, r := range results {
+		e.mark(r.p)
+	}
+	for _, p := range *late {
+		e.mark(p)
+	}
+	// A result that is finished is written even if the pass's deadline
+	// comes first: under the late time's one end, not dropped (chosen; not
+	// in the spec).
 	for _, r := range results {
 		if root.Err() != nil {
 			return true, false
 		}
-		switch e.write(ctx, r.p, r.g, e.lockWait(), sum) {
+		wctx := ctx
+		var cancel context.CancelFunc = func() {}
+		if ctx.Err() != nil {
+			wctx, cancel = e.lateCtx(root)
+		}
+		o := e.write(wctx, r.p, r.g, e.lockWait(), sum)
+		cancel()
+		if o == outDeadline && wctx == ctx {
+			lc, lcancel := e.lateCtx(root)
+			o = e.write(lc, r.p, r.g, e.lockWait(), sum)
+			lcancel()
+		}
+		switch o {
 		case outDeadline:
 			*late = append(*late, r.p)
 		case outFailed:
@@ -673,11 +737,23 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 	return failed, false
 }
 
+// mark sets the pending marker of p before its result is written. A marker
+// that can't be set is told and the record gets no end; the write still
+// tries its own.
+func (e *PassEnv) mark(p *Pairing) {
+	if err := e.State.SetMarker(p.Name); err != nil {
+		e.Logf("pairing %s: the marker can't be set; the write is still tried", p.Name)
+		e.markerFailed = true
+		return
+	}
+	e.onDisk[p.Name] = true
+}
+
 // lateRound writes policycheck:deadline for the pairings the pass's deadline
 // reached, with one absolute end for all of them together: the pairings whose
 // lock is free first, then it goes round again for the others.
 func (e *PassEnv) lateRound(root context.Context, late []*Pairing, sum *PassSummary, code string) (failed bool) {
-	ctx, cancel := context.WithTimeout(root, e.lateTime())
+	ctx, cancel := e.lateCtx(root)
 	defer cancel()
 	g := NotCheckedAgreed(code)
 	for len(late) > 0 && ctx.Err() == nil {
@@ -764,9 +840,7 @@ func (e *PassEnv) write(ctx context.Context, p *Pairing, g AgreedPolicy, wait ti
 	}
 	switch {
 	case err == nil:
-		if cerr := e.State.ClearMarker(p.Name); cerr != nil {
-			e.Logf("pairing %s: the marker can't be removed: %v", p.Name, cerr)
-		}
+		// the marker stays: Run takes it away after the last comparison
 		sum.Written = append(sum.Written, p.Name)
 		if slices.Contains(g.Policy().NotChecked, CodePolicyDeadline) {
 			sum.Deadline = append(sum.Deadline, p.Name)

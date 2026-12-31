@@ -7,8 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/readlog"
 )
@@ -199,5 +202,304 @@ func TestPassCallsNewRunForEachRun(t *testing.T) {
 	p.run()
 	if n != 2 {
 		t.Errorf("%d runs began", n)
+	}
+}
+
+// One decision for a run (RUNTIME §11.4): a run whose results were held back
+// for a change is a changed run even if what changed is back as it was when
+// Run looks, so it runs again, writes the result of the rerun and ends its
+// record; it does not leave no result, no rerun and the record open.
+func TestPassHeldRunIsAChangedRunEvenIfTheChangeIsUndone(t *testing.T) {
+	p := newPassT(t, "alpha")
+	f := filepath.Join(p.root, "input")
+	if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.readsAndChanges(f, 0)
+	first := true
+	p.env.BeforeWrites = func() {
+		if first {
+			first = false
+			if err := os.WriteFile(f, []byte("changed"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	logf := p.env.Logf
+	p.env.Logf = func(format string, a ...any) {
+		logf(format, a...)
+		if strings.Contains(format, "none is written") { // the change is undone as the run is held
+			if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sum := p.run()
+	if p.rounds != 4 || !p.logged("the pass runs again") {
+		t.Errorf("rounds %d, logs %v", p.rounds, p.logs)
+	}
+	got, ok := p.admin("alpha")
+	if !ok || got.Result != ResultClear || sum.Held || !sum.Ended {
+		t.Errorf("%v %+v held %v ended %v", ok, got, sum.Held, sum.Ended)
+	}
+	eq(t, "markers", p.markers(), nil)
+}
+
+// A held run writes nothing, not even a late write, and leaves its record
+// open (a pass that is under way); the settled run after it ends the record.
+func TestPassHeldRunWritesNothingAndKeepsItsRecordOpen(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	f := filepath.Join(p.root, "input")
+	if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.readsAndChanges(f, 100)
+	p.env.PassTime = 5 * time.Second
+	p.env.RerunMin = time.Minute // no rerun: the next is the settled run
+	var atSettle []string
+	var openRecord bool
+	logf := p.env.Logf
+	p.env.Logf = func(format string, a ...any) {
+		logf(format, a...)
+		if strings.Contains(format, "keeps its parts not checked") {
+			// between the held run and the settled one
+			for _, n := range []string{"alpha", "bravo"} {
+				if _, ok := p.admin(n); ok {
+					atSettle = append(atSettle, n)
+				}
+			}
+			rec, err := p.record()
+			openRecord = err == nil && !rec.Ended()
+		}
+	}
+	sum := p.run()
+	eq(t, "results on disk after the held run", atSettle, nil)
+	if !openRecord {
+		t.Error("the held run's record is not left open")
+	}
+	if !sum.Ended {
+		t.Errorf("the settled run ends the record: %+v", sum)
+	}
+	if rec, _ := p.record(); !rec.Ended() {
+		t.Errorf("%+v", rec)
+	}
+}
+
+// Markers (RUNTIME §11.4): every pairing is marked before the first result is
+// written, and a result's marker stays until the last comparison, so a pass
+// that dies between two writes leaves no early clear standing. The state at
+// the second write is the state a death there leaves.
+func TestPassMarkersStayFromTheFirstWriteToTheLastComparison(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	p.seed("alpha", bootA, 100, 100)
+	p.seed("bravo", bootA, 200, 200)
+	writes := 0
+	var atFirst, atSecond []string
+	var firstOnDisk bool
+	p.failAdm = func() error {
+		writes++
+		switch writes {
+		case 1:
+			atFirst = p.markers()
+		case 2:
+			atSecond = p.markers()
+			_, firstOnDisk = p.admin("alpha")
+		}
+		return nil
+	}
+	p.run()
+	eq(t, "markers at the first write", atFirst, []string{"alpha", "bravo"})
+	eq(t, "markers at the second write (the first result is written)", atSecond, []string{"alpha", "bravo"})
+	if !firstOnDisk {
+		t.Error("the first result was not on disk at the second write")
+	}
+	eq(t, "markers after the last comparison", p.markers(), nil)
+}
+
+// A result written before Run finds the change stands as pending, not as a
+// clear: its marker is on disk when the rerun begins.
+func TestPassResultOfAChangedRunIsPendingUntilTheRerun(t *testing.T) {
+	p := newPassT(t, "alpha")
+	f := filepath.Join(p.root, "input")
+	if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.readsAndChanges(f, 0)
+	// the change comes at the write itself, after the run's own comparison
+	writes := 0
+	p.failAdm = func() error {
+		writes++
+		if writes == 1 {
+			return os.WriteFile(f, []byte("late"), 0o644)
+		}
+		return nil
+	}
+	var atRerun []string
+	var onDisk bool
+	rounds := p.env.Round
+	p.env.Round = func(ctx context.Context) *PkgRound {
+		if writes == 1 && atRerun == nil {
+			atRerun = p.markers()
+			_, onDisk = p.admin("alpha")
+		}
+		return rounds(ctx)
+	}
+	p.run()
+	if !onDisk {
+		t.Error("the first run wrote nothing; the test needs its write")
+	}
+	eq(t, "markers when the rerun begins", atRerun, []string{"alpha"})
+	eq(t, "markers at the end", p.markers(), nil)
+}
+
+// A result that is finished is written when the pass's deadline comes before
+// its write: under the late time, as the result and not as policycheck:deadline.
+func TestPassFinishedResultIsWrittenAfterTheDeadline(t *testing.T) {
+	p := newPassT(t, "alpha", "bravo")
+	p.env.PassTime = 20 * time.Millisecond
+	p.env.BeforeWrites = func() { time.Sleep(60 * time.Millisecond) }
+	sum := p.run()
+	for _, n := range []string{"alpha", "bravo"} {
+		got, ok := p.admin(n)
+		if !ok || got.Result != ResultClear {
+			t.Errorf("%s: %v %+v", n, ok, got)
+		}
+	}
+	eq(t, "deadline parts", sum.Deadline, nil)
+	eq(t, "markers", p.markers(), nil)
+}
+
+// One lock allowance and one late end for the whole pass: the runs share the
+// budget, and a lock that stays held is given up at the first late round's
+// end, which the settled run's late round after it does not begin again.
+func TestPassHasOneLockBudgetAndOneLateEnd(t *testing.T) {
+	p := newPassT(t, "alpha")
+	f := filepath.Join(p.root, "input")
+	if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.readsAndChanges(f, 100)
+	var budgets []*LockBudget
+	rounds := p.env.Round
+	p.env.Round = func(ctx context.Context) *PkgRound {
+		b, _ := ctx.Value(lockBudgetKey{}).(*LockBudget)
+		if len(budgets) == 0 || budgets[len(budgets)-1] != b {
+			budgets = append(budgets, b)
+		}
+		return rounds(ctx)
+	}
+	p.env.LateTime = 300 * time.Millisecond
+	p.hold("alpha")
+	started := time.Now()
+	p.run()
+	if len(budgets) != 1 || budgets[0] == nil {
+		t.Errorf("%d lock budgets", len(budgets))
+	}
+	// the changed runs write nothing; the settled run's late round gives up at
+	// the one late end, not later
+	if d := time.Since(started); d > 5*time.Second {
+		t.Errorf("took %v", d)
+	}
+}
+
+// The late end is one for the pass: a run that runs out of time and writes
+// late, and the settled run after it, share the late time, not one each.
+func TestPassLateEndIsSharedByTheRunAndTheSettledRun(t *testing.T) {
+	p := newPassT(t, "alpha")
+	f := filepath.Join(p.root, "input")
+	if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.readsAndChanges(f, 100)
+	p.env.PassTime = 50 * time.Millisecond
+	p.env.LateTime = 400 * time.Millisecond
+	p.env.RerunMin = time.Hour // the settled run follows the first
+	p.round = func(ctx context.Context) *PkgRound {
+		<-ctx.Done()
+		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+	}
+	p.hold("alpha")
+	started := time.Now()
+	p.run()
+	d := time.Since(started)
+	if d > 700*time.Millisecond { // two late rounds of 400 ms would be about 850
+		t.Errorf("took %v", d)
+	}
+	if p.env.lateEnd.IsZero() {
+		t.Error("no late end")
+	}
+}
+
+// No rerun after a failed listing or a canceled pass: the pass returns at
+// once, whatever the log says.
+func TestPassNoRerunAfterAFailedListingOrACancel(t *testing.T) {
+	p := newPassT(t, "alpha")
+	f := filepath.Join(p.root, "input")
+	if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.readsAndChanges(f, 100)
+	p.env.ListDir = func(int) ([]os.DirEntry, error) {
+		readlog.File(f)
+		_ = os.WriteFile(f, []byte("x"), 0o644)
+		return nil, unix.EIO
+	}
+	sum := p.run()
+	if !sum.ListFailed || p.logged("the pass runs again") || p.logged("keeps its parts") {
+		t.Errorf("%+v %v", sum, p.logs)
+	}
+
+	p = newPassT(t, "alpha")
+	p.readsAndChanges(f, 100)
+	ctx, cancel := context.WithCancel(context.Background())
+	p.env.BeforeWrites = cancel
+	p.env.Run(ctx)
+	if p.logged("the pass runs again") || p.logged("keeps its parts") {
+		t.Errorf("%v", p.logs)
+	}
+	if p.rounds > 2 {
+		t.Errorf("rounds %d", p.rounds)
+	}
+}
+
+// A held run's late writes are held with it: the pairings the deadline
+// reached are written "not checked" by no run that was held back.
+func TestPassHeldRunWritesNoLateResultEither(t *testing.T) {
+	p := newPassT(t, "alpha")
+	f := filepath.Join(p.root, "input")
+	if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.readsAndChanges(f, 0)
+	p.env.PassTime = 20 * time.Millisecond
+	p.round = func(ctx context.Context) *PkgRound {
+		<-ctx.Done()
+		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+	}
+	first := true
+	p.env.BeforeWrites = func() {
+		if first {
+			first = false
+			if err := os.WriteFile(f, []byte("changed"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	onDisk := false
+	logf := p.env.Logf
+	p.env.Logf = func(format string, a ...any) {
+		logf(format, a...)
+		if strings.Contains(format, "none is written") {
+			p.env.Logf = logf
+			_, onDisk = p.admin("alpha")
+		}
+	}
+	p.run()
+	if onDisk {
+		t.Error("a late result was written by a held run")
+	}
+	got, ok := p.admin("alpha")
+	if !ok || !slices.Contains(got.NotChecked, CodePolicyDeadline) && !slices.Contains(got.NotChecked, CodePolicyReadChanged) {
+		t.Errorf("%v %+v", ok, got)
 	}
 }
