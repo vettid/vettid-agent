@@ -120,3 +120,44 @@ func TestPassReadsThatStayRunOnce(t *testing.T) {
 		t.Errorf("rounds %d, logs %v", p.rounds, p.logs)
 	}
 }
+
+// A file changed after the run's reads and before its writes leaves no
+// result of that run on disk: what is written is the rerun's. The
+// package check's first round of the rerun is the moment between the runs.
+func TestPassWritesNothingFromAReadThatChangedBeforeTheWrites(t *testing.T) {
+	p := newPassT(t, "alpha")
+	f := filepath.Join(p.root, "input")
+	if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.readsAndChanges(f, 0)
+	hooks, between := 0, false
+	p.env.BeforeWrites = func() {
+		hooks++
+		if hooks == 1 {
+			if err := os.WriteFile(f, []byte("changed"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rounds := p.env.Round
+	p.env.Round = func(ctx context.Context) *PkgRound {
+		if hooks == 1 && !between {
+			between = true
+			// the first run has ended: it wrote nothing
+			if _, ok := p.admin("alpha"); ok {
+				t.Error("a result of the run whose read changed is on disk")
+			}
+		}
+		return rounds(ctx)
+	}
+	p.run()
+	if !between || hooks != 2 {
+		t.Fatalf("the rerun did not start (%d)", hooks)
+	}
+	got, ok := p.admin("alpha")
+	if !ok || got.Result != ResultClear {
+		t.Fatalf("%v %+v", ok, got)
+	}
+	eq(t, "markers", p.markers(), nil)
+}

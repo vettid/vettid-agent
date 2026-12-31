@@ -69,6 +69,9 @@ type PassEnv struct {
 	// RerunMin is the time left of the pass's deadline below which no rerun
 	// starts; zero is rerunMin.
 	RerunMin time.Duration
+	// BeforeWrites, when set (tests only; nil in production), is called after
+	// every result of a run is worked out and before the run's log is looked at.
+	BeforeWrites func()
 	// Put writes admin.json (tests); nil is the real write.
 	Put func(tmpfd int, tmpName string, dstfd int, dstName string, data []byte, mode uint32, gid int) error
 	// Unlink removes admin.json (tests); nil is unlinkat.
@@ -221,7 +224,7 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 	end := time.Now().Add(e.passTime())
 	for attempt := 0; ; attempt++ {
 		lg := readlog.Start()
-		sum := e.run(root, end, false)
+		sum := e.run(root, end, false, lg)
 		changed := lg.Changed()
 		lg.Stop()
 		if len(changed) == 0 || sum.ListFailed || root.Err() != nil {
@@ -233,13 +236,13 @@ func (e *PassEnv) Run(root context.Context) PassSummary {
 			continue
 		}
 		e.Logf("the pass keeps its parts not checked: policycheck:read_changed")
-		return e.run(root, end, true)
+		return e.run(root, end, true, nil)
 	}
 }
 
 // run makes one run of the pass; with settle it checks nothing and writes
 // every pairing's part as not checked with CodePolicyReadChanged, its marker kept.
-func (e *PassEnv) run(root context.Context, end time.Time, settle bool) PassSummary {
+func (e *PassEnv) run(root context.Context, end time.Time, settle bool, lg *readlog.Log) PassSummary {
 	var sum PassSummary
 	e.markerFailed = false
 	e.onDisk = map[string]bool{}
@@ -359,12 +362,15 @@ func (e *PassEnv) run(root context.Context, end time.Time, settle bool) PassSumm
 	}
 
 	var late []*Pairing
+	held := false // results worked out from reads that changed: none written
 	code := CodePolicyDeadline
 	switch {
 	case settle:
 		late, code = pairings, CodePolicyReadChanged
 	case len(pairings) > 0: // no pairing, no package check
-		failed = e.sweep(ctx, root, pairings, &sum, &late) || failed
+		var f bool
+		f, held = e.sweep(ctx, root, pairings, &sum, &late, lg)
+		failed = f || failed
 	}
 	if len(late) > 0 {
 		failed = e.lateRound(root, late, &sum, code) || failed
@@ -379,7 +385,7 @@ func (e *PassEnv) run(root context.Context, end time.Time, settle bool) PassSumm
 		}
 	}
 
-	if started && !failed && !e.markerFailed {
+	if started && !failed && !e.markerFailed && !held {
 		if end, err := e.BootNow(); err != nil {
 			e.Logf("no clock for the end of the pass")
 		} else if err := e.State.WriteRecord(PassRecord{BootID: boot, Start: startT, End: max(end, startT)}); err != nil {
@@ -574,7 +580,14 @@ func (e *PassEnv) check(p *Pairing) error {
 // second, and each pairing written as soon as its parts are done. The
 // pairings the deadline reaches first are for the late round. It says
 // whether any write or marker failed.
-func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSummary, late *[]*Pairing) (failed bool) {
+//
+// Every pairing's result is worked out first, with every read that takes,
+// and the log of the run is looked at before the first write: if anything
+// read has changed, nothing of this run is written (held), so that no result
+// made from reads that changed stands as a clear while the pass runs again or
+// settles (chosen; not in the spec). The writes' own reads (the lock, the
+// marker, admin.json) are not noted: they are the pass's own to change.
+func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSummary, late *[]*Pairing, lg *readlog.Log) (failed, held bool) {
 	roundA := e.Round(ctx)
 	a := map[string]CheckedPolicy{}
 	for _, p := range ps {
@@ -590,9 +603,14 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 			roundB = e.Round(ctx)
 		}
 	}
+	type result struct {
+		p *Pairing
+		g AgreedPolicy
+	}
+	var results []result
 	for _, p := range ps {
 		if root.Err() != nil {
-			return true
+			return true, false
 		}
 		var g AgreedPolicy
 		switch {
@@ -627,14 +645,27 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 			*late = append(*late, p)
 			continue
 		}
-		switch e.write(ctx, p, g, e.lockWait(), sum) {
+		results = append(results, result{p, g})
+	}
+	if e.BeforeWrites != nil {
+		e.BeforeWrites()
+	}
+	if lg != nil && len(lg.Changed()) > 0 {
+		e.Logf("what the run read changed before its results were written; none is written")
+		return false, true
+	}
+	for _, r := range results {
+		if root.Err() != nil {
+			return true, false
+		}
+		switch e.write(ctx, r.p, r.g, e.lockWait(), sum) {
 		case outDeadline:
-			*late = append(*late, p)
+			*late = append(*late, r.p)
 		case outFailed:
 			failed = true
 		}
 	}
-	return failed
+	return failed, false
 }
 
 // lateRound writes policycheck:deadline for the pairings the pass's deadline
