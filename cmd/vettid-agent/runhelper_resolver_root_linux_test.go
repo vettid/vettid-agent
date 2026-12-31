@@ -17,6 +17,7 @@ package main
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/user"
@@ -527,9 +528,12 @@ func TestRootRunHelperKilledAndStartedAgainServes(t *testing.T) {
 }
 
 // hostsWithName is a file of the test's own: the host's /etc/hosts and, if no
-// line names this computer, one more line with its name. It is always a
-// file of the test's own, even when the host's names the computer already. It
-// has the host's mode and, where there is SELinux, its label.
+// line names this computer, one more line with its name. A line names it
+// only if its first field is an address, as the resolver reads it: a line
+// that begins with a name is skipped there, so it names nothing (a runner's
+// hosts file was seen with such a line). It is always a file of the test's
+// own, even when the host's names the computer already. It has the host's
+// mode and, where there is SELinux, its label.
 func hostsWithName(t *testing.T) string {
 	t.Helper()
 	name, err := os.Hostname()
@@ -546,7 +550,7 @@ func hostsWithName(t *testing.T) string {
 		if i := strings.Index(l, "#"); i >= 0 {
 			l = l[:i]
 		}
-		if f := strings.Fields(l); len(f) > 1 && slices.Contains(f[1:], name) {
+		if f := strings.Fields(l); len(f) > 1 && hostsAddress(f[0]) && slices.Contains(f[1:], name) {
 			named = true
 		}
 	}
@@ -582,4 +586,11 @@ func filesOnlyNsswitch(t *testing.T) string {
 	}
 	_ = exec.Command("chcon", "--reference="+p, out).Run()
 	return out
+}
+
+// hostsAddress reports whether the first field of a hosts line is an address
+// the resolver takes: IPv4 or IPv6, with an IPv6 zone allowed.
+func hostsAddress(field string) bool {
+	_, err := netip.ParseAddr(field)
+	return err == nil
 }
