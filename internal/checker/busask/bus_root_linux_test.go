@@ -126,6 +126,11 @@ func inUnitPropsEnv(t *testing.T, env []string, props ...string) bool {
 	if err != nil || bytes.Contains(out, []byte("--- FAIL")) {
 		t.Fatalf("the test in its own unit: %v", err)
 	}
+	// A test that skipped in its unit has not run there, though the outer
+	// test would pass: a skip inside is a failure.
+	if bytes.Contains(out, []byte("--- SKIP")) {
+		t.Fatalf("the test skipped in its own unit")
+	}
 	return true
 }
 
@@ -180,7 +185,13 @@ func checkerUnitProps() []string {
 // passed or failed the test.
 func inCheckerUnit(t *testing.T) bool {
 	t.Helper()
-	return inUnitProps(t, checkerUnitProps()...)
+	return inUnitPropsEnv(t, nil, checkerUnitProps()...)
+}
+
+// inUnitEnv is inUnit with more environment (NAME=value) for the test inside.
+func inUnitEnv(t *testing.T, env ...string) bool {
+	t.Helper()
+	return inUnitPropsEnv(t, env, checkerUnitProps()...)
 }
 
 func realAsker(ctx context.Context) *BusAsker {
@@ -869,25 +880,33 @@ func TestRootPolkitRestartedDuringThePass(t *testing.T) {
 // process; the member's own way through its service manager is not tried.
 func TestRootAskWaiterMovedDuringThePass(t *testing.T) {
 	u := testMember(t)
-	if inUnit(t) {
-		return
-	}
-	dir := fmt.Sprintf("/sys/fs/cgroup/vtfix-moved-%d", time.Now().UnixNano())
-	if err := os.Mkdir(dir, 0o755); err != nil {
-		t.Skipf("no cgroup to move the child to: %v", err)
+	// The cgroup is made, and removed, outside the unit: the unit's capability
+	// set has no CAP_DAC_OVERRIDE, and /sys/fs/cgroup is not root's to write
+	// without it. Inside, only its cgroup.procs is written, which root owns.
+	dir := os.Getenv("VETTID_TEST_MOVE_CGROUP")
+	if os.Getenv("VETTID_TEST_CHECKER_IN_UNIT") != "1" {
+		dir = fmt.Sprintf("/sys/fs/cgroup/vtfix-moved-%d", time.Now().UnixNano())
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatalf("no cgroup to move the child to: %v", err)
+		}
+		t.Cleanup(func() {
+			for i := 0; i < 50; i++ {
+				if os.Remove(dir) == nil {
+					return
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			t.Errorf("the test's cgroup %s was not removed", dir)
+		})
+		if inUnitEnv(t, "VETTID_TEST_MOVE_CGROUP="+dir) {
+			return
+		}
 	}
 	var moved []int
 	t.Cleanup(func() {
 		for _, pid := range moved {
 			_ = unix.Kill(pid, unix.SIGKILL)
 		}
-		for i := 0; i < 50; i++ {
-			if os.Remove(dir) == nil {
-				return
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		t.Errorf("the test's cgroup %s was not removed", dir)
 	})
 	a := realAsker(context.Background())
 	rb := recorded(a)
