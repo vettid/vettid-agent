@@ -10,10 +10,9 @@ package busask
 // "not checked", never a pass.
 //
 // The member's service-manager subject (a transient unit of its
-// user@<uid>.service, §11.4) is asked only where the caller sets
-// BusAsker.ManagerSubject: the policy-check oneshot, `install` and the
-// elevated `status`, none of which is wired to it yet (the oneshot's unit
-// can't reach the bus; §11.4, "Open: the caller").
+// user@<uid>.service, §11.4 "C7h") is asked only where the caller sets
+// BusAsker.ManagerSubject: the checker oneshot sets it (main_linux.go); the
+// policy-check oneshot, `install` and the elevated `status` do not.
 
 import (
 	"context"
@@ -143,6 +142,18 @@ type ManagerHop struct {
 	Close func()
 }
 
+// ManagerState is what one reading of user@<uid>.service found (§11.4 "C7h"):
+// the pass reads it at its start and after its last question, whether or not
+// the manager subject is asked, and a difference is "not checked".
+type ManagerState struct {
+	// Loaded is false when the system manager has no such unit.
+	Loaded bool
+	// Active is ActiveState; MainPID the unit's main pid (a restart looks
+	// unchanged in the state alone).
+	Active  string
+	MainPID uint32
+}
+
 // HopFacts is what one reading of the hop's process through its pidfd found
 // (Host.ReadHop).
 type HopFacts struct {
@@ -189,6 +200,9 @@ type Host interface {
 	// pid) is an error, its uids, NoNewPrivs, cgroup and session, and
 	// whether the pidfd says it has ended.
 	ReadHop(h *ManagerHop, uid uint32) (HopFacts, error)
+	// ManagerState reads user@<uid>.service over the system bus: whether
+	// it is loaded, its ActiveState and its MainPID. It never starts it.
+	ManagerState(ctx context.Context, uid uint32) (ManagerState, error)
 	// Conditions reads the allowlist's conditions, fresh.
 	Conditions() (admincheck.Conditions, error)
 }
@@ -217,6 +231,14 @@ type BusAsker struct {
 	// default. The policy-check oneshot, `install` and the elevated `status`
 	// are the callers that turn it on; no caller does yet.
 	ManagerSubject bool
+
+	// mgrPlan is what this Ask does about the manager subject, from the
+	// manager's state at its start.
+	mgrPlan mgrPlan
+	// held is the hop of the last round, kept until the next round starts or
+	// Close: the pass writes its result first and the hop's cleanup, which
+	// takes up to five seconds, comes after it (§3.2 step 5).
+	held *ManagerHop
 
 	// displayRetried: the questions were already asked again once because
 	// the member's display session changed during them.
@@ -270,6 +292,7 @@ func (a *BusAsker) getBus() (Bus, error) {
 
 // Close ends the connection; the pass calls it at its end.
 func (a *BusAsker) Close() error {
+	a.releaseHop()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.closed = true
@@ -388,6 +411,77 @@ func (a *BusAsker) Ask(ctx context.Context, uid uint32) checker.Answer {
 		a.call = ctx
 		defer func() { a.call = nil }()
 	}
+	if !a.ManagerSubject {
+		return a.ask(uid)
+	}
+	// The member's manager is read at the start and after the last question,
+	// whether or not its subject is asked (§11.4 "C7h").
+	before, err := a.Host.ManagerState(a.ctx(), uid)
+	a.mgrPlan = planFor(before, err)
+	ans := a.ask(uid)
+	after, err2 := a.Host.ManagerState(a.ctx(), uid)
+	if err != nil || err2 != nil || before != after {
+		ans = withCode(ans, checker.CodeHopSubject)
+	}
+	return ans
+}
+
+// mgrPlan is what a pass does about the manager subject.
+type mgrPlan int
+
+const (
+	// planSkip: the manager does not run (no such unit, inactive or failed):
+	// the subject is not asked, nothing is started, and the member is not
+	// refused for it.
+	planSkip mgrPlan = iota
+	// planAsk: the manager is active: the subject is asked.
+	planAsk
+	// planBad: any other state, or one that could not be read: "not checked"
+	// with CodeHopSubject, nothing started.
+	planBad
+)
+
+func planFor(st ManagerState, err error) mgrPlan {
+	switch {
+	case err != nil:
+		return planBad
+	case !st.Loaded || st.Active == "inactive" || st.Active == "failed":
+		return planSkip
+	case st.Active == "active":
+		return planAsk
+	}
+	return planBad
+}
+
+// withCode makes a clear answer not checked with the code, and adds the code
+// to a not-checked one; an admin answer stays admin (it says more than was
+// asked).
+func withCode(ans checker.Answer, code string) checker.Answer {
+	switch ans.Result {
+	case checker.ResultClear:
+		return checker.Answer{Result: checker.ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit}
+	case checker.ResultNotChecked:
+		for _, c := range ans.NotChecked {
+			if c == code {
+				return ans
+			}
+		}
+		ans.NotChecked = append(append([]string(nil), ans.NotChecked...), code)
+	}
+	return ans
+}
+
+// releaseHop ends the hop of the last round, if one is held.
+func (a *BusAsker) releaseHop() {
+	if h := a.held; h != nil {
+		a.held = nil
+		if h.Close != nil {
+			h.Close()
+		}
+	}
+}
+
+func (a *BusAsker) ask(uid uint32) checker.Answer {
 	b, err := a.getBus()
 	if err != nil {
 		return notCheckedAnswer("", a.busCode())
@@ -572,6 +666,9 @@ type subj struct {
 // attempt is one round of §3.2 step 3 and §6's before and after. again
 // says the sessions changed during it.
 func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditions) (ans checker.Answer, again bool) {
+	// A repeated round starts a new hop and ends the earlier one (§11.4
+	// "C7h", point 1).
+	a.releaseHop()
 	before, code := a.readSessions(b, uid)
 	if code != "" {
 		return notCheckedAnswer("", code), false
@@ -657,11 +754,14 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 	// The service manager's subject (§11.4), where the caller asks for it:
 	// always the last one asked.
 	var mgr *mgrSubj
-	if a.ManagerSubject {
+	switch {
+	case a.ManagerSubject && a.mgrPlan == planAsk:
 		if mgr = a.startManager(b, uid, ver, before, &codes); mgr != nil {
-			defer mgr.hop.Close()
+			a.held = mgr.hop // ended by the next round or Close, after the result is written
 			subs = append(subs, mgr.sb)
 		}
+	case a.ManagerSubject && a.mgrPlan == planBad:
+		codes.add(checker.CodeHopSubject)
 	}
 
 	answers, qcodes := a.question(b, actions, subs)
@@ -793,15 +893,16 @@ func (a *BusAsker) startManager(b Bus, uid uint32, ver int, before []session, co
 	return &mgrSubj{hop: hop, sb: sb, disp: disp}
 }
 
-// managerAfter is the check after the question (§11.4): the pidfd has not
-// ended, the same start time, cgroup and uids, still in no session, and the
+// managerAfter is the check after the question (§11.4 "C7h"): all the checks
+// before it again, through the same pidfd (the pidfd has not ended, the same
+// start time, cgroup and uids, NoNewPrivs 0, still in no session), and the
 // display session is the one read before. keep says the answers stand.
 // retry says the display session changed and the whole attempt is asked
 // again; that happens once, and then the subject is "could not check" with
 // the other subjects' answers standing.
 func (a *BusAsker) managerAfter(b Bus, uid uint32, m *mgrSubj, codes *codeSet) (keep, retry bool) {
 	f, err := a.Host.ReadHop(m.hop, uid)
-	if err != nil || !hopProcOK(m.hop, f) {
+	if err != nil || !hopProcOK(m.hop, f) || !f.Known || f.NoNewPrivs {
 		codes.add(checker.CodeHopSubject)
 		return false, false
 	}

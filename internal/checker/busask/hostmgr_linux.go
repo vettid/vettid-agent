@@ -68,3 +68,26 @@ func (h *SysHost) ReadHop(hop *ManagerHop, uid uint32) (HopFacts, error) {
 	f.Ended = state == 0 || state == 'Z' || state == 'X' || pidfdEnded(int(hop.Pidfd.Fd()))
 	return f, nil
 }
+
+// ManagerState reads user@<uid>.service over the system bus, in a connection
+// of its own that ends with the call; it starts nothing.
+func (h *SysHost) ManagerState(ctx context.Context, uid uint32) (ManagerState, error) {
+	open := OpenSystemd
+	if h.Hop != nil && h.Hop.Open != nil {
+		open = h.Hop.Open
+	}
+	sd, drop, err := openBounded(ctx, stopBound, open)
+	if err != nil {
+		return ManagerState{}, err
+	}
+	defer drop()
+	defer sd.Close()
+	st, err := sd.State(ctx, "user@"+strconv.FormatUint(uint64(uid), 10)+".service")
+	switch {
+	case errors.Is(err, ErrNoUnit):
+		return ManagerState{}, nil
+	case err != nil:
+		return ManagerState{}, err
+	}
+	return ManagerState{Loaded: true, Active: st.Active, MainPID: st.MainPID}, nil
+}

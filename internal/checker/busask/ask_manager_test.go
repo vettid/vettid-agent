@@ -54,8 +54,13 @@ func TestManagerSubjectIsAsked(t *testing.T) {
 		if got := a.Ask(context.Background(), member); got.Result != checker.ResultClear {
 			t.Fatalf("%s: %+v", ver, got)
 		}
-		if !slices.Equal(names(b), []string{"900", "950"}) || h.hopStarted != 1 || h.hopClosed != 1 {
+		// the hop stays until the pass has written its result (Close)
+		if !slices.Equal(names(b), []string{"900", "950"}) || h.hopStarted != 1 || h.hopClosed != 0 {
 			t.Errorf("%s: asked %v, started %d, closed %d", ver, names(b), h.hopStarted, h.hopClosed)
+		}
+		a.Close()
+		if h.hopClosed != 1 {
+			t.Errorf("%s: closed %d after Close", ver, h.hopClosed)
 		}
 		for _, s := range b.checkSeen {
 			if s.PID != hopPID {
@@ -108,25 +113,31 @@ func TestManagerSubjectChecks(t *testing.T) {
 			if asked := slices.Contains(names(b), "950"); asked != (when == 1) {
 				t.Errorf("%s, reading %d: asked %v", tc.name, when, names(b))
 			}
+			a.Close()
 			if h.hopClosed != 1 {
 				t.Errorf("%s, reading %d: closed %d", tc.name, when, h.hopClosed)
 			}
 		}
 	}
-	// NoNewPrivs 1, or no such line, before the question
+	// NoNewPrivs 1, or no such line, before the question and after it (the
+	// flag can change when the program is executed: §11.4 "C7h")
 	for name, mut := range map[string]func(*HopFacts){
 		"NoNewPrivs 1":       func(f *HopFacts) { f.NoNewPrivs = true },
 		"no NoNewPrivs line": func(f *HopFacts) { f.Known = false },
 	} {
-		b, h, a := managerEnv()
-		h.hopRead = func(n int) (HopFacts, error) {
-			f := good
-			mut(&f)
-			return f, nil
-		}
-		got := a.Ask(context.Background(), member)
-		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) || slices.Contains(names(b), "950") {
-			t.Errorf("%s: %+v, asked %v", name, got, names(b))
+		for _, when := range []int{0, 1} {
+			b, h, a := managerEnv()
+			h.hopRead = func(n int) (HopFacts, error) {
+				f := good
+				if n == when {
+					mut(&f)
+				}
+				return f, nil
+			}
+			got := a.Ask(context.Background(), member)
+			if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) || slices.Contains(names(b), "950") != (when == 1) {
+				t.Errorf("%s, reading %d: %+v, asked %v", name, when, got, names(b))
+			}
 		}
 	}
 	// a reading that fails, before and after
@@ -211,8 +222,13 @@ func TestManagerDisplayChangedDuringTheQuestion(t *testing.T) {
 	b, h, a := managerEnv()
 	b.display = func(n int) (string, error) { return [...]string{"", "c9", "c9", "c9"}[min(n, 3)], nil }
 	got := a.Ask(context.Background(), member)
-	if got.Result != checker.ResultAdmin || h.hopStarted != 2 || h.hopClosed != 2 {
+	// the first round's hop is ended when the second starts; the second's at Close
+	if got.Result != checker.ResultAdmin || h.hopStarted != 2 || h.hopClosed != 1 {
 		t.Errorf("once: %+v, started %d, closed %d", got, h.hopStarted, h.hopClosed)
+	}
+	a.Close()
+	if h.hopClosed != 2 {
+		t.Errorf("once: closed %d after Close", h.hopClosed)
 	}
 	// changes twice: not checked, once asked again
 	b, h, a = managerEnv()
@@ -330,10 +346,188 @@ func TestManagerHopIsClosedOnEveryPath(t *testing.T) {
 		return nil, nil
 	}
 	got := a.Ask(context.Background(), member)
+	a.Close()
 	if got.Result != checker.ResultNotChecked || h.hopStarted != 1 || h.hopClosed != 1 {
 		t.Errorf("%+v, started %d, closed %d", got, h.hopStarted, h.hopClosed)
 	}
 	if slices.Contains(h.pidfdFor, hopPID) {
 		t.Error("the asker opened a second pidfd for the hop's process")
 	}
+}
+
+// The confirmations are made in each round: a repeated round (the display
+// session changed) starts a new hop and reads its process twice again, and
+// the confirmations of the second round stand alone.
+func TestManagerConfirmationsInEachRound(t *testing.T) {
+	good := goodHopFacts(Proc{PID: hopPID, Start: 88})
+	b, h, a := managerEnv()
+	b.display = func(n int) (string, error) { return [...]string{"", "c9", "c9", "c9"}[min(n, 3)], nil }
+	if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
+		t.Fatalf("%+v", got)
+	}
+	if h.hopStarted != 2 || h.hopReads != 4 {
+		t.Errorf("hops %d, readings %d: two rounds read before and after each", h.hopStarted, h.hopReads)
+	}
+	a.Close()
+	// a difference only in the second round's last reading
+	b, h, a = managerEnv()
+	b.display = func(n int) (string, error) { return [...]string{"", "c9", "c9", "c9"}[min(n, 3)], nil }
+	h.hopRead = func(n int) (HopFacts, error) {
+		f := good
+		if n == 3 {
+			f.Start++
+		}
+		return f, nil
+	}
+	got := a.Ask(context.Background(), member)
+	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) {
+		t.Errorf("%+v", got)
+	}
+	a.Close()
+}
+
+// The member's manager is read at the pass's start and after its last
+// question, once each however many rounds there are, whether or not the
+// subject is asked; nothing is read with the subject off.
+func TestManagerStateReadTwice(t *testing.T) {
+	b, h, a := managerEnv()
+	b.display = func(n int) (string, error) { return [...]string{"", "c9", "c9", "c9"}[min(n, 3)], nil }
+	a.Ask(context.Background(), member)
+	if h.mgrReads != 2 {
+		t.Errorf("%d readings in two rounds", h.mgrReads)
+	}
+	a.Close()
+	h.mgrReads = 0
+	h.mgrRead = func(int) (ManagerState, error) { return ManagerState{Loaded: true, Active: "inactive"}, nil }
+	_, h2, a2 := managerEnv()
+	h2.mgrRead = h.mgrRead
+	a2.Ask(context.Background(), member)
+	if h2.mgrReads != 2 {
+		t.Errorf("%d readings with no manager", h2.mgrReads)
+	}
+	off := asker(newBus(), h)
+	off.Ask(context.Background(), member)
+	if h.mgrReads != 0 {
+		t.Errorf("read with the subject off: %d", h.mgrReads)
+	}
+}
+
+// The manager that does not run is not asked and is no failure; one in any
+// other state than active is not checked, with nothing started; a state that
+// can't be read is not checked.
+func TestManagerStateDecidesWhetherItIsAsked(t *testing.T) {
+	type c struct {
+		name    string
+		st      ManagerState
+		err     error
+		started int
+		code    bool // hop_subject
+	}
+	for _, tc := range []c{
+		{"no such unit", ManagerState{}, nil, 0, false},
+		{"inactive", ManagerState{Loaded: true, Active: "inactive"}, nil, 0, false},
+		{"failed", ManagerState{Loaded: true, Active: "failed"}, nil, 0, false},
+		{"active", ManagerState{Loaded: true, Active: "active", MainPID: 700}, nil, 1, false},
+		{"reloading", ManagerState{Loaded: true, Active: "reloading", MainPID: 700}, nil, 0, true},
+		{"activating", ManagerState{Loaded: true, Active: "activating", MainPID: 700}, nil, 0, true},
+		{"deactivating", ManagerState{Loaded: true, Active: "deactivating", MainPID: 700}, nil, 0, true},
+		{"an unknown state", ManagerState{Loaded: true, Active: "wat"}, nil, 0, true},
+		{"an empty state", ManagerState{Loaded: true}, nil, 0, true},
+		{"unreadable", ManagerState{}, errors.New("bus"), 0, true},
+	} {
+		b, h, a := managerEnv()
+		b.check = refuseAll
+		h.mgrRead = func(int) (ManagerState, error) { return tc.st, tc.err }
+		got := a.Ask(context.Background(), member)
+		if h.hopStarted != tc.started {
+			t.Errorf("%s: %d hops started", tc.name, h.hopStarted)
+		}
+		if tc.code {
+			if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) {
+				t.Errorf("%s: %+v", tc.name, got)
+			}
+			if len(b.checkSeen) == 0 {
+				t.Errorf("%s: the other subjects were not asked", tc.name)
+			}
+		} else if got.Result != checker.ResultClear {
+			t.Errorf("%s: %+v", tc.name, got)
+		}
+		a.Close()
+		// an administrator's answer stays one
+		b, h, a = managerEnv()
+		b.check = func(s Subject, _ string) (CheckReply, error) { return CheckReply{Authorized: s.PID == 900}, nil }
+		h.mgrRead = func(int) (ManagerState, error) { return tc.st, tc.err }
+		if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
+			t.Errorf("%s: with a grant: %+v", tc.name, got)
+		}
+		a.Close()
+	}
+}
+
+// A difference between the two readings of the manager is not checked, whether
+// or not the subject was asked; no difference leaves the answer alone.
+func TestManagerStateChangedDuringThePass(t *testing.T) {
+	act := ManagerState{Loaded: true, Active: "active", MainPID: 700}
+	for name, c := range map[string]struct{ first, second ManagerState }{
+		"a restart (the main pid)": {act, ManagerState{Loaded: true, Active: "active", MainPID: 701}},
+		"stopped":                  {act, ManagerState{Loaded: true, Active: "inactive"}},
+		"stopped and gone":         {act, ManagerState{}},
+		"deactivating":             {act, ManagerState{Loaded: true, Active: "deactivating", MainPID: 700}},
+		"started, not asked":       {ManagerState{Loaded: true, Active: "inactive"}, act},
+		"loaded, not asked":        {ManagerState{}, act},
+		"failed then inactive":     {ManagerState{Loaded: true, Active: "failed"}, ManagerState{Loaded: true, Active: "inactive"}},
+	} {
+		b, h, a := managerEnv()
+		b.check = refuseAll
+		h.mgrRead = func(n int) (ManagerState, error) { return [...]ManagerState{c.first, c.second}[min(n, 1)], nil }
+		got := a.Ask(context.Background(), member)
+		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) {
+			t.Errorf("%s: %+v", name, got)
+		}
+		a.Close()
+	}
+	// the second reading fails
+	b, h, a := managerEnv()
+	b.check = refuseAll
+	h.mgrRead = func(n int) (ManagerState, error) {
+		if n == 1 {
+			return ManagerState{}, errors.New("bus")
+		}
+		return act, nil
+	}
+	if got := a.Ask(context.Background(), member); got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) {
+		t.Errorf("an unreadable second reading: %+v", got)
+	}
+	a.Close()
+	// no difference: clear; a difference with a grant: still admin; and the
+	// code is added once to another not-checked answer
+	b, h, a = managerEnv()
+	b.check = func(s Subject, _ string) (CheckReply, error) { return CheckReply{Authorized: s.PID == 900}, nil }
+	h.mgrRead = func(n int) (ManagerState, error) {
+		return [...]ManagerState{act, {Loaded: true, Active: "active", MainPID: 9}}[min(n, 1)], nil
+	}
+	if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
+		t.Errorf("a grant and a change: %+v", got)
+	}
+	a.Close()
+	b, h, a = managerEnv()
+	b.check = func(Subject, string) (CheckReply, error) { return CheckReply{}, errors.New("polkit") }
+	h.hopErr = &HopError{Code: checker.CodeHopTime}
+	h.mgrRead = func(n int) (ManagerState, error) {
+		return [...]ManagerState{act, {Loaded: true, Active: "active", MainPID: 9}}[min(n, 1)], nil
+	}
+	got := a.Ask(context.Background(), member)
+	if got.Result != checker.ResultNotChecked {
+		t.Errorf("%+v", got)
+	}
+	count := 0
+	for _, code := range got.NotChecked {
+		if code == checker.CodeHopSubject {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("hop_subject %d times: %v", count, got.NotChecked)
+	}
+	a.Close()
 }

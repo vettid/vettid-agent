@@ -147,6 +147,11 @@ type fakeHost struct {
 	hopClosed  int
 	hopBound   time.Duration
 	hopFds     []*os.File
+	// onHopClose runs when the hop is closed
+	onHopClose func()
+	// the manager's state: the nth reading (from 0); nil: active, main pid 700
+	mgrRead  func(n int) (ManagerState, error)
+	mgrReads int
 }
 
 const hopCgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/vettid-checker-wait-00.service"
@@ -204,7 +209,26 @@ func (h *fakeHost) StartManagerHop(uid uint32, bound time.Duration) (*ManagerHop
 		return nil, err
 	}
 	h.hopFds = append(h.hopFds, f)
-	return &ManagerHop{Proc: h.hopProc, Pidfd: f, Cgroup: hopCgroup, Close: func() { h.hopClosed++; f.Close() }}, nil
+	return &ManagerHop{Proc: h.hopProc, Pidfd: f, Cgroup: hopCgroup, Close: func() {
+		h.mu.Lock()
+		h.hopClosed++
+		on := h.onHopClose
+		h.mu.Unlock()
+		if on != nil {
+			on()
+		}
+		f.Close()
+	}}, nil
+}
+func (h *fakeHost) ManagerState(context.Context, uint32) (ManagerState, error) {
+	h.mu.Lock()
+	n := h.mgrReads
+	h.mgrReads++
+	h.mu.Unlock()
+	if h.mgrRead != nil {
+		return h.mgrRead(n)
+	}
+	return ManagerState{Loaded: true, Active: "active", MainPID: 700}, nil
 }
 func (h *fakeHost) ReadHop(*ManagerHop, uint32) (HopFacts, error) {
 	h.mu.Lock()

@@ -32,7 +32,9 @@ func Main(name string, stderr io.Writer) int {
 		c, err := channel.ReadServiceConfig(name)
 		return c.MemberUID, err
 	}
-	asker := &BusAsker{Ctx: ctx, Open: OpenSystemBus, Host: NewHost()}
+	// The checker oneshot asks the member's service-manager subject as one
+	// more subject of its pass (AGENT-LINUX-RUNTIME §11.4 "C7h").
+	asker := &BusAsker{Ctx: ctx, Open: OpenSystemBus, Host: NewHost(), ManagerSubject: true}
 	checker.Run(checker.Config{
 		Chain:  checker.ProdChain(name),
 		Member: member,

@@ -192,3 +192,31 @@ func TestUnreadableIdentityIsNotCheckedWithTheBusAsker(t *testing.T) {
 		t.Errorf("%+v", r)
 	}
 }
+
+// The result is written before the hop is cleaned up (AGENT-LINUX-CHECKER
+// §3.2 step 5): when the hop ends, the result is already in res/ and the
+// request is gone.
+func TestPassWritesTheResultBeforeTheHopIsCleanedUp(t *testing.T) {
+	e, b, h, a := askEnv(t)
+	h.hopProc = Proc{PID: hopPID, Start: 88}
+	h.ticks = 5000
+	a.ManagerSubject = true
+	b.check = refuseAll
+	id := e.request()
+	var resultThen bool
+	var reqThen []string
+	h.onHopClose = func() {
+		_, resultThen = e.result(id)
+		reqThen = e.names("req")
+	}
+	checker.Run(e.cfg)
+	if h.hopClosed != 1 {
+		t.Fatalf("hop closed %d times", h.hopClosed)
+	}
+	if !resultThen || len(reqThen) != 0 {
+		t.Errorf("when the hop ended: result written %v, requests left %v", resultThen, reqThen)
+	}
+	if r, ok := e.result(id); !ok || !isClear(r) {
+		t.Errorf("%+v", r)
+	}
+}
