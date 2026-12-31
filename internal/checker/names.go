@@ -100,6 +100,17 @@ const (
 	CodeGroupsSource = "checker:groups_source"
 )
 
+// The reason codes of the hop to the member's service manager (C7g2a;
+// AGENT-LINUX-RUNTIME §11.4; "checker:<name>", chosen; not in the spec). A
+// code says what could not be checked and never carries a name, a pid, a
+// path or a text from the bus or from the hop.
+const (
+	CodeHop      = "checker:hop"       // the hop unit could not be started, failed or ended without a reply
+	CodeHopTime  = "checker:hop_time"  // the hop did not answer within its time
+	CodeHopReply = "checker:hop_reply" // the hop's one line is not exactly the fixed form
+	CodeHopPid   = "checker:hop_pid"   // the pid it named is not a process of this member's manager
+)
+
 // CodeRuleReachesProcess is a rules file polkitd may load that is not our
 // own, not listed for that property and not parsed to its end by the strict
 // grammar, or whose name begins with "." or "#": a polkit rule that can tell
