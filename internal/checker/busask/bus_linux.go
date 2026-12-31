@@ -59,9 +59,10 @@ type dbusBus struct {
 // OpenSystemBus connects, authenticates and says Hello, all under ctx: when
 // ctx ends the connection closes and every blocked call returns.
 //
-// The two calls that send a descriptor each use a connection of their own
-// that lives for that call (withDescriptors); every other connection doesn't
-// negotiate descriptor passing, this one included.
+// The one call that sends a descriptor, polkitd's CheckAuthorization with a
+// pidfd as the subject, uses a connection of its own that lives for that call
+// (withDescriptors); every other connection doesn't negotiate descriptor
+// passing, this one included. The hop's start passes none.
 func OpenSystemBus(ctx context.Context) (Bus, error) {
 	b, err := openBusAt(ctx, systemBusAddress, false)
 	if err != nil {
@@ -294,6 +295,65 @@ func (b *dbusBus) UserActive(ctx context.Context, uid uint32) (bool, error) {
 		return false, vanished(err, ErrNoSuchUser)
 	}
 	return state == "active", nil
+}
+
+// UserDisplay reads the User's Display property (the session logind names
+// as the member's display session) of the member's logind user. A uid logind
+// doesn't know is signed in nowhere, "" too.
+func (b *dbusBus) UserDisplay(ctx context.Context, uid uint32) (string, error) {
+	body, err := b.call(ctx, loginName, loginPath, loginManager+".GetUser", dbus.FlagNoAutoStart, uid)
+	if err != nil {
+		if errors.Is(err, ErrNoSuchUser) {
+			return "", nil
+		}
+		return "", err
+	}
+	if len(body) != 1 {
+		return "", ErrBadReply
+	}
+	p, ok := body[0].(dbus.ObjectPath)
+	if !ok || !strings.HasPrefix(string(p), userPfx) || !dbus.ObjectPath(p).IsValid() {
+		return "", ErrBadReply
+	}
+	body, err = b.call(ctx, loginName, string(p), propsGet, dbus.FlagNoAutoStart, "org.freedesktop.login1.User", "Display")
+	if err != nil {
+		if err = vanished(err, ErrNoSuchUser); errors.Is(err, ErrNoSuchUser) {
+			return "", nil
+		}
+		return "", err
+	}
+	return decodeDisplayProp(body)
+}
+
+// decodeDisplayProp is Properties.Get's reply for the User's Display, `(so)`:
+// the session's id and path, or "" and "/" for none.
+func decodeDisplayProp(body []any) (string, error) {
+	if len(body) != 1 {
+		return "", ErrBadReply
+	}
+	v, ok := body[0].(dbus.Variant)
+	if !ok {
+		return "", ErrBadReply
+	}
+	r, ok := v.Value().([]any)
+	if !ok || len(r) != 2 {
+		return "", ErrBadReply
+	}
+	id, ok1 := r[0].(string)
+	path, ok2 := r[1].(dbus.ObjectPath)
+	if !ok1 || !ok2 {
+		return "", ErrBadReply
+	}
+	if id == "" {
+		if path != "/" {
+			return "", ErrBadReply
+		}
+		return "", nil
+	}
+	if !okSessionID(id) || !strings.HasPrefix(string(path), sessionPfx) || !path.IsValid() || len(path) > 256 {
+		return "", ErrBadReply
+	}
+	return id, nil
 }
 
 func (b *dbusBus) EnumerateActions(ctx context.Context) (map[string]admincheck.Action, error) {

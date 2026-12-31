@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,37 +24,8 @@ import (
 
 // Fakes of the systemd manager (fakeSD) are in hopmode_linux_test.go.
 
-// outFD is the fd of the StandardOutputFileDescriptor property.
-func outFD(props []Prop) dbus.UnixFD {
-	for _, p := range props {
-		if p.Name == "StandardOutputFileDescriptor" {
-			return p.Value.Value().(dbus.UnixFD)
-		}
-	}
-	return -1
-}
-
-// say writes bytes to the standard output the unit was given, as the hop
-// would: the fd of the StandardOutputFileDescriptor property, duplicated.
-func say(t *testing.T, props []Prop, b []byte) {
-	t.Helper()
-	for _, p := range props {
-		if fd, ok := p.Value.Value().(dbus.UnixFD); ok && p.Name == "StandardOutputFileDescriptor" {
-			n, err := unix.Dup(int(fd))
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			f := os.NewFile(uintptr(n), "out")
-			if len(b) > 0 {
-				_, _ = f.Write(b)
-			}
-			f.Close()
-			return
-		}
-	}
-	t.Error("no standard output given")
-}
+// procsLine is the cgroup.procs of a waiting unit with one process.
+func procsLine(pid int) []byte { return []byte(fmt.Sprintf("%d\n", pid)) }
 
 // procFor makes a /proc folder with one process, this test's own (which a
 // pidfd can really be opened for), with the given uids and cgroup.
@@ -73,12 +46,13 @@ func uidsOf(uid int) string { return fmt.Sprintf("%d\t%d\t%d\t%d", uid, uid, uid
 type rig struct {
 	sd *fakeSD
 	h  *Hop
-	ch *pipeChan
+	// fs is the folder that stands for /sys/fs/cgroup.
+	fs string
 }
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
-	r := &rig{sd: newFakeSD()}
+	r := &rig{sd: newFakeSD(), fs: t.TempDir()}
 	r.sd.states["user@1001.service"] = UnitState{Active: "active", Sub: "running", MainPID: 700}
 	r.h = &Hop{
 		Open:      func(context.Context) (Systemd, error) { return r.sd, nil },
@@ -86,21 +60,19 @@ func newRig(t *testing.T) *rig {
 		SELinuxFS: filepath.Join(t.TempDir(), "none"),
 		Exe:       "/usr/local/bin/vettid-agent",
 		Bound:     2 * time.Second,
-		NewChan: func() (replyChan, error) {
-			c, err := newPipe()
-			r.ch = c.(*pipeChan)
-			return c, err
-		},
-		Name:   func(p string) (string, error) { return p + "abc.service", nil },
-		WaitID: func() (string, error) { return testWaitID, nil },
+		CgroupFS:  r.fs,
+		Poll:      2 * time.Millisecond,
+		PollBound: time.Second,
+		Name:      func(p string) (string, error) { return p + "abc.service", nil },
+		WaitID:    func() (string, error) { return testWaitID, nil },
 	}
 	return r
 }
 
 func (r *rig) hopName() string { return hopPrefix + "abc.service" }
 
-// leftOver is what a failed start must not leave: the hop unit stopped by
-// its name, the channel closed, the connection closed.
+// checkEnded is what a failed start must not leave: the hop unit stopped by
+// its name, the connection closed.
 func (r *rig) checkEnded(t *testing.T) {
 	t.Helper()
 	if !slices.Contains(r.sd.stopped, r.hopName()) {
@@ -112,11 +84,6 @@ func (r *rig) checkEnded(t *testing.T) {
 	if !r.sd.closed {
 		t.Error("the connection is open")
 	}
-	if r.ch != nil {
-		if _, err := r.ch.r.Read(make([]byte, 1)); err == nil || !errors.Is(err, os.ErrClosed) {
-			t.Errorf("the channel is open: %v", err)
-		}
-	}
 	for _, s := range r.sd.stopped {
 		if s != r.hopName() {
 			t.Errorf("another unit stopped: %s", s)
@@ -124,17 +91,37 @@ func (r *rig) checkEnded(t *testing.T) {
 	}
 }
 
-func (r *rig) replyWith(t *testing.T, b []byte) {
+// procsPath is where the waiting unit's cgroup.procs is, for the rig's uid
+// (uid1), under the rig's folder.
+func (r *rig) procsPath() string { return r.h.procsPath(uid1, testWaitID) }
+
+// putProcs writes the waiting unit's cgroup.procs.
+func (r *rig) putProcs(t *testing.T, b []byte) { r.putProcsFor(t, uid1, b) }
+
+func (r *rig) putProcsFor(t *testing.T, uid uint32, b []byte) {
+	t.Helper()
+	p := r.h.procsPath(uid, testWaitID)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// procsWith makes the start of the hop unit put b in the waiting unit's
+// cgroup.procs, as the manager would, and leave the hop unit running.
+func (r *rig) procsWith(t *testing.T, b []byte) {
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
-		say(t, props, b)
+		r.putProcs(t, b)
 		return nil
 	}
 }
 
 func TestHopSuccess(t *testing.T) {
 	r := newRig(t)
-	r.replyWith(t, HopReplyLine(os.Getpid()))
+	r.procsWith(t, procsLine(os.Getpid()))
 	res, err := r.h.Start(context.Background(), uid1)
 	if err != nil {
 		t.Fatalf("%v", err)
@@ -170,7 +157,7 @@ func TestHopSuccess(t *testing.T) {
 // The hop unit's property list, exactly (§11.4).
 func TestHopUnitProps(t *testing.T) {
 	r := newRig(t)
-	r.replyWith(t, HopReplyLine(os.Getpid()))
+	r.procsWith(t, procsLine(os.Getpid()))
 	res, err := r.h.Start(context.Background(), uid1)
 	if err != nil {
 		t.Fatal(err)
@@ -185,7 +172,7 @@ func TestHopUnitProps(t *testing.T) {
 	}
 	want := []string{"Description", "Type", "User", "CollectMode", "RuntimeMaxUSec", "TimeoutStartUSec", "TimeoutStopUSec",
 		"TasksMax", "MemoryMax", "CapabilityBoundingSet", "NoNewPrivileges", "StandardInput",
-		"StandardOutputFileDescriptor", "StandardError", "WorkingDirectory", "ExecStart"}
+		"StandardOutput", "StandardError", "WorkingDirectory", "ExecStart"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("properties %v", names)
 	}
@@ -193,7 +180,7 @@ func TestHopUnitProps(t *testing.T) {
 	if m["User"] != "1001" || m["Type"] != "exec" || m["CollectMode"] != "inactive-or-failed" ||
 		m["RuntimeMaxUSec"] != uint64(30e6) || m["TimeoutStopUSec"] != uint64(3e6) || m["TimeoutStartUSec"] != uint64(10e6) ||
 		m["TasksMax"] != uint64(hopTasksMax) || m["MemoryMax"] != uint64(hopMemoryMax) || m["CapabilityBoundingSet"] != uint64(0) || m["NoNewPrivileges"] != true ||
-		m["StandardInput"] != "null" || m["StandardError"] != "null" || m["WorkingDirectory"] != "/" {
+		m["StandardInput"] != "null" || m["StandardOutput"] != "null" || m["StandardError"] != "null" || m["WorkingDirectory"] != "/" {
 		t.Errorf("%v", m)
 	}
 	ex, ok := m["ExecStart"].([]ExecStart)
@@ -251,7 +238,7 @@ func selinuxRig(t *testing.T, ctxText string) (*rig, string) {
 func TestHopSELinuxContext(t *testing.T) {
 	ctxText := "unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023"
 	r, _ := selinuxRig(t, ctxText+"\x00")
-	r.replyWith(t, HopReplyLine(os.Getpid()))
+	r.procsWith(t, procsLine(os.Getpid()))
 	res, err := r.h.Start(context.Background(), uid1)
 	if err != nil {
 		t.Fatal(err)
@@ -382,31 +369,36 @@ func (e *errState) State(context.Context, string) (UnitState, error) {
 	return UnitState{}, errors.New("bus error")
 }
 
-// Every reply that is not exactly the fixed form is "could not check" with
-// its own code, and ends the hop unit.
-func TestHopMalformedReplies(t *testing.T) {
-	self := HopReplyLine(os.Getpid())
+// Every cgroup.procs that is not exactly one line of one pid in the allowed
+// form is "could not check" with its own code, and ends the hop unit.
+func TestHopMalformedProcs(t *testing.T) {
+	self := procsLine(os.Getpid())
 	for name, c := range map[string]struct {
-		reply []byte
+		procs []byte
 		code  string
 	}{
-		"empty then EOF":          {nil, checker.CodeHop},
-		"no newline then EOF":     {[]byte("pid 4"), checker.CodeHop},
-		"wrong form":              {[]byte("hello\n"), checker.CodeHopReply},
-		"extra bytes after":       {append(bytes.Clone(self), 'x'), checker.CodeHopReply},
-		"a second line":           {append(bytes.Clone(self), self...), checker.CodeHopReply},
-		"too long, no newline":    {bytes.Repeat([]byte("a"), 200), checker.CodeHopReply},
-		"too long with newline":   {append(bytes.Repeat([]byte("a"), 40), '\n'), checker.CodeHopReply},
-		"zero pid":                {[]byte("pid 0\n"), checker.CodeHopReply},
-		"negative pid":            {[]byte("pid -1\n"), checker.CodeHopReply},
-		"pid one":                 {[]byte("pid 1\n"), checker.CodeHopReply},
-		"huge pid":                {[]byte("pid 99999999999\n"), checker.CodeHopReply},
-		"over pid_max":            {[]byte("pid 4194305\n"), checker.CodeHopReply},
-		"leading zero":            {[]byte("pid 0123\n"), checker.CodeHopReply},
-		"a pid that is not there": {[]byte("pid 4194303\n"), checker.CodeHopPid},
+		"no newline":                {[]byte("4"), checker.CodeHopPid},
+		"a word":                    {[]byte("hello\n"), checker.CodeHopPid},
+		"a pid, then text":          {append(bytes.Clone(self), 'x'), checker.CodeHopPid},
+		"the line repeated":         {append(bytes.Clone(self), self...), checker.CodeHopPidCount},
+		"two pids":                  {[]byte("4242\n4243\n"), checker.CodeHopPidCount},
+		"a second line of text":     {append(bytes.Clone(self), "x\n"...), checker.CodeHopPidCount},
+		"too long, one line":        {append(bytes.Repeat([]byte("1"), 80), '\n'), checker.CodeHopPid},
+		"too long, many lines":      {bytes.Repeat([]byte("77\n"), 30), checker.CodeHopPidCount},
+		"exactly the limit, a line": {append(bytes.Repeat([]byte("1"), 63), '\n'), checker.CodeHopPid},
+		"zero pid":                  {[]byte("0\n"), checker.CodeHopPid},
+		"negative pid":              {[]byte("-1\n"), checker.CodeHopPid},
+		"pid one":                   {[]byte("1\n"), checker.CodeHopPid},
+		"huge pid":                  {[]byte("99999999999\n"), checker.CodeHopPid},
+		"over pid_max":              {[]byte("4194305\n"), checker.CodeHopPid},
+		"leading zero":              {[]byte("0123\n"), checker.CodeHopPid},
+		"a sign":                    {[]byte("+123\n"), checker.CodeHopPid},
+		"spaces":                    {[]byte(" 123\n"), checker.CodeHopPid},
+		"a newline alone":           {[]byte("\n"), checker.CodeHopPid},
+		"a pid that is not there":   {[]byte("4194303\n"), checker.CodeHopPid},
 	} {
 		r := newRig(t)
-		r.replyWith(t, c.reply)
+		r.procsWith(t, c.procs)
 		res, err := r.h.Start(context.Background(), uid1)
 		if res != nil || HopCode(err) != c.code {
 			t.Errorf("%s: %v %v, want %s", name, res, err, c.code)
@@ -415,17 +407,102 @@ func TestHopMalformedReplies(t *testing.T) {
 	}
 }
 
-// A hop that says nothing, or says it late, ends at the time limit; one
-// that dribbles bytes is cut at the size limit.
-func TestHopDeadlines(t *testing.T) {
+// ParseCgroupProcs: the largest and smallest accepted pid, and the forms.
+func TestParseCgroupProcs(t *testing.T) {
+	for in, want := range map[string]int{"2\n": 2, "4194304\n": 4194304, "12345\n": 12345} {
+		if got, res := ParseCgroupProcs([]byte(in)); res != ProcsOne || got != want {
+			t.Errorf("%q: %d %v", in, got, res)
+		}
+	}
+	for in, want := range map[string]ProcsResult{
+		"1\n": ProcsBad, "4194305\n": ProcsBad, "07\n": ProcsBad, "7": ProcsBad, "7 \n": ProcsBad, "\n": ProcsBad,
+		"7\n7\n": ProcsMany, "7\n8\n": ProcsMany, "7\nx\n": ProcsMany, "\n\n": ProcsMany,
+	} {
+		if _, res := ParseCgroupProcs([]byte(in)); res != want {
+			t.Errorf("%q: %v want %v", in, res, want)
+		}
+	}
+}
+
+// A missing or empty cgroup.procs is "not yet", and the poll goes on; the
+// pid that shows later is found. The bound counts from the start call's
+// return: past it, none is "could not check" (hop_pid_count).
+func TestHopPollsUntilThePidShows(t *testing.T) {
 	r := newRig(t)
-	r.h.Bound = 400 * time.Millisecond
-	var keep []Prop
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
-		keep = props // the channel stays open: no EOF
-		n, _ := unix.Dup(int(outFD(props)))
-		t.Cleanup(func() { unix.Close(n) })
+		go func() {
+			time.Sleep(60 * time.Millisecond)
+			r.putProcs(t, nil) // the folder, empty
+			time.Sleep(60 * time.Millisecond)
+			r.putProcs(t, procsLine(os.Getpid()))
+		}()
+		return nil
+	}
+	res, err := r.h.Start(context.Background(), uid1)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	res.Pidfd.Close()
+	res.Pidfd = nil
+	res.Close()
+
+	// never: the folder stays empty (or absent) past the bound
+	for name, empty := range map[string]bool{"absent": false, "empty": true} {
+		r = newRig(t)
+		r.h.PollBound = 150 * time.Millisecond
+		r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+			f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+			if empty {
+				r.putProcs(t, nil)
+			}
+			return nil
+		}
+		start := time.Now()
+		res, err := r.h.Start(context.Background(), uid1)
+		if res != nil || HopCode(err) != checker.CodeHopPidCount {
+			t.Errorf("%s: %v %v", name, res, err)
+		}
+		if d := time.Since(start); d < 140*time.Millisecond || d > time.Second {
+			t.Errorf("%s: took %v", name, d)
+		}
+		r.checkEnded(t)
+	}
+}
+
+// The bound counts from the return of the start call, not from Start's own
+// beginning: a start that takes longer than the bound still gets the whole
+// bound to look.
+func TestHopBoundCountsFromTheStartCall(t *testing.T) {
+	r := newRig(t)
+	r.h.PollBound = 300 * time.Millisecond
+	r.h.Bound = 2 * time.Second
+	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+		time.Sleep(400 * time.Millisecond) // the start call itself is slow
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			r.putProcs(t, procsLine(os.Getpid()))
+		}()
+		return nil
+	}
+	res, err := r.h.Start(context.Background(), uid1)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	res.Pidfd.Close()
+	res.Pidfd = nil
+	res.Close()
+}
+
+// The whole of Start is inside the hop's own bound: a poll bound longer than
+// it is cut at it, and that is a time error.
+func TestHopDeadlines(t *testing.T) {
+	r := newRig(t)
+	r.h.Bound = 300 * time.Millisecond
+	r.h.PollBound = 5 * time.Second
+	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
 		return nil
 	}
 	start := time.Now()
@@ -433,22 +510,24 @@ func TestHopDeadlines(t *testing.T) {
 	if res != nil || HopCode(err) != checker.CodeHopTime {
 		t.Errorf("%v %v", res, err)
 	}
-	if d := time.Since(start); d < 350*time.Millisecond || d > 2*time.Second {
+	if d := time.Since(start); d < 250*time.Millisecond || d > 2*time.Second {
 		t.Errorf("took %v", d)
 	}
-	_ = keep
 	r.checkEnded(t)
 
-	// the line comes after the limit
+	// the pid comes after the limit
 	r = newRig(t)
 	r.h.Bound = 300 * time.Millisecond
+	r.h.PollBound = 5 * time.Second
+	var late sync.WaitGroup
+	rl := r // the goroutine's own: r is assigned again below
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
-		n, _ := unix.Dup(int(outFD(props)))
+		late.Add(1)
 		go func() {
+			defer late.Done()
 			time.Sleep(700 * time.Millisecond)
-			_, _ = unix.Write(n, HopReplyLine(os.Getpid()))
-			unix.Close(n)
+			rl.putProcs(t, procsLine(os.Getpid()))
 		}()
 		return nil
 	}
@@ -456,6 +535,7 @@ func TestHopDeadlines(t *testing.T) {
 		t.Errorf("late: %v %v", res, err)
 	}
 	r.checkEnded(t)
+	late.Wait()
 
 	// an ended context before the start
 	r = newRig(t)
@@ -467,32 +547,139 @@ func TestHopDeadlines(t *testing.T) {
 	}
 }
 
-// A hop unit that ends without a reply ends the wait at once, not at the
-// time limit.
-func TestHopUnitEndsWithoutReply(t *testing.T) {
+// A hop unit that ends before the pid shows ends the wait early, not at the
+// bound.
+func TestHopUnitEndsBeforeThePid(t *testing.T) {
+	for name, st := range map[string]UnitState{
+		"failed":   {Active: "failed", Sub: "failed"},
+		"inactive": {Active: "inactive", Sub: "dead"},
+	} {
+		r := newRig(t)
+		r.h.Bound = 5 * time.Second
+		r.h.PollBound = 5 * time.Second
+		r.sd.onStart = func(f *fakeSD, n string, props []Prop) error {
+			f.set(n, st)
+			return nil
+		}
+		start := time.Now()
+		_, err := r.h.Start(context.Background(), uid1)
+		if HopCode(err) != checker.CodeHop || time.Since(start) > time.Second {
+			t.Errorf("%s: %v after %v", name, err, time.Since(start))
+		}
+		r.checkEnded(t)
+	}
+}
+
+// The hop's start passes no descriptor at all (§11.4 "C7h", point 1).
+func TestHopStartPassesNoDescriptor(t *testing.T) {
 	r := newRig(t)
-	r.h.Bound = 5 * time.Second
+	r.procsWith(t, procsLine(os.Getpid()))
+	res, err := r.h.Start(context.Background(), uid1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Pidfd.Close()
+	res.Pidfd = nil
+	defer res.Close()
+	for _, p := range r.sd.started[0].props {
+		if _, ok := p.Value.Value().(dbus.UnixFD); ok || strings.Contains(p.Name, "FileDescriptor") {
+			t.Errorf("the property %s carries a descriptor", p.Name)
+		}
+	}
+	if m := propMap(t, r.sd.started[0].props); m["StandardOutput"] != "null" {
+		t.Errorf("standard output %v", m["StandardOutput"])
+	}
+}
+
+// The waiting unit's name is the checker's choice and the hop is told it; the
+// path read is that unit's own.
+func TestHopReadsTheUnitsOwnCgroup(t *testing.T) {
+	r := newRig(t)
+	var read []string
+	r.h.ReadProcs = func(p string) ([]byte, error) {
+		read = append(read, p)
+		return procsLine(os.Getpid()), nil
+	}
+	res, err := r.h.Start(context.Background(), uid1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Pidfd.Close()
+	res.Pidfd = nil
+	defer res.Close()
+	want := r.fs + "/user.slice/user-1001.slice/user@1001.service/app.slice/vettid-checker-wait-" + testWaitID + ".service/cgroup.procs"
+	if len(read) != 1 || read[0] != want {
+		t.Errorf("read %v, want %s", read, want)
+	}
+	ex := propMap(t, r.sd.started[0].props)["ExecStart"].([]ExecStart)
+	if !slices.Contains(ex[0].Argv, testWaitID) {
+		t.Errorf("the hop was not told the id: %v", ex[0].Argv)
+	}
+}
+
+// The pid can show before the program is executed: the process is read after
+// its command line is the waiting program's, within the bound; one that never
+// shows it is not refused for that.
+func TestHopWaitsForTheProgram(t *testing.T) {
+	r := newRig(t)
+	pdir := filepath.Join(r.h.Proc, fmt.Sprint(os.Getpid()))
+	if err := os.WriteFile(filepath.Join(pdir, "cmdline"), []byte("/usr/lib/systemd/systemd\x00--user\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var flipped atomic.Bool
+	r.h.ReadFile = func(p string) ([]byte, error) {
+		b, err := os.ReadFile(p)
+		if filepath.Base(p) == "status" && !flipped.Load() {
+			// the status was read before the program was executed
+			t.Error("the process was confirmed before the program ran")
+		}
+		return b, err
+	}
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
-		// The channel's other end stays open (as systemd's copy does until
-		// the unit is collected); the unit is failed.
-		n, _ := unix.Dup(int(outFD(props)))
-		t.Cleanup(func() { unix.Close(n) })
-		f.set(name, UnitState{Active: "failed", Sub: "failed"})
+		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+		r.putProcs(t, procsLine(os.Getpid()))
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			flipped.Store(true)
+			_ = os.WriteFile(filepath.Join(pdir, "cmdline"), []byte(testWaitCmdline), 0o644)
+		}()
 		return nil
 	}
-	start := time.Now()
-	_, err := r.h.Start(context.Background(), uid1)
-	if HopCode(err) != checker.CodeHop || time.Since(start) > time.Second {
-		t.Errorf("%v after %v", err, time.Since(start))
+	res, err := r.h.Start(context.Background(), uid1)
+	if err != nil {
+		t.Fatalf("%v", err)
 	}
-	r.checkEnded(t)
+	res.Pidfd.Close()
+	res.Pidfd = nil
+	res.Close()
+
+	// a program that never shows it: the wait ends at the bound and the
+	// process is confirmed as before
+	r = newRig(t)
+	r.h.PollBound = 100 * time.Millisecond
+	pdir = filepath.Join(r.h.Proc, fmt.Sprint(os.Getpid()))
+	if err := os.WriteFile(filepath.Join(pdir, "cmdline"), []byte("something-else\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.procsWith(t, procsLine(os.Getpid()))
+	start := time.Now()
+	res, err = r.h.Start(context.Background(), uid1)
+	if err != nil {
+		t.Fatalf("a replaced program: %v", err)
+	}
+	if d := time.Since(start); d < 90*time.Millisecond || d > time.Second {
+		t.Errorf("took %v", d)
+	}
+	res.Pidfd.Close()
+	res.Pidfd = nil
+	res.Close()
 }
 
 // What the hop names must be this member's process, in the member's own
 // manager; another's, root's, a zombie or no process is refused, and the
 // hop ended.
 func TestHopPidConfirmation(t *testing.T) {
-	self := HopReplyLine(os.Getpid())
+	self := procsLine(os.Getpid())
 	for name, c := range map[string]struct{ uids, cgroup string }{
 		"another user's process":          {uidsOf(1002), cg(uid1)},
 		"root's process":                  {uidsOf(0), cg(uid1)},
@@ -507,7 +694,7 @@ func TestHopPidConfirmation(t *testing.T) {
 	} {
 		r := newRig(t)
 		r.h.Proc = procFor(t, c.uids, c.cgroup)
-		r.replyWith(t, self)
+		r.procsWith(t, self)
 		res, err := r.h.Start(context.Background(), uid1)
 		if res != nil || HopCode(err) != checker.CodeHopPid {
 			t.Errorf("%s: %v %v", name, res, err)
@@ -517,14 +704,14 @@ func TestHopPidConfirmation(t *testing.T) {
 	// a zombie, and a process that has no folder in /proc
 	r := newRig(t)
 	r.h.Proc = fakeProcFS(t, map[int]fakeProc{os.Getpid(): {uidsOf(uid1), "Z", cg(uid1), 555}}).Proc
-	r.replyWith(t, self)
+	r.procsWith(t, self)
 	if _, err := r.h.Start(context.Background(), uid1); HopCode(err) != checker.CodeHopPid {
 		t.Errorf("zombie: %v", err)
 	}
 	r.checkEnded(t)
 	r = newRig(t)
 	r.h.Proc = t.TempDir()
-	r.replyWith(t, self)
+	r.procsWith(t, self)
 	if _, err := r.h.Start(context.Background(), uid1); HopCode(err) != checker.CodeHopPid {
 		t.Errorf("no folder: %v", err)
 	}
@@ -537,7 +724,11 @@ func TestHopUidFromTheCaller(t *testing.T) {
 	r := newRig(t)
 	r.sd.states["user@1002.service"] = UnitState{Active: "active", Sub: "running", MainPID: 800}
 	r.h.Proc = procFor(t, uidsOf(1002), cg(1002))
-	r.replyWith(t, HopReplyLine(os.Getpid()))
+	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+		r.putProcsFor(t, 1002, procsLine(os.Getpid()))
+		return nil
+	}
 	res, err := r.h.Start(context.Background(), 1002)
 	if err != nil {
 		t.Fatal(err)
@@ -554,7 +745,11 @@ func TestHopUidFromTheCaller(t *testing.T) {
 	r2 := newRig(t)
 	r2.sd.states["user@1002.service"] = UnitState{Active: "active", Sub: "running", MainPID: 800}
 	r2.h.Proc = procFor(t, uidsOf(1001), cg(1001))
-	r2.replyWith(t, HopReplyLine(os.Getpid()))
+	r2.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+		r2.putProcsFor(t, 1002, procsLine(os.Getpid()))
+		return nil
+	}
 	if _, err := r2.h.Start(context.Background(), 1002); HopCode(err) != checker.CodeHopPid {
 		t.Errorf("%v", err)
 	}
@@ -580,7 +775,8 @@ func TestHopNamesAreRandom(t *testing.T) {
 		r.sd = shared
 		r.h.Open = func(context.Context) (Systemd, error) { return shared, nil }
 		r.h.Name = nil // the real names
-		r.replyWith(t, HopReplyLine(os.Getpid()))
+		r.h.CgroupFS, r.fs = a.fs, a.fs
+		r.procsWith(t, procsLine(os.Getpid()))
 	}
 	ra, err := a.h.Start(context.Background(), uid1)
 	if err != nil {
@@ -623,11 +819,140 @@ func TestHopPidMustBeThisPassesWaitingUnit(t *testing.T) {
 	} {
 		r := newRig(t)
 		r.h.Proc = procFor(t, uidsOf(uid1), cgroup)
-		r.replyWith(t, HopReplyLine(os.Getpid()))
+		r.procsWith(t, procsLine(os.Getpid()))
 		res, err := r.h.Start(context.Background(), uid1)
 		if res != nil || HopCode(err) != checker.CodeHopPid {
 			t.Errorf("%s: %v %v", name, res, err)
 		}
 		r.checkEnded(t)
+	}
+}
+
+// lateCtx is a context whose deadline has passed while its own timer has not
+// yet ended it: the order in which a real clock and a context's timer can be
+// seen.
+type lateCtx struct {
+	context.Context
+	d time.Time
+}
+
+func (c lateCtx) Deadline() (time.Time, bool) { return c.d, true }
+
+// The poll that reaches Start's own deadline is a time error even before the
+// context says it ended; only the poll's own bound, ended with time left, is
+// "no pid".
+func TestHopPollAtTheDeadlineIsATimeError(t *testing.T) {
+	r := newRig(t)
+	past := time.Now().Add(-time.Millisecond)
+	_, err := r.h.findWaiting(lateCtx{context.Background(), past}, r.sd, "u.service", uid1, "0123456789abcdef0123456789abcdef", past)
+	if HopCode(err) != checker.CodeHopTime {
+		t.Errorf("at the deadline: %v", err)
+	}
+	_, err = r.h.findWaiting(lateCtx{context.Background(), time.Now().Add(time.Hour)}, r.sd, "u.service", uid1, "0123456789abcdef0123456789abcdef", past)
+	if HopCode(err) != checker.CodeHopPidCount {
+		t.Errorf("at the poll's own bound: %v", err)
+	}
+}
+
+// One bound covers every step of the poll. A read of cgroup.procs that comes
+// back after it is a time error even when it found the pid, and so is a
+// lookup of the unit's state that does.
+func TestHopLateReadIsATimeError(t *testing.T) {
+	r := newRig(t)
+	r.h.PollBound = 80 * time.Millisecond
+	r.h.ReadProcs = func(string) ([]byte, error) {
+		time.Sleep(200 * time.Millisecond)
+		return procsLine(os.Getpid()), nil
+	}
+	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+		return nil
+	}
+	res, err := r.h.Start(context.Background(), uid1)
+	if res != nil || HopCode(err) != checker.CodeHopTime {
+		t.Errorf("a late read: %v %v", res, err)
+	}
+	r.checkEnded(t)
+
+	// a lookup of the state that does not return before the bound
+	r = newRig(t)
+	r.h.PollBound = 150 * time.Millisecond
+	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+		return nil
+	}
+	r.sd.onState = func(ctx context.Context) { time.Sleep(400 * time.Millisecond) }
+	start := time.Now()
+	res, err = r.h.Start(context.Background(), uid1)
+	if res != nil || HopCode(err) != checker.CodeHopTime {
+		t.Errorf("a late lookup: %v %v", res, err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("took %v", d)
+	}
+	r.checkEnded(t)
+}
+
+// Start gives no result past its own deadline, even when every step found
+// what it looked for: the confirmations that run past it are a time error.
+func TestHopNoResultPastTheDeadline(t *testing.T) {
+	r := newRig(t)
+	r.h.Bound = 400 * time.Millisecond
+	r.h.PollBound = 5 * time.Second
+	r.putProcs(t, procsLine(os.Getpid()))
+	r.h.ReadFile = func(p string) ([]byte, error) {
+		if filepath.Base(p) == "status" {
+			time.Sleep(600 * time.Millisecond) // the confirmation takes longer than Start's bound
+		}
+		return os.ReadFile(p)
+	}
+	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+		return nil
+	}
+	res, err := r.h.Start(context.Background(), uid1)
+	if res != nil || HopCode(err) != checker.CodeHopTime {
+		if res != nil && res.Pidfd != nil {
+			res.Pidfd.Close()
+		}
+		t.Fatalf("%v %v", res, err)
+	}
+	r.checkEnded(t)
+}
+
+// The command line of the waiting process is read with a bound of one byte
+// more than the program's own, and the other files with their own bounds.
+func TestHopReadBoundsAsked(t *testing.T) {
+	r := newRig(t)
+	got := map[string]int{}
+	var mu sync.Mutex
+	r.h.OnRead = func(path string, max int) {
+		mu.Lock()
+		got[filepath.Base(path)] = max
+		mu.Unlock()
+	}
+	pdir := filepath.Join(r.h.Proc, fmt.Sprint(os.Getpid()))
+	if err := os.WriteFile(filepath.Join(pdir, "cmdline"), []byte(testWaitCmdline), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.putProcs(t, procsLine(os.Getpid()))
+	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+		return nil
+	}
+	res, err := r.h.Start(context.Background(), uid1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Pidfd.Close()
+	res.Pidfd = nil
+	res.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]int{"cmdline": len(testWaitCmdline) + 1, "stat": MaxProcStat, "status": MaxProcStatus, "cgroup": MaxProcCgroup}
+	for name, max := range want {
+		if got[name] != max {
+			t.Errorf("%s was read with a bound of %d, want %d", name, got[name], max)
+		}
 	}
 }

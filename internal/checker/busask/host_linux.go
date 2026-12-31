@@ -35,12 +35,18 @@ type SysHost struct {
 	// Proc is the /proc folder ("/proc").
 	Proc string
 	// WaiterPath and WaiterArgs start the waiting program: by default
-	// /proc/self/exe, which is the very file of the checker, and WaitArgs.
+	// /proc/self/exe, the checker's own program, and WaitArgs.
 	WaiterPath string
 	WaiterArgs []string
 	// Groups gives the member's groups from the group database, the
 	// primary gid first (getgrouplist); nil uses os/user.
 	Groups func(uid uint32) (gid uint32, groups []uint32, err error)
+	// Hop makes the hop to the member's service manager; nil is the
+	// zero Hop (production), with Proc as the folder of /proc.
+	Hop *Hop
+	// ReadFile reads a file of /proc/<pid>/ (tests); nil reads the file
+	// itself, within its bound.
+	ReadFile func(path string) ([]byte, error)
 }
 
 // NewHost is the production Host.
@@ -53,18 +59,18 @@ func (h *SysHost) proc() string {
 	return h.Proc
 }
 
+// readProc reads a file of /proc/<pid>/ within its bound (ProcBound); a
+// longer one is ErrTooLong, which every caller takes as "could not check".
 func (h *SysHost) readProc(pid int, name string) ([]byte, error) {
-	f, err := os.Open(fmt.Sprintf("%s/%d/%s", h.proc(), pid, name))
-	if err != nil {
-		return nil, err
+	path, max := fmt.Sprintf("%s/%d/%s", h.proc(), pid, name), ProcBound(name)
+	if h.ReadFile != nil {
+		b, err := h.ReadFile(path)
+		if err == nil && len(b) > max {
+			return nil, ErrTooLong
+		}
+		return b, err
 	}
-	defer f.Close()
-	b := make([]byte, 64<<10)
-	n, err := f.Read(b)
-	if err != nil && n == 0 {
-		return nil, err
-	}
-	return b[:n], nil
+	return readBounded(path, max)
 }
 
 // ProcStartTicks is field 22 of /proc/<pid>/stat (§5.2 step 1).
@@ -258,9 +264,9 @@ func (w *childWaiter) Close() {
 // member's database groups (getgrouplist), its gid and uid, no capabilities,
 // in no session (the checker's own service is in none), in the checker's own cgroup, in a mode that only
 // waits; it sets NoNewPrivs itself and says when it has. The pid is then
-// confirmed here: the member's four uids, NoNewPrivs 1, no capabilities, the
-// very file of the checker's program, in no session and in the checker's own
-// cgroup. Close kills it and
+// confirmed here: the member's four uids, NoNewPrivs 1, no capabilities, in
+// no session and in the checker's own cgroup. Its program is not compared
+// with the checker's (see waiterOK). Close kills it and
 // reaps it, and the child also ends after WaitBound and when the checker
 // dies.
 func (h *SysHost) StartWaiter(uid uint32, ready time.Duration) (Waiter, error) {
@@ -319,7 +325,7 @@ func cgroupPath(cg string) string {
 // inOwnCgroup says the process is in the very cgroup the checker is in. Not
 // knowing either is "no".
 func (h *SysHost) inOwnCgroup(pid int) bool {
-	mine, err := os.ReadFile(h.proc() + "/self/cgroup")
+	mine, err := readBounded(h.proc()+"/self/cgroup", MaxProcCgroup)
 	if err != nil {
 		return false
 	}
@@ -331,7 +337,19 @@ func (h *SysHost) inOwnCgroup(pid int) bool {
 	return a != "" && a == b
 }
 
-// waiterOK confirms the child itself (§11.5).
+// waiterOK confirms the child itself (§11.5): its uids, NoNewPrivs,
+// capabilities, that it is in no session and that it is in the checker's own
+// cgroup.
+//
+// The program it runs is not compared with the checker's own (its
+// /proc/<pid>/exe against /proc/self/exe), and must not be put back: another
+// uid's exe link can be read only with CAP_SYS_PTRACE, which the checker's
+// unit does not have (AGENT-LINUX-CHECKER §7), and AGENT-LINUX-RUNTIME §11.4
+// judged that capability more risk than it takes away. The child is the
+// checker's own, started by it, and is not reaped until Close, so its pid
+// can't become another process. A program the member made it run instead is
+// the member's own process, in the checker's cgroup, as for the manager
+// subject's process (§11.4 "The hop as built", 0.1.13).
 func (h *SysHost) waiterOK(pid int, uid uint32) bool {
 	stb, err := h.readProc(pid, "status")
 	if err != nil {
@@ -358,7 +376,5 @@ func (h *SysHost) waiterOK(pid int, uid uint32) bool {
 	if !h.inOwnCgroup(pid) {
 		return false // moved into a unit or scope of the member's
 	}
-	exe, err1 := os.Stat(fmt.Sprintf("%s/%d/exe", h.proc(), pid))
-	self, err2 := os.Stat(h.proc() + "/self/exe")
-	return err1 == nil && err2 == nil && os.SameFile(exe, self)
+	return true
 }

@@ -49,6 +49,10 @@ type fakeProc struct {
 	start               int
 }
 
+// testWaitCmdline is the waiting program's command line as the rig's hop
+// starts it: the program, then its arguments, each ended by NUL.
+const testWaitCmdline = "/usr/local/bin/vettid-agent\x00checker\x00--hop-wait\x00"
+
 func fakeProcFS(t *testing.T, procs map[int]fakeProc) *SysHost {
 	t.Helper()
 	root := t.TempDir()
@@ -65,6 +69,8 @@ func fakeProcFS(t *testing.T, procs map[int]fakeProc) *SysHost {
 			"status": "Name:\tx\nUid:\t" + p.uids + "\nGid:\t1\t1\t1\t1\n",
 			"stat":   fmt.Sprintf("%d (a) b) %s 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 1 1", pid, state, p.start),
 			"cgroup": p.cgroup,
+			// the waiting program once it is executed
+			"cmdline": testWaitCmdline,
 		}
 		for n, c := range files {
 			if err := os.WriteFile(filepath.Join(d, n), []byte(c), 0o644); err != nil {
@@ -205,7 +211,6 @@ func TestWaiterOK(t *testing.T) {
 		"NoNewPrivs missing": func(w *waiterFS) { w.nnp = "" },
 		"a capability":       func(w *waiterFS) { w.capEff = "0000000000000001" },
 		"another uid":        func(w *waiterFS) { w.uids = "1000\t1000\t0\t1000" },
-		"another program":    func(w *waiterFS) { w.exeIsOther = true },
 		"in a session":       func(w *waiterFS) { w.childCgroup = "0::/user.slice/user-1000.slice/session-3.scope\n" },
 		"in the user manager": func(w *waiterFS) {
 			w.childCgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n"
@@ -220,6 +225,13 @@ func TestWaiterOK(t *testing.T) {
 		if w.host(t).waiterOK(40, 1000) {
 			t.Errorf("%s: the child is accepted", name)
 		}
+	}
+	// the program is not compared: another program in the same place is
+	// accepted (it would need CAP_SYS_PTRACE; see waiterOK)
+	other := goodWaiterFS()
+	other.exeIsOther = true
+	if !other.host(t).waiterOK(40, 1000) {
+		t.Error("a child running another program is refused")
 	}
 	// the child's cgroup read later, as Placed does it
 	h := goodWaiterFS().host(t)

@@ -44,6 +44,9 @@ type env struct {
 	polk  string
 	clock *fakeClock
 	cfg   checker.Config
+	// sub is the folder below root that holds tmp, req, res and state ("x"
+	// if empty).
+	sub string
 }
 
 func newEnv(t *testing.T) *env {
@@ -75,7 +78,13 @@ func newEnv(t *testing.T) *env {
 	return e
 }
 
-func (e *env) dir(name string) string { return filepath.Join(e.root, "x", name) }
+func (e *env) dir(name string) string {
+	sub := e.sub
+	if sub == "" {
+		sub = "x"
+	}
+	return filepath.Join(e.root, sub, name)
+}
 
 func (e *env) fd(name string) int {
 	e.t.Helper()

@@ -32,7 +32,7 @@ func Main(name string, stderr io.Writer) int {
 		c, err := channel.ReadServiceConfig(name)
 		return c.MemberUID, err
 	}
-	asker := &BusAsker{Ctx: ctx, Open: OpenSystemBus, Host: NewHost()}
+	asker := newCheckerAsker(ctx)
 	checker.Run(checker.Config{
 		Chain:  checker.ProdChain(name),
 		Member: member,
@@ -43,4 +43,11 @@ func Main(name string, stderr io.Writer) int {
 		Polkit: asker,
 	})
 	return 0
+}
+
+// newCheckerAsker is the checker oneshot's asker: the system bus, the real
+// host, and the member's service-manager subject asked as one more subject
+// (AGENT-LINUX-RUNTIME §11.4 "C7h").
+func newCheckerAsker(ctx context.Context) *BusAsker {
+	return &BusAsker{Ctx: ctx, Open: OpenSystemBus, Host: NewHost(), ManagerSubject: true}
 }
