@@ -91,7 +91,7 @@ type sdClient struct{ b *dbusBus }
 
 // OpenSystemd connects to the system manager over the system bus.
 func OpenSystemd(ctx context.Context) (Systemd, error) {
-	b, err := openBusAt(ctx, SystemBusAddress, false)
+	b, err := openBusAt(ctx, systemBusAddress, false)
 	if err != nil {
 		return nil, err
 	}
@@ -245,10 +245,13 @@ func userBusPath(uid uint32) string {
 	return "/run/user/" + strconv.FormatUint(uint64(uid), 10) + "/bus"
 }
 
+// userBusAddress is the member's bus address; a seam of the tests.
+var userBusAddress = func(uid uint32) string { return "unix:path=" + userBusPath(uid) }
+
 // OpenUserSystemd connects to the member's own service manager through the
 // member's bus, as the member (the hop).
 func OpenUserSystemd(ctx context.Context, uid uint32) (Systemd, error) {
-	b, err := openBusAt(ctx, "unix:path="+userBusPath(uid), false)
+	b, err := openBusAt(ctx, userBusAddress(uid), false)
 	if err != nil {
 		return nil, err
 	}

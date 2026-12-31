@@ -51,57 +51,84 @@ func privateBus(t *testing.T) string {
 	return "unix:path=" + sock
 }
 
-// A message with a descriptor sent to a connection busask opens never
-// arrives with one: the connection takes none, so the bus delivers none; a
-// message without one arrives as usual.
-func TestBusConnectionTakesNoDescriptors(t *testing.T) {
+// The three openers each give a connection that negotiates no descriptor
+// passing, and a call carrying a descriptor never reaches it: the bus can't
+// hand it over, while a plain call arrives as usual. The bus address of each
+// is set to a private bus.
+func TestTheThreeOpenersTakeNoDescriptors(t *testing.T) {
 	addr := privateBus(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	oldSys, oldUser := systemBusAddress, userBusAddress
+	systemBusAddress = addr
+	userBusAddress = func(uint32) string { return addr }
+	defer func() { systemBusAddress, userBusAddress = oldSys, oldUser }()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	recv, err := openBusAt(ctx, addr, false)
-	if err != nil {
-		t.Fatal(err)
+	openers := map[string]func() (*dbus.Conn, error){
+		"OpenSystemBus": func() (*dbus.Conn, error) {
+			b, err := OpenSystemBus(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return b.(*dbusBus).c, nil
+		},
+		"OpenSystemd": func() (*dbus.Conn, error) {
+			b, err := OpenSystemd(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return b.(*sdClient).b.c, nil
+		},
+		"OpenUserSystemd": func() (*dbus.Conn, error) {
+			b, err := OpenUserSystemd(ctx, 1001)
+			if err != nil {
+				return nil, err
+			}
+			return b.(*sdClient).b.c, nil
+		},
 	}
-	defer recv.Close()
-	var arrived atomic.Int32
-	var plain atomic.Int32
-	if err := recv.c.Export(&fdTarget{&arrived, &plain}, "/x", "x.y"); err != nil {
-		t.Fatal(err)
-	}
-	// The sender can pass descriptors (it negotiates them), as polkitd or a
-	// member's service could.
-	send, err := dbus.Dial(addr, dbus.WithContext(ctx))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer send.Close()
-	if err := send.Auth([]dbus.Auth{dbus.AuthExternal(strconvEuid())}); err != nil {
-		t.Fatal(err)
-	}
-	if err := send.Hello(); err != nil {
-		t.Fatal(err)
-	}
-	if !send.SupportsUnixFDs() {
-		t.Skip("the test bus passes no descriptors")
-	}
-	if recv.c.SupportsUnixFDs() {
-		t.Fatal("the receiving connection negotiated descriptors")
-	}
-	f, err := os.Open("/dev/null")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	to := recv.c.Names()[0]
-	// a call with a descriptor in the body: the bus can't hand it over
-	call := send.Object(to, "/x").CallWithContext(ctx, "x.y.Fd", 0, dbus.UnixFD(f.Fd()))
-	t.Logf("the call with a descriptor: %v", call.Err)
-	if call.Err == nil || arrived.Load() != 0 {
-		t.Errorf("a call with a descriptor was delivered: err %v, arrived %d", call.Err, arrived.Load())
-	}
-	// one without arrives as usual
-	if err := send.Object(to, "/x").CallWithContext(ctx, "x.y.Plain", 0, "hello").Err; err != nil || plain.Load() != 1 {
-		t.Errorf("a plain call: %v (arrived %d)", err, plain.Load())
+	for name, open := range openers {
+		t.Run(name, func(t *testing.T) {
+			recv, err := open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer recv.Close()
+			if recv.SupportsUnixFDs() {
+				t.Fatal("the connection negotiated descriptor passing")
+			}
+			var arrived, plain atomic.Int32
+			if err := recv.Export(&fdTarget{&arrived, &plain}, "/x", "x.y"); err != nil {
+				t.Fatal(err)
+			}
+			// The sender can pass descriptors (it negotiates them).
+			send, err := dbus.Dial(addr, dbus.WithContext(ctx))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer send.Close()
+			if err := send.Auth([]dbus.Auth{dbus.AuthExternal(strconvEuid())}); err != nil {
+				t.Fatal(err)
+			}
+			if err := send.Hello(); err != nil {
+				t.Fatal(err)
+			}
+			if !send.SupportsUnixFDs() {
+				t.Skip("the test bus passes no descriptors")
+			}
+			f, err := os.Open("/dev/null")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			to := recv.Names()[0]
+			call := send.Object(to, "/x").CallWithContext(ctx, "x.y.Fd", 0, dbus.UnixFD(f.Fd()))
+			if call.Err == nil || arrived.Load() != 0 {
+				t.Errorf("a call with a descriptor was delivered: err %v, arrived %d", call.Err, arrived.Load())
+			}
+			if err := send.Object(to, "/x").CallWithContext(ctx, "x.y.Plain", 0, "hello").Err; err != nil || plain.Load() != 1 {
+				t.Errorf("a plain call: %v (arrived %d)", err, plain.Load())
+			}
+		})
 	}
 }
 
@@ -112,31 +139,6 @@ func (f *fdTarget) Fd(x dbus.UnixFD) *dbus.Error { f.arrived.Add(1); return nil 
 func (f *fdTarget) Plain(s string) *dbus.Error   { f.plain.Add(1); return nil }
 
 func strconvEuid() string { return strconv.Itoa(os.Geteuid()) }
-
-// The lasting connections never negotiate descriptor passing: the one
-// OpenSystemBus and the managers' make, and the one the sdClient and the
-// polkit client keep.
-func TestLastingConnectionsNegotiateNoDescriptors(t *testing.T) {
-	addr := privateBus(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	b, err := openBusAt(ctx, addr, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	if b.c.SupportsUnixFDs() {
-		t.Error("a lasting connection negotiated descriptors")
-	}
-	s, err := openBusAt(ctx, addr, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	if !s.c.SupportsUnixFDs() {
-		t.Skip("the test bus passes no descriptors")
-	}
-}
 
 // Neither of the two calls that send a descriptor leaves its connection
 // open, and each uses a connection of its own, with descriptor passing, other

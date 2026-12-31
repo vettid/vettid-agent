@@ -34,6 +34,9 @@ import (
 // DBUS_SYSTEM_BUS_ADDRESS is not read by a root service.
 const SystemBusAddress = "unix:path=/run/dbus/system_bus_socket"
 
+// systemBusAddress is SystemBusAddress; a seam of the tests.
+var systemBusAddress = SystemBusAddress
+
 const (
 	polkitName   = "org.freedesktop.PolicyKit1"
 	polkitPath   = "/org/freedesktop/PolicyKit1/Authority"
@@ -60,7 +63,7 @@ type dbusBus struct {
 // that lives for that call (withDescriptors); every other connection doesn't
 // negotiate descriptor passing, this one included.
 func OpenSystemBus(ctx context.Context) (Bus, error) {
-	b, err := openBusAt(ctx, SystemBusAddress, false)
+	b, err := openBusAt(ctx, systemBusAddress, false)
 	if err != nil {
 		return nil, err
 	}
@@ -69,9 +72,9 @@ func OpenSystemBus(ctx context.Context) (Bus, error) {
 
 // openBusAt connects to the bus at the address, authenticates as this
 // process's effective uid and says Hello, all under ctx. Without fds the
-// connection takes no unix descriptors: it is made with dbus.NewConn over the
-// plain stream, which does not negotiate descriptor passing, so the bus
-// delivers none to it (and a call of ours can't send one).
+// connection is made with dbus.NewConn, which never negotiates descriptor
+// passing, so the bus delivers none to it (and a call of ours can't send
+// one); with fds it is made with dbus.Dial, which negotiates it.
 func openBusAt(ctx context.Context, addr string, fds bool) (*dbusBus, error) {
 	if fds {
 		conn, err := dbus.Dial(addr, dbus.WithContext(ctx))
@@ -88,9 +91,7 @@ func openBusAt(ctx context.Context, addr string, fds bool) (*dbusBus, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The connection is made from a stream with no descriptor passing: the
-	// wrapper hides *net.UnixConn from godbus, which would negotiate them.
-	conn, err := dbus.NewConn(plainStream{nc}, dbus.WithContext(ctx))
+	conn, err := dbus.NewConn(nc, dbus.WithContext(ctx))
 	if err != nil {
 		nc.Close()
 		return nil, err
@@ -136,13 +137,6 @@ func authBus(conn *dbus.Conn, addr string) (*dbusBus, error) {
 	}
 	return &dbusBus{c: conn, addr: addr}, nil
 }
-
-// plainStream is a connection seen only as a byte stream.
-type plainStream struct{ c net.Conn }
-
-func (p plainStream) Read(b []byte) (int, error)  { return p.c.Read(b) }
-func (p plainStream) Write(b []byte) (int, error) { return p.c.Write(b) }
-func (p plainStream) Close() error                { return p.c.Close() }
 
 func (b *dbusBus) Close() { b.c.Close() }
 
