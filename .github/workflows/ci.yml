@@ -506,6 +506,25 @@ jobs:
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/install-root.txt"; then echo "::error::a checker units root test skipped"; exit 1; fi
+      # The policy check's watches on a real systemd (AGENT-LINUX-RUNTIME §2,
+      # §11.4 "What the watches don't see"): one path unit for each watched
+      # path, so that with most of those paths absent a replaced helper (a
+      # rename and a rewrite), /etc/subgid renamed over and rewritten,
+      # `sed -i` on /etc/nsswitch.conf, a user removed with its subgid range
+      # and a retargeted alternatives link each start the service, a burst of
+      # 300 changes leaves every watch unit active, and an upgrade removes the
+      # single path unit of earlier builds. The step fails unless each of
+      # them passed (not skipped).
+      - name: policy-check watches as root, on the real systemd
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/install-watch.test" ./internal/install
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/install-watch.test" -test.run '^TestRootPolicyWatch' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/install-watch-root.txt"
+          for t in TestRootPolicyWatchEveryChangeStartsThePass TestRootPolicyWatchRetargetedAlternativesLink TestRootPolicyWatchBurstLeavesEveryUnitActive TestRootPolicyWatchNamesAreSystemdsAndWatchTheirPath TestRootPolicyWatchUpgradeRemovesTheSingleUnit; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-watch-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          if grep -- '--- SKIP' "$RUNNER_TEMP/install-watch-root.txt"; then echo "::error::a policy-check watch root test skipped"; exit 1; fi
       # The connector's data key on Linux (AGENT-PLAN A5.6, part 2): the real
       # units loading a key sealed by systemd-creds to the host key, the
       # elevated pair's and forget's key steps with the real uid drop of
