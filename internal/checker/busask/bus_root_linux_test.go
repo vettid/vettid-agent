@@ -35,6 +35,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/checker"
+	"github.com/vettid/vettid-agent/internal/install"
 )
 
 // TestMain makes this test binary the checker's waiting program when the
@@ -87,14 +88,25 @@ func inUnit(t *testing.T) bool {
 // the waiting child sets for itself runs where the checker has not set it.
 func inUnitWith(t *testing.T, prop string) bool {
 	t.Helper()
+	return inUnitProps(t, prop)
+}
+
+// inUnitProps is inUnit with the unit's properties given.
+func inUnitProps(t *testing.T, props ...string) bool {
+	t.Helper()
 	if os.Getenv("VETTID_TEST_CHECKER_IN_UNIT") == "1" {
 		return false
 	}
-	args := []string{"--pipe", "--wait", "--collect", "--quiet", "-p", prop,
-		"-E", "VETTID_TEST_CHECKER_IN_UNIT=1", "-E", "VETTID_TEST_LINUX_ROOT=1",
-		"-E", "VETTID_TEST_CHECKER_MEMBER=" + os.Getenv("VETTID_TEST_CHECKER_MEMBER"),
-		"-E", "VETTID_TEST_CHECKER_TIMING=" + os.Getenv("VETTID_TEST_CHECKER_TIMING"),
-		os.Args[0], "-test.run", "^" + t.Name() + "$", "-test.v", "-test.timeout", "180s"}
+	args := []string{"--pipe", "--wait", "--collect", "--quiet"}
+	for _, p := range props {
+		args = append(args, "-p", p)
+	}
+	args = append(args, "-E", "VETTID_TEST_CHECKER_IN_UNIT=1", "-E", "VETTID_TEST_LINUX_ROOT=1")
+	for _, k := range []string{"VETTID_TEST_CHECKER_MEMBER", "VETTID_TEST_CHECKER_TIMING",
+		"VETTID_TEST_CHECKER_SESSIONS", "VETTID_TEST_CHECKER_PASSES"} {
+		args = append(args, "-E", k+"="+os.Getenv(k))
+	}
+	args = append(args, os.Args[0], "-test.run", "^"+t.Name()+"$", "-test.v", "-test.timeout", "55m")
 	if testing.CoverMode() != "" {
 		t.Skip("not under coverage")
 	}
@@ -104,6 +116,40 @@ func inUnitWith(t *testing.T, prop string) bool {
 		t.Fatalf("the test in its own unit: %v", err)
 	}
 	return true
+}
+
+// checkerUnitProps are the properties of the checker oneshot's real unit
+// (install.CheckerServiceText), taken from that function so that the two stay
+// in step: every [Service] line but Type and ExecStart. The unit's own
+// ReadWritePaths (the pairing's folder) is replaced by what the tests write
+// to: the folders the rig makes its program and scratch files in
+// (/usr/local/libexec and /run) and, for the tests that add a polkit rule or
+// action, /etc/polkit-1/rules.d and /usr/share/polkit-1/actions. Nothing else
+// is loosened.
+func checkerUnitProps() []string {
+	var props []string
+	in := false
+	for _, ln := range strings.Split(install.CheckerServiceText("test"), "\n") {
+		switch {
+		case ln == "[Service]":
+			in = true
+		case strings.HasPrefix(ln, "["):
+			in = false
+		case in && ln != "" && !strings.HasPrefix(ln, "Type=") && !strings.HasPrefix(ln, "ExecStart=") && !strings.HasPrefix(ln, "ReadWritePaths="):
+			props = append(props, ln)
+		}
+	}
+	return append(props, "ReadWritePaths=/usr/local/libexec /run -/etc/polkit-1/rules.d -/usr/share/polkit-1/actions")
+}
+
+// inCheckerUnit runs the test again in a transient unit with the checker
+// oneshot's own sandbox and capability set, in the default service domain
+// (no SELinuxContext). The test binary must be where a private /tmp does not
+// hide it (/usr/local/sbin). It reports true in the outer run, which has then
+// passed or failed the test.
+func inCheckerUnit(t *testing.T) bool {
+	t.Helper()
+	return inUnitProps(t, checkerUnitProps()...)
 }
 
 func realAsker(ctx context.Context) *BusAsker {
@@ -951,5 +997,31 @@ func TestRootUserManagerPID(t *testing.T) {
 	cancel()
 	if pid, err := UserManagerPID(ctx, uint32(uid)); err == nil {
 		t.Errorf("a pid %d under an ended context", pid)
+	}
+}
+
+// The waiting child of the no-session subject is accepted in the checker
+// oneshot's own unit, and a full pass there is clear: the child's program
+// file is not compared, which needed CAP_SYS_PTRACE (the unit has none).
+func TestRootStartWaiterAndPassInCheckerUnit(t *testing.T) {
+	u := testMember(t)
+	if inCheckerUnit(t) {
+		return
+	}
+	uid := uidOf(t, u)
+	w, err := NewHost().StartWaiter(uid, 3*time.Second)
+	if err != nil {
+		t.Fatalf("the waiting child in the checker's unit: %v", err)
+	}
+	if !w.Alive() || !w.Placed() {
+		t.Error("the child is not alive in the checker's own cgroup")
+	}
+	w.Close()
+	a := realAsker(context.Background())
+	defer a.Close()
+	got := a.Ask(a.Ctx, uid)
+	t.Logf("%+v", got)
+	if got.Result != checker.ResultClear || len(got.NotChecked) != 0 || len(got.Reasons) != 0 {
+		t.Errorf("a pass in the checker's unit: %+v", got)
 	}
 }

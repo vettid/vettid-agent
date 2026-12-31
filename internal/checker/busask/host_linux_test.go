@@ -205,7 +205,6 @@ func TestWaiterOK(t *testing.T) {
 		"NoNewPrivs missing": func(w *waiterFS) { w.nnp = "" },
 		"a capability":       func(w *waiterFS) { w.capEff = "0000000000000001" },
 		"another uid":        func(w *waiterFS) { w.uids = "1000\t1000\t0\t1000" },
-		"another program":    func(w *waiterFS) { w.exeIsOther = true },
 		"in a session":       func(w *waiterFS) { w.childCgroup = "0::/user.slice/user-1000.slice/session-3.scope\n" },
 		"in the user manager": func(w *waiterFS) {
 			w.childCgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n"
@@ -220,6 +219,13 @@ func TestWaiterOK(t *testing.T) {
 		if w.host(t).waiterOK(40, 1000) {
 			t.Errorf("%s: the child is accepted", name)
 		}
+	}
+	// the program is not compared: another program in the same place is
+	// accepted (it would need CAP_SYS_PTRACE; see waiterOK)
+	other := goodWaiterFS()
+	other.exeIsOther = true
+	if !other.host(t).waiterOK(40, 1000) {
+		t.Error("a child running another program is refused")
 	}
 	// the child's cgroup read later, as Placed does it
 	h := goodWaiterFS().host(t)

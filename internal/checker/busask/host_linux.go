@@ -331,7 +331,19 @@ func (h *SysHost) inOwnCgroup(pid int) bool {
 	return a != "" && a == b
 }
 
-// waiterOK confirms the child itself (§11.5).
+// waiterOK confirms the child itself (§11.5): its uids, NoNewPrivs,
+// capabilities, that it is in no session and that it is in the checker's own
+// cgroup.
+//
+// The program it runs is not compared with the checker's own (its
+// /proc/<pid>/exe against /proc/self/exe), and must not be put back: another
+// uid's exe link can be read only with CAP_SYS_PTRACE, which the checker's
+// unit does not have (AGENT-LINUX-CHECKER §7), and AGENT-LINUX-RUNTIME §11.4
+// judged that capability more risk than it takes away. The child is the
+// checker's own, started by it, and is not reaped until Close, so its pid
+// can't become another process. A program the member made it run instead is
+// the member's own process, in the checker's cgroup, as for the manager
+// subject's process (§11.4 "The hop as built", 0.1.13).
 func (h *SysHost) waiterOK(pid int, uid uint32) bool {
 	stb, err := h.readProc(pid, "status")
 	if err != nil {
@@ -358,7 +370,5 @@ func (h *SysHost) waiterOK(pid int, uid uint32) bool {
 	if !h.inOwnCgroup(pid) {
 		return false // moved into a unit or scope of the member's
 	}
-	exe, err1 := os.Stat(fmt.Sprintf("%s/%d/exe", h.proc(), pid))
-	self, err2 := os.Stat(h.proc() + "/self/exe")
-	return err1 == nil && err2 == nil && os.SameFile(exe, self)
+	return true
 }
