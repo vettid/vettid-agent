@@ -140,10 +140,15 @@ func newHopRig(t *testing.T, linger bool) *hopRig {
 // manager may be answering its last call.
 func listUnits(t *testing.T, args []string, prefix string) []string {
 	t.Helper()
+	return listUnitsWith(t, "systemctl", args, prefix)
+}
+
+func listUnitsWith(t *testing.T, name string, args []string, prefix string) []string {
+	t.Helper()
 	var out []byte
 	var err error
 	for i := 0; i < 2; i++ {
-		out, err = exec.Command("systemctl", append(args, "list-units", "--all", "--no-legend", "--plain", prefix+"*")...).CombinedOutput()
+		out, err = exec.Command(name, append(args, "list-units", "--all", "--no-legend", "--plain", prefix+"*")...).CombinedOutput()
 		if err == nil {
 			break
 		}
@@ -173,7 +178,7 @@ func unitNames(l []string) []string {
 // their states.
 func (r *hopRig) userUnitsState(t *testing.T) []string {
 	t.Helper()
-	return listUnits(t, []string{"--machine=" + r.u.Username + "@.host", "--user"}, "vettid-checker-")
+	return listUnitsWith(t, "setpriv", r.userCmd(), "vettid-checker-")
 }
 
 // userUnits lists their names.
@@ -189,9 +194,18 @@ func systemUnitsState(t *testing.T) []string {
 
 func systemUnits(t *testing.T) []string { t.Helper(); return unitNames(systemUnitsState(t)) }
 
+// userCmd is setpriv's arguments up to the systemctl's own: as the member, with
+// its bus, with no PAM session.
+func (r *hopRig) userCmd() []string {
+	return []string{"--reuid=" + r.u.Uid, "--regid=" + r.u.Gid, "--clear-groups", "env", "XDG_RUNTIME_DIR=/run/user/" + r.u.Uid,
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + r.u.Uid + "/bus", "systemctl", "--user"}
+}
+
 // userSystemctl runs systemctl --user against the member's own manager.
 func (r *hopRig) userSystemctl(args ...string) (string, error) {
-	out, err := exec.Command("systemctl", append([]string{"--machine=" + r.u.Username + "@.host", "--user"}, args...)...).CombinedOutput()
+	// As the member through its own bus, with no PAM session (a --machine call
+	// opens one, and is not possible from a service domain under SELinux).
+	out, err := exec.Command("setpriv", append(r.userCmd(), args...)...).CombinedOutput()
 	return string(out), err
 }
 
