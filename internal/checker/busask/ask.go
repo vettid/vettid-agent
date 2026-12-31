@@ -10,8 +10,10 @@ package busask
 // "not checked", never a pass.
 //
 // The member's service-manager subject (a transient unit of its
-// user@<uid>.service, §11.4) is NOT asked here: it belongs to the
-// policy-check oneshot, which is not built yet.
+// user@<uid>.service, §11.4) is asked only where the caller sets
+// BusAsker.ManagerSubject: the policy-check oneshot, `install` and the
+// elevated `status`, none of which is wired to it yet (the oneshot's unit
+// can't reach the bus; §11.4, "Open: the caller").
 
 import (
 	"context"
@@ -209,6 +211,16 @@ type BusAsker struct {
 	// Between is called after the questions and before the second read of
 	// the sessions (tests open a session here).
 	Between func()
+	// ManagerSubject asks the member's service-manager subject too
+	// (AGENT-LINUX-RUNTIME §11.4): a process of a transient unit of
+	// user@<uid>.service, reached by a hop (Host.StartManagerHop). Off by
+	// default. The policy-check oneshot, `install` and the elevated `status`
+	// are the callers that turn it on; no caller does yet.
+	ManagerSubject bool
+
+	// displayRetried: the questions were already asked again once because
+	// the member's display session changed during them.
+	displayRetried bool
 
 	call   context.Context // Ask's own, while it runs
 	mu     sync.Mutex
@@ -394,6 +406,7 @@ func (a *BusAsker) Ask(ctx context.Context, uid uint32) checker.Answer {
 	if err != nil {
 		return notCheckedAnswer(verStr, checker.CodeConditions)
 	}
+	a.displayRetried = false
 	attempts := a.Attempts
 	if attempts <= 0 {
 		attempts = 3
@@ -552,6 +565,8 @@ type subj struct {
 	sub    Subject
 	proc   Proc
 	sessID string // "" for the no-session subject
+	// borrowed: the pidfd belongs to the hop, which closes it.
+	borrowed bool
 }
 
 // attempt is one round of §3.2 step 3 and §6's before and after. again
@@ -585,7 +600,7 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 	var subs []*subj
 	defer func() {
 		for _, s := range subs {
-			if s.sub.Pidfd != nil {
+			if s.sub.Pidfd != nil && !s.borrowed {
 				s.sub.Pidfd.Close()
 			}
 		}
@@ -639,6 +654,16 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 		}
 	}
 
+	// The service manager's subject (§11.4), where the caller asks for it:
+	// always the last one asked.
+	var mgr *mgrSubj
+	if a.ManagerSubject {
+		if mgr = a.startManager(b, uid, ver, before, &codes); mgr != nil {
+			defer mgr.hop.Close()
+			subs = append(subs, mgr.sb)
+		}
+	}
+
 	answers, qcodes := a.question(b, actions, subs)
 	for _, c := range qcodes {
 		codes.add(c)
@@ -668,7 +693,132 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 			return checker.Answer{}, true // another process, or none, for that session now
 		}
 	}
+	if mgr != nil {
+		keep, retry := a.managerAfter(b, uid, mgr, &codes)
+		if retry {
+			return checker.Answer{}, true
+		}
+		if !keep {
+			subs, answers = subs[:len(subs)-1], answers[:len(answers)-1]
+		}
+	}
 	return a.judge(actions, subs, answers, conds, &codes), false
+}
+
+// managerHopBound is the longest the hop to the member's manager may take
+// (the hop's own bound, HopBound), within what is left of the budget.
+const managerHopBound = 10 * time.Second
+
+// mgrSubj is the service manager's subject as it was before the questions.
+type mgrSubj struct {
+	hop  *ManagerHop
+	sb   *subj
+	disp string // the member's display session then ("" for none)
+}
+
+// hopProcOK is the check of the hop's process, before and after the question: it
+// is the process the hop named (the same start time), the member's in all
+// four uids, in the waiting unit's own cgroup, in no logind session, and its
+// pidfd has not ended.
+func hopProcOK(h *ManagerHop, f HopFacts) bool {
+	return !f.Ended && f.Start == h.Proc.Start && f.Cgroup != "" && f.Cgroup == h.Cgroup && f.Uids && f.Session == ""
+}
+
+// displayKind is the kind polkitd judges the manager's processes by
+// (§11.4): the display session's, or allow_any when the member is signed in
+// nowhere (no session, no display). A display session that is not among the
+// member's sessions, or no display with sessions, is Either: polkitd's own
+// lookup may differ from logind's property (chosen; not in the spec).
+func displayKind(disp string, sessions []session) admincheck.Kind {
+	if disp == "" && len(sessions) == 0 {
+		return admincheck.NoSession
+	}
+	for _, s := range sessions {
+		if s.ID == disp {
+			return s.Kind
+		}
+	}
+	return admincheck.Either
+}
+
+// startManager makes the hop, confirms its process through the pidfd (the
+// cgroup, the uids, NoNewPrivs 0 between two readings of the start time, no
+// session) and reads the display session, all before the question
+// (§11.4). nil is no subject: ErrNoManager is not a failure, anything else
+// is CodeHopSubject with the hop's own code, and the other subjects stand.
+func (a *BusAsker) startManager(b Bus, uid uint32, ver int, before []session, codes *codeSet) *mgrSubj {
+	bound := min(managerHopBound, a.left())
+	if bound <= 0 {
+		codes.add(checker.CodeHopSubject)
+		codes.add(checker.CodeHopTime)
+		return nil
+	}
+	hop, err := a.Host.StartManagerHop(uid, bound)
+	if errors.Is(err, ErrNoManager) {
+		return nil
+	}
+	if err != nil || hop == nil {
+		codes.add(checker.CodeHopSubject)
+		if c := HopCode(err); c != "" {
+			codes.add(c)
+		}
+		if hop != nil && hop.Close != nil {
+			hop.Close()
+		}
+		return nil
+	}
+	fail := func() *mgrSubj {
+		codes.add(checker.CodeHopSubject)
+		if hop.Close != nil {
+			hop.Close()
+		}
+		return nil
+	}
+	if hop.Pidfd == nil || hop.Close == nil {
+		return fail()
+	}
+	f, err := a.Host.ReadHop(hop, uid)
+	if err != nil || !hopProcOK(hop, f) || !f.Known || f.NoNewPrivs {
+		return fail()
+	}
+	disp, err := b.UserDisplay(a.ctx(), uid)
+	if err != nil || !okString(disp) {
+		return fail()
+	}
+	sb := &subj{name: "service manager", kind: displayKind(disp, before), proc: hop.Proc, borrowed: true,
+		sub: Subject{PID: hop.Proc.PID, Start: hop.Proc.Start, UID: uid}}
+	if ver >= PidfdPolkit {
+		sb.sub.Pidfd = hop.Pidfd
+	}
+	return &mgrSubj{hop: hop, sb: sb, disp: disp}
+}
+
+// managerAfter is the check after the question (§11.4): the pidfd has not
+// ended, the same start time, cgroup and uids, still in no session, and the
+// display session is the one read before. keep says the answers stand.
+// retry says the display session changed and the whole attempt is asked
+// again; that happens once, and then the subject is "could not check" with
+// the other subjects' answers standing.
+func (a *BusAsker) managerAfter(b Bus, uid uint32, m *mgrSubj, codes *codeSet) (keep, retry bool) {
+	f, err := a.Host.ReadHop(m.hop, uid)
+	if err != nil || !hopProcOK(m.hop, f) {
+		codes.add(checker.CodeHopSubject)
+		return false, false
+	}
+	disp, err := b.UserDisplay(a.ctx(), uid)
+	if err != nil || !okString(disp) {
+		codes.add(checker.CodeHopSubject)
+		return false, false
+	}
+	if disp != m.disp {
+		if !a.displayRetried {
+			a.displayRetried = true
+			return false, true
+		}
+		codes.add(checker.CodeHopSubject)
+		return false, false
+	}
+	return true, false
 }
 
 // readyBound is the longest the checker waits for its child to say it is

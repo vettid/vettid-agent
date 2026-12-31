@@ -1,0 +1,339 @@
+package busask
+
+// The member's service-manager subject (AGENT-LINUX-RUNTIME §11.4): the
+// hop's process, confirmed before and after the question, judged by the
+// display session's kind.
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/checker"
+)
+
+const hopPID = 950
+
+// grantsHop grants every action to the hop's process alone: if its answers
+// stand, the member is an administrator (the stock actions ask for a
+// password for every kind).
+func grantsHop(s Subject, _ string) (CheckReply, error) {
+	return CheckReply{Authorized: s.PID == hopPID, Challenge: s.PID != hopPID}, nil
+}
+
+func managerEnv() (*fakeBus, *fakeHost, *BusAsker) {
+	b, h := newBus(), newHost()
+	h.hopProc = Proc{PID: hopPID, Start: 88}
+	b.check = grantsHop
+	a := asker(b, h)
+	a.ManagerSubject = true
+	return b, h, a
+}
+
+// Off unless the caller turns it on: nothing is started or asked.
+func TestManagerSubjectIsOffByDefault(t *testing.T) {
+	b, h := newBus(), newHost()
+	h.hopProc = Proc{PID: hopPID, Start: 88}
+	if got := asker(b, h).Ask(context.Background(), member); got.Result != checker.ResultClear {
+		t.Fatalf("%+v", got)
+	}
+	if h.hopStarted != 0 || slices.Contains(names(b), "950") {
+		t.Errorf("started %d, asked %v", h.hopStarted, names(b))
+	}
+}
+
+// On: it is asked as a pidfd on polkit 124, by pid, start time and uid on
+// 123, as the last subject, and the hop is closed.
+func TestManagerSubjectIsAsked(t *testing.T) {
+	for _, ver := range []string{"124", "123"} {
+		b, h, a := managerEnv()
+		b.version = ver
+		b.check = refuseAll
+		if got := a.Ask(context.Background(), member); got.Result != checker.ResultClear {
+			t.Fatalf("%s: %+v", ver, got)
+		}
+		if !slices.Equal(names(b), []string{"900", "950"}) || h.hopStarted != 1 || h.hopClosed != 1 {
+			t.Errorf("%s: asked %v, started %d, closed %d", ver, names(b), h.hopStarted, h.hopClosed)
+		}
+		for _, s := range b.checkSeen {
+			if s.PID != hopPID {
+				continue
+			}
+			if (ver == "124") != (s.Pidfd != nil) || s.Start != 88 || s.UID != member {
+				t.Errorf("%s: subject %+v", ver, s)
+			}
+		}
+		if h.hopBound <= 0 || h.hopBound > managerHopBound {
+			t.Errorf("bound %v", h.hopBound)
+		}
+	}
+}
+
+// Each check of the hop's process, before and after the question: a failed
+// one discards the subject (its grant does not make the member an
+// administrator), gives CodeHopSubject alone, and the other subjects stand.
+func TestManagerSubjectChecks(t *testing.T) {
+	good := goodHopFacts(Proc{PID: hopPID, Start: 88})
+	type c struct {
+		name   string
+		mut    func(*HopFacts)
+		before bool // the check is made before the question too
+		asked  bool // before the question: the subject is asked at all
+	}
+	for _, tc := range []c{
+		{"a pid reused (another start time)", func(f *HopFacts) { f.Start++ }, true, false},
+		{"another live process of the member (its cgroup)", func(f *HopFacts) {
+			f.Cgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/other.service"
+		}, true, false},
+		{"no cgroup", func(f *HopFacts) { f.Cgroup = "" }, true, false},
+		{"another user's process (its uids)", func(f *HopFacts) { f.Uids = false }, true, false},
+		{"in a session", func(f *HopFacts) { f.Session = "2" }, true, false},
+		{"the pidfd ended", func(f *HopFacts) { f.Ended = true }, true, false},
+	} {
+		for _, when := range []int{0, 1} { // the reading before, and after
+			b, h, a := managerEnv()
+			h.hopRead = func(n int) (HopFacts, error) {
+				f := good
+				if n == when {
+					tc.mut(&f)
+				}
+				return f, nil
+			}
+			got := a.Ask(context.Background(), member)
+			if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) {
+				t.Errorf("%s, reading %d: %+v", tc.name, when, got)
+			}
+			if asked := slices.Contains(names(b), "950"); asked != (when == 1) {
+				t.Errorf("%s, reading %d: asked %v", tc.name, when, names(b))
+			}
+			if h.hopClosed != 1 {
+				t.Errorf("%s, reading %d: closed %d", tc.name, when, h.hopClosed)
+			}
+		}
+	}
+	// NoNewPrivs 1, or no such line, before the question
+	for name, mut := range map[string]func(*HopFacts){
+		"NoNewPrivs 1":       func(f *HopFacts) { f.NoNewPrivs = true },
+		"no NoNewPrivs line": func(f *HopFacts) { f.Known = false },
+	} {
+		b, h, a := managerEnv()
+		h.hopRead = func(n int) (HopFacts, error) {
+			f := good
+			mut(&f)
+			return f, nil
+		}
+		got := a.Ask(context.Background(), member)
+		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) || slices.Contains(names(b), "950") {
+			t.Errorf("%s: %+v, asked %v", name, got, names(b))
+		}
+	}
+	// a reading that fails, before and after
+	for _, when := range []int{0, 1} {
+		_, h, a := managerEnv()
+		h.hopRead = func(n int) (HopFacts, error) {
+			if n == when {
+				return HopFacts{}, errors.New("not the process meant")
+			}
+			return good, nil
+		}
+		got := a.Ask(context.Background(), member)
+		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) {
+			t.Errorf("an unreadable process, reading %d: %+v", when, got)
+		}
+	}
+}
+
+// With every check passed, the grant stands: the subject is really judged.
+func TestManagerSubjectIsJudged(t *testing.T) {
+	_, _, a := managerEnv()
+	got := a.Ask(context.Background(), member)
+	if got.Result != checker.ResultAdmin || len(got.Reasons) == 0 {
+		t.Errorf("%+v", got)
+	}
+}
+
+// A failure of the subject, the hop's own or not, gives its code alone (with
+// the hop's when it has one), and the other subjects' answers stand.
+func TestManagerSubjectFailureLeavesTheOthers(t *testing.T) {
+	b, h, a := managerEnv()
+	h.hopErr = &HopError{Code: checker.CodeHopPid}
+	// the no-session waiter's grant stands even with the manager subject lost
+	b.check = func(s Subject, _ string) (CheckReply, error) { return CheckReply{Authorized: s.PID == 900}, nil }
+	got := a.Ask(context.Background(), member)
+	if got.Result != checker.ResultAdmin {
+		t.Errorf("%+v", got)
+	}
+	// and with nothing granted, the result is not checked, with the codes
+	// of the subject alone: its own and the hop's
+	for name, c := range map[string]struct {
+		err  error
+		want []string
+	}{
+		"a hop code":    {&HopError{Code: checker.CodeHopTime}, []string{checker.CodeHopSubject, checker.CodeHopTime}},
+		"no hop code":   {errors.New("x"), []string{checker.CodeHopSubject}},
+		"a wrapped hop": {errors.Join(errors.New("x"), &HopError{Code: checker.CodeHop}), []string{checker.CodeHopSubject, checker.CodeHop}},
+	} {
+		b, h, a := managerEnv()
+		b.check = refuseAll
+		h.hopErr = c.err
+		got := a.Ask(context.Background(), member)
+		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, c.want) || len(b.checkSeen) != len(stockActions) {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+// No manager: the subject is absent, which is no failure, and the others
+// are judged as before.
+func TestManagerSubjectAbsent(t *testing.T) {
+	b, h, a := managerEnv()
+	h.hopErr = ErrNoManager
+	b.check = refuseAll
+	got := a.Ask(context.Background(), member)
+	if got.Result != checker.ResultClear || len(got.NotChecked) != 0 || !slices.Equal(names(b), []string{"900"}) {
+		t.Errorf("%+v, asked %v", got, names(b))
+	}
+	b, h, a = managerEnv()
+	h.hopErr = ErrNoManager
+	b.check = func(s Subject, _ string) (CheckReply, error) { return CheckReply{Authorized: s.PID == 900}, nil }
+	if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
+		t.Errorf("%+v", got)
+	}
+}
+
+// The display session changing during the question asks the whole attempt
+// again once; the second change is "could not check" for the subject, and
+// the other subjects stand.
+func TestManagerDisplayChangedDuringTheQuestion(t *testing.T) {
+	// changes once: the second attempt is stable and its grant stands
+	b, h, a := managerEnv()
+	b.display = func(n int) (string, error) { return [...]string{"", "c9", "c9", "c9"}[min(n, 3)], nil }
+	got := a.Ask(context.Background(), member)
+	if got.Result != checker.ResultAdmin || h.hopStarted != 2 || h.hopClosed != 2 {
+		t.Errorf("once: %+v, started %d, closed %d", got, h.hopStarted, h.hopClosed)
+	}
+	// changes twice: not checked, once asked again
+	b, h, a = managerEnv()
+	b.display = func(n int) (string, error) { return [...]string{"", "c8", "c8", "c9"}[min(n, 3)], nil }
+	got = a.Ask(context.Background(), member)
+	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) || h.hopStarted != 2 {
+		t.Errorf("twice: %+v, started %d", got, h.hopStarted)
+	}
+	// and the others' grants stand
+	b, h, a = managerEnv()
+	b.display = func(n int) (string, error) { return [...]string{"", "c8", "c8", "c9"}[min(n, 3)], nil }
+	b.check = func(s Subject, _ string) (CheckReply, error) { return CheckReply{Authorized: s.PID == 900}, nil }
+	if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
+		t.Errorf("others: %+v", got)
+	}
+	// a display session that can't be read, before or after
+	for _, when := range []int{0, 1} {
+		b, _, a := managerEnv()
+		b.display = func(n int) (string, error) {
+			if n == when {
+				return "", ErrBadReply
+			}
+			return "", nil
+		}
+		got := a.Ask(context.Background(), member)
+		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) {
+			t.Errorf("unreadable display, read %d: %+v", when, got)
+		}
+	}
+	// the retry is for this Ask alone
+	b, h, a = managerEnv()
+	b.display = func(n int) (string, error) { return [...]string{"", "c8", "c8", "c8"}[min(n, 3)], nil }
+	a.Ask(context.Background(), member)
+	b.displayCall = 0
+	got = a.Ask(context.Background(), member)
+	if got.Result != checker.ResultAdmin {
+		t.Errorf("the second Ask: %+v", got)
+	}
+}
+
+// Judged by the display session's kind, or allow_any when signed in
+// nowhere.
+func TestManagerSubjectKind(t *testing.T) {
+	acts := map[string]admincheck.Action{
+		// yes for the active session's kind, an administrator's for the others
+		"org.example.x": {ID: "org.example.x", Any: admincheck.AuthAdmin, Inactive: admincheck.AuthAdmin, Active: admincheck.Yes},
+	}
+	run := func(sessions []Session, display string) checker.Answer {
+		b, h, a := managerEnv()
+		b.actions = acts
+		b.sessions = func(int) ([]Session, error) { return sessions, nil }
+		b.userActive = true
+		b.display = func(int) (string, error) { return display, nil }
+		h.procs = map[string]Proc{"2": {PID: 611, Start: 1}}
+		b.check = func(s Subject, _ string) (CheckReply, error) { return CheckReply{Authorized: s.PID == hopPID}, nil }
+		return a.Ask(context.Background(), member)
+	}
+	// signed in nowhere: allow_any, and the grant is a refusal
+	if got := run(nil, ""); got.Result != checker.ResultAdmin {
+		t.Errorf("nowhere: %+v", got)
+	}
+	// the display session is local and active: allow_active is yes, so the
+	// grant is expected
+	if got := run([]Session{sess("2", "seat0")}, "2"); got.Result != checker.ResultClear {
+		t.Errorf("the display session is active: %+v", got)
+	}
+	// the display session is not local: allow_any
+	if got := run([]Session{sess("2", "")}, "2"); got.Result != checker.ResultAdmin {
+		t.Errorf("the display session is remote: %+v", got)
+	}
+	// no display with sessions, and a display not among the sessions, are
+	// either: refused if any of the kinds would refuse
+	if got := run([]Session{sess("2", "seat0")}, ""); got.Result != checker.ResultAdmin {
+		t.Errorf("no display with a session: %+v", got)
+	}
+	if got := run([]Session{sess("2", "seat0")}, "9"); got.Result != checker.ResultAdmin {
+		t.Errorf("a display that is not a session: %+v", got)
+	}
+}
+
+func TestDisplayKind(t *testing.T) {
+	two := []session{{ID: "2", Kind: admincheck.Active}, {ID: "c1", Kind: admincheck.NoSession}}
+	for _, c := range []struct {
+		disp string
+		in   []session
+		want admincheck.Kind
+	}{
+		{"", nil, admincheck.NoSession},
+		{"2", two, admincheck.Active},
+		{"c1", two, admincheck.NoSession},
+		{"", two, admincheck.Either},
+		{"7", two, admincheck.Either},
+		{"7", nil, admincheck.Either},
+	} {
+		if got := displayKind(c.disp, c.in); got != c.want {
+			t.Errorf("%q in %v: %v, want %v", c.disp, c.in, got, c.want)
+		}
+	}
+}
+
+// The hop is closed on every path, and the subject's pidfd is the hop's
+// own, not one the asker opens.
+func TestManagerHopIsClosedOnEveryPath(t *testing.T) {
+	b, h, a := managerEnv()
+	b.actionsErr = errors.New("x") // fails before the hop is made
+	a.Ask(context.Background(), member)
+	if h.hopStarted != 0 {
+		t.Errorf("started %d", h.hopStarted)
+	}
+	b, h, a = managerEnv()
+	b.sessions = func(n int) ([]Session, error) {
+		if n >= 1 {
+			return nil, errors.New("logind went away")
+		}
+		return nil, nil
+	}
+	got := a.Ask(context.Background(), member)
+	if got.Result != checker.ResultNotChecked || h.hopStarted != 1 || h.hopClosed != 1 {
+		t.Errorf("%+v, started %d, closed %d", got, h.hopStarted, h.hopClosed)
+	}
+	if slices.Contains(h.pidfdFor, hopPID) {
+		t.Error("the asker opened a second pidfd for the hop's process")
+	}
+}
