@@ -444,3 +444,98 @@ func TestFileIsOpenedWithoutBlocking(t *testing.T) {
 		t.Fatal("the look at a FIFO blocked")
 	}
 }
+
+// An account file is opened without blocking and only a regular file is read:
+// a FIFO that took its place does not hang the look at it.
+func TestAccountsAreOpenedWithoutBlocking(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "passwd")
+	if err := unix.Mkfifo(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan string, 1)
+	go func() { done <- acctsSig(p) }()
+	select {
+	case got := <-done:
+		if !strings.HasPrefix(got, "accounts-not-regular:") {
+			t.Errorf("%q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the look at a FIFO blocked")
+	}
+	l := Start()
+	defer l.Stop()
+	Accounts(p)
+	if len(l.Changed()) != 0 {
+		t.Errorf("%v", l.Changed())
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	write(t, p, "")
+	if len(l.Changed()) == 0 {
+		t.Error("a FIFO swapped for an empty file")
+	}
+}
+
+// An account file over the reader's limit is not read: it is known by its
+// size, inode and times, so a change of it is still seen.
+func TestAccountsOverTheLimitAreKnownByTheirStat(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "passwd")
+	line := "member:x:1000:1000:Name:/home/member:/bin/sh\n"
+	big := strings.Repeat(line, MaxAccounts/len(line)+2)
+	write(t, f, big)
+	if got := acctsSig(f); !strings.Contains(got, "stat:") || strings.Contains(got, "accounts:") {
+		t.Fatalf("%q", got)
+	}
+	l := Start()
+	defer l.Stop()
+	Accounts(f)
+	if len(l.Changed()) != 0 {
+		t.Fatalf("%v", l.Changed())
+	}
+	write(t, f, big+"x")
+	if got := l.Changed(); !slices.Equal(got, []string{f}) {
+		t.Errorf("a change of a file over the limit: %v", got)
+	}
+}
+
+// The mode, the owner and group, and the number of fields of a line are part
+// of what is noted of an account file; a real name still is not.
+func TestAccountsNoteModeOwnerAndFieldCount(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "passwd")
+	const base = "root:x:0:0:root:/root:/bin/sh\nmember:x:1000:1000:Old Name:/home/member:/bin/sh\n"
+	write(t, f, base)
+	l := Start()
+	defer l.Stop()
+	Accounts(f)
+	write(t, f, strings.Replace(base, "Old Name", "New Name", 1))
+	if got := l.Changed(); len(got) != 0 {
+		t.Fatalf("a real-name change: %v", got)
+	}
+	if err := os.Chmod(f, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Changed(); !slices.Equal(got, []string{f}) {
+		t.Errorf("a mode change: %v", got)
+	}
+	if err := os.Chmod(f, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write(t, f, base)
+	if got := l.Changed(); len(got) != 0 {
+		t.Fatalf("back as it was: %v", got)
+	}
+	write(t, f, strings.Replace(base, "/bin/sh\nmember", "/bin/sh:extra\nmember", 1))
+	if got := l.Changed(); !slices.Equal(got, []string{f}) {
+		t.Errorf("a field added to a line: %v", got)
+	}
+	if os.Geteuid() == 0 {
+		write(t, f, base)
+		if err := os.Chown(f, 0, 12345); err != nil {
+			t.Fatal(err)
+		}
+		if got := l.Changed(); !slices.Equal(got, []string{f}) {
+			t.Errorf("a group change: %v", got)
+		}
+	}
+}

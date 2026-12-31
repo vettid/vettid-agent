@@ -37,6 +37,11 @@ import (
 // the spec).
 const MaxHashed = 8 << 20
 
+// MaxAccounts is the largest account file that is read (the reader's own
+// limit, checker.MaxSubgid); a larger one is known by its size, inode and
+// times, as the reader refuses it.
+const MaxAccounts = 4 << 20
+
 // maxNames bounds a listing that is noted (chosen; not in the spec); a
 // listing that reaches it is cut, never the same twice, and so counts as
 // changed.
@@ -49,7 +54,7 @@ const (
 	kDir    kind = 'd' // the names in a folder
 	kEntry  kind = 'e' // the type of the entry, and a link's target; a folder's names are not read
 	kFollow kind = 'F' // as kFile, and where p is a link, the content of what it leads to
-	kAccts  kind = 'a' // an account file (passwd): each line's name, uid and gid only
+	kAccts  kind = 'a' // an account file (passwd): mode, owner, group, and each line's name, uid, gid and field count
 )
 
 type note struct {
@@ -99,10 +104,12 @@ func File(p string) { note1(kFile, p) }
 // not in the spec).
 func FollowFile(p string) { note1(kFollow, p) }
 
-// Accounts notes the account file at p, to be read, by each line's name, uid
-// and gid and nothing else: a member changing their own real name (chfn)
-// rewrites the file and is not a change of what was read (chosen; not in the
-// spec). A link is followed.
+// Accounts notes the account file at p, to be read, by the file's mode, owner
+// and group and each line's name, uid, gid and number of fields, and nothing
+// else: a member changing their own real name (chfn) rewrites the file and is
+// not a change of what was read (chosen; not in the spec). A link is followed.
+// The file is opened without blocking and only a regular file is read, up to
+// MaxAccounts.
 func Accounts(p string) { note1(kAccts, p) }
 
 // Dir notes the names of the folder at p, to be listed.
@@ -343,24 +350,44 @@ func dirSig(p string, follow bool) string {
 // uid and gid of each line (the fields after the password and the gecos are
 // not part of it).
 func acctsSig(p string) string {
-	b, err := os.ReadFile(p)
+	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return "absent"
 		}
 		return "accounts-unread:" + err.Error()
 	}
+	f := os.NewFile(uintptr(fd), p)
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return "accounts-unstatted"
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return "accounts-not-regular:" + strconv.FormatUint(uint64(st.Mode&unix.S_IFMT), 8)
+	}
+	meta := metaOf(&st) + "|"
+	if st.Size > MaxAccounts {
+		return meta + statSig(&st)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, MaxAccounts+1))
+	if err != nil {
+		return meta + "accounts-unread"
+	}
+	if len(b) > MaxAccounts {
+		return meta + statSig(&st)
+	}
 	h := sha256.New()
 	for _, ln := range strings.Split(string(b), "\n") {
 		if ln == "" || ln[0] == '#' {
 			continue
 		}
-		f := strings.Split(ln, ":")
-		if len(f) < 4 {
+		fl := strings.Split(ln, ":")
+		if len(fl) < 4 {
 			h.Write([]byte("?" + ln + "\n"))
 			continue
 		}
-		h.Write([]byte(f[0] + ":" + f[2] + ":" + f[3] + "\n"))
+		h.Write([]byte(fl[0] + ":" + fl[2] + ":" + fl[3] + ":" + strconv.Itoa(len(fl)) + "\n"))
 	}
-	return "accounts:" + hex.EncodeToString(h.Sum(nil))
+	return meta + "accounts:" + hex.EncodeToString(h.Sum(nil))
 }
