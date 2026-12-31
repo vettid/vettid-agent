@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -404,5 +405,42 @@ func TestAccountsIgnoreTheRealName(t *testing.T) {
 	write(t, f, "root:x:0:0:root:/root:/bin/sh\nother:x:1000:1000:Old Name:/home/member:/bin/sh\n")
 	if got := l.Changed(); !slices.Equal(got, []string{f}) {
 		t.Errorf("a name change: %v", got)
+	}
+}
+
+// The group alone is part of the signature (root only: a chgrp).
+func TestGroupIsPartOfTheSignature(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to change a group")
+	}
+	f := filepath.Join(t.TempDir(), "f")
+	write(t, f, "x")
+	l := Start()
+	defer l.Stop()
+	File(f)
+	if err := os.Chown(f, -1, 4321); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Changed(); !slices.Equal(got, []string{f}) {
+		t.Errorf("%v", got)
+	}
+}
+
+// A file that is opened is opened without blocking: a FIFO that took the
+// place of a file between the lookup and the open does not hang the look at it.
+func TestFileIsOpenedWithoutBlocking(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "p")
+	if err := unix.Mkfifo(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan string, 1)
+	go func() { done <- fileSig(p, false) }()
+	select {
+	case got := <-done:
+		if !strings.HasPrefix(got, "not-regular:") {
+			t.Errorf("%q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the look at a FIFO blocked")
 	}
 }

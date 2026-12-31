@@ -396,7 +396,6 @@ func (d *Dpkg) quiet() error {
 	}
 	f := os.NewFile(uintptr(ufd), "")
 	defer f.Close()
-	readlog.DirAt(ufd)
 	var st unix.Stat_t
 	if unix.Fstat(ufd, &st) != nil || st.Uid != d.Owner || st.Mode&0o022 != 0 {
 		return errUnread

@@ -4,6 +4,7 @@ package checker
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -54,6 +55,47 @@ func readerCases(t *testing.T) (cases []readerCase, reset func()) {
 	in := InputsUnder(root)
 
 	return []readerCase{
+		{"the userdb view's folders", func() {
+			must(os.MkdirAll(filepath.Join(root, "view/userdb"), 0o700))
+			old := viewRootUID
+			viewRootUID = uint32(os.Geteuid())
+			defer func() { viewRootUID = old }()
+			_ = checkUserdbView(filepath.Join(root, "view/userdb"))
+		}, func() { must(os.Chmod(filepath.Join(root, "view"), 0o755)) }, filepath.Join(root, "view")},
+		{"a listed userdb socket", func() {
+			must(os.MkdirAll(filepath.Join(root, "sock"), 0o755))
+			if l, err := net.Listen("unix", filepath.Join(root, "sock/io.systemd.DynamicUser")); err == nil { // read again by the next run: it is there
+				l.(*net.UnixListener).SetUnlinkOnClose(false)
+				defer l.Close()
+			}
+			_ = sawSocket(filepath.Join(root, "sock"), "io.systemd.DynamicUser", []string{"io.systemd.DynamicUser"})
+		}, func() {
+			must(os.Remove(filepath.Join(root, "sock/io.systemd.DynamicUser")))
+			must(os.WriteFile(filepath.Join(root, "sock/io.systemd.DynamicUser"), nil, 0o644))
+		}, filepath.Join(root, "sock/io.systemd.DynamicUser")},
+		{"a userdb entry that is identified", func() {
+			must(os.MkdirAll(filepath.Join(root, "ent"), 0o755))
+			if _, err := os.Lstat(filepath.Join(root, "ent/io.systemd.Other")); err != nil {
+				must(os.WriteFile(filepath.Join(root, "ent/io.systemd.Other"), nil, 0o644))
+			}
+			_ = entryIdentified(filepath.Join(root, "ent"), "io.systemd.Other")
+		}, func() {
+			must(os.Remove(filepath.Join(root, "ent/io.systemd.Other")))
+			must(os.Symlink("x", filepath.Join(root, "ent/io.systemd.Other")))
+		}, filepath.Join(root, "ent/io.systemd.Other")},
+		{"the presence of a path", func() { _ = presence(filepath.Join(root, "etc/maybe")) }, func() {
+			must(os.WriteFile(filepath.Join(root, "etc/maybe"), nil, 0o644))
+		}, filepath.Join(root, "etc/maybe")},
+		{"a polkit base folder", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() {
+			must(os.MkdirAll(in.Folders[1], 0o755)) // /run/polkit-1 under the root: not there at the read
+		}, in.Folders[1]},
+		{"a link in the rules folder", func() {
+			_ = os.Symlink("50.rules", filepath.Join(rules, "link.rules")) // read again by the next run
+			f, err := polkitscan.OSSource{}.OpenDir(rules)
+			must(err)
+			defer f.Close()
+			_, _ = f.ReadFile("link.rules", 1<<20)
+		}, func() { must(os.WriteFile(rule, []byte("// other\n"), 0o644)) }, rule},
 		{"the account file of the subgid scan", func() {
 			must(os.WriteFile(filepath.Join(root, "etc/subgid"), []byte("member:100000:65536\n"), 0o644))
 			_, _ = LoadSubgid(filepath.Join(root, "etc/subgid"), filepath.Join(root, "etc/passwd"), 1000)
@@ -134,6 +176,9 @@ func readerCases(t *testing.T) (cases []readerCase, reset func()) {
 			must(os.Rename(actions+"-x", actions))
 		}
 		_ = os.Remove(policy)
+		for _, d := range []string{"view", "sock", "ent", "etc/maybe", "run/polkit-1", "etc/polkit-1/rules.d/link.rules"} {
+			_ = os.RemoveAll(filepath.Join(root, d))
+		}
 		_ = os.RemoveAll(filepath.Join(root, "bin"))
 		_ = os.Remove(policy)
 		_ = os.RemoveAll(filepath.Join(root, "etc/userdb-real"))
@@ -262,6 +307,8 @@ func TestPackageCheckNotesItsRecords(t *testing.T) {
 	}{
 		{"a package's list", func(f *fakeSys) { f.write("/var/lib/dpkg/info/fw.list", "/changed\n") }, "/var/lib/dpkg/info/fw.list"},
 		{"the info folder's listing", func(f *fakeSys) { f.write("/var/lib/dpkg/info/new.list", "/x\n") }, "/var/lib/dpkg/info"},
+		{"the diversions file", func(f *fakeSys) { f.write("/var/lib/dpkg/diversions", "/x\n/y\nfw\n") }, "/var/lib/dpkg/diversions"},
+		{"a package's md5sums", func(f *fakeSys) { f.write("/var/lib/dpkg/info/fw.md5sums", "0  x\n") }, "/var/lib/dpkg/info/fw.md5sums"},
 		{"the status file", func(f *fakeSys) { f.write("/var/lib/dpkg/status", "Package: other\n") }, "/var/lib/dpkg/status"},
 		{"the policy file", func(f *fakeSys) { f.write(actionsDir+"/x.server.choice", "<changed/>") }, actionsDir + "/x.server.choice"},
 		{"a link in the actions folder", func(f *fakeSys) {
@@ -412,5 +459,43 @@ func TestSubgidScanIgnoresARealNameChange(t *testing.T) {
 	}
 	if got := l.Changed(); !slices.Contains(got, pw) {
 		t.Errorf("%v", got)
+	}
+}
+
+// pacman's reader notes the local database's listing and each package's
+// desc, files and mtree, so that a change made while the pass runs is seen at
+// its end.
+func TestPacmanNotesItsRecords(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(a *fakeArch, dir string)
+		want   string // below the package's folder, or "" for the local database
+	}{
+		{"the local database's listing", func(a *fakeArch, dir string) { a.fs.mkdir("var/lib/pacman/local/other-1") }, ""},
+		{"a package's files list", func(a *fakeArch, dir string) { put(a.t, filepath.Join(dir, "files"), "%FILES%\n/changed\n\n") }, "files"},
+		{"a package's desc", func(a *fakeArch, dir string) {
+			put(a.t, filepath.Join(dir, "desc"), "%NAME%\ngnome\n\n%VERSION%\n2\n\n")
+		}, "desc"},
+		{"a package's mtree", func(a *fakeArch, dir string) { put(a.t, filepath.Join(dir, "mtree"), "changed") }, "mtree"},
+	} {
+		a := newFakeArch(t)
+		a.install("gnome", "/usr/lib/h", "AAAA")
+		dir := filepath.Join(realPath(t, a.fs.root), a.dbRel, "local", "gnome-"+a.pkgs["gnome"].ver)
+		l := Start0(t)
+		if got := a.one("/usr/lib/h"); got.Status != PkgOK {
+			t.Fatalf("%s: %+v", c.name, got)
+		}
+		if got := l.Changed(); len(got) != 0 {
+			t.Fatalf("%s: changed before the change: %v", c.name, got)
+		}
+		c.change(a, dir)
+		want := filepath.Join(dir, c.want)
+		if c.want == "" {
+			want = filepath.Dir(dir)
+		}
+		if got := l.Changed(); !slices.Contains(got, want) {
+			t.Errorf("%s: %s is not among the changed: %v", c.name, want, got)
+		}
+		l.Stop()
 	}
 }
