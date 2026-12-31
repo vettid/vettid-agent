@@ -316,9 +316,9 @@ func TestNotRegularIsNotRead(t *testing.T) {
 	if err := os.Remove(p); err != nil {
 		t.Fatal(err)
 	}
-	write(t, p, "x")
+	write(t, p, "") // an empty file reads as a FIFO that has nothing in it
 	if len(l.Changed()) == 0 {
-		t.Error("a FIFO swapped for a file")
+		t.Error("a FIFO swapped for an empty file")
 	}
 }
 
