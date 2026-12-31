@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // The files of dpkg's database.
@@ -213,6 +215,7 @@ func (d *Dpkg) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntr
 		return nil, errUnread
 	}
 	f := os.NewFile(uintptr(dup), "")
+	readlog.DirAt(info)
 	names, err := f.Readdirnames(maxDpkgInfo + 1)
 	f.Close()
 	if err != nil || len(names) > maxDpkgInfo {
@@ -236,7 +239,7 @@ func (d *Dpkg) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntr
 		if !ok {
 			continue
 		}
-		b, err := ReadOwnedFileAt(info, n, maxDpkgList, d.Owner, -1, 0o644)
+		b, err := readRecordAt(info, n, maxDpkgList, d.Owner, -1, 0o644)
 		if err != nil {
 			return nil, errUnread
 		}
@@ -383,6 +386,7 @@ func (d *Dpkg) quiet() error {
 		return errUnread
 	}
 	defer unix.Close(dfd)
+	readlog.DirAtName(dfd, "updates") // noted before it is opened: an absent one that appears is a change
 	ufd, err := unix.Openat(dfd, "updates", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -429,7 +433,7 @@ func (d *Dpkg) readDiversions() (map[string]bool, error) {
 		return nil, errUnread
 	}
 	defer unix.Close(dfd)
-	b, err := ReadOwnedFileAt(dfd, "diversions", maxDpkgSums, d.Owner, -1, 0o644)
+	b, err := readRecordAt(dfd, "diversions", maxDpkgSums, d.Owner, -1, 0o644)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, nil
@@ -467,7 +471,7 @@ const ambiguousSum = "!"
 // with different sums has none for that path (ambiguousSum); a line that is not in the
 // format makes the file unreadable.
 func (d *Dpkg) readSums(info int, pkg string) (map[string]string, error) {
-	b, err := ReadOwnedFileAt(info, pkg+".md5sums", maxDpkgSums, d.Owner, -1, 0o644)
+	b, err := readRecordAt(info, pkg+".md5sums", maxDpkgSums, d.Owner, -1, 0o644)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, nil // no md5sums file at all: nil
@@ -606,7 +610,7 @@ func (d *Dpkg) readStatus() (map[string][]dpkgStatus, error) {
 		return nil, errUnread
 	}
 	defer unix.Close(dfd)
-	b, err := ReadOwnedFileAt(dfd, "status", maxDpkgStatus, d.Owner, -1, 0o644)
+	b, err := readRecordAt(dfd, "status", maxDpkgStatus, d.Owner, -1, 0o644)
 	if err != nil {
 		return nil, errUnread
 	}

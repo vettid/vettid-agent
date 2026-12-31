@@ -33,7 +33,12 @@ func HelperPrograms() []string {
 // policy check's path unit watches the folder where it is present.
 const AlternativesDir = "/etc/alternatives"
 
-// PolicyWatchUnit is the path unit's file, which the package check reads to
-// know that the unit watches AlternativesDir (install's UnitDir and
-// PolicyCheckPathUnit; a test keeps the two equal).
-const PolicyWatchUnit = "/etc/systemd/system/vettid-policycheck.path"
+// PolicyWatchUnit is the file of the template of the policy check's watches,
+// and AlternativesWatchLink the link that enables its instance for
+// AlternativesDir (install's UnitDir, PolicyCheckWatchTemplate and
+// PolicyCheckWatchUnit; a test keeps them equal). The package check reads them
+// to know that the folder is watched.
+const (
+	PolicyWatchUnit       = "/etc/systemd/system/vettid-policycheck-watch@.path"
+	AlternativesWatchLink = "/etc/systemd/system/paths.target.wants/vettid-policycheck-watch@etc-alternatives.path"
+)

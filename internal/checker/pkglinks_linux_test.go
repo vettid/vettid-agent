@@ -151,13 +151,14 @@ func TestJudgeLinksAlternativesNeedTheWatch(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	enableAltWatch(t, c)
 	for text, want := range map[string]bool{
-		"[Path]\nPathChanged=/etc/subgid\n":                              false,
-		"[Path]\nPathChanged=/etc/alternatives\n":                        true,
-		"[Path]\nPathChanged=/etc/alternatives2\n":                       false,
-		"[Path]\nPathChanged=/etc/alternatives/x\n":                      false,
-		"[Path]\n#PathChanged=/etc/alternatives\n":                       false,
-		"[Path]\nPathChanged=/etc/subgid\nPathChanged=/etc/alternatives": true,
+		"[Path]\nPathChanged=/etc/subgid\n":               false,
+		"[Path]\nPathChanged=%f\n":                        true,
+		"[Path]\nPathChanged=%f2\n":                       false,
+		"[Path]\nPathChanged=%f/x\n":                      false,
+		"[Path]\n#PathChanged=%f\n":                       false,
+		"[Path]\nPathChanged=/etc/subgid\nPathChanged=%f": true,
 	} {
 		if err := os.WriteFile(unit, []byte(text), 0o644); err != nil {
 			t.Fatal(err)
@@ -167,7 +168,7 @@ func TestJudgeLinksAlternativesNeedTheWatch(t *testing.T) {
 		}
 	}
 	// a unit file that group or others can write, or that is a link
-	if err := os.WriteFile(unit, []byte("[Path]\nPathChanged=/etc/alternatives\n"), 0o644); err != nil {
+	if err := os.WriteFile(unit, []byte("[Path]\nPathChanged=%f\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(unit, 0o664); err != nil {
@@ -204,14 +205,15 @@ func TestJudgeLinksAlternativesWatchLineWithoutNewline(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	enableAltWatch(t, c)
 	for text, want := range map[string]bool{
-		"[Path]\nPathChanged=/etc/alternatives":                          true,
-		"PathChanged=/etc/alternatives":                                  true,
-		"[Path]\nPathChanged=/etc/subgid\nPathChanged=/etc/alternatives": true,
-		"[Path]\nPathChanged=/etc/alternatives2":                         false,
-		"[Path]\nPathChanged=/etc/alternatives/x":                        false,
-		"[Path]\nXPathChanged=/etc/alternatives":                         false,
-		"":                                                               false,
+		"[Path]\nPathChanged=%f": true,
+		"PathChanged=%f":         true,
+		"[Path]\nPathChanged=/etc/subgid\nPathChanged=%f": true,
+		"[Path]\nPathChanged=%f2":                         false,
+		"[Path]\nPathChanged=%f/x":                        false,
+		"[Path]\nXPathChanged=%f":                         false,
+		"":                                                false,
 	} {
 		if err := os.WriteFile(unit, []byte(text), 0o644); err != nil {
 			t.Fatal(err)
@@ -695,5 +697,50 @@ func TestDigestCoversAnOutsidePolicyFile(t *testing.T) {
 	}
 	if after := digest(); after == before {
 		t.Error("a yes written into the outside file left D as it was")
+	}
+}
+
+// enableAltWatch makes the link that enables the template's instance for
+// /etc/alternatives, in the checker's root.
+func enableAltWatch(t *testing.T, c *PkgChecker) {
+	t.Helper()
+	l := filepath.Join(c.Root, AlternativesWatchLink)
+	if err := os.MkdirAll(filepath.Dir(l), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(PolicyWatchUnit, l); err != nil && !os.IsExist(err) {
+		t.Fatal(err)
+	}
+}
+
+// The instance for /etc/alternatives must be enabled too: the template alone,
+// or a link that is not one, does not count.
+func TestJudgeLinksAlternativesNeedTheInstanceEnabled(t *testing.T) {
+	_, c := altFixture(t)
+	c.AltWatched = nil
+	unit := filepath.Join(c.Root, PolicyWatchUnit)
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unit, []byte("[Path]\nPathChanged=%f\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if c.altWatched() {
+		t.Fatal("the template alone counted")
+	}
+	l := filepath.Join(c.Root, AlternativesWatchLink)
+	if err := os.MkdirAll(filepath.Dir(l), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(l, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if c.altWatched() {
+		t.Fatal("a regular file in place of the link counted")
+	}
+	os.Remove(l)
+	enableAltWatch(t, c)
+	if !c.altWatched() {
+		t.Fatal("the enabled instance did not count")
 	}
 }

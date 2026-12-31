@@ -32,6 +32,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // The programs, at fixed absolute paths.
@@ -682,6 +684,7 @@ func (p *Pacman) readLocal(ctx context.Context, lfd int, want map[string]bool) (
 		return nil, errUnread
 	}
 	f := os.NewFile(uintptr(dup), "")
+	readlog.DirAt(lfd)
 	limit := maxPacmanLocal
 	if p.LocalLimit > 0 {
 		limit = p.LocalLimit
@@ -729,8 +732,8 @@ func (p *Pacman) readLocal(ctx context.Context, lfd int, want map[string]bool) (
 		var b, fb []byte
 		var derr, ferr error
 		if ferr = checkLevel(efd, p.Owner); ferr == nil {
-			fb, ferr = ReadOwnedFileAt(efd, "files", maxPacmanFiles, p.Owner, -1, 0o644)
-			b, derr = ReadOwnedFileAt(efd, "desc", maxPacmanDesc, p.Owner, -1, 0o644)
+			fb, ferr = readRecordAt(efd, "files", maxPacmanFiles, p.Owner, -1, 0o644)
+			b, derr = readRecordAt(efd, "desc", maxPacmanDesc, p.Owner, -1, 0o644)
 		}
 		unix.Close(efd)
 		if pacmanAllowlist {
@@ -998,7 +1001,7 @@ func (p *Pacman) readPackage(ctx context.Context, lfd int, ix *localIndex, name 
 	if checkLevel(efd, p.Owner) != nil {
 		return nil
 	}
-	gz, err := ReadOwnedFileAt(efd, "mtree", maxPacmanMtreeGz, p.Owner, -1, 0o644)
+	gz, err := readRecordAt(efd, "mtree", maxPacmanMtreeGz, p.Owner, -1, 0o644)
 	if err != nil {
 		return nil // no mtree, or not a file fit to read
 	}

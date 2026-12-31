@@ -25,6 +25,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // The paths the rule reads, below the root (production: "").
@@ -99,6 +101,7 @@ func checkUserdbView(userdb string) string {
 		p    string
 		mode uint32 // exact permission bits, or 0 for "no group or other write"
 	}{{path.Dir(userdb), 0o700}, {userdb, 0}} {
+		readlog.Entry(c.p)
 		var st unix.Stat_t
 		if err := unix.Lstat(c.p, &st); err != nil {
 			if errors.Is(err, unix.ENOENT) {
@@ -306,6 +309,7 @@ func sawSocket(dir, name string, names []string) bool {
 	if !slices.Contains(names, name) {
 		return false
 	}
+	readlog.Entry(dir + "/" + name)
 	fi, err := lstatEntry(dir + "/" + name)
 	return err == nil && fi.Mode()&fs.ModeSocket != 0
 }
@@ -316,6 +320,7 @@ func sawSocket(dir, name string, names []string) bool {
 // (a race) counts as identified; any other error does not. Unlisted entries
 // are refused by name, so only their lstat must work.
 func entryIdentified(dir, n string) bool {
+	readlog.Entry(dir + "/" + n)
 	fi, err := lstatEntry(dir + "/" + n)
 	if err != nil {
 		return errors.Is(err, fs.ErrNotExist)
@@ -333,6 +338,7 @@ func entryIdentified(dir, n string) bool {
 // presence is "-" for a path that does not exist, "+" for one that does and
 // "?" for any other answer: an error counts as present.
 func presence(p string) string {
+	readlog.Entry(p)
 	_, err := os.Lstat(p)
 	switch {
 	case err == nil:
@@ -351,8 +357,10 @@ var errTooMany = errors.New("too many entries")
 
 // readRegularFile reads a file of at most limit bytes, following links,
 // without blocking: it is opened with O_NONBLOCK and must be a regular file
-// (a FIFO or a device is an error, never a hang).
+// (a FIFO or a device is an error, never a hang). Of a chain of links the
+// first link and the final file are noted (readlog.FollowFile), not each step.
 func readRegularFile(p string, limit int64) ([]byte, error) {
+	readlog.FollowFile(p)
 	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, &fs.PathError{Op: "open", Path: p, Err: err}
@@ -373,6 +381,7 @@ func readRegularFile(p string, limit int64) ([]byte, error) {
 // any other error is an error. It is opened as a folder without blocking and
 // read in batches, up to maxGroupEntries (more is an error).
 func groupDirNames(p string) ([]string, error) {
+	readlog.Dir(p)
 	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {

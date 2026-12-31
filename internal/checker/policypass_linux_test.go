@@ -392,13 +392,23 @@ func TestPassDeadlineLateWritesOneEndAndKeepsTheOrder(t *testing.T) {
 	p.seed("bravo", bootA, 200, 200)
 	p.seed("charlie", bootA, 300, 300)
 	p.env.PassTime = 50 * time.Millisecond
+	// a late time that a stall of the computer does not use up: the late end
+	// is never past the pass's start plus its time and the late time
+	p.env.LateTime = 10 * time.Second
 	p.round = func(ctx context.Context) *PkgRound {
 		<-ctx.Done() // the package check runs out of the pass's time
 		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
 	}
 	rel := p.hold("alpha") // the oldest, whose lock is held until after the first try
 	started := time.Now()
-	go func() { time.Sleep(120 * time.Millisecond); rel() }()
+	// the lock is let go at the first wait of the late round, which comes after
+	// the first try of each pairing: the order does not depend on a time
+	p.onWait = func() {
+		if rel != nil {
+			rel()
+			rel = nil
+		}
+	}
 	sum := p.run()
 	eq(t, "written (free locks first, then the others)", sum.Written, []string{"bravo", "charlie", "alpha"})
 	eq(t, "all as deadline", sum.Deadline, sum.Written)
@@ -611,8 +621,9 @@ func TestPassStartCannotBeWritten(t *testing.T) {
 	eq(t, "written", sum.Written, []string{"alpha"})
 }
 
-// A marker that can't be set: the write is still tried, it is logged, and the
-// record is left without an end.
+// A marker that can't be set: the write is still tried, it is logged, and
+// last-pass is removed (a missing record counts as a marker for every
+// pairing), so it has no end.
 func TestPassMarkerCannotBeSet(t *testing.T) {
 	p := newPassT(t, "alpha")
 	_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 1, End: 2})
@@ -627,8 +638,8 @@ func TestPassMarkerCannotBeSet(t *testing.T) {
 	if got, _ := p.admin("alpha"); got.Result != ResultClear {
 		t.Errorf("%+v", got)
 	}
-	if rec, _ := p.record(); rec.Ended() || sum.Ended || !p.logged("marker can't be set") {
-		t.Errorf("record %+v, logs %v", rec, p.logs)
+	if _, err := p.record(); !errors.Is(err, ErrNoRecord) || sum.Ended || !p.logged("marker can't be set") {
+		t.Errorf("record %v, logs %v", err, p.logs)
 	}
 }
 

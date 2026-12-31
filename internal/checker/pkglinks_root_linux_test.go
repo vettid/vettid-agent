@@ -45,7 +45,8 @@ func TestRootJudgeLinksAlternativesOwnerEachAlone(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(unit, []byte("[Path]\nPathChanged=/etc/alternatives\n"), 0o644); err != nil {
+	enableAltWatch(t, c)
+	if err := os.WriteFile(unit, []byte("[Path]\nPathChanged=%f\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if !c.altWatched() {

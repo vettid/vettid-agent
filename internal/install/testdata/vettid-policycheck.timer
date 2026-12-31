@@ -1,8 +1,9 @@
 [Unit]
-Description=VettID agent policy check at boot
+Description=VettID agent policy check at boot and daily
 
 [Timer]
 OnBootSec=2min
+OnUnitActiveSec=24h
 
 [Install]
 WantedBy=timers.target

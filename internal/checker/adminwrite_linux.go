@@ -66,6 +66,10 @@ const (
 	// CodePolicyDeadline: the pass ran out of PolicyPassDeadline, or its
 	// context was canceled, before it was done.
 	CodePolicyDeadline = "policycheck:deadline"
+	// CodePolicyReadChanged: what the pass read changed while it ran, and
+	// still did after the reruns (RUNTIME §11.4, "Limits of the pass"); its
+	// pending marker stays (chosen; not in the spec).
+	CodePolicyReadChanged = "policycheck:read_changed"
 	// CodePolicyManagerUnbuilt: the member's service-manager subject is not
 	// built, so the part can't be clear.
 	CodePolicyManagerUnbuilt = "policycheck:manager_unbuilt"
@@ -502,8 +506,8 @@ func (w *AdminWriter) RemoveFile() error {
 
 // stamp sets the three fields of §11.4 on p, written now over prev: the boot's
 // id, the time, and the order: the time itself for a part that isn't
-// policycheck:deadline, and for one that is, the old part's order when that
-// part is from this boot, else 0 (a part from another boot is the oldest).
+// policycheck:deadline or policycheck:read_changed, and for one that is, the old
+// part's order when that part is from this boot, else 0 (a part from another boot is the oldest).
 func (w *AdminWriter) stamp(p, prev AdminPolicy, found bool) AdminPolicy {
 	p.BootID, p.Written, p.Order = "", 0, 0
 	if w.Boot == nil || w.BootNow == nil {
@@ -519,7 +523,7 @@ func (w *AdminWriter) stamp(p, prev AdminPolicy, found bool) AdminPolicy {
 	}
 	p.BootID, p.Written = id, t
 	switch {
-	case !slices.Contains(p.NotChecked, CodePolicyDeadline):
+	case !slices.Contains(p.NotChecked, CodePolicyDeadline) && !slices.Contains(p.NotChecked, CodePolicyReadChanged):
 		p.Order = t
 	case found && prev.BootID == id:
 		p.Order = prev.Order
