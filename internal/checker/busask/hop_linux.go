@@ -19,8 +19,8 @@ package busask
 // result are C7g2b's.
 //
 // Open (not for this change): nothing calls this yet. The checker's own unit
-// has no AF_UNIX, no /run/dbus and no CAP_KILL, so it can't make this hop as
-// it is; the change that wires it in brings a small component that may talk
+// has no AF_UNIX, no /run/dbus and no write access to FifoBase, so it can't
+// make this hop as it is; the change that wires it in brings a small component that may talk
 // to the bus, or a stated change to the hardening, and a test under the real
 // unit. Until then the answer stays manager_unbuilt.
 
@@ -31,12 +31,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
@@ -155,12 +153,16 @@ func stopHopUnit(sd Systemd, unit string) {
 // Close ends both units: the hop unit by its name, which makes the hop stop
 // the waiting unit (and ends the hop itself if it is stuck: TimeoutStopSec,
 // then SIGKILL). It is safe to call twice. The waiting process is not
-// signalled: a hop that could not stop the unit (killed, say) leaves it to
-// end by itself, when the waiting program's WaitBound passes (25 s) or the
-// unit's own limit does (30 s), since a signal sent by pidfd to a process
-// that may have run a program of the member's with other privileges since the
-// check is not worth the 25 s (chosen; not in the spec). The checker's own
-// death does the same without this: the hop sees the channel close.
+// signalled (chosen; not in the spec: a signal by pidfd to a process that may
+// have run another program since the check is not worth it). What ends the
+// waiting unit when the hop could not stop it (killed, say) is its own limit,
+// and that is true of the hop unit's limit only: the waiting program ends
+// after WaitBound (25 s) and the unit after UnitRunMax (30 s) as the checker
+// sets them, but a drop-in of the member's, which its own manager reads, can
+// swap the waiting program and lift the limit. The member then keeps a
+// process of their own, in their own manager, and root holds nothing of it:
+// no pidfd, no unit and no wait. The checker's own death does the same
+// without this: the hop sees the channel close.
 func (r *HopResult) Close() {
 	if r == nil || r.done {
 		return
@@ -187,7 +189,7 @@ func (r *HopResult) Close() {
 // SELinuxContext was measured to work on Fedora 45 (enforcing): the hop still
 // reaches the member's bus. (The waiting unit has none: it is the member's
 // own user service, which sets nothing of the kind.)
-func hopUnitProps(uid uint32, id, exe string, out *os.File, selinux string) []Prop {
+func hopUnitProps(uid uint32, id, exe, out, selinux string) []Prop {
 	u := strconv.FormatUint(uint64(uid), 10)
 	props := []Prop{
 		strProp("Description", "VettID agent checker hop"),
@@ -202,7 +204,7 @@ func hopUnitProps(uid uint32, id, exe string, out *os.File, selinux string) []Pr
 		usecProp("CapabilityBoundingSet", 0),
 		boolProp("NoNewPrivileges", true),
 		strProp("StandardInput", "null"),
-		Prop{"StandardOutputFileDescriptor", dbus.MakeVariant(dbus.UnixFD(out.Fd()))},
+		strProp("StandardOutput", "file:"+out),
 		strProp("StandardError", "null"),
 		strProp("WorkingDirectory", "/"),
 		execProp(exe, append([]string{exe}, HopArgs(uid, id)...)...),
@@ -379,7 +381,7 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	}
 	newChan := h.NewChan
 	if newChan == nil {
-		newChan = newPipe
+		newChan = func() (replyChan, error) { return newFifo(FifoBase) }
 	}
 	ch, err := newChan()
 	if err != nil {
@@ -417,9 +419,7 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 			ch.Close()
 		}
 	}()
-	err = sd.StartTransient(ctx, unit, hopUnitProps(uid, id, exe, ch.Peer(), selinux))
-	runtime.KeepAlive(ch)
-	ch.ClosePeer()
+	err = sd.StartTransient(ctx, unit, hopUnitProps(uid, id, exe, ch.Path(), selinux))
 	if err != nil {
 		dbg("start", err)
 		return nil, timeOr(checker.CodeHop)
@@ -471,6 +471,11 @@ func (h *Hop) readReply(ctx context.Context, sd Systemd, ch replyChan, unit stri
 		}
 		// Nothing came: the hop unit must still be starting or running.
 		st, serr := sd.State(ctx, unit)
+		if serr == nil && st.Active == "active" {
+			// systemd opens the standard output before it executes the program:
+			// from here the hop's write end exists, and an end of file is real.
+			ch.Release()
+		}
 		if ctx.Err() == nil && (serr != nil || st.Ended() || (st.Active != "active" && st.Active != "activating" && !st.Pending())) {
 			// The hop unit ended (or can't be read): one more read, for a
 			// line written just before, and then no more waiting.

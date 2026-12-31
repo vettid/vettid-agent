@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/checker"
@@ -22,36 +21,43 @@ import (
 
 // Fakes of the systemd manager (fakeSD) are in hopmode_linux_test.go.
 
-// outFD is the fd of the StandardOutputFileDescriptor property.
-func outFD(props []Prop) dbus.UnixFD {
+// outPath is the FIFO of the StandardOutput=file: property.
+func outPath(props []Prop) string {
 	for _, p := range props {
-		if p.Name == "StandardOutputFileDescriptor" {
-			return p.Value.Value().(dbus.UnixFD)
+		if p.Name == "StandardOutput" {
+			if v, ok := p.Value.Value().(string); ok {
+				if f, ok := strings.CutPrefix(v, "file:"); ok {
+					return f
+				}
+			}
 		}
 	}
-	return -1
+	return ""
+}
+
+// outFD opens the hop's standard output as systemd would, for writing, and
+// returns the descriptor (the caller closes it).
+func outFD(props []Prop) int {
+	fd, err := unix.Open(outPath(props), unix.O_WRONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return -1
+	}
+	return fd
 }
 
 // say writes bytes to the standard output the unit was given, as the hop
-// would: the fd of the StandardOutputFileDescriptor property, duplicated.
+// would, and closes it.
 func say(t *testing.T, props []Prop, b []byte) {
 	t.Helper()
-	for _, p := range props {
-		if fd, ok := p.Value.Value().(dbus.UnixFD); ok && p.Name == "StandardOutputFileDescriptor" {
-			n, err := unix.Dup(int(fd))
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			f := os.NewFile(uintptr(n), "out")
-			if len(b) > 0 {
-				_, _ = f.Write(b)
-			}
-			f.Close()
-			return
-		}
+	fd := outFD(props)
+	if fd < 0 {
+		t.Error("no standard output given")
+		return
 	}
-	t.Error("no standard output given")
+	if len(b) > 0 {
+		_, _ = unix.Write(fd, b)
+	}
+	unix.Close(fd)
 }
 
 // procFor makes a /proc folder with one process, this test's own (which a
@@ -73,7 +79,7 @@ func uidsOf(uid int) string { return fmt.Sprintf("%d\t%d\t%d\t%d", uid, uid, uid
 type rig struct {
 	sd *fakeSD
 	h  *Hop
-	ch *pipeChan
+	ch *fifoChan
 }
 
 func newRig(t *testing.T) *rig {
@@ -87,8 +93,10 @@ func newRig(t *testing.T) *rig {
 		Exe:       "/usr/local/bin/vettid-agent",
 		Bound:     2 * time.Second,
 		NewChan: func() (replyChan, error) {
-			c, err := newPipe()
-			r.ch = c.(*pipeChan)
+			c, err := newFifo(filepath.Join(t.TempDir(), "fifos"))
+			if err == nil {
+				r.ch = c.(*fifoChan)
+			}
 			return c, err
 		},
 		Name:   func(p string) (string, error) { return p + "abc.service", nil },
@@ -115,6 +123,9 @@ func (r *rig) checkEnded(t *testing.T) {
 	if r.ch != nil {
 		if _, err := r.ch.r.Read(make([]byte, 1)); err == nil || !errors.Is(err, os.ErrClosed) {
 			t.Errorf("the channel is open: %v", err)
+		}
+		if _, err := os.Lstat(r.ch.dir); err == nil {
+			t.Error("the channel's folder is left")
 		}
 	}
 	for _, s := range r.sd.stopped {
@@ -185,7 +196,7 @@ func TestHopUnitProps(t *testing.T) {
 	}
 	want := []string{"Description", "Type", "User", "CollectMode", "RuntimeMaxUSec", "TimeoutStartUSec", "TimeoutStopUSec",
 		"TasksMax", "MemoryMax", "CapabilityBoundingSet", "NoNewPrivileges", "StandardInput",
-		"StandardOutputFileDescriptor", "StandardError", "WorkingDirectory", "ExecStart"}
+		"StandardOutput", "StandardError", "WorkingDirectory", "ExecStart"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("properties %v", names)
 	}
@@ -424,7 +435,7 @@ func TestHopDeadlines(t *testing.T) {
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
 		keep = props // the channel stays open: no EOF
-		n, _ := unix.Dup(int(outFD(props)))
+		n := outFD(props)
 		t.Cleanup(func() { unix.Close(n) })
 		return nil
 	}
@@ -444,7 +455,7 @@ func TestHopDeadlines(t *testing.T) {
 	r.h.Bound = 300 * time.Millisecond
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
-		n, _ := unix.Dup(int(outFD(props)))
+		n := outFD(props)
 		go func() {
 			time.Sleep(700 * time.Millisecond)
 			_, _ = unix.Write(n, HopReplyLine(os.Getpid()))
@@ -475,7 +486,7 @@ func TestHopUnitEndsWithoutReply(t *testing.T) {
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		// The channel's other end stays open (as systemd's copy does until
 		// the unit is collected); the unit is failed.
-		n, _ := unix.Dup(int(outFD(props)))
+		n := outFD(props)
 		t.Cleanup(func() { unix.Close(n) })
 		f.set(name, UnitState{Active: "failed", Sub: "failed"})
 		return nil

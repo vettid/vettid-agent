@@ -7,23 +7,22 @@ package busask
 // fixed form, "pid <decimal>\n", in at most MaxHopReply bytes, on a channel
 // only it can write to; anything else is "could not check".
 //
-// The channel is a pipe the checker makes: its write end is handed to
-// systemd in StartTransientUnit itself (StandardOutputFileDescriptor=, a
-// unix fd on the bus, as `systemd-run --pipe` hands its own) and becomes the
-// hop's standard output, the only descriptor of it. No file, socket or name
-// exists for another process to write to or for the member to open, and
-// nothing in the file system is left behind. The checker keeps the read end;
-// the hop sees the checker gone (its write end gets POLLERR once the read end
-// is closed, however the checker ended) and stops what it started. Chosen
-// over a root-owned FIFO or socket in the checker's folder, which the member
-// would have to reach and which SELinux's init_t may not write (measured on
-// Fedora 45) (chosen; not in the spec).
+// The channel is a FIFO the checker makes in a folder only root can enter
+// (FifoBase), given to systemd as the hop unit's standard output
+// (StandardOutput=file:<fifo>). The checker keeps the read end. No
+// descriptor is passed on the bus: busask's bus connections take no unix
+// descriptors. The hop sees the checker gone (its write end gets POLLERR once
+// the read end is closed, however the checker ended) and stops what it
+// started (chosen; not in the spec).
 
 import (
 	"errors"
 	"os"
 	"strconv"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // MaxHopReply is the most bytes a reply may have, newline included: "pid "
@@ -68,32 +67,69 @@ func ParseHopReply(b []byte) (int, error) {
 
 // replyChan is the channel on the checker.
 type replyChan interface {
-	// Peer is the end handed to systemd for the hop's standard output.
-	Peer() *os.File
-	// ClosePeer closes the checker's own copy of it, once systemd has it:
-	// the reader then sees the end of file when the hop's side is gone.
-	ClosePeer()
+	// Path is the FIFO that systemd opens as the hop's standard output.
+	Path() string
 	SetReadDeadline(t time.Time) error
 	Read(p []byte) (int, error)
-	// Close closes both ends.
+	// Release closes the checker's own write end, once the hop has opened its
+	// own (its unit is active): the end of the hop is then an end of file.
+	Release()
+	// Close closes the channel and removes its FIFO and folder.
 	Close() error
 }
 
-type pipeChan struct{ r, w *os.File }
+// FifoBase is the folder, root's alone (mode 0700), in which each reply
+// FIFO gets a folder of its own. It is under /run/systemd so that the FIFO
+// carries the label systemd may write to under SELinux (init_var_run_t,
+// inherited from the folder; measured on Fedora 45: a FIFO anywhere else
+// under /run is refused to init_t) (chosen; not in the spec).
+const FifoBase = "/run/systemd/vettid-agent"
 
-func newPipe() (replyChan, error) {
-	r, w, err := os.Pipe()
+// fifoChan is a FIFO in a folder of its own that only root can enter. Root
+// holds the read end, opened before the start so that systemd's open of the
+// write end does not wait, and a write end of its own so that the read end
+// never reports an end of file before the hop has opened its side: the end
+// of the hop is seen from its unit's state instead. The hop sees the
+// checker gone (its write end gets POLLERR once the read end is closed).
+type fifoChan struct {
+	dir  string
+	path string
+	r, w *os.File
+}
+
+func newFifo(base string) (replyChan, error) {
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp(base, "hop-")
 	if err != nil {
 		return nil, err
 	}
-	return &pipeChan{r, w}, nil
+	c := &fifoChan{dir: dir, path: dir + "/out"}
+	if err := unix.Mkfifo(c.path, 0o600); err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
+	if c.r, err = os.OpenFile(c.path, os.O_RDONLY|syscall.O_NONBLOCK, 0); err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
+	if c.w, err = os.OpenFile(c.path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err != nil {
+		c.r.Close()
+		os.RemoveAll(dir)
+		return nil, err
+	}
+	return c, nil
 }
 
-func (c *pipeChan) Peer() *os.File                    { return c.w }
-func (c *pipeChan) ClosePeer()                        { c.w.Close() }
-func (c *pipeChan) SetReadDeadline(t time.Time) error { return c.r.SetReadDeadline(t) }
-func (c *pipeChan) Read(p []byte) (int, error)        { return c.r.Read(p) }
-func (c *pipeChan) Close() error {
+func (c *fifoChan) Release()                          { c.w.Close() }
+func (c *fifoChan) Path() string                      { return c.path }
+func (c *fifoChan) SetReadDeadline(t time.Time) error { return c.r.SetReadDeadline(t) }
+func (c *fifoChan) Read(p []byte) (int, error)        { return c.r.Read(p) }
+func (c *fifoChan) Close() error {
 	c.w.Close()
-	return c.r.Close()
+	err := c.r.Close()
+	_ = os.Remove(c.path)
+	_ = os.Remove(c.dir)
+	return err
 }

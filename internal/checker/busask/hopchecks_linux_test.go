@@ -158,7 +158,7 @@ func TestHopQueuedHopUnit(t *testing.T) {
 	r := newRig(t)
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		f.set(name, UnitState{Active: "inactive", Sub: "dead", Job: 9})
-		n, _ := unix.Dup(int(outFD(props)))
+		n := outFD(props)
 		go func() {
 			time.Sleep(400 * time.Millisecond)
 			f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
@@ -177,7 +177,7 @@ func TestHopQueuedHopUnit(t *testing.T) {
 
 	r = newRig(t)
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
-		n, _ := unix.Dup(int(outFD(props)))
+		n := outFD(props)
 		t.Cleanup(func() { unix.Close(n) })
 		f.set(name, UnitState{Active: "inactive", Sub: "dead"})
 		return nil

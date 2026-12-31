@@ -17,15 +17,14 @@ package busask
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
-	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/godbus/dbus/v5"
-	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 )
@@ -52,8 +51,12 @@ type dbusBus struct{ c *dbus.Conn }
 
 // OpenSystemBus connects, authenticates and says Hello, all under ctx: when
 // ctx ends the connection closes and every blocked call returns.
+//
+// This one connection is the polkit client's, which hands polkitd a pidfd
+// (CheckAuthorization's subject), so it alone negotiates descriptor passing;
+// every other connection busask makes takes none (openBusAt).
 func OpenSystemBus(ctx context.Context) (Bus, error) {
-	b, err := openBusAt(ctx, SystemBusAddress)
+	b, err := openBusAt(ctx, SystemBusAddress, true)
 	if err != nil {
 		return nil, err
 	}
@@ -61,12 +64,37 @@ func OpenSystemBus(ctx context.Context) (Bus, error) {
 }
 
 // openBusAt connects to the bus at the address, authenticates as this
-// process's effective uid and says Hello, all under ctx.
-func openBusAt(ctx context.Context, addr string) (*dbusBus, error) {
-	conn, err := dbus.Dial(addr, dbus.WithContext(ctx), dbus.WithIncomingInterceptor(closeIncomingFDs))
+// process's effective uid and says Hello, all under ctx. Without fds the
+// connection takes no unix descriptors: it is made with dbus.NewConn over the
+// plain stream, which does not negotiate descriptor passing, so the bus
+// delivers none to it (and a call of ours can't send one).
+func openBusAt(ctx context.Context, addr string, fds bool) (*dbusBus, error) {
+	if fds {
+		conn, err := dbus.Dial(addr, dbus.WithContext(ctx))
+		if err != nil {
+			return nil, err
+		}
+		return authBus(conn)
+	}
+	path, ok := strings.CutPrefix(addr, "unix:path=")
+	if !ok || path == "" || strings.ContainsAny(path, ",;") {
+		return nil, errors.New("not a unix bus address")
+	}
+	nc, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
 	if err != nil {
 		return nil, err
 	}
+	// The connection is made from a stream with no descriptor passing: the
+	// wrapper hides *net.UnixConn from godbus, which would negotiate them.
+	conn, err := dbus.NewConn(plainStream{nc}, dbus.WithContext(ctx))
+	if err != nil {
+		nc.Close()
+		return nil, err
+	}
+	return authBus(conn)
+}
+
+func authBus(conn *dbus.Conn) (*dbusBus, error) {
 	if err := conn.Auth([]dbus.Auth{dbus.AuthExternal(strconv.Itoa(os.Geteuid()))}); err != nil {
 		conn.Close()
 		return nil, err
@@ -78,55 +106,14 @@ func openBusAt(ctx context.Context, addr string) (*dbusBus, error) {
 	return &dbusBus{c: conn}, nil
 }
 
+// plainStream is a connection seen only as a byte stream.
+type plainStream struct{ c net.Conn }
+
+func (p plainStream) Read(b []byte) (int, error)  { return p.c.Read(b) }
+func (p plainStream) Write(b []byte) (int, error) { return p.c.Write(b) }
+func (p plainStream) Close() error                { return p.c.Close() }
+
 func (b *dbusBus) Close() { b.c.Close() }
-
-// closeIncomingFDs closes every unix fd a message brought in its body: no
-// call of ours expects one, a peer can send one in a unicast signal, and
-// godbus keeps it open otherwise, in a root process (found while building the
-// hop; older than it). A descriptor the header counts but the body does not
-// name can't be reached from here.
-func closeIncomingFDs(msg *dbus.Message) {
-	for _, v := range msg.Body {
-		closeFDsIn(reflect.ValueOf(v), 0)
-	}
-}
-
-var (
-	unixFDType  = reflect.TypeOf(dbus.UnixFD(0))
-	variantType = reflect.TypeOf(dbus.Variant{})
-)
-
-func closeFDsIn(v reflect.Value, depth int) {
-	if depth > 32 || !v.IsValid() {
-		return
-	}
-	switch {
-	case v.Type() == unixFDType:
-		_ = unix.Close(int(v.Int()))
-		return
-	case v.Type() == variantType:
-		closeFDsIn(reflect.ValueOf(v.Interface().(dbus.Variant).Value()), depth+1)
-		return
-	}
-	switch v.Kind() {
-	case reflect.Interface, reflect.Pointer:
-		if !v.IsNil() {
-			closeFDsIn(v.Elem(), depth+1)
-		}
-	case reflect.Slice, reflect.Array:
-		if k := v.Type().Elem().Kind(); k == reflect.Uint8 || k == reflect.String {
-			return
-		}
-		for i := 0; i < v.Len(); i++ {
-			closeFDsIn(v.Index(i), depth+1)
-		}
-	case reflect.Map:
-		it := v.MapRange()
-		for it.Next() {
-			closeFDsIn(it.Value(), depth+1)
-		}
-	}
-}
 
 // call makes one method call under ctx. Only BackendVersion may start a
 // service; every other call carries FlagNoAutoStart.
