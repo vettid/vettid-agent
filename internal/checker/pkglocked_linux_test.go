@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -188,4 +190,125 @@ func TestPkgLockedDetailYieldsToTheRuleReachDetail(t *testing.T) {
 		return p
 	}
 	wantLocked(t, "foreign detail", partOf(t, c, base), "/var/lib/dpkg/lock-frontend")
+}
+
+// The five lock paths, as literals: a misspelling in the list would lose the
+// detail of that manager without any other test noticing.
+func TestPkgLockFilesAreTheFiveLiterals(t *testing.T) {
+	want := []string{
+		"/var/lib/dpkg/lock-frontend",
+		"/var/lib/dpkg/lock",
+		"/var/lib/rpm/.rpm.lock",
+		"/usr/lib/sysimage/rpm/.rpm.lock",
+		"/var/lib/pacman/db.lck",
+	}
+	if !slices.Equal(PkgLockFiles, want) {
+		t.Errorf("%q", PkgLockFiles)
+	}
+	for _, f := range want {
+		if PkgLockDetail(f) != f {
+			t.Errorf("%s is not accepted", f)
+		}
+	}
+}
+
+// With both of dpkg's locks held, the frontend lock is the one named.
+func TestDpkgBothLocksHeldNamesTheFrontend(t *testing.T) {
+	f := newFakeSys(t)
+	f.install("polkit", actionsDir+"/ok.policy", policyXML("ok.act", "no", "no", "yes"))
+	c := f.checker()
+	r1 := holdLockOn(t, f, "lock")
+	defer r1()
+	r2 := holdLockOn(t, f, "lock-frontend")
+	defer r2()
+	d := f.dpkg()
+	if err := d.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) || lockedFile(err) != "/var/lib/dpkg/lock-frontend" {
+		t.Errorf("wait: %v %q", err, lockedFile(err))
+	}
+	if err := d.LockFree(); !errors.Is(err, ErrPkgLocked) || lockedFile(err) != "/var/lib/dpkg/lock-frontend" {
+		t.Errorf("probe: %v %q", err, lockedFile(err))
+	}
+	wantLocked(t, "both", partOf(t, c, stubBase), "/var/lib/dpkg/lock-frontend")
+}
+
+// rpm's lock under /usr/lib/sysimage (Fedora's database folder) is named by
+// that path.
+func TestRpmSysimageLockNamesThePath(t *testing.T) {
+	a := newFakeRpmSys(t)
+	a.install("polkit", polkitdPath, "polkitd")
+	r := "/usr/lib/sysimage/rpm\n/usr/lib/sysimage/rpm/.rpm.lock\n"
+	a.evalOut = &r
+	// the database lives at the sysimage folder, as on Fedora
+	if err := os.MkdirAll(filepath.Join(a.fs.root, "usr/lib/sysimage"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(a.fs.root, "var/lib/rpm"), filepath.Join(a.fs.root, "usr/lib/sysimage/rpm")); err != nil {
+		t.Fatal(err)
+	}
+	a.fs.write("/usr/lib/sysimage/rpm/.rpm.lock", "")
+	rp := a.rpm()
+	release := holdRpmLock(t, filepath.Join(a.fs.root, "usr/lib/sysimage/rpm/.rpm.lock"))
+	defer release()
+	const want = "/usr/lib/sysimage/rpm/.rpm.lock"
+	if err := rp.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) || lockedFile(err) != want {
+		t.Errorf("wait: %v", err)
+	}
+	if err := rp.LockFree(); !errors.Is(err, ErrPkgLocked) || lockedFile(err) != want {
+		t.Errorf("probe: %v", err)
+	}
+	c := &PkgChecker{Root: a.fs.root, Backends: []PkgBackend{rp}, Polkitd: []string{polkitdPath}}
+	wantLocked(t, "sysimage", partOf(t, c, stubBase), want)
+}
+
+// A clock that can't be read is pkg_locked without a file, for rpm and for
+// pacman as for dpkg.
+func TestRpmAndPacmanNoClockHaveNoFile(t *testing.T) {
+	noClock := func() (int64, error) { return 0, errors.New("no clock") }
+	a := newFakeRpmSys(t)
+	a.install("polkit", polkitdPath, "polkitd")
+	rp := a.rpm()
+	rp.Now = noClock
+	if err := rp.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) || lockedFile(err) != "-" {
+		t.Fatalf("rpm: %v", err)
+	}
+	c := &PkgChecker{Root: a.fs.root, Backends: []PkgBackend{rp}, Polkitd: []string{polkitdPath}}
+	wantLocked(t, "rpm no clock", partOf(t, c, stubBase), "")
+
+	b := newFakeArch(t)
+	b.install("polkit", polkitdPath, "polkitd")
+	p := b.pacman()
+	p.Now = noClock
+	if err := p.WaitLock(context.Background()); !errors.Is(err, ErrPkgLocked) || lockedFile(err) != "-" {
+		t.Fatalf("pacman: %v", err)
+	}
+	c = &PkgChecker{Root: b.fs.root, Backends: []PkgBackend{p}, Polkitd: []string{polkitdPath}}
+	wantLocked(t, "pacman no clock", partOf(t, c, stubBase), "")
+}
+
+// rpm's records that changed during the read are pkg_locked, with no file.
+func TestRpmChangedDuringTheReadHasNoDetail(t *testing.T) {
+	a := newFakeRpmSys(t)
+	a.install("gnome", "/usr/lib/h", "AAAA")
+	c := a.checker()
+	db := filepath.Join(a.fs.root, "var/lib/rpm/rpmdb.sqlite")
+	// every reading is spoiled, so that the retries end the same way
+	a.onRun = func(int) {
+		a.mu.Lock()
+		l := a.log[len(a.log)-1]
+		a.mu.Unlock()
+		if strings.HasSuffix(l, " -- gnome-1.0-1.fc44.x86_64") {
+			st, _ := os.Stat(db)
+			time.Sleep(60 * time.Millisecond) // the kernel's clock for a file's times is coarse
+			if err := os.Chmod(db, st.Mode().Perm()); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	_, _, err := c.Check(context.Background(), []PkgInput{{Path: "/usr/lib/h"}})
+	if !errors.Is(err, ErrPkgLocked) || lockedFile(err) != "-" {
+		t.Fatalf("%v", err)
+	}
+	// the part of a round that reads the helper
+	p := c.PackagePolicy(stubBase, InputsUnder(""), []string{"/usr/lib/h"})(context.Background())
+	wantLocked(t, "rpm changed", p, "")
 }

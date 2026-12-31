@@ -234,9 +234,10 @@ type AdminPolicy struct {
 	// Detail is the first rules file that can reach the process, as
 	// ReachDetail writes it (<path>:<line>, or <path>), with the code
 	// CodePolicyRuleReachesProcess in not_checked (AGENT-LINUX-RUNTIME §11.4,
-	// "Rules that reach the process"). It is left out when empty, which is
-	// every part today: the service-manager subject that would set it is not
-	// built (C7g2), and until it is, nothing writes one.
+	// "Rules that reach the process"); or the place a link leads outside,
+	// with CodePkgLinkOutside; or the lock file the last probe saw held, one
+	// of PkgLockFiles, with CodePkgLocked (PkgChecker.PackagePolicy writes
+	// it). It is left out when empty.
 	Detail string `json:"detail,omitempty"`
 }
 
@@ -478,10 +479,10 @@ func (f AdminFile) Validate() error {
 	}
 	// A detail is the safe text of ReachDetail (or the place a link leads
 	// outside, CodePkgLinkOutside, or the lock file of CodePkgLocked, which
-	// is one of PkgLockFiles), and goes only with the code that it is about,
-	// in a not-checked part. A detail that is a lock file and no more is
-	// allowed only beside CodePkgLocked; any other detail needs a code that
-	// takes a free text.
+	// is one of PkgLockFiles), and goes only in a not-checked part. A detail
+	// that is a lock file and no more is allowed beside CodePkgLocked (which
+	// needs no free text); any other detail needs CodePolicyRuleReachesProcess
+	// or CodePkgLinkOutside, which take a free text.
 	if d := f.Policy.Detail; d != "" {
 		free := slices.Contains(f.Policy.NotChecked, CodePolicyRuleReachesProcess) || slices.Contains(f.Policy.NotChecked, CodePkgLinkOutside)
 		lock := slices.Contains(f.Policy.NotChecked, "pkg_locked") && PkgLockDetail(d) != ""
