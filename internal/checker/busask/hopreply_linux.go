@@ -9,7 +9,7 @@ package busask
 //
 // The channel is a FIFO the checker makes in a folder only root can enter
 // (FifoBase), given to systemd as the hop unit's standard output
-// (StandardOutput=file:<fifo>). The checker keeps the read end. No
+// (StandardOutputFile=<fifo>). The checker keeps the read end. No
 // descriptor is passed on the bus: busask's bus connections take no unix
 // descriptors. The hop sees the checker gone (its write end gets POLLERR once
 // the read end is closed, however the checker ended) and stops what it

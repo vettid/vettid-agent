@@ -21,14 +21,12 @@ import (
 
 // Fakes of the systemd manager (fakeSD) are in hopmode_linux_test.go.
 
-// outPath is the FIFO of the StandardOutput=file: property.
+// outPath is the FIFO of the StandardOutputFile= property.
 func outPath(props []Prop) string {
 	for _, p := range props {
-		if p.Name == "StandardOutput" {
+		if p.Name == "StandardOutputFile" {
 			if v, ok := p.Value.Value().(string); ok {
-				if f, ok := strings.CutPrefix(v, "file:"); ok {
-					return f
-				}
+				return v
 			}
 		}
 	}
@@ -196,7 +194,7 @@ func TestHopUnitProps(t *testing.T) {
 	}
 	want := []string{"Description", "Type", "User", "CollectMode", "RuntimeMaxUSec", "TimeoutStartUSec", "TimeoutStopUSec",
 		"TasksMax", "MemoryMax", "CapabilityBoundingSet", "NoNewPrivileges", "StandardInput",
-		"StandardOutput", "StandardError", "WorkingDirectory", "ExecStart"}
+		"StandardOutputFile", "StandardError", "WorkingDirectory", "ExecStart"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("properties %v", names)
 	}

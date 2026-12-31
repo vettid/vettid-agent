@@ -204,7 +204,7 @@ func hopUnitProps(uid uint32, id, exe, out, selinux string) []Prop {
 		usecProp("CapabilityBoundingSet", 0),
 		boolProp("NoNewPrivileges", true),
 		strProp("StandardInput", "null"),
-		strProp("StandardOutput", "file:"+out),
+		strProp("StandardOutputFile", out),
 		strProp("StandardError", "null"),
 		strProp("WorkingDirectory", "/"),
 		execProp(exe, append([]string{exe}, HopArgs(uid, id)...)...),
