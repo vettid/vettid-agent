@@ -826,3 +826,34 @@ func TestRulesFileRefusesAnotherFormat(t *testing.T) {
 		}
 	}
 }
+
+// A subject of the kind Either is judged by every kind: a grant that any of
+// them would refuse is refused (AGENT-LINUX-RUNTIME §11.4).
+func TestJudgeEither(t *testing.T) {
+	acts := map[string]Action{"org.example.a": {ID: "org.example.a", Any: AuthAdmin, Inactive: AuthAdmin, Active: Yes}}
+	granted := func(k Kind) []Verdict {
+		return Judge(acts, []Answer{{Action: "org.example.a", Kind: k, Subject: "s", Authorized: true}}, Conditions{})
+	}
+	if v := granted(Active); len(v) != 1 || v[0].Result != Nothing {
+		t.Errorf("active: %+v", v)
+	}
+	v := granted(Either)
+	refused := 0
+	for _, x := range v {
+		if x.Result == Refuse {
+			refused++
+		}
+	}
+	if len(v) != 3 || refused != 2 {
+		t.Errorf("either: %+v", v)
+	}
+	// not granted: nothing, whatever the kind
+	for _, x := range Judge(acts, []Answer{{Action: "org.example.a", Kind: Either, Challenge: true}}, Conditions{}) {
+		if x.Result != Nothing {
+			t.Errorf("not granted: %+v", x)
+		}
+	}
+	if Either.String() != "either" {
+		t.Error(Either.String())
+	}
+}

@@ -33,6 +33,8 @@ type fakeBus struct {
 	class       func(s Session, n int) (string, error)
 	userActive  bool
 	userErr     error
+	display     func(n int) (string, error) // the nth read (from 0) of the display session; nil: none
+	displayCall int
 	actions     map[string]admincheck.Action
 	actionsErr  error
 	check       func(s Subject, action string) (CheckReply, error)
@@ -84,6 +86,16 @@ func (b *fakeBus) SessionLeader(context.Context, Session) (uint32, error) {
 	return b.leader, nil
 }
 func (b *fakeBus) UserActive(context.Context, uint32) (bool, error) { return b.userActive, b.userErr }
+func (b *fakeBus) UserDisplay(context.Context, uint32) (string, error) {
+	b.mu.Lock()
+	n := b.displayCall
+	b.displayCall++
+	b.mu.Unlock()
+	if b.display == nil {
+		return "", nil
+	}
+	return b.display(n)
+}
 func (b *fakeBus) EnumerateActions(context.Context) (map[string]admincheck.Action, error) {
 	return b.actions, b.actionsErr
 }
@@ -125,6 +137,30 @@ type fakeHost struct {
 	waiterUp   *bool // nil: alive; else the waiter's answer to Alive
 	waiterMove *bool // nil: in the checker's cgroup; else true: moved out of it
 	readyAsked time.Duration
+
+	// the manager subject: the hop's process, its error, and the readings
+	hopProc    Proc
+	hopErr     error
+	hopRead    func(n int) (HopFacts, error) // the nth reading (from 0); nil: as meant
+	hopStarted int
+	hopReads   int
+	hopClosed  int
+	// hopErrLeaves: a start that fails returns what it left, for Close.
+	hopErrLeaves bool
+	hopBound     time.Duration
+	hopFds       []*os.File
+	// onHopClose runs when the hop is closed
+	onHopClose func()
+	// the manager's state: the nth reading (from 0); nil: active, main pid 700
+	mgrRead  func(n int) (ManagerState, error)
+	mgrReads int
+}
+
+const hopCgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/vettid-checker-wait-00.service"
+
+// goodHopFacts is a reading of the process as the hop named it.
+func goodHopFacts(p Proc) HopFacts {
+	return HopFacts{Start: p.Start, Cgroup: hopCgroup, Uids: true, Known: true}
 }
 
 func (h *fakeHost) ProcStartTicks(int) (uint64, error) { return h.ticks, h.ticksErr }
@@ -161,6 +197,62 @@ func (h *fakeHost) StartWaiter(_ uint32, ready time.Duration) (Waiter, error) {
 		return nil, h.waiterErr
 	}
 	return fakeWaiter{h.waiterProc, h.waiterUp, h.waiterMove}, nil
+}
+func (h *fakeHost) StartManagerHop(uid uint32, bound time.Duration) (*ManagerHop, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hopStarted++
+	h.hopBound = bound
+	if h.hopErr != nil {
+		if h.hopErrLeaves {
+			// the failed start leaves its units: a cleanup, no process
+			return &ManagerHop{Close: func() {
+				h.mu.Lock()
+				h.hopClosed++
+				on := h.onHopClose
+				h.mu.Unlock()
+				if on != nil {
+					on()
+				}
+			}}, h.hopErr
+		}
+		return nil, h.hopErr
+	}
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		return nil, err
+	}
+	h.hopFds = append(h.hopFds, f)
+	return &ManagerHop{Proc: h.hopProc, Pidfd: f, Cgroup: hopCgroup, Close: func() {
+		h.mu.Lock()
+		h.hopClosed++
+		on := h.onHopClose
+		h.mu.Unlock()
+		if on != nil {
+			on()
+		}
+		f.Close()
+	}}, nil
+}
+func (h *fakeHost) ManagerState(context.Context, uint32) (ManagerState, error) {
+	h.mu.Lock()
+	n := h.mgrReads
+	h.mgrReads++
+	h.mu.Unlock()
+	if h.mgrRead != nil {
+		return h.mgrRead(n)
+	}
+	return ManagerState{Loaded: true, Active: "active", MainPID: 700}, nil
+}
+func (h *fakeHost) ReadHop(*ManagerHop, uint32) (HopFacts, error) {
+	h.mu.Lock()
+	n := h.hopReads
+	h.hopReads++
+	h.mu.Unlock()
+	if h.hopRead != nil {
+		return h.hopRead(n)
+	}
+	return goodHopFacts(h.hopProc), nil
 }
 func (h *fakeHost) Conditions() (admincheck.Conditions, error) {
 	return h.conds, h.condsErr

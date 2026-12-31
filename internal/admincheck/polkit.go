@@ -51,10 +51,21 @@ const (
 	Active Kind = iota
 	Inactive
 	NoSession
+	// Either is a subject whose kind is not known to be one of the three:
+	// the member's service-manager subject when logind names no display
+	// session for it, or one that is not among the member's sessions
+	// (AGENT-LINUX-RUNTIME §11.4), where polkitd may judge it by allow_any
+	// or by a session's kind. Judge takes each of its answers as an answer
+	// of every kind and so refuses a grant that any of them would refuse
+	// (chosen; not in the spec).
+	Either
 )
 
+// kinds are the three kinds polkit judges by.
+var kinds = [...]Kind{Active, Inactive, NoSession}
+
 func (k Kind) String() string {
-	return [...]string{"active", "inactive", "any"}[k]
+	return [...]string{"active", "inactive", "any", "either"}[k]
 }
 
 // Action is one action polkit lists, with its shipped defaults, its
@@ -143,6 +154,13 @@ var conditional = map[string]func(Conditions) (bool, string){
 func Judge(actions map[string]Action, answers []Answer, c Conditions) []Verdict {
 	out := make([]Verdict, 0, len(answers))
 	for _, ans := range answers {
+		if ans.Kind == Either {
+			for _, k := range kinds {
+				ans.Kind = k
+				out = append(out, judge(actions, ans, c))
+			}
+			continue
+		}
 		out = append(out, judge(actions, ans, c))
 	}
 	lift(actions, out)
