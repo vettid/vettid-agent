@@ -494,7 +494,7 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 //     the part (the scan is then not undecided or an overlap);
 //  5. D, M, the subgid, nsswitch and group sources' digests are all in the
 //     part (the format holds an empty digest only in a not-checked part);
-//  6. the agent's build is recorded (P2: non-empty, and one the format takes);
+//  6. the agent's build is recorded (non-empty, and one the format takes);
 //  7. the round it comes from did not end early (Apply returns the
 //     deadline's part first). A detail goes only with a not-checked code, so
 //     a clear part holds none.
