@@ -109,6 +109,10 @@ const (
 	CodeHopTime  = "checker:hop_time"  // the hop did not answer within its time
 	CodeHopReply = "checker:hop_reply" // the hop's one line is not exactly the fixed form
 	CodeHopPid   = "checker:hop_pid"   // the pid it named is not a process of this member's manager
+	// CodeHopSubject is any failure of the manager subject alone (C7g2b1):
+	// the hop, a check of its process before or after the question, or the
+	// display session. It comes with the hop's own code when there is one.
+	CodeHopSubject = "checker:hop_subject"
 )
 
 // CodeRuleReachesProcess is a rules file polkitd may load that is not our
