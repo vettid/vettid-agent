@@ -245,7 +245,7 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 	// starting a unit that is activating joins the old process, with the old
 	// binary and the old list (chosen; not in the spec). The pass is then
 	// started by install without waiting for it (CHECKER §3.6), and then the
-	// timer, which repeats it daily.
+	// timer, which repeats it after 24 hours of running time.
 	if err := h.stopUnit(PolicyCheckServiceUnit); err != nil {
 		return replaced, err
 	}

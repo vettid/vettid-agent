@@ -376,12 +376,13 @@ func PolicyCheckServiceText() string {
 
 // PolicyCheckTimerText is vettid-policycheck.timer (CHECKER §3.6): it starts
 // the service 2 minutes after boot, so that nothing waits for the pass, and
-// again 24 hours after each start of the service: a daily net under the
+// again 24 hours after each start of the service, counted in running time
+// (the timer's clock stops while the computer sleeps): a net under the
 // watches, for a change they do not see (RUNTIME §11.4, "What the watches
 // don't see"). It has no RandomizedDelaySec= (chosen; not in the spec): that
 // delay applies to OnBootSec= as well (measured), so the pass at boot could
 // come up to the delay late, and a pass on one computer has no load to
-// spread. Install starts the timer, after its own pass, so that the daily
+// spread. Install starts the timer, after its own pass, so that the
 // repeat runs without a reboot.
 func PolicyCheckTimerText() string {
 	var b strings.Builder
