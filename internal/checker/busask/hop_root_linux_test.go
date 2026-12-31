@@ -322,6 +322,15 @@ func TestRootHopRuns(t *testing.T) {
 	// for a moment; wait until the sessions stand still, and look at them
 	// before the next such call)
 	sessionsBefore := stableSessions(t, r.u.Uid)
+	var lives []time.Duration
+	onShortEnd = func(d time.Duration) { lives = append(lives, d) }
+	defer func() { onShortEnd = nil }()
+	defer func() {
+		slices.Sort(lives)
+		if len(lives) > 0 {
+			t.Logf("the connection of the start call lived: min %v median %v max %v (%d calls)", lives[0], lives[len(lives)/2], lives[len(lives)-1], len(lives))
+		}
+	}()
 	for i := 0; i < 10; i++ {
 		res, err, d := r.start(t)
 		if err != nil {

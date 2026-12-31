@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/godbus/dbus/v5"
@@ -100,6 +101,9 @@ func openBusAt(ctx context.Context, addr string, fds bool) (*dbusBus, error) {
 // onShortConn is set by tests to see each connection withDescriptors makes.
 var onShortConn func(*dbusBus)
 
+// onShortEnd is set by tests to see how long each such connection lived.
+var onShortEnd func(time.Duration)
+
 // withDescriptors makes fn's one call on a connection of its own that
 // negotiates descriptor passing, and closes it as soon as fn returns (or ctx
 // ends, which closes it too).
@@ -108,7 +112,13 @@ func (b *dbusBus) withDescriptors(ctx context.Context, fn func(*dbusBus) ([]any,
 	if err != nil {
 		return nil, err
 	}
-	defer s.Close()
+	begun := time.Now()
+	defer func() {
+		s.Close()
+		if onShortEnd != nil {
+			onShortEnd(time.Since(begun))
+		}
+	}()
 	if onShortConn != nil {
 		onShortConn(s)
 	}
