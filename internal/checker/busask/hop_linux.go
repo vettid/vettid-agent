@@ -19,10 +19,10 @@ package busask
 // result are C7g2b's.
 //
 // Open (not for this change): nothing calls this yet. The checker's own unit
-// has no AF_UNIX, no /run/dbus and no write access to FifoBase, so it can't
-// make this hop as it is; the change that wires it in brings a small component that may talk
-// to the bus, or a stated change to the hardening, and a test under the real
-// unit. Until then the answer stays manager_unbuilt.
+// has no AF_UNIX and no /run/dbus, so it can't make this hop as it is; the
+// change that wires it in brings a small component that may talk to the bus,
+// or a stated change to the hardening, and a test under the real unit.
+// Until then the answer stays manager_unbuilt.
 
 import (
 	"bytes"
@@ -31,10 +31,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
@@ -189,7 +191,7 @@ func (r *HopResult) Close() {
 // SELinuxContext was measured to work on Fedora 45 (enforcing): the hop still
 // reaches the member's bus. (The waiting unit has none: it is the member's
 // own user service, which sets nothing of the kind.)
-func hopUnitProps(uid uint32, id, exe, out, selinux string) []Prop {
+func hopUnitProps(uid uint32, id, exe string, out *os.File, selinux string) []Prop {
 	u := strconv.FormatUint(uint64(uid), 10)
 	props := []Prop{
 		strProp("Description", "VettID agent checker hop"),
@@ -204,7 +206,7 @@ func hopUnitProps(uid uint32, id, exe, out, selinux string) []Prop {
 		usecProp("CapabilityBoundingSet", 0),
 		boolProp("NoNewPrivileges", true),
 		strProp("StandardInput", "null"),
-		strProp("StandardOutputFile", out),
+		Prop{"StandardOutputFileDescriptor", dbus.MakeVariant(dbus.UnixFD(out.Fd()))},
 		strProp("StandardError", "null"),
 		strProp("WorkingDirectory", "/"),
 		execProp(exe, append([]string{exe}, HopArgs(uid, id)...)...),
@@ -381,7 +383,7 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	}
 	newChan := h.NewChan
 	if newChan == nil {
-		newChan = func() (replyChan, error) { return newFifo(FifoBase) }
+		newChan = newPipe
 	}
 	ch, err := newChan()
 	if err != nil {
@@ -419,7 +421,9 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 			ch.Close()
 		}
 	}()
-	err = sd.StartTransient(ctx, unit, hopUnitProps(uid, id, exe, ch.Path(), selinux))
+	err = sd.StartTransient(ctx, unit, hopUnitProps(uid, id, exe, ch.Peer(), selinux))
+	runtime.KeepAlive(ch)
+	ch.ClosePeer()
 	if err != nil {
 		dbg("start", err)
 		return nil, timeOr(checker.CodeHop)
@@ -471,11 +475,6 @@ func (h *Hop) readReply(ctx context.Context, sd Systemd, ch replyChan, unit stri
 		}
 		// Nothing came: the hop unit must still be starting or running.
 		st, serr := sd.State(ctx, unit)
-		if serr == nil && st.Active == "active" {
-			// systemd opens the standard output before it executes the program:
-			// from here the hop's write end exists, and an end of file is real.
-			ch.Release()
-		}
 		if ctx.Err() == nil && (serr != nil || st.Ended() || (st.Active != "active" && st.Active != "activating" && !st.Pending())) {
 			// The hop unit ended (or can't be read): one more read, for a
 			// line written just before, and then no more waiting.

@@ -47,16 +47,19 @@ const (
 )
 
 // dbusBus is the Bus over one connection.
-type dbusBus struct{ c *dbus.Conn }
+type dbusBus struct {
+	c    *dbus.Conn
+	addr string
+}
 
 // OpenSystemBus connects, authenticates and says Hello, all under ctx: when
 // ctx ends the connection closes and every blocked call returns.
 //
-// This one connection is the polkit client's, which hands polkitd a pidfd
-// (CheckAuthorization's subject), so it alone negotiates descriptor passing;
-// every other connection busask makes takes none (openBusAt).
+// The two calls that send a descriptor each use a connection of their own
+// that lives for that call (withDescriptors); every other connection doesn't
+// negotiate descriptor passing, this one included.
 func OpenSystemBus(ctx context.Context) (Bus, error) {
-	b, err := openBusAt(ctx, SystemBusAddress, true)
+	b, err := openBusAt(ctx, SystemBusAddress, false)
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +77,7 @@ func openBusAt(ctx context.Context, addr string, fds bool) (*dbusBus, error) {
 		if err != nil {
 			return nil, err
 		}
-		return authBus(conn)
+		return authBus(conn, addr)
 	}
 	path, ok := strings.CutPrefix(addr, "unix:path=")
 	if !ok || path == "" || strings.ContainsAny(path, ",;") {
@@ -91,10 +94,28 @@ func openBusAt(ctx context.Context, addr string, fds bool) (*dbusBus, error) {
 		nc.Close()
 		return nil, err
 	}
-	return authBus(conn)
+	return authBus(conn, addr)
 }
 
-func authBus(conn *dbus.Conn) (*dbusBus, error) {
+// onShortConn is set by tests to see each connection withDescriptors makes.
+var onShortConn func(*dbusBus)
+
+// withDescriptors makes fn's one call on a connection of its own that
+// negotiates descriptor passing, and closes it as soon as fn returns (or ctx
+// ends, which closes it too).
+func (b *dbusBus) withDescriptors(ctx context.Context, fn func(*dbusBus) ([]any, error)) ([]any, error) {
+	s, err := openBusAt(ctx, b.addr, true)
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	if onShortConn != nil {
+		onShortConn(s)
+	}
+	return fn(s)
+}
+
+func authBus(conn *dbus.Conn, addr string) (*dbusBus, error) {
 	if err := conn.Auth([]dbus.Auth{dbus.AuthExternal(strconv.Itoa(os.Geteuid()))}); err != nil {
 		conn.Close()
 		return nil, err
@@ -103,7 +124,7 @@ func authBus(conn *dbus.Conn) (*dbusBus, error) {
 		conn.Close()
 		return nil, err
 	}
-	return &dbusBus{c: conn}, nil
+	return &dbusBus{c: conn, addr: addr}, nil
 }
 
 // plainStream is a connection seen only as a byte stream.
@@ -303,8 +324,18 @@ func (b *dbusBus) CheckAuthorization(ctx context.Context, s Subject, action stri
 		}
 	}
 	// flags 0: no user interaction; cancellation id "": none.
-	body, err := b.call(ctx, polkitName, polkitPath, polkitIface+".CheckAuthorization", dbus.FlagNoAutoStart,
-		sv, action, map[string]string{}, uint32(0), "")
+	check := func(c *dbusBus) ([]any, error) {
+		return c.call(ctx, polkitName, polkitPath, polkitIface+".CheckAuthorization", dbus.FlagNoAutoStart,
+			sv, action, map[string]string{}, uint32(0), "")
+	}
+	var body []any
+	var err error
+	if s.Pidfd != nil {
+		// the one call that sends a descriptor: a connection of its own
+		body, err = b.withDescriptors(ctx, check)
+	} else {
+		body, err = check(b)
+	}
 	runtime.KeepAlive(s.Pidfd)
 	if err != nil {
 		return CheckReply{}, err

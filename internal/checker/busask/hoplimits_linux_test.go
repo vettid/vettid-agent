@@ -5,10 +5,8 @@ package busask
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -44,7 +42,7 @@ func TestHopConnectionOutlivesTheTimeLimit(t *testing.T) {
 	r.h.Open = func(context.Context) (Systemd, error) { return sd, nil }
 	r.h.Bound = 300 * time.Millisecond
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
-		n := outFD(props) // the channel stays open: no reply, no end
+		n, _ := unix.Dup(int(outFD(props))) // the channel stays open: no reply, no end
 		t.Cleanup(func() { closeFD(n) })
 		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
 		return nil
@@ -88,7 +86,7 @@ func TestHopOneDeadlineAcrossTheReply(t *testing.T) {
 	r.h.Bound = 500 * time.Millisecond
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
 		f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
-		n := outFD(props)
+		n, _ := unix.Dup(int(outFD(props)))
 		go func() {
 			for i := 0; i < 40; i++ { // a byte every 100 ms: "pid 1234" never ends in time
 				time.Sleep(100 * time.Millisecond)
@@ -182,50 +180,3 @@ func TestHopSigpipeDoesNotEndTheHop(t *testing.T) {
 
 func closeFD(fd int)                        { _ = unix.Close(fd) }
 func writeFD(fd int, b []byte) (int, error) { return unix.Write(fd, b) }
-
-// The reply FIFO lives in a folder only the owner can enter, is a FIFO of
-// mode 0600, is gone after Close, and a reader sees what is written to it.
-func TestFifoChannel(t *testing.T) {
-	base := filepath.Join(t.TempDir(), "base")
-	c, err := newFifo(base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fc := c.(*fifoChan)
-	dir, err := os.Stat(fc.dir)
-	if err != nil || dir.Mode().Perm() != 0o700 {
-		t.Errorf("folder %v %v", dir, err)
-	}
-	if bi, err := os.Stat(base); err != nil || bi.Mode().Perm() != 0o700 {
-		t.Errorf("base %v %v", bi, err)
-	}
-	fi, err := os.Stat(c.Path())
-	if err != nil || fi.Mode()&os.ModeNamedPipe == 0 || fi.Mode().Perm() != 0o600 {
-		t.Errorf("fifo %v %v", fi, err)
-	}
-	fd, err := unix.Open(c.Path(), unix.O_WRONLY|unix.O_NONBLOCK, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeFD(fd, HopReplyLine(1234))
-	closeFD(fd)
-	_ = c.SetReadDeadline(time.Now().Add(time.Second))
-	buf := make([]byte, 64)
-	if n, err := c.Read(buf); err != nil || string(buf[:n]) != "pid 1234\n" {
-		t.Errorf("%q %v", buf[:n], err)
-	}
-	// with the keeper, no end of file; once released, one
-	_ = c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	if _, err := c.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Errorf("before release: %v", err)
-	}
-	c.Release()
-	_ = c.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := c.Read(buf); err != io.EOF {
-		t.Errorf("after release: %v", err)
-	}
-	c.Close()
-	if _, err := os.Lstat(fc.dir); err == nil {
-		t.Error("the folder is left")
-	}
-}
