@@ -140,10 +140,8 @@ func installKinds(t *testing.T) {
 
 func TestRootManagerSubjectMatchesItsKind(t *testing.T) {
 	testMember(t)
-	// The unit is the timing test's: no session, NoNewPrivileges, and on an
-	// SELinux host the default service domain (the hop's start passes no
-	// descriptor, so no override of the context is needed).
-	if inUnitProps(t, "NoNewPrivileges=yes") {
+	// The checker oneshot's own unit, in the default service domain.
+	if inCheckerUnit(t) {
 		return
 	}
 	r := newHopRig(t, true)

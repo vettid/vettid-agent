@@ -42,7 +42,7 @@ func managerAsker(t *testing.T, r *hopRig) *BusAsker {
 // subject, and nothing of the hop is left after.
 func TestRootManagerSubjectIsAsked(t *testing.T) {
 	testMember(t)
-	if inUnit(t) {
+	if inCheckerUnit(t) {
 		return
 	}
 	r := newHopRig(t, true)
@@ -81,7 +81,7 @@ func TestRootManagerSubjectIsAsked(t *testing.T) {
 // it is clear.
 func TestRootManagerSubjectIsJudged(t *testing.T) {
 	testMember(t)
-	if inUnit(t) {
+	if inCheckerUnit(t) {
 		return
 	}
 	if _, err := os.Stat("/etc/polkit-1"); err != nil {

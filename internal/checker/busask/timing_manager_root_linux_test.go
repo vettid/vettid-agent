@@ -75,10 +75,9 @@ func TestRootPassTimingManager(t *testing.T) {
 	if os.Getenv("VETTID_TEST_CHECKER_TIMING") != "1" {
 		t.Skip("set VETTID_TEST_CHECKER_TIMING=1")
 	}
-	// The unit keeps NoNewPrivileges as the checker's own has, and on an
-	// SELinux host the default service domain: the hop's start passes no
-	// descriptor, so no override of the context is needed.
-	if inUnitProps(t, "NoNewPrivileges=yes") {
+	// The unit is the checker oneshot's own (sandbox and capabilities), in the
+	// default service domain.
+	if inCheckerUnit(t) {
 		return
 	}
 	sessions := envInt("VETTID_TEST_CHECKER_SESSIONS", 2)
