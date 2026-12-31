@@ -43,9 +43,10 @@ const maxNames = 1 << 20
 type kind byte
 
 const (
-	kFile  kind = 'f' // content of a regular file, target of a link, or the type of anything else
-	kDir   kind = 'd' // the names in a folder
-	kEntry kind = 'e' // the type of the entry, and a link's target; a folder's names are not read
+	kFile   kind = 'f' // content of a regular file, target of a link, or the type of anything else
+	kDir    kind = 'd' // the names in a folder
+	kEntry  kind = 'e' // the type of the entry, and a link's target; a folder's names are not read
+	kFollow kind = 'F' // as kFile, and where p is a link, the content of what it leads to
 )
 
 type note struct {
@@ -84,6 +85,10 @@ func (l *Log) Len() int {
 // by its content, a link by its target (the target is noted by whoever reads
 // it), a path that is not there by that.
 func File(p string) { note1(kFile, p) }
+
+// FollowFile is File for a reader that follows links: where p is a link, the
+// content of the file it leads to is noted too.
+func FollowFile(p string) { note1(kFollow, p) }
 
 // Dir notes the names of the folder at p, to be listed.
 func Dir(p string) { note1(kDir, p) }
@@ -174,12 +179,24 @@ func sigOf(k kind, p string) string {
 		if err != nil {
 			return "link-unread"
 		}
+		if k == kFollow {
+			var ts unix.Stat_t
+			if err := unix.Stat(p, &ts); err != nil {
+				return "link:" + t + "|unreachable"
+			}
+			switch ts.Mode & unix.S_IFMT {
+			case unix.S_IFREG:
+				return "link:" + t + "|" + fileSig(p, &ts, true)
+			case unix.S_IFDIR:
+				return "link:" + t + "|dir"
+			}
+		}
 		return "link:" + t
 	case unix.S_IFREG:
-		if k != kFile {
+		if k != kFile && k != kFollow {
 			return "file"
 		}
-		return fileSig(p, &st)
+		return fileSig(p, &st, false)
 	case unix.S_IFDIR:
 		if k != kDir {
 			return "dir"
@@ -189,11 +206,15 @@ func sigOf(k kind, p string) string {
 	return "type:" + strconv.FormatUint(uint64(st.Mode&unix.S_IFMT), 8)
 }
 
-func fileSig(p string, st *unix.Stat_t) string {
+func fileSig(p string, st *unix.Stat_t, follow bool) string {
 	if st.Size > MaxHashed {
 		return statSig(st)
 	}
-	fd, err := unix.Open(p, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	flags := unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
+	if !follow {
+		flags |= unix.O_NOFOLLOW
+	}
+	fd, err := unix.Open(p, flags, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return "absent"

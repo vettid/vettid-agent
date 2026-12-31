@@ -16,6 +16,8 @@ import (
 	"os"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // Chain names a folder to walk to: Start is opened as given ("/" in
@@ -114,6 +116,14 @@ func ReadOwnedFileAt(dirfd int, name string, max int64, owner uint32, gid int64,
 		return nil, ErrFile
 	}
 	return b, nil
+}
+
+// readRecordAt is ReadOwnedFileAt for a file of a package manager's records,
+// noted for the pass's end (readlog). It is not used for the pass's own files
+// (admin.json, the record), which the pass itself writes.
+func readRecordAt(dirfd int, name string, max int64, owner uint32, gid int64, mode uint32) ([]byte, error) {
+	readlog.FileAt(dirfd, name)
+	return ReadOwnedFileAt(dirfd, name, max, owner, gid, mode)
 }
 
 // WriteFileAt writes data as tmpName in tmpfd (created with

@@ -25,6 +25,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // PkgEntry is what a package database says about one path.
@@ -253,6 +255,7 @@ func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone boo
 			continue
 		}
 		next := path.Join(cur, el)
+		readlog.Entry(c.real(next))
 		var st unix.Stat_t
 		if e := unix.Lstat(c.real(next), &st); e != nil {
 			if errors.Is(e, unix.ENOENT) { // ENOTDIR and the rest are not "gone"
@@ -285,6 +288,7 @@ func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone boo
 // O_NONBLOCK, judged by fstat on the descriptor): its SHA-256, the digest of
 // the manager's algorithm, its size, and its content when keep.
 func digestFile(ctx context.Context, rp, algo string, keep bool) (sha, other string, size int64, content []byte, err error) {
+	readlog.File(rp)
 	fd, e := unix.Open(rp, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if e != nil {
 		return "", "", 0, nil, errUnread

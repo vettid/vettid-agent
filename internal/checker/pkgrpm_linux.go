@@ -70,6 +70,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // The program, at a fixed absolute path.
@@ -359,6 +361,7 @@ func (r *Rpm) fingerprint(dfd int) ([]rpmFingerprint, error) {
 	var out []rpmFingerprint
 	any := false
 	for _, n := range append(append([]string(nil), rpmDBMain...), rpmDBWal) {
+		readlog.FileAt(dfd, n)
 		var st unix.Stat_t
 		if err := unix.Fstatat(dfd, n, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			if absent(err) {

@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // The codes of the package check (chosen; not in the spec, which gives the
@@ -332,6 +333,7 @@ func (c *PkgChecker) PackageRound(ctx context.Context, in Inputs, helpers []stri
 			r.ended = true
 			return r
 		}
+		readlog.Dir(c.real(dir))
 		ents, err := os.ReadDir(c.real(dir))
 		if err != nil {
 			// only a folder that is not there is nothing; one that is a

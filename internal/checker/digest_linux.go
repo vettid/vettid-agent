@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/polkitscan"
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // Input is one of polkit's inputs: a folder or file that polkitd reads.
@@ -143,6 +144,7 @@ func (d *digester) add(p string, hops int, seen map[string]bool, list bool) erro
 	if d.expired() {
 		return errExpired
 	}
+	readlog.Entry(p) // what the pass saw here, looked at again at its end
 	var st unix.Stat_t
 	if err := unix.Lstat(p, &st); err != nil {
 		if absent(err) {
@@ -171,6 +173,7 @@ func (d *digester) add(p string, hops int, seen map[string]bool, list bool) erro
 		}
 		return d.add(next, hops+1, seen, list)
 	case unix.S_IFREG:
+		readlog.File(p)
 		sum, ok, err := d.hashFile(p)
 		if err != nil {
 			return err
@@ -184,6 +187,7 @@ func (d *digester) add(p string, hops int, seen map[string]bool, list bool) erro
 	case unix.S_IFDIR:
 		d.recs = append(d.recs, r)
 		if list {
+			readlog.Dir(p)
 			names, err := readNames(p)
 			if absent(err) {
 				d.recs = append(d.recs, rec{path: p, kind: "absent"}) // gone since the lstat
@@ -328,6 +332,7 @@ func Digest(in Inputs, now func() int64, bound int64) (dsum, msum string, err er
 		}
 	}
 	for _, f := range in.Folders {
+		readlog.Entry(f)
 		var st unix.Stat_t
 		if err := unix.Lstat(f, &st); err != nil {
 			d.recs = append(d.recs, rec{path: f, kind: "base_absent"})
