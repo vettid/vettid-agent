@@ -31,11 +31,20 @@ type fakeSD struct {
 	onStart func(f *fakeSD, name string, props []Prop) error
 	// stateErr is returned by State for every name but the user manager's.
 	stateErr error
+	// onState runs before State answers for any name but the user
+	// manager's (a slow lookup).
+	onState func(ctx context.Context)
 }
 
 func newFakeSD() *fakeSD { return &fakeSD{states: map[string]UnitState{}} }
 
-func (f *fakeSD) State(_ context.Context, name string) (UnitState, error) {
+func (f *fakeSD) State(ctx context.Context, name string) (UnitState, error) {
+	f.mu.Lock()
+	hook := f.onState
+	f.mu.Unlock()
+	if hook != nil && !strings.HasPrefix(name, "user@") {
+		hook(ctx)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	st, ok := f.states[name]

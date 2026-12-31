@@ -423,6 +423,11 @@ func (h *Hop) Start(ctx context.Context, uid uint32) (*HopResult, error) {
 	if err != nil {
 		return nil, timeOr(checker.CodeHopPid)
 	}
+	if ctx.Err() != nil || !time.Now().Before(deadline) {
+		// The confirmations ran past Start's own deadline: no result.
+		pfd.Close()
+		return nil, hopErr(checker.CodeHopTime)
+	}
 	ok = true
 	return &HopResult{Proc: p, Pidfd: pfd, h: h, sd: sd, drop: drop, uid: uid, id: id, unit: unit}, nil
 }
@@ -448,15 +453,36 @@ func (h *Hop) procsPath(uid uint32, id string) string {
 // empty file is "not yet"; exactly one pid is judged at the first read that
 // isn't empty (ParseCgroupProcs). None within the bound is "could not check"
 // with CodeHopPidCount, as is more than one.
+//
+// One context, ended at the bound (or at Start's own deadline, if that is
+// sooner), covers every step: the reads of the file and the lookup of the
+// unit's state. It is looked at before each read and again when the read
+// has returned, before a pid is taken: a read that comes back after the
+// bound is a time error, whatever it found.
 func (h *Hop) findWaiting(ctx context.Context, sd Systemd, unit string, uid uint32, id string, until time.Time) (int, error) {
 	read := h.ReadProcs
 	if read == nil {
 		read = readCgroupProcs
 	}
+	pctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
 	path := h.procsPath(uid, id)
 	nextLook := time.Now().Add(hopLook)
 	for {
+		now := time.Now()
+		if pctx.Err() != nil || !now.Before(until) {
+			// At the Start's own deadline it is a time error, whichever of
+			// the context's timer and this clock read comes first; only the
+			// poll's own bound, ended with time left, is "no pid".
+			if d, ok := ctx.Deadline(); ctx.Err() != nil || (ok && !now.Before(d)) {
+				return 0, hopErr(checker.CodeHopTime)
+			}
+			return 0, hopErr(checker.CodeHopPidCount)
+		}
 		b, err := read(path)
+		if pctx.Err() != nil || !time.Now().Before(until) {
+			return 0, hopErr(checker.CodeHopTime) // the read came back after the bound
+		}
 		if err != nil {
 			dbg("procs", err)
 			return 0, hopErr(checker.CodeHop)
@@ -472,23 +498,10 @@ func (h *Hop) findWaiting(ctx context.Context, sd Systemd, unit string, uid uint
 				return 0, hopErr(checker.CodeHopPid)
 			}
 		}
-		if ctx.Err() != nil {
-			return 0, hopErr(checker.CodeHopTime)
-		}
-		now := time.Now()
-		if !now.Before(until) {
-			// At the Start's own deadline it is a time error, whichever of
-			// the context's timer and this clock read comes first; only the
-			// poll's own bound, ended with time left, is "no pid".
-			if d, ok := ctx.Deadline(); ok && !now.Before(d) {
-				return 0, hopErr(checker.CodeHopTime)
-			}
-			return 0, hopErr(checker.CodeHopPidCount)
-		}
 		if !now.Before(nextLook) {
 			nextLook = now.Add(hopLook)
-			st, serr := sd.State(ctx, unit)
-			if ctx.Err() != nil {
+			st, serr := sd.State(pctx, unit)
+			if pctx.Err() != nil {
 				return 0, hopErr(checker.CodeHopTime)
 			}
 			if serr != nil || st.Ended() || (st.Active != "active" && st.Active != "activating" && !st.Pending()) {
@@ -496,10 +509,10 @@ func (h *Hop) findWaiting(ctx context.Context, sd Systemd, unit string, uid uint
 				return 0, hopErr(checker.CodeHop)
 			}
 		}
+		wait := min(h.poll(), time.Until(until))
 		select {
-		case <-ctx.Done():
-			return 0, hopErr(checker.CodeHopTime)
-		case <-time.After(h.poll()):
+		case <-pctx.Done():
+		case <-time.After(wait):
 		}
 	}
 }
