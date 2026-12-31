@@ -506,8 +506,8 @@ func (w *AdminWriter) RemoveFile() error {
 
 // stamp sets the three fields of §11.4 on p, written now over prev: the boot's
 // id, the time, and the order: the time itself for a part that isn't
-// policycheck:deadline or policycheck:read_changed, and for one that is, the old part's order when that
-// part is from this boot, else 0 (a part from another boot is the oldest).
+// policycheck:deadline or policycheck:read_changed, and for one that is, the old
+// part's order when that part is from this boot, else 0 (a part from another boot is the oldest).
 func (w *AdminWriter) stamp(p, prev AdminPolicy, found bool) AdminPolicy {
 	p.BootID, p.Written, p.Order = "", 0, 0
 	if w.Boot == nil || w.BootNow == nil {
@@ -523,7 +523,7 @@ func (w *AdminWriter) stamp(p, prev AdminPolicy, found bool) AdminPolicy {
 	}
 	p.BootID, p.Written = id, t
 	switch {
-	case !slices.Contains(p.NotChecked, CodePolicyDeadline) && !slices.Contains(p.NotChecked, CodePolicyChanged):
+	case !slices.Contains(p.NotChecked, CodePolicyDeadline) && !slices.Contains(p.NotChecked, CodePolicyReadChanged):
 		p.Order = t
 	case found && prev.BootID == id:
 		p.Order = prev.Order

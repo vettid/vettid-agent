@@ -49,6 +49,36 @@ func TestWriterStampsTheOrder(t *testing.T) {
 	}
 }
 
+// A part with policycheck:read_changed keeps the old order like a deadline
+// part does (it was not checked now); the other code of a changed policy,
+// external:policy_changed, is a part that was checked twice and is stamped now.
+func TestWriterStampsTheOrderOfReadChanged(t *testing.T) {
+	e := newAdminEnv(t)
+	boot, now := bootA, int64(500)
+	e.w.Boot = func() (string, error) { return boot, nil }
+	e.w.BootNow = func() (int64, error) { return now, nil }
+	write := func(p AdminPolicy) AdminPolicy {
+		t.Helper()
+		if _, err := e.w.WritePolicy(context.Background(), agreed(p)); err != nil {
+			t.Fatal(err)
+		}
+		return e.read().Policy
+	}
+	write(clearPolicy(hexD))
+	now = 700
+	if got := write(NotCheckedPolicy(CodePolicyReadChanged)); got.Written != 700 || got.Order != 500 {
+		t.Errorf("read_changed carries the order: %+v", got)
+	}
+	now = 800
+	if got := write(NotCheckedPolicy(CodePolicyChanged)); got.Order != 800 {
+		t.Errorf("policy_changed is stamped now: %+v", got)
+	}
+	boot, now = bootB, 30
+	if got := write(NotCheckedPolicy(CodePolicyReadChanged)); got.Order != 0 {
+		t.Errorf("read_changed after a reboot writes 0: %+v", got)
+	}
+}
+
 // The new fields are part of the strict format.
 func TestAdminFormatHasTheBootFields(t *testing.T) {
 	e := newAdminEnv(t)
