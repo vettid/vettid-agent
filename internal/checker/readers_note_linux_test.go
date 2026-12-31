@@ -77,10 +77,22 @@ func readerCases(t *testing.T) (cases []readerCase, reset func()) {
 			must(os.MkdirAll(filepath.Join(root, "etc/userdb"), 0o755))
 		}, filepath.Join(root, "etc/userdb")},
 		{"the link target's steps", func() { _, _ = resolveTarget(filepath.Join(actions, "b.policy"), "a.policy") }, func() {
+			must(os.Remove(policy))
+			must(os.Symlink("elsewhere", policy)) // a step that is a link now
+		}, policy},
+		{"the link target's folder", func() { _, _ = resolveTarget(filepath.Join(actions, "b.policy"), "a.policy") }, func() {
 			must(os.RemoveAll(actions + "-x"))
 			must(os.Rename(actions, actions+"-x"))
 			must(os.Symlink(actions+"-x", actions))
 		}, actions},
+		{"rpm's merged-/usr aliases", func() {
+			must(os.MkdirAll(filepath.Join(root, "usr/bin"), 0o755))
+			_ = os.Symlink("usr/bin", filepath.Join(root, "bin"))
+			(&Rpm{Root: root}).canon()
+		}, func() {
+			must(os.Remove(filepath.Join(root, "bin")))
+			must(os.Mkdir(filepath.Join(root, "bin"), 0o755))
+		}, filepath.Join(root, "bin")},
 		{"D's file", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() { must(os.WriteFile(policy, []byte("<b/>"), 0o644)) }, policy},
 		{"D's folder listing", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() { must(os.WriteFile(filepath.Join(actions, "new.policy"), nil, 0o644)) }, actions},
 		{"D's link target", func() { _, _, err := Digest(in, nowNs, int64(time.Second)); must(err) }, func() {
@@ -121,6 +133,9 @@ func readerCases(t *testing.T) (cases []readerCase, reset func()) {
 			must(os.Remove(actions))
 			must(os.Rename(actions+"-x", actions))
 		}
+		_ = os.Remove(policy)
+		_ = os.RemoveAll(filepath.Join(root, "bin"))
+		_ = os.Remove(policy)
 		_ = os.RemoveAll(filepath.Join(root, "etc/userdb-real"))
 		_ = os.Remove(filepath.Join(root, "etc/userdb")) // a link
 		_ = os.Remove(filepath.Join(root, "etc/passwd"))
