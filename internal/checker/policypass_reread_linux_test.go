@@ -526,6 +526,11 @@ func TestPassHeldRunWritesNoLateResultEither(t *testing.T) {
 func TestPassFirstMarkerThatFailsRemovesTheRecordBeforeAnyWrite(t *testing.T) {
 	for _, settle := range []bool{false, true} {
 		p := newPassT(t, "alpha", "bravo")
+		// the last record has no end and both clears are younger than it:
+		// the listing sets no marker, so the first one set is before a write
+		p.seed("alpha", bootA, 100, 100)
+		p.seed("bravo", bootA, 200, 200)
+		_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 50, End: NoEnd})
 		f := filepath.Join(p.root, "input")
 		if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
 			t.Fatal(err)
