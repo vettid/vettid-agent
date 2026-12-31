@@ -150,3 +150,92 @@ func Start0(t *testing.T) *readlog.Log {
 }
 
 func nowNs() int64 { t, _ := Boottime(); return t }
+
+// The package check notes the package records it reads (a dpkg-style info
+// folder: its listing, a package's .list, the status file) and the files,
+// folders and links it follows, here the actions folder's listing, a policy
+// file and the link through /etc/alternatives, so that a change made while the
+// pass runs is seen at its end.
+func TestPackageCheckNotesItsRecords(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(f *fakeSys)
+		want   string // below the fake root
+	}{
+		{"a package's list", func(f *fakeSys) { f.write("/var/lib/dpkg/info/fw.list", "/changed\n") }, "/var/lib/dpkg/info/fw.list"},
+		{"the info folder's listing", func(f *fakeSys) { f.write("/var/lib/dpkg/info/new.list", "/x\n") }, "/var/lib/dpkg/info"},
+		{"the status file", func(f *fakeSys) { f.write("/var/lib/dpkg/status", "Package: other\n") }, "/var/lib/dpkg/status"},
+		{"the policy file", func(f *fakeSys) { f.write(actionsDir+"/x.server.choice", "<changed/>") }, actionsDir + "/x.server.choice"},
+		{"the alternatives link", func(f *fakeSys) {
+			_ = os.Remove(filepath.Join(f.root, altDir+"/x.policy"))
+			f.link(altDir+"/x.policy", actionsDir+"/x.desktop.choice")
+		}, altDir + "/x.policy"},
+	} {
+		f, ck := altFixture(t)
+		f.write("/var/lib/dpkg/status", "Package: fw\nStatus: install ok installed\n")
+		l := Start0(t)
+		_, files, err := ck.Check(context.Background(), []PkgInput{{Path: actionsDir + "/x.policy", Kind: PkgPolicy, Keep: true, LinkDirs: linkDirsT}})
+		if err != nil || len(files) != 1 {
+			t.Fatalf("%s: %v %v", c.name, files, err)
+		}
+		if got := l.Changed(); len(got) != 0 {
+			t.Fatalf("%s: changed before the change: %v", c.name, got)
+		}
+		c.change(f)
+		want := realPath(t, f.root) + c.want
+		if got := l.Changed(); !slices.Contains(got, want) {
+			t.Errorf("%s: %s is not among the changed: %v", c.name, want, got)
+		}
+		l.Stop()
+	}
+}
+
+// The rpm database's files are noted by their size, inode and times (they are
+// large), and dpkg's journal folder by its listing.
+func TestRpmAndDpkgJournalAreNoted(t *testing.T) {
+	d := realPath(t, t.TempDir())
+	if err := os.WriteFile(filepath.Join(d, rpmDBMain[0]), []byte("db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := os.Open(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	l := Start0(t)
+	if _, err := (&Rpm{Owner: uint32(os.Geteuid())}).fingerprint(int(fd.Fd())); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, rpmDBMain[0]), []byte("changed db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Changed(); !slices.Contains(got, filepath.Join(d, rpmDBMain[0])) {
+		t.Errorf("rpm: %v", got)
+	}
+	l.Stop()
+
+	f := newFakeSys(t)
+	f.mkdir("var/lib/dpkg/updates")
+	l = Start0(t)
+	if err := f.dpkg().quiet(); err != nil {
+		t.Fatal(err)
+	}
+	f.write("/var/lib/dpkg/updates/0001", "x")
+	if got := l.Changed(); !slices.Contains(got, realPath(t, f.root)+"/var/lib/dpkg/updates") {
+		t.Errorf("dpkg updates: %v", got)
+	}
+	l.Stop()
+}
+
+// The package round notes each actions folder's listing, which decides which
+// `.policy` files are checked.
+func TestPackageRoundNotesTheActionsListing(t *testing.T) {
+	f, ck := altFixture(t)
+	l := Start0(t)
+	defer l.Stop()
+	_ = ck.PackageRound(context.Background(), InputsUnder(""), nil)
+	f.write(actionsDir+"/extra.policy", "<a/>")
+	if got := l.Changed(); !slices.Contains(got, realPath(t, f.root)+actionsDir) {
+		t.Errorf("%v", got)
+	}
+}
