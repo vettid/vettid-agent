@@ -184,7 +184,7 @@ func (a *fakeRpmSys) run(_ context.Context, prog string, args ...string) ([]byte
 		}
 		return []byte("/var/lib/rpm\n/var/lib/rpm/.rpm.lock\n"), nil, 0, nil
 	}
-	if len(args) != 7 || args[0] != "--dbpath" || args[1] != "/var/lib/rpm" || args[3] != "--qf" || args[5] != "--" {
+	if len(args) != 7 || args[0] != "--dbpath" || (args[1] != "/var/lib/rpm" && args[1] != "/usr/lib/sysimage/rpm") || args[3] != "--qf" || args[5] != "--" {
 		a.t.Errorf("an unexpected rpm command line: %q", args)
 		return nil, nil, 127, errors.New("unexpected command line")
 	}

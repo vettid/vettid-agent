@@ -234,9 +234,10 @@ type AdminPolicy struct {
 	// Detail is the first rules file that can reach the process, as
 	// ReachDetail writes it (<path>:<line>, or <path>), with the code
 	// CodePolicyRuleReachesProcess in not_checked (AGENT-LINUX-RUNTIME §11.4,
-	// "Rules that reach the process"). It is left out when empty, which is
-	// every part today: the service-manager subject that would set it is not
-	// built (C7g2), and until it is, nothing writes one.
+	// "Rules that reach the process"); or the place a link leads outside,
+	// with CodePkgLinkOutside; or the lock file the last probe saw held, one
+	// of PkgLockFiles, with CodePkgLocked (PkgChecker.PackagePolicy writes
+	// it). It is left out when empty.
 	Detail string `json:"detail,omitempty"`
 }
 
@@ -245,6 +246,31 @@ type AdminPolicy struct {
 // CodeRuleReachesProcess); its detail is in AdminPolicy.Detail. Chosen; not
 // in the spec beyond the name.
 const CodePolicyRuleReachesProcess = "policycheck:rule_reaches_process"
+
+// CodePkgLinkOutside: a `.policy` file's chain of links leaves the folders the
+// policy check's path unit watches (judgeLinks), so the action is "could not
+// check"; the place is in the part's detail (chosen; not in the spec).
+const CodePkgLinkOutside = "pkg_link_outside"
+
+// PkgLockFiles is the fixed list of §11.4 of the lock files a package
+// manager's lock can be held on; the detail of pkg_locked is one of them,
+// exactly, and never a path read from a program or a file (chosen; not in
+// the spec: the list is the five lock paths of the three managers).
+var PkgLockFiles = []string{
+	"/var/lib/dpkg/lock-frontend",
+	"/var/lib/dpkg/lock",
+	"/var/lib/rpm/.rpm.lock",
+	"/usr/lib/sysimage/rpm/.rpm.lock",
+	"/var/lib/pacman/db.lck",
+}
+
+// PkgLockDetail is file when it is on PkgLockFiles, "" otherwise.
+func PkgLockDetail(file string) string {
+	if slices.Contains(PkgLockFiles, file) {
+		return file
+	}
+	return ""
+}
 
 // AdminParts are the findings of the other checks, which the policy-check
 // oneshot carries forward and never writes (§11.4). The names are those of
@@ -451,11 +477,18 @@ func (f AdminFile) Validate() error {
 	if f.Policy.BootID != "" && !bootIDRE.MatchString(f.Policy.BootID) || f.Policy.Written < 0 || f.Policy.Order < 0 {
 		return bad()
 	}
-	// A detail is the safe text of ReachDetail, and goes only with the code
-	// that it is about, in a not-checked part.
-	if d := f.Policy.Detail; d != "" && (d != SafeDetail(d) || f.Policy.Result != ResultNotChecked ||
-		!slices.Contains(f.Policy.NotChecked, CodePolicyRuleReachesProcess)) {
-		return bad()
+	// A detail is the safe text of ReachDetail (or the place a link leads
+	// outside, CodePkgLinkOutside, or the lock file of CodePkgLocked, which
+	// is one of PkgLockFiles), and goes only in a not-checked part. A detail
+	// that is a lock file and no more is allowed beside CodePkgLocked (which
+	// needs no free text); any other detail needs CodePolicyRuleReachesProcess
+	// or CodePkgLinkOutside, which take a free text.
+	if d := f.Policy.Detail; d != "" {
+		free := slices.Contains(f.Policy.NotChecked, CodePolicyRuleReachesProcess) || slices.Contains(f.Policy.NotChecked, CodePkgLinkOutside)
+		lock := slices.Contains(f.Policy.NotChecked, "pkg_locked") && PkgLockDetail(d) != ""
+		if d != SafeDetail(d) || f.Policy.Result != ResultNotChecked || !free && !lock {
+			return bad()
+		}
 	}
 	if len(f.Policy.Files) > maxAdminFiles {
 		return bad()

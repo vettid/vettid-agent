@@ -10,6 +10,7 @@ package install
 
 import (
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/vettid/vettid-agent/internal/checker"
@@ -136,10 +137,37 @@ var polkitBases = []string{"/etc/polkit-1", "/run/polkit-1", "/usr/local/share/p
 // missing, which would change what polkitd reads (AGENT-LINUX-CHECKER §2). The
 // trigger limit is written out, as the other path units' is.
 //
-// Not watched yet: the allowed helper programs and the targets of linked
-// .policy files. Watching them needs the package check and the reading of
-// the action files, which a later part builds and adds here.
+// Also watched: each of the allowed helper programs (checker.HelperPrograms,
+// a fixed list).
+//
+// The unit also watches /etc/alternatives (checker.AlternativesDir), always:
+// a link in an actions folder may lead through one link there (Debian's
+// firewalld does), and update-alternatives retargets it without touching a
+// polkit folder. Where the folder is absent systemd watches /etc, the nearest
+// parent, but starts the unit only when the path itself appears (measured:
+// seven other changes in /etc started no pass, and creating the folder started
+// one), so the line costs nothing there and a folder that appears later is
+// watched at once. The package check counts such a link only when the unit it
+// runs under has this line (chosen; not in the spec).
+//
+// It is "" if a helper's path can't be held by a unit file (the list is fixed
+// and none is such, a test says so); the unit is written by
+// policyCheckWatchUnit, which refuses with an error instead.
 func PolicyCheckWatchText() string {
+	t, _ := policyCheckWatchText(checker.HelperPrograms())
+	return t
+}
+
+// policyCheckWatchUnit is the text of the unit for writing it: an error if a
+// helper's path can't be held (it is never left out silently).
+func policyCheckWatchUnit() (string, error) {
+	return policyCheckWatchText(checker.HelperPrograms())
+}
+
+// policyCheckWatchText is PolicyCheckWatchText for the given helper programs
+// (tests give their own). A helper whose path a unit file can't hold is an
+// error: a program left out of the watch would go unseen.
+func policyCheckWatchText(helpers []string) (string, error) {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	w("[Unit]")
@@ -151,6 +179,14 @@ func PolicyCheckWatchText() string {
 			w("PathChanged=%s/%s", base, e)
 		}
 	}
+	for _, p := range helpers {
+		v, ok := unitPathValue(p)
+		if !ok {
+			return "", fmt.Errorf("the policy check's path unit can't hold the helper path %q", p)
+		}
+		w("PathChanged=%s", v)
+	}
+	w("PathChanged=%s", checker.AlternativesDir)
 	w("PathChanged=/etc/subgid")
 	w("PathChanged=/etc/nsswitch.conf")
 	// The group sources (§11.4, "Group sources"): the five userdb folders,
@@ -164,7 +200,7 @@ func PolicyCheckWatchText() string {
 	w("")
 	w("[Install]")
 	w("WantedBy=paths.target")
-	return b.String()
+	return b.String(), nil
 }
 
 // PolicyCheckServiceText is vettid-policycheck.service
@@ -308,4 +344,23 @@ func CheckerSharedTmpfilesText() string { return dLines(checker.BaseDir) }
 // (chosen; not in the spec).
 func PolicyCheckTmpfilesText() string {
 	return dLines(PolicyCheckDir, PolicyCheckDir+"/tmp", PolicyCheckDir+"/req", PolicyCheckDir+"/quarantine", PolicyCheckStateDir)
+}
+
+// unitPathValue is p as the value of PathChanged= in a unit file, and false
+// for a path the unit file can't hold. Measured on systemd 255 to 259: the
+// value is the rest of the line, so a space is plain; `%` is a specifier and
+// is written `%%`; a backslash is plain, except as the last character of the
+// line, which continues the line, so a path ending in one can't be written;
+// leading or trailing white space is cut off, so a path with it can't be
+// written either; a quote is plain text, not quoting.
+func unitPathValue(p string) (string, bool) {
+	if !path.IsAbs(p) || path.Clean(p) != p || p == "/" || strings.HasSuffix(p, `\`) || strings.TrimSpace(p) != p {
+		return "", false
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	return strings.ReplaceAll(p, "%", "%%"), true
 }

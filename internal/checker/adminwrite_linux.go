@@ -268,7 +268,12 @@ func (w *AdminWriter) readIn(dirfd int, gid uint32) (AdminFile, bool, error) {
 }
 
 // agree says whether two checks gave the same findings and digests (their
-// times aside).
+// times aside). It compares the detail too: a first look that sees
+// pkg_locked on /var/lib/dpkg/lock-frontend and a second that sees only
+// /var/lib/dpkg/lock (the first lock was released between them) disagree and
+// end as external:policy_changed. The change that wires RecordPolicy must
+// decide whether that is wanted or whether the detail of pkg_locked should be
+// left out of the comparison.
 func agree(a, b AdminPolicy) bool {
 	a.Made, b.Made = 0, 0
 	return reflect.DeepEqual(a.canonPolicy(), b.canonPolicy())

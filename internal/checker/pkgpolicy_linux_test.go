@@ -122,7 +122,12 @@ func TestPackagePolicyLinkAndNoDigest(t *testing.T) {
 	f.own("polkit", actionsDir+"/y.policy", "", false)
 	p := f.checker().PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
 	got := strings.Join(sortedUnique(p.NotChecked), " ")
-	if !strings.Contains(got, "pkg_no_digest:y.policy") || !strings.Contains(got, "pkg_no_digest:x.policy") || len(p.Admin) != 0 {
+	// x.policy leads out of the folders the path unit watches, so it is a
+	// code of its own, with the place in the detail.
+	if !strings.Contains(got, "pkg_no_digest:y.policy") || strings.Contains(got, "x.policy") || !slicesHas(p.NotChecked, CodePkgLinkOutside) || len(p.Admin) != 0 {
 		t.Fatalf("%v %v", p.NotChecked, p.Admin)
+	}
+	if p.Detail != "/usr/share/other/x.policy" {
+		t.Errorf("detail %q", p.Detail)
 	}
 }

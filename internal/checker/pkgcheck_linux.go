@@ -67,6 +67,25 @@ type PkgBackend interface {
 	Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error)
 }
 
+// PkgLockedError is ErrPkgLocked with the lock file that was seen held (a
+// manager's own lock path). It is ErrPkgLocked for errors.Is, and its text is
+// ErrPkgLocked's, so a caller that wraps it adds the detail. The records that
+// changed during the read, and a clock that can't be read, are plain
+// ErrPkgLocked with no file.
+type PkgLockedError struct{ File string }
+
+func (e *PkgLockedError) Error() string        { return ErrPkgLocked.Error() }
+func (e *PkgLockedError) Is(target error) bool { return target == ErrPkgLocked }
+
+// pkgLockedFile is the lock file an error says was held, "" for none.
+func pkgLockedFile(err error) string {
+	var le *PkgLockedError
+	if errors.As(err, &le) {
+		return le.File
+	}
+	return ""
+}
+
 // Errors of the package check.
 var (
 	ErrPkgLocked = errors.New("the package manager's lock stayed held")
@@ -95,6 +114,10 @@ const (
 	PkgMultiple   PkgStatus = "multiple"   // more than one package lists it
 	PkgUnreadable PkgStatus = "unreadable" // it, or a folder, link or record on the way, can't be read, or is not a regular file
 	PkgLoop       PkgStatus = "loop"       // more links than the limit
+	// PkgLinkOutside: a link chain of a `.policy` file leaves the folders the
+	// policy check's path unit watches (see judgeLinks), so a change to it
+	// would not be seen; PkgFile.Detail names the place.
+	PkgLinkOutside PkgStatus = "link_outside"
 )
 
 // The statuses a package's state can give, spelled out (no state word of the
@@ -140,6 +163,11 @@ type PkgInput struct {
 	// Keep asks for the file's content (up to MaxPkgKeep bytes) in the
 	// result.
 	Keep bool
+	// LinkDirs, when set, are the folders the policy check's path unit
+	// watches for a `.policy` file's chain (the actions folders): a file that is a
+	// link counts only if every step of its chain is in one of them, or
+	// passes under judgeLinks' rule for /etc/alternatives. Nil: not judged.
+	LinkDirs []string
 }
 
 // PkgFile is the verdict on one input, with the records it adds to
@@ -154,6 +182,9 @@ type PkgFile struct {
 	Final   string // where the links lead
 	Records []FileDigest
 	Content []byte // when Keep was asked and the file was read
+	// Detail is, for PkgLinkOutside, the first place on the chain that is
+	// outside (a path, not yet made safe).
+	Detail string
 }
 
 // Limits (chosen; not in the spec).
@@ -171,6 +202,12 @@ type PkgChecker struct {
 	// Polkitd lists where polkitd's program may be; the first that is there
 	// decides which manager is the system's.
 	Polkitd []string
+	// AltWatched says whether the policy check's path unit watches
+	// /etc/alternatives. Nil: the unit's file is read (PolicyWatchUnit).
+	AltWatched func() bool
+	// AltOwner is the uid that must own /etc, /etc/alternatives and the link
+	// in it: 0 in production, the test's own uid in a test.
+	AltOwner uint32
 
 	stageHook func(stage string) // called by PackagePolicy between its steps (tests)
 }
@@ -198,10 +235,10 @@ type linkStep struct{ path, target string }
 
 // resolve follows p through its links, one component at a time. steps are
 // the links met, in order; final is the real path. gone says a component or
-// the target is not there.
-func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone bool, err error) {
+// the target is not there, and stop is the place of the component that is not.
+func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone bool, stop string, err error) {
 	if !path.IsAbs(p) || path.Clean(p) != p {
-		return nil, "", false, errUnread
+		return nil, "", false, "", errUnread
 	}
 	rest := strings.Split(strings.TrimPrefix(p, "/"), "/")
 	cur := "/"
@@ -219,20 +256,20 @@ func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone boo
 		var st unix.Stat_t
 		if e := unix.Lstat(c.real(next), &st); e != nil {
 			if errors.Is(e, unix.ENOENT) { // ENOTDIR and the rest are not "gone"
-				return steps, "", true, nil
+				return steps, "", true, next, nil
 			}
-			return nil, "", false, errUnread
+			return nil, "", false, "", errUnread
 		}
 		if st.Mode&unix.S_IFMT != unix.S_IFLNK {
 			cur = next
 			continue
 		}
 		if len(steps) >= maxPkgLinks {
-			return nil, "", false, ErrPkgLoop
+			return nil, "", false, "", ErrPkgLoop
 		}
 		t, e := os.Readlink(c.real(next))
 		if e != nil || t == "" {
-			return nil, "", false, errUnread
+			return nil, "", false, "", errUnread
 		}
 		steps = append(steps, linkStep{next, t})
 		parts := strings.Split(t, "/")
@@ -241,7 +278,7 @@ func (c *PkgChecker) resolve(p string) (steps []linkStep, final string, gone boo
 		}
 		rest = append(parts, rest...)
 	}
-	return steps, cur, false, nil
+	return steps, cur, false, "", nil
 }
 
 // digestFile reads the regular file at real path rp (O_NOFOLLOW,
@@ -330,7 +367,7 @@ func ctxOr(ctx context.Context, err error) error {
 func (c *PkgChecker) Manager(ctx context.Context) (PkgBackend, error) {
 	prog := ""
 	for _, p := range c.Polkitd {
-		_, final, gone, err := c.resolve(p)
+		_, final, gone, _, err := c.resolve(p)
 		if err != nil {
 			return nil, err
 		}
@@ -409,6 +446,9 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		steps []linkStep
 		final string
 		stat  PkgStatus
+		alt   string // the link in /etc/alternatives that counts, if any
+		bad   string
+		gone  bool
 	}
 	plans := make([]plan, len(inputs))
 	want := map[string]bool{}
@@ -417,7 +457,7 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 			return b, nil, err
 		}
 		pl := plan{in: in}
-		steps, final, gone, err := c.resolve(in.Path)
+		steps, final, gone, stop, err := c.resolve(in.Path)
 		switch {
 		case errors.Is(err, ErrPkgLoop):
 			pl.stat = PkgLoop
@@ -426,7 +466,14 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		default:
 			// A link met on the way is judged even when what it leads to
 			// is not there: a dangling link no package lists is unowned.
-			pl.steps, pl.final = steps, final
+			pl.steps, pl.final, pl.gone = steps, final, gone
+			if in.Kind == PkgPolicy && len(in.LinkDirs) > 0 {
+				if pl.alt, pl.bad = c.judgeLinks(in, steps, final, gone, stop); pl.bad != "" {
+					pl.stat = PkgLinkOutside
+					plans[i] = pl
+					continue
+				}
+			}
 			for _, s := range steps {
 				want[s.path] = true
 			}
@@ -454,7 +501,18 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		if err := ctx.Err(); err != nil {
 			return b, nil, err
 		}
-		out[i] = c.judge(ctx, b, db, pl.in, pl.steps, pl.final, pl.stat)
+		out[i] = c.judge(ctx, b, db, pl.in, pl.steps, pl.final, pl.stat, pl.alt)
+		out[i].Detail = pl.bad
+		// A file outside the watched folders is not judged against the
+		// database, but its content is read when asked for (and the file is
+		// there): a `.policy` file that holds no yes needs no watch, and the
+		// caller skips it as it skips any such file. Unread, it stays "not
+		// checked".
+		if pl.bad != "" && pl.in.Keep && !pl.gone {
+			if _, _, _, content, err := digestFile(ctx, c.real(pl.final), "", true); err == nil {
+				out[i].Content = content
+			}
+		}
 	}
 	// A file that stopped on a canceled ctx is not a verdict.
 	if err := ctx.Err(); err != nil {
@@ -469,7 +527,15 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 }
 
 // judge applies §11.4's rules to one path.
-func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final string, stat PkgStatus) PkgFile {
+//
+// altStep is the link in /etc/alternatives that judgeLinks let count: the
+// update-alternatives program makes it, and no package lists it, so it is not
+// asked for an owner, nor is the link that leads into it (update-alternatives
+// made it too). Only a missing owner is waived: a link that some package does
+// list is judged like any link (its state, its recorded target, a file or
+// folder it replaces), and the file the chain ends at is the one whose owner
+// is judged.
+func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final string, stat PkgStatus, altStep string) PkgFile {
 	f := PkgFile{PkgInput: in, Status: stat, Final: final}
 	if stat != "" && stat != PkgAbsent {
 		return f
@@ -488,8 +554,13 @@ func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgE
 	// package claims" is said of a regular file, §11.4; chosen); dpkg records no
 	// target, so the target string is recorded here, and a manager that
 	// does record it has it compared.
-	for _, s := range steps {
+	for i, s := range steps {
 		e := db[s.path]
+		// update-alternatives makes both the link in /etc/alternatives and
+		// the link that leads into it (Debian's firewalld: the .policy file
+		// in the actions folder): no package lists either, and the file the
+		// chain ends at is the one whose owner is judged.
+		viaAlt := altStep != "" && i+1 < len(steps) && steps[i+1].path == altStep
 		if !plainText(s.path) || !plainText(s.target) { // admin.json can't hold it
 			worse(PkgUnreadable)
 		}
@@ -497,7 +568,9 @@ func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgE
 		case e.State != "":
 			worse(stateStatus(e.State))
 		case len(e.Owners) == 0:
-			worse(PkgUnowned)
+			if s.path != altStep && !viaAlt { // the one thing waived for the two links
+				worse(PkgUnowned)
+			}
 		case e.Target != nil && *e.Target != s.target:
 			worse(PkgChanged)
 		case e.Target == nil && linkReplacesSomething(s, e):

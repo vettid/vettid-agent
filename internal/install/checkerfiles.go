@@ -135,6 +135,10 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 	if !channel.ValidName(n) {
 		return nil, errors.New("not a valid pairing name")
 	}
+	watch, err := policyCheckWatchUnit()
+	if err != nil {
+		return nil, err
+	}
 	for _, f := range []struct{ dir, name, text string }{
 		{TmpfilesDir, CheckerSharedTmpfiles, CheckerSharedTmpfilesText()},
 		{TmpfilesDir, PolicyCheckTmpfiles, PolicyCheckTmpfilesText()},
@@ -142,7 +146,7 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 		{UnitDir, CheckerServiceUnit(n), CheckerServiceText(n)},
 		{UnitDir, CheckerPathUnit(n), CheckerPathText(n)},
 		{UnitDir, PolicyCheckServiceUnit, PolicyCheckServiceText()},
-		{UnitDir, PolicyCheckPathUnit, PolicyCheckWatchText()},
+		{UnitDir, PolicyCheckPathUnit, watch},
 		{UnitDir, PolicyCheckReqPathUnit, PolicyCheckReqPathText()},
 		{UnitDir, PolicyCheckTimerUnit, PolicyCheckTimerText()},
 	} {
