@@ -293,6 +293,9 @@ func TestPassMarkersStayFromTheFirstWriteToTheLastComparison(t *testing.T) {
 	p := newPassT(t, "alpha", "bravo")
 	p.seed("alpha", bootA, 100, 100)
 	p.seed("bravo", bootA, 200, 200)
+	// the record of the last pass has no end, and both clears were written
+	// after its start: neither pairing has a marker from the listing
+	_ = p.env.State.WriteRecord(PassRecord{BootID: bootA, Start: 50, End: NoEnd})
 	writes := 0
 	var atFirst, atSecond []string
 	var firstOnDisk bool
@@ -410,7 +413,6 @@ func TestPassLateEndIsSharedByTheRunAndTheSettledRun(t *testing.T) {
 	if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	p.readsAndChanges(f, 100)
 	p.env.PassTime = 50 * time.Millisecond
 	p.env.LateTime = 400 * time.Millisecond
 	p.env.RerunMin = time.Hour // the settled run follows the first
@@ -418,15 +420,24 @@ func TestPassLateEndIsSharedByTheRunAndTheSettledRun(t *testing.T) {
 		<-ctx.Done()
 		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
 	}
+	// the file is noted and changed while the late round waits for the lock
+	n := 0
+	p.onWait = func() {
+		readlog.File(f)
+		n++
+		if err := os.WriteFile(f, []byte{byte('a' + n)}, 0o644); err != nil {
+			t.Error(err)
+		}
+	}
 	p.hold("alpha")
 	started := time.Now()
 	p.run()
 	d := time.Since(started)
+	if !p.logged("keeps its parts not checked") {
+		t.Fatalf("the run was not settled: %v", p.logs)
+	}
 	if d > 700*time.Millisecond { // two late rounds of 400 ms would be about 850
 		t.Errorf("took %v", d)
-	}
-	if p.env.lateEnd.IsZero() {
-		t.Error("no late end")
 	}
 }
 
@@ -480,6 +491,7 @@ func TestPassHeldRunWritesNoLateResultEither(t *testing.T) {
 	p.env.BeforeWrites = func() {
 		if first {
 			first = false
+			readlog.File(f) // the pass read it before it changed
 			if err := os.WriteFile(f, []byte("changed"), 0o644); err != nil {
 				t.Fatal(err)
 			}

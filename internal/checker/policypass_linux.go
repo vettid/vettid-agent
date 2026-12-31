@@ -715,14 +715,10 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 		if root.Err() != nil {
 			return true, false
 		}
-		wctx := ctx
-		var cancel context.CancelFunc = func() {}
-		if ctx.Err() != nil {
-			wctx, cancel = e.lateCtx(root)
-		}
-		o := e.write(wctx, r.p, r.g, e.lockWait(), sum)
-		cancel()
-		if o == outDeadline && wctx == ctx {
+		o := e.write(ctx, r.p, r.g, e.lockWait(), sum)
+		if o == outDeadline {
+			// the pass's time ran out first: this result is finished, and
+			// is written under the late time's end
 			lc, lcancel := e.lateCtx(root)
 			o = e.write(lc, r.p, r.g, e.lockWait(), sum)
 			lcancel()
