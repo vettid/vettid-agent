@@ -135,7 +135,7 @@ func TestPassWritesNothingFromAReadThatChangedBeforeTheWrites(t *testing.T) {
 	}
 	p.readsAndChanges(f, 0)
 	hooks, between := 0, false
-	p.env.BeforeWrites = func() {
+	p.env.BeforeWrites = func(context.Context) {
 		hooks++
 		if hooks == 1 {
 			if err := os.WriteFile(f, []byte("changed"), 0o644); err != nil {
@@ -217,7 +217,7 @@ func TestPassHeldRunIsAChangedRunEvenIfTheChangeIsUndone(t *testing.T) {
 	}
 	p.readsAndChanges(f, 0)
 	first := true
-	p.env.BeforeWrites = func() {
+	p.env.BeforeWrites = func(context.Context) {
 		if first {
 			first = false
 			if err := os.WriteFile(f, []byte("changed"), 0o644); err != nil {
@@ -359,8 +359,10 @@ func TestPassResultOfAChangedRunIsPendingUntilTheRerun(t *testing.T) {
 // its write: under the late time, as the result and not as policycheck:deadline.
 func TestPassFinishedResultIsWrittenAfterTheDeadline(t *testing.T) {
 	p := newPassT(t, "alpha", "bravo")
-	p.env.PassTime = 20 * time.Millisecond
-	p.env.BeforeWrites = func() { time.Sleep(60 * time.Millisecond) }
+	p.env.PassTime = time.Second
+	// the results are worked out well inside the pass's time; the hook then
+	// waits for the deadline itself, whatever the speed of the computer
+	p.env.BeforeWrites = func(ctx context.Context) { <-ctx.Done() }
 	sum := p.run()
 	for _, n := range []string{"alpha", "bravo"} {
 		got, ok := p.admin(n)
@@ -463,7 +465,7 @@ func TestPassNoRerunAfterAFailedListingOrACancel(t *testing.T) {
 	p = newPassT(t, "alpha")
 	p.readsAndChanges(f, 100)
 	ctx, cancel := context.WithCancel(context.Background())
-	p.env.BeforeWrites = cancel
+	p.env.BeforeWrites = func(context.Context) { cancel() }
 	p.env.Run(ctx)
 	if p.logged("the pass runs again") || p.logged("keeps its parts") {
 		t.Errorf("%v", p.logs)
@@ -488,7 +490,7 @@ func TestPassHeldRunWritesNoLateResultEither(t *testing.T) {
 		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
 	}
 	first := true
-	p.env.BeforeWrites = func() {
+	p.env.BeforeWrites = func(context.Context) {
 		if first {
 			first = false
 			readlog.File(f) // the pass read it before it changed

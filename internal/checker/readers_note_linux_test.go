@@ -182,7 +182,7 @@ func TestPassIsHeldForEachReaderChange(t *testing.T) {
 			return func(context.Context) AdminPolicy { c.read(); return clearPolicy(hexD) }
 		}
 		changed := false
-		p.env.BeforeWrites = func() {
+		p.env.BeforeWrites = func(context.Context) {
 			if !changed {
 				changed = true
 				c.change()

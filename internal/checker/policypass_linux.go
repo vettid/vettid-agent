@@ -73,8 +73,9 @@ type PassEnv struct {
 	// starts; zero is rerunMin.
 	RerunMin time.Duration
 	// BeforeWrites, when set (tests only; nil in production), is called after
-	// every result of a run is worked out and before the run's log is looked at.
-	BeforeWrites func()
+	// every result of a run is worked out and before the run's log is looked at;
+	// ctx is the run's, which ends at the pass's deadline.
+	BeforeWrites func(ctx context.Context)
 	// NewRun, when set, is called at the start of each run of the pass.
 	NewRun func()
 	// Put writes admin.json (tests); nil is the real write.
@@ -695,7 +696,7 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 		results = append(results, result{p, g})
 	}
 	if e.BeforeWrites != nil {
-		e.BeforeWrites()
+		e.BeforeWrites(ctx)
 	}
 	if lg != nil && len(lg.Changed()) > 0 {
 		e.Logf("what the run read changed before its results were written; none is written")
