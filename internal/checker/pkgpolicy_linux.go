@@ -485,7 +485,8 @@ const (
 	CodePolicyRules = "policycheck:rules"
 	// CodePolicyScan: the subgid scan is not clean.
 	CodePolicyScan = "policycheck:scan"
-	// CodePolicyDigests: a digest the part is bound to is missing.
+	// CodePolicyDigests: the group sources' digest is missing (a missing D or M
+	// is the rules verdict's, a missing subgid or nsswitch digest the scan's).
 	CodePolicyDigests = "policycheck:digests"
 	// CodePolicyBuild: the agent's build is not recorded (the part's "build"
 	// is empty or not one the format takes).
@@ -519,13 +520,22 @@ const (
 // why (condition 1), the first failed condition among 3 to 5 adds its code
 // (CodePolicyRules, CodePolicyScan, CodePolicyDigests), so that a part that
 // is not clear always has one; the build adds CodePolicyBuild whenever it
-// is not recorded. Two checks that both say clear are what AgreePolicy
-// compares, and the helper's own hold (external:policycheck, run helper) is
+// is not recorded. A rules verdict or a scan without the digests it is bound
+// to is made undecided first. Two checks that both say clear are what
+// AgreePolicy compares (and the build with them), and the helper's own hold (external:policycheck, run helper) is
 // not decided here.
 func decideClear(p AdminPolicy) AdminPolicy {
 	if len(p.Admin) != 0 { // not reached from Apply, which keeps such a part admin
 		p.Result = ResultNotChecked
 		return p
+	}
+	// A verdict is bound to the digests it was read under (the format holds
+	// one only beside them), so one without them is undecided.
+	if (p.D == "" || p.M == "") && p.Rules.Verdict != RulesUndecided {
+		p.Rules = UndecidedRules(RulesReasonNoDigest)
+	}
+	if (p.Subgid == "" || p.Nsswitch == "") && p.Scan.Verdict != ScanUndecided {
+		p.Scan = UndecidedScan(ScanReasonNoDigest)
 	}
 	if len(p.NotChecked) == 0 {
 		switch {
@@ -538,6 +548,7 @@ func decideClear(p AdminPolicy) AdminPolicy {
 		}
 	}
 	if !validBuild(p.Build) {
+		p.Build = "" // a text the format does not take is not written
 		p.NotChecked = append(p.NotChecked, CodePolicyBuild)
 	}
 	if len(p.NotChecked) != 0 {

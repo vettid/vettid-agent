@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -290,5 +291,34 @@ func TestHelperScanCleanAfterTheDeadlineIsBudget(t *testing.T) {
 	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, late)(withScanLeft(context.Background(), 30*time.Millisecond))
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) {
 		t.Errorf("a late finding: %+v", r)
+	}
+}
+
+// A clear admin.json does not lift the helper's own hold: with the policy
+// part clear (the checker's answer is clear too), every request, start or
+// check, is still refused with external:policycheck, until the list in
+// AGENT-LINUX-RUNTIME §11.4 "Before `external:policycheck` is lifted" is done.
+func TestHelperHoldStaysWhileAdminJSONIsClear(t *testing.T) {
+	d := strings.Repeat("a", 64)
+	clearPart := checker.AdminPart{Made: 1, Result: checker.ResultClear}
+	f := checker.AdminFile{V: 1, Made: 1, Result: checker.ResultClear,
+		Policy: checker.AdminPolicy{AdminPart: clearPart, D: d, M: d, Subgid: d, Nsswitch: d, GroupSrc: d, Build: "v/c",
+			Rules: checker.AdminRules{Verdict: checker.RulesNone}, Scan: checker.AdminScan{Verdict: checker.ScanClean}},
+		Parts: checker.AdminParts{Groups: clearPart, Kubernetes: clearPart, Pam: clearPart, Snapd: clearPart, Sudo: clearPart}}
+	b, err := f.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := checker.ParseAdmin(b)
+	if err != nil || got.Result != checker.ResultClear || got.Policy.Result != checker.ResultClear {
+		t.Fatalf("the file is meant to be clear: %v %+v", err, got)
+	}
+	clear := extOf(admincheck.ExternalResult{})
+	for name, ctx := range map[string]context.Context{"start": withKind(fullScan(), askStart), "check": withKind(fullScan(), askCheck)} {
+		var seen scanSeen
+		r := productionExternal(clear, 1001, fakeScan(&seen, "", ""))(ctx)
+		if !slices.Equal(r.NotChecked, []string{CodePolicyCheck}) || len(r.Admin) != 0 || seen.calls != 1 {
+			t.Errorf("%s: %+v", name, r)
+		}
 	}
 }
