@@ -893,6 +893,36 @@ func TestHopLateReadIsATimeError(t *testing.T) {
 	r.checkEnded(t)
 }
 
+// A read that comes back after the poll's own bound with nothing in it is
+// "no pid" while Start's deadline is not reached (a busy machine's slow read
+// doesn't change the code), and a time error once it is.
+func TestHopLateEmptyReadIsNoPid(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		bound, poll time.Duration
+		want        string
+	}{
+		{"the poll's own bound", 2 * time.Second, 80 * time.Millisecond, checker.CodeHopPidCount},
+		{"Start's deadline", 150 * time.Millisecond, 5 * time.Second, checker.CodeHopTime},
+	} {
+		r := newRig(t)
+		r.h.Bound, r.h.PollBound = tc.bound, tc.poll
+		r.h.ReadProcs = func(string) ([]byte, error) {
+			time.Sleep(300 * time.Millisecond)
+			return nil, nil
+		}
+		r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
+			f.set(name, UnitState{Active: "active", Sub: "running", MainPID: 99})
+			return nil
+		}
+		res, err := r.h.Start(context.Background(), uid1)
+		if res != nil || HopCode(err) != tc.want {
+			t.Errorf("%s: %v %v", tc.name, res, err)
+		}
+		r.checkEnded(t)
+	}
+}
+
 // Start gives no result past its own deadline, even when every step found
 // what it looked for: the confirmations that run past it are a time error.
 func TestHopNoResultPastTheDeadline(t *testing.T) {
