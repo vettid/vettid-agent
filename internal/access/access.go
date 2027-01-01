@@ -277,6 +277,16 @@ type flight struct {
 
 // unreachable is the answer when the vault did not answer: ErrClockWrong
 // while the relay refuses this computer's timestamps, else ErrUnreachable.
+// notReached is the error for a session check that err ended: ErrRenewing
+// when a round kept it back (§8.6) and the vault can't have it, else
+// unreachable.
+func (m *Manager) notReached(err error) *Error {
+	if errors.Is(err, vaultconn.ErrRoundOpen) && !vaultconn.VaultMayHave(err) {
+		return ErrRenewing
+	}
+	return m.unreachable()
+}
+
 func (m *Manager) unreachable() *Error {
 	if m.conn.ClockSuspect() {
 		return ErrClockWrong
@@ -496,7 +506,7 @@ func (m *Manager) verify(ctx context.Context) (bool, error) {
 		if errors.Is(err, vaultconn.ErrRefused) {
 			return false, err
 		}
-		return false, m.unreachable()
+		return false, m.notReached(err)
 	}
 	if !r.OK {
 		return false, fmt.Errorf("the vault refused vault.status: %s", r.ErrorCode)
@@ -623,7 +633,7 @@ func (m *Manager) probe(ctx context.Context) error {
 		if errors.Is(err, vaultconn.ErrRefused) {
 			return err
 		}
-		return m.unreachable()
+		return m.notReached(err)
 	}
 	switch {
 	case r.OK:

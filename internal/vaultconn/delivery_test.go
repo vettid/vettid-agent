@@ -1,15 +1,18 @@
 package vaultconn
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/vettid/vettid-relay/relayclient"
 	"github.com/vettid/vettid-vault/client"
 
 	"github.com/vettid/vettid-agent/internal/pairing/pairtest"
@@ -60,6 +63,99 @@ func TestRoundLostAnswerThenSettled(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	o.store.Close()
+}
+
+// TestHeldCallAnsweredByTheFirstCopy: the first deposit is taken and its
+// answer lost, the relay client's next attempt is refused, and the vault
+// answers the copy it has. The call, held for its once more, takes that
+// answer from the next Poll and ends once, answered: it isn't sent again
+// (with a newer token) or ended as "may have been carried out" (with
+// none), and no second inner id is made.
+func TestHeldCallAnsweredByTheFirstCopy(t *testing.T) {
+	for _, newer := range []bool{true, false} {
+		t.Run(fmt.Sprintf("newer token %v", newer), func(t *testing.T) {
+			e := newPaired(t)
+			e.v.OnRequest = func(id, typ string, _ []byte) {
+				if typ == "test.req" {
+					if _, err := e.v.SendResponse(id, typ, []byte(`{"ok":1}`), ""); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			o := e.open(nil)
+			stop := o.run()
+			defer stop()
+			eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+			e.v.SetLoseAnswers(1, func() {
+				e.v.RevokeTokens()
+				if newer {
+					if err := e.v.IssueToken(); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			r, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+			if err != nil || !r.OK {
+				t.Fatalf("Request: %+v, %v; want the vault's answer", r, err)
+			}
+			time.Sleep(300 * time.Millisecond) // a once more would have gone by now
+			if n := count(e.v.Received(), "test.req"); n != 1 {
+				t.Fatalf("the vault got %d copies, want 1", n)
+			}
+			if strings.Contains(e.log.String(), "not sent: the round is still open") {
+				t.Fatal("the answered call was ended again as not sent")
+			}
+		})
+	}
+}
+
+// TestHeldCallAnsweredAfterItsOnceMore: as above with a newer token, but
+// the vault's answer comes only after the once more went (same inner id):
+// the call takes the first answer, and the second is dropped, not handed
+// to it again.
+func TestHeldCallAnsweredAfterItsOnceMore(t *testing.T) {
+	e := newPaired(t)
+	var mu sync.Mutex
+	var ids []string
+	e.v.OnRequest = func(id, typ string, _ []byte) {
+		if typ != "test.req" {
+			return
+		}
+		mu.Lock()
+		ids = append(ids, id)
+		both := len(ids) == 2
+		mu.Unlock()
+		if both {
+			for range 2 {
+				if _, err := e.v.SendResponse(id, typ, []byte(`{"ok":1}`), ""); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	}
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	e.v.SetLoseAnswers(1, func() {
+		e.v.RevokeTokens()
+		if err := e.v.IssueToken(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	r, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+	if err != nil || !r.OK {
+		t.Fatalf("Request: %+v, %v; want the vault's answer", r, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ids) != 2 || ids[0] != ids[1] {
+		t.Fatalf("inner ids %q: want the same id twice", ids)
+	}
 }
 
 // TestRoundOnceMoreSameInnerID: a request made without an id, whose first
@@ -140,6 +236,71 @@ func TestRefusedStopsBeforeTheRelaysWait(t *testing.T) {
 	}
 }
 
+// TestRefusedInASendShortPoll: the round's one more try is refused, so
+// the device is refused inside a send; the collect after it hangs. Run
+// stops refused after refusedPoll, not after the Poll's whole wait, and
+// the refusal is saved: a connector opened next refuses at once.
+func TestRefusedInASendShortPoll(t *testing.T) {
+	old := refusedPoll
+	refusedPoll = 300 * time.Millisecond
+	defer func() { refusedPoll = old }()
+	e := newPaired(t)
+	var hang atomic.Bool
+	e.rt = func(base http.RoundTripper) http.RoundTripper {
+		return rtFunc(func(r *http.Request) (*http.Response, error) {
+			if hang.Load() && r.Method == http.MethodGet {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return base.RoundTrip(r)
+		})
+	}
+	o := e.open(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- o.conn.Run(ctx) }()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	var mu sync.Mutex
+	n := 0
+	e.v.SetOnRevoked(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		n++
+		switch n {
+		case 1:
+			if err := e.v.IssueToken(); err != nil {
+				t.Error(err)
+			}
+			e.v.RevokeTokens()
+		case 2:
+			hang.Store(true) // the one more try is refused: collects hang from now
+		}
+	})
+	e.v.RevokeTokens()
+	rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer rcancel()
+	if _, err := o.conn.Request(rctx, "vault.status", json.RawMessage(`{}`)); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Request: %v, want ErrRefused", err)
+	}
+	t0 := time.Now()
+	err := <-done
+	o.store.Close()
+	if !errors.Is(err, ErrRefused) {
+		t.Fatalf("Run: %v", err)
+	}
+	if took := time.Since(t0); took > 2*time.Second {
+		t.Fatalf("Run stopped %v after the refusal", took)
+	}
+	o2 := e.open(nil)
+	defer o2.store.Close()
+	qctx, qcancel := context.WithTimeout(context.Background(), time.Second)
+	defer qcancel()
+	if _, err := o2.conn.Request(qctx, "vault.status", json.RawMessage(`{}`)); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Request after the refused run: %v, want the saved refusal", err)
+	}
+}
+
 // TestStartedRefusedTwoWaits: started refused, two waits after failed
 // collects in a row: the second would reach the drain's end, counted from
 // the start with the first wait in it, so the drain ends at about 1 s,
@@ -160,6 +321,50 @@ func TestStartedRefusedTwoWaits(t *testing.T) {
 	}
 	if took := time.Since(start); took > 1500*time.Millisecond {
 		t.Fatalf("the drain took %v: a wait reaching the end of drainAfter (%v) did not end it", took, drainAfter)
+	}
+}
+
+// TestClearedRefusalBeforeTheWait: started with a stored refusal, a Poll
+// brings a later token (the client's refusal clears) but its collect
+// fails, so a long wait follows. The refusal is lifted for requests at
+// once, not only after that wait.
+func TestClearedRefusalBeforeTheWait(t *testing.T) {
+	oldAfter := drainAfter
+	drainAfter = 10 * time.Second
+	t.Cleanup(func() { drainAfter = oldAfter })
+	oldBackoff := pollBackoff
+	pollBackoff = func(int, error) time.Duration { return 3 * time.Second }
+	t.Cleanup(func() { pollBackoff = oldBackoff })
+	var refused atomic.Bool
+	refused.Store(true)
+	old := deviceRefused
+	deviceRefused = func(*client.Device) error {
+		if refused.Load() {
+			return fmt.Errorf("%w: test", client.ErrRefused)
+		}
+		return nil
+	}
+	t.Cleanup(func() { deviceRefused = old })
+	e := newPaired(t)
+	e.v.CollectError = &pairtest.RelayError{Status: 503, Code: "unavailable"}
+	var collected atomic.Int64 // when the first collect was made (ns)
+	e.rt = func(base http.RoundTripper) http.RoundTripper {
+		return rtFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && collected.CompareAndSwap(0, time.Now().UnixNano()) {
+				refused.Store(false) // this Poll brings the later token
+			}
+			return base.RoundTrip(r)
+		})
+	}
+	o := e.open(nil)
+	if !o.conn.refusedNow.Load() {
+		t.Fatal("not refused at the start")
+	}
+	stop := o.run()
+	defer stop()
+	eventually(t, "the refusal lifted", func() bool { return !o.conn.refusedNow.Load() })
+	if took := time.Since(time.Unix(0, collected.Load())); took > 2*time.Second {
+		t.Fatalf("the refusal was lifted %v after the Poll: after the wait", took)
 	}
 }
 
@@ -352,9 +557,66 @@ func TestStoppedWhileWaitingMarked(t *testing.T) {
 	}
 }
 
-// TestGivenUpMarked: a caller that stops waiting gets its context's error,
-// marked ErrDeposited only if a deposit of its call was under way or
-// taken: not while the call waited in the queue.
+// TestStoppedDuringADeposit: Run ends while a deposit hangs with nothing
+// written: the caller gets ErrStopped, not a failed send, and not marked.
+func TestStoppedDuringADeposit(t *testing.T) {
+	e := newPaired(t)
+	var hang, inPost atomic.Bool
+	e.rt = func(base http.RoundTripper) http.RoundTripper {
+		return rtFunc(func(r *http.Request) (*http.Response, error) {
+			if hang.Load() && r.Method == http.MethodPost {
+				inPost.Store(true)
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return base.RoundTrip(r)
+		})
+	}
+	o := e.open(nil)
+	stop := o.run()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	hang.Store(true)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := o.conn.Request(context.Background(), "test.req", json.RawMessage(`{}`))
+		errc <- err
+	}()
+	eventually(t, "the deposit under way", inPost.Load)
+	_ = stop()
+	if err := <-errc; !errors.Is(err, ErrStopped) || VaultMayHave(err) {
+		t.Fatalf("Request: %v, want ErrStopped, not marked", err)
+	}
+}
+
+// TestCallEndsOnce: a call waiting both for an earlier copy's answer
+// (pending) and for its once more (held) may be ended from both lists, as
+// Run's end does; only the first end counts, and a second doesn't block
+// Run when the caller has left and nobody reads the first.
+func TestCallEndsOnce(t *testing.T) {
+	cl := &call{done: make(chan result, 1)}
+	done := make(chan struct{})
+	go func() {
+		cl.fail(ErrStopped)
+		cl.fail(ErrStopped)
+		if cl.deliver(&Response{OK: true}) {
+			t.Error("delivered to an ended call")
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a second end blocked")
+	}
+	if r := <-cl.done; !errors.Is(r.err, ErrStopped) {
+		t.Fatalf("result %+v", r)
+	}
+}
+
+// TestGivenUpMarked: a caller that stops waiting gets its context's error
+// once a deposit under way has ended, marked ErrDeposited only if an
+// attempt of it may have been taken: not while the call waited in the
+// queue, nor when no attempt was written.
 func TestGivenUpMarked(t *testing.T) {
 	c := &Conn{calls: make(chan *call), stopped: make(chan struct{})}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -362,38 +624,243 @@ func TestGivenUpMarked(t *testing.T) {
 	if _, err := c.request(ctx, "", "t", nil); !errors.Is(err, context.DeadlineExceeded) || VaultMayHave(err) {
 		t.Fatalf("queued: %v", err)
 	}
-	go func() {
-		cl := <-c.calls
-		cl.startSend()
-	}()
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel2()
-	if _, err := c.request(ctx2, "", "t", nil); !errors.Is(err, context.DeadlineExceeded) || !VaultMayHave(err) {
-		t.Fatalf("deposit under way: %v", err)
+	for _, tc := range []struct {
+		name   string
+		unsure bool
+	}{{"nothing written", false}, {"an attempt written", true}} {
+		ended := make(chan struct{})
+		go func() {
+			cl := <-c.calls
+			cl.startSend()
+			cl.noteAttempt(tc.unsure)
+			<-cl.ctx.Done()
+			time.Sleep(20 * time.Millisecond) // the deposit ends a little later
+			cl.endSend()
+			close(ended)
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		_, err := c.request(ctx, "", "t", nil)
+		cancel()
+		select {
+		case <-ended:
+		default:
+			t.Fatalf("%s: answered before the deposit ended", tc.name)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || VaultMayHave(err) != tc.unsure {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
 	}
 }
 
-// TestMayBeTaken: which failed deposits may have been taken, by the POSTs
-// written and the last answer.
-func TestMayBeTaken(t *testing.T) {
-	transport := errors.New("EOF")
+// TestRelayRefusalsNotTaken: each attempt of a deposit is judged by its
+// own answer. Three 429s, or a 429 and then token_revoked, leave a call
+// the vault never got unmarked, although several POSTs were written.
+func TestRelayRefusalsNotTaken(t *testing.T) {
+	for _, thenRevoked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("then revoked %v", thenRevoked), func(t *testing.T) {
+			e := newPaired(t)
+			o := e.open(nil)
+			stop := o.run()
+			defer stop()
+			eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+			e.v.SetDepositError(&pairtest.RelayError{Status: http.StatusTooManyRequests, Code: "rate_limited", RetryAfter: 1})
+			if thenRevoked {
+				go func() {
+					for e.v.DepositsRefused() == 0 {
+						time.Sleep(5 * time.Millisecond)
+					}
+					e.v.RevokeTokens()
+					e.v.SetDepositError(nil)
+				}()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+			if err == nil || VaultMayHave(err) {
+				t.Fatalf("Request: %v, want an error not marked ErrDeposited", err)
+			}
+			if thenRevoked && !errors.Is(err, ErrRoundOpen) {
+				t.Fatalf("Request: %v, want ErrRoundOpen", err)
+			}
+			if n := count(e.v.Received(), "test.req"); n != 0 {
+				t.Fatalf("the vault got %d copies", n)
+			}
+		})
+	}
+}
+
+// TestMarkKeptThroughTheOnceMore: the first deposit is taken with its
+// answer lost, the next refused; the once more under a newer token fails
+// at the relay (400). The call's error stays marked ErrDeposited: the
+// vault has the first copy.
+func TestMarkKeptThroughTheOnceMore(t *testing.T) {
+	e := newPaired(t)
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	e.v.SetLoseAnswers(1, func() {
+		e.v.RevokeTokens()
+		if err := e.v.IssueToken(); err != nil {
+			t.Error(err)
+		}
+		e.v.SetDepositError(&pairtest.RelayError{Status: http.StatusBadRequest, Code: "bad_request"})
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+	if err == nil || !VaultMayHave(err) {
+		t.Fatalf("Request: %v, want an error marked ErrDeposited", err)
+	}
+	if e.v.DepositsRefused() == 0 {
+		t.Fatal("the once more didn't go")
+	}
+}
+
+// TestRoundNotTakenUnmarked: a deposit refused outright (no newer token
+// comes) is held for its once more, meets the round again after the next
+// Poll and ends as ErrRoundOpen, not marked: the vault never had it.
+func TestRoundNotTakenUnmarked(t *testing.T) {
+	e := newPaired(t)
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	e.v.RevokeTokens()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+	if !errors.Is(err, ErrRoundOpen) || VaultMayHave(err) {
+		t.Fatalf("Request: %v, want ErrRoundOpen, not marked", err)
+	}
+	if !strings.Contains(e.log.String(), "not sent: the round is still open") {
+		t.Fatal("not ended as a call held for its once more")
+	}
+}
+
+// TestRoundSeenRightAfterTheSend: a deposit that opens a round makes the
+// next request fail at once (ErrRoundOpen), before the Poll after it has
+// ended (here its collect hangs).
+func TestRoundSeenRightAfterTheSend(t *testing.T) {
+	e := newPaired(t)
+	var hang atomic.Bool
+	e.rt = func(base http.RoundTripper) http.RoundTripper {
+		return rtFunc(func(r *http.Request) (*http.Response, error) {
+			if hang.Load() && r.Method == http.MethodGet {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return base.RoundTrip(r)
+		})
+	}
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	e.v.SetOnRevoked(func() { hang.Store(true) })
+	e.v.RevokeTokens()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _, _ = o.conn.Request(ctx, "test.req", json.RawMessage(`{}`)) }()
+	eventually(t, "the deposit refused", func() bool { return hang.Load() })
+	eventually(t, "the round seen", func() bool { return o.conn.roundOpen.Load() })
+	qctx, qcancel := context.WithTimeout(context.Background(), time.Second)
+	defer qcancel()
+	if _, err := o.conn.Request(qctx, "test.req", json.RawMessage(`{}`)); !errors.Is(err, ErrRoundOpen) {
+		t.Fatalf("Request: %v, want ErrRoundOpen at once", err)
+	}
+}
+
+// refusalFailStore fails every save that would store a settled refusal.
+type refusalFailStore struct {
+	Store
+	fails atomic.Int32
+}
+
+func (f *refusalFailStore) Save(b []byte) error {
+	if bytes.Contains(b, []byte("refused_jti")) {
+		f.fails.Add(1)
+		return errors.New("disk full")
+	}
+	return f.Store.Save(b)
+}
+
+// TestRefusalNotSavedLogged: the round settles, and the save of the
+// settled refusal fails: Run stops refused and says that the refusal
+// wasn't saved, so the next start reads again.
+func TestRefusalNotSavedLogged(t *testing.T) {
+	e := newPaired(t)
+	fs := &refusalFailStore{}
+	e.v.RevokeTokens()
+	o := e.openOld(func(s Store) Store { fs.Store = s; return fs })
+	err := o.runUntilEnd(t)
+	if !errors.Is(err, ErrRefused) {
+		t.Fatalf("Run: %v", err)
+	}
+	if fs.fails.Load() == 0 {
+		t.Fatal("no save of the refusal failed")
+	}
+	if !strings.Contains(e.log.String(), "the refusal could not be saved") {
+		t.Fatal("not logged")
+	}
+}
+
+// rtFunc is an http.RoundTripper made of a function.
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestHungDialNotDeposited: a deposit whose connection never opens (the
+// dial hangs until the caller's time is up) wrote nothing: the caller's
+// error isn't marked ErrDeposited.
+func TestHungDialNotDeposited(t *testing.T) {
+	e := newPaired(t)
+	var hang atomic.Bool
+	e.rt = func(base http.RoundTripper) http.RoundTripper {
+		return rtFunc(func(r *http.Request) (*http.Response, error) {
+			if hang.Load() && r.Method == http.MethodPost {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return base.RoundTrip(r)
+		})
+	}
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	hang.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+	if !errors.Is(err, context.DeadlineExceeded) || VaultMayHave(err) {
+		t.Fatalf("Request: %v, want the deadline, not marked ErrDeposited", err)
+	}
+}
+
+// TestAttemptUnsure: each attempt of a deposit is judged by its own
+// answer: nothing written was not taken, a 4xx refused it, and anything
+// else after a write may have been taken.
+func TestAttemptUnsure(t *testing.T) {
+	status := func(n int) *http.Response { return &http.Response{StatusCode: n} }
 	for _, tc := range []struct {
-		name   string
-		writes int
-		err    error
-		want   bool
+		name  string
+		wrote bool
+		resp  *http.Response
+		err   error
+		want  bool
 	}{
-		{"nothing written (sealing failed)", 0, transport, false},
-		{"nothing written, held back by a round", 0, client.ErrRoundOpen, false},
-		{"one write, no answer", 1, transport, true},
-		{"one write, refused 403", 1, &relayclient.Error{Status: 403, Code: "forbidden"}, false},
-		{"one write, 5xx", 1, &relayclient.Error{Status: 503, Code: "unavailable"}, true},
-		{"one write, refused token_revoked (a round)", 1, client.ErrRoundOpen, false},
-		{"one write, refused token_revoked (refused)", 1, fmt.Errorf("%w: x", client.ErrRefused), false},
-		{"two writes, then refused", 2, client.ErrRoundOpen, true},
-		{"three writes, then 403", 3, &relayclient.Error{Status: 403, Code: "forbidden"}, true},
+		{"nothing written (a dial that failed)", false, nil, errors.New("dial"), false},
+		{"nothing written, then the caller's end", false, nil, context.Canceled, false},
+		{"written, no answer", true, nil, errors.New("EOF"), true},
+		{"written, the caller's end while waiting", true, nil, context.Canceled, true},
+		{"written, 201", true, status(201), nil, true},
+		{"written, 403 token_revoked", true, status(403), nil, false},
+		{"written, 429", true, status(429), nil, false},
+		{"written, 503", true, status(503), nil, true},
+		{"written, 302", true, status(302), nil, true},
 	} {
-		if got := mayBeTaken(tc.writes, tc.err); got != tc.want {
+		if got := attemptUnsure(tc.wrote, tc.resp, tc.err); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
 	}

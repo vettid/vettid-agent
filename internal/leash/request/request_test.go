@@ -759,18 +759,29 @@ func TestRoundOpenAfterACopyMayBeTaken(t *testing.T) {
 // waited in the connection's queue, so the vault was never given one: its
 // silence says nothing, and OnUnanswered isn't called.
 func TestQueuedAttemptsNotDeposited(t *testing.T) {
-	var told atomic.Int32
-	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return nil, errQueued }, func(o *Options) {
-		o.Attempt, o.Wait = 50*time.Millisecond, 5*time.Second
-		o.OnUnanswered = func(time.Time) { told.Add(1) }
-	})
-	_, err := e.c.Get(context.Background(), itemID, nil)
-	var re *Error
-	if !errors.As(err, &re) || re.Code != ErrUnreachable.Code {
-		t.Fatalf("Get: %#v", err)
-	}
-	if n := told.Load(); n != 0 {
-		t.Fatalf("OnUnanswered called %d times for copies never deposited", n)
+	for _, tc := range []struct {
+		name      string
+		deposited bool
+	}{{"queued", false}, {"deposited (the check's control)", true}} {
+		var told atomic.Int32
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) {
+			if tc.deposited {
+				return nil, nil // deposited, no answer: marked ErrDeposited
+			}
+			return nil, errQueued
+		}, func(o *Options) {
+			o.Attempt, o.Wait = 50*time.Millisecond, 5*time.Second
+			o.OnUnanswered = func(time.Time) { told.Add(1) }
+		})
+		e.conn.alive = false // a silent vault: its silence would be judged
+		_, err := e.c.Get(context.Background(), itemID, nil)
+		var re *Error
+		if !errors.As(err, &re) || re.Code != ErrUnreachable.Code {
+			t.Fatalf("%s: Get: %#v", tc.name, err)
+		}
+		if n := told.Load(); (n != 0) != tc.deposited {
+			t.Fatalf("%s: OnUnanswered called %d times", tc.name, n)
+		}
 	}
 }
 

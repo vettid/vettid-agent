@@ -518,6 +518,11 @@ type entry struct {
 	// before the request runs); silence is judged from it.
 	since time.Time
 
+	// answered: the vault answered an earlier request of e (one asked
+	// again after it withheld the value), so it may have carried it out.
+	// The run goroutine only.
+	answered bool
+
 	// Client.mu:
 	waiting    bool
 	approvalID string
@@ -1130,6 +1135,7 @@ func (c *Client) run(e *entry) {
 	for asked := 0; ; asked++ {
 		resp := c.send(e)
 		if resp != nil {
+			e.answered = true
 			c.mu.Lock()
 			e.arrived = time.Now()
 			c.mu.Unlock()
@@ -1214,7 +1220,10 @@ func (c *Client) askAgain(e *entry) bool {
 func (c *Client) send(e *entry) *vaultconn.Response {
 	var last time.Time      // when the last copy was sent
 	var deposited time.Time // when the last copy the vault was given was sent (zero: none)
-	maybeGiven := false     // a copy's deposit may have been taken, its outcome unseen (vaultconn.VaultMayHave)
+	// maybeGiven: a copy's deposit may have been taken, its outcome unseen
+	// (vaultconn.VaultMayHave), or the vault answered an earlier request
+	// of e (asked again): either way it may have carried it out.
+	maybeGiven := e.answered
 	for n := 0; n <= Retransmissions; n++ {
 		if n > 0 {
 			// A tool call that ended without the id: nobody can collect

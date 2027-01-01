@@ -324,3 +324,28 @@ func TestAskAgainVerifiesFirst(t *testing.T) {
 		t.Fatalf("%d checks before asking again", n)
 	}
 }
+
+// A request asked again (its answer withheld the value) whose new request
+// meets an open round (VAULT-MESSAGING §8.6): the vault answered the first
+// one, so it may have carried it out. The agent is told so (refused, the
+// sentence), not that the request was not sent.
+func TestWithheldThenRoundOpen(t *testing.T) {
+	e := newEnv(t, func(n int, id string) (*vaultconn.Response, error) {
+		switch n {
+		case 1:
+			return nil, nil // the answer is lost: retransmitted
+		case 2:
+			return ok(copies["marked"]), nil
+		}
+		return nil, vaultconn.ErrRoundOpen
+	}, nil)
+	out, err := e.c.Get(context.Background(), itemID, nil)
+	if err != nil || !out.Pending {
+		t.Fatalf("Get: %+v, %v", out, err)
+	}
+	_, err = status(t, e, out.RequestID)
+	var re *Error
+	if !errors.As(err, &re) || re.Code != ErrRefused.Code || re.Text != ErrRefusedMaybeDone.Text {
+		t.Fatalf("Status: %#v, want refused with the sentence", err)
+	}
+}

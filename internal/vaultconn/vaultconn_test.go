@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -100,6 +101,8 @@ type env struct {
 	// skew moves the connector's clock (Options.Now) ahead of the real
 	// one; jump adds to it.
 	skew atomic.Int64
+	// rt, if set, wraps the transport of the connector's HTTP client.
+	rt func(http.RoundTripper) http.RoundTripper
 }
 
 // jump moves the connector's clock ahead by client.DrainAfter: to the
@@ -185,7 +188,17 @@ func (e *env) open(wrap func(Store) Store) *opened {
 		st = wrap(s)
 	}
 	o := &opened{store: s, rec: rec, evs: make(chan Event, 100)}
-	o.conn, err = New(Options{Store: st, Resolve: e.resolve, Record: rec, Out: e.out, HTTP: e.v.HTTPClient(),
+	hc := e.v.HTTPClient()
+	if e.rt != nil {
+		cp := *hc
+		base := cp.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		cp.Transport = e.rt(base)
+		hc = &cp
+	}
+	o.conn, err = New(Options{Store: st, Resolve: e.resolve, Record: rec, Out: e.out, HTTP: hc,
 		Now:      func() time.Time { return time.Now().Add(time.Duration(e.skew.Load())) },
 		Log:      slog.New(slog.NewTextHandler(e.log, nil)),
 		PollWait: 10 * time.Millisecond, OnEvent: func(ev Event) { o.evs <- ev }})
