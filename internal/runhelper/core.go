@@ -13,13 +13,18 @@ func CheckCorePattern(p string) error {
 	p = strings.TrimRight(p, "\n\x00")
 	switch {
 	case p == "":
-		return &CoreHandlerError{Handler: "an empty core pattern", msg: "the core pattern is empty or unreadable"}
+		return &CoreHandlerError{Empty: true, msg: "the core pattern is empty or unreadable"}
+	case !printableASCII(p):
+		// The kernel splits the pattern on spaces, byte by byte; Go's
+		// Fields splits on other white space and on Unicode spaces too, so
+		// a pattern with anything else than printable ASCII is not read.
+		return &CoreHandlerError{Handler: p, msg: "the core pattern has a character outside printable ASCII"}
 	case strings.HasPrefix(p, "@"):
 		return &CoreHandlerError{Handler: p, msg: "the core pattern is a socket handler"}
 	case !strings.HasPrefix(p, "|"):
 		return nil // a file pattern
 	}
-	fields := strings.Fields(strings.TrimPrefix(p, "|"))
+	fields := strings.Fields(strings.TrimPrefix(p, "|")) // printable ASCII: only spaces split
 	if len(fields) == 0 {
 		return &CoreHandlerError{Handler: p, msg: "the core pattern is a handler with no program"}
 	}
@@ -42,7 +47,19 @@ const ApportProgram = "/usr/share/apport/apport"
 type CoreHandlerError struct {
 	Handler string
 	Apport  bool
-	msg     string
+	// Empty says the pattern is empty (Handler is then empty).
+	Empty bool
+	msg   string
 }
 
 func (e *CoreHandlerError) Error() string { return e.msg }
+
+// printableASCII says whether every byte of p is in 0x20 to 0x7e.
+func printableASCII(p string) bool {
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
