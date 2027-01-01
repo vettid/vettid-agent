@@ -393,7 +393,7 @@ func TestRootMakeLinuxRollsBackAndLeavesWhatWasThere(t *testing.T) {
 	}
 	ents, _ := os.ReadDir(filepath.Dir(ProgramPath))
 	if len(ents) != 1 {
-		t.Errorf("the program's folder holds %d entries", len(ents))
+		t.Errorf("the program's folder holds %v", ents)
 	}
 	for _, p := range []string{stateRoot, runhelper.RunRootBase} {
 		if !r.pre[p] && lookupExists(p) {
