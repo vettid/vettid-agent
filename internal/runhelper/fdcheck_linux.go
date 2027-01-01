@@ -58,7 +58,12 @@ func kernelAtLeast(major, minor int) bool {
 // doubt: a release that does not begin with "<major>.<minor>" and then
 // end or continue with a non-digit is "no".
 func kernelAtLeastStrict(major, minor int) bool {
-	rel := kernelRelease()
+	return KernelAtLeast(kernelRelease(), major, minor)
+}
+
+// KernelAtLeast is kernelAtLeastStrict for the release rel, which uname
+// gave: the same rule, for a caller that wants the release itself too.
+func KernelAtLeast(rel string, major, minor int) bool {
 	i := 0
 	num := func() (int, bool) {
 		j := i
