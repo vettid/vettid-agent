@@ -160,7 +160,8 @@ type Options struct {
 	// it. Without it the member loaded from Record is kept as it was.
 	Grants Part
 
-	// HTTP, Now and PollWait go to the client (nil and zero: its
+	// HTTP, Now and PollWait go to the client (HTTP nil: a client
+	// limited to httpTimeout; Now and PollWait nil and zero: the client's
 	// defaults; PollWait bounds how long a Request waits before it is
 	// sent).
 	HTTP     *http.Client
@@ -238,6 +239,11 @@ type call struct {
 	// and it goes once more after the next Poll (sendCall). ended: its
 	// caller was answered; nothing more is sent to it or for it.
 	retried, ended bool
+	// failed: its deposit failed after an attempt that may have been
+	// taken; it waits in pending for the vault's answer to that copy until
+	// the next Poll has been dispatched, and ends with failed then
+	// (endUnanswered).
+	failed error
 }
 
 // startSend and endSend bracket a deposit of cl.
@@ -408,6 +414,10 @@ type Conn struct {
 	// retry: calls whose send met an open round (§8.6), sent once more
 	// after the next Poll (they join held then).
 	retry []*call
+	// unanswered: calls whose failed deposit may have been taken, waiting
+	// for the next Poll (call.failed); they wait in pending too, which
+	// Run's end ends.
+	unanswered []*call
 	// saveFails counts consecutive failed saves (an episode); retry is
 	// the pause after the next failure.
 	saveFails     int
@@ -481,10 +491,16 @@ func New(o Options) (*Conn, error) {
 	return c, nil
 }
 
-// tallied is hc (nil: the vault client's default) with its transport
+// httpTimeout is the connector's limit on one exchange with the relay
+// (one attempt of a deposit or a collect), when Options.HTTP doesn't set
+// the client: room for the relay's long poll (25 s) and a slow link.
+// Without a limit, one hung connection would hold Run for good.
+const httpTimeout = 60 * time.Second
+
+// tallied is hc (nil: a client with httpTimeout) with its transport
 // wrapped in tallyTransport.
 func tallied(hc *http.Client) *http.Client {
-	c := &http.Client{Timeout: 60 * time.Second} // the vault client's default
+	c := &http.Client{Timeout: httpTimeout}
 	if hc != nil {
 		cp := *hc
 		c = &cp
@@ -769,6 +785,7 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 		c.noteRelay(perr)
 		c.noteRound()
 		c.dispatch()
+		c.endUnanswered()
 		// The client's own state, asked after every Poll: a round that
 		// settled in it (Poll reports that once, possibly joined to a
 		// failed save), or a later token that cleared the refusal.
@@ -1249,21 +1266,44 @@ func (c *Conn) sendCall(ctx context.Context, cl *call) {
 	}
 	if err != nil {
 		c.sendFailed(ctx, err)
+		var ferr error
 		switch w := relayRetryAfter(err); {
 		case c.refused:
 			cl.fail(ErrRefused)
+			return
 		case w > 0:
-			cl.fail(&RelayWait{Type: cl.typ, Until: c.o.Now().Add(w), Wait: w, Code: errCode(err)})
+			ferr = &RelayWait{Type: cl.typ, Until: c.o.Now().Add(w), Wait: w, Code: errCode(err)}
 		case cl.vaultMayHave():
-			cl.end(result{err: fmt.Errorf("could not send %s to the vault: %s: %w", cl.typ, errCode(err), ErrUnanswered)})
+			ferr = fmt.Errorf("could not send %s to the vault: %s: %w", cl.typ, errCode(err), ErrUnanswered)
 		default:
-			cl.end(result{err: fmt.Errorf("could not send %s to the vault: %s", cl.typ, errCode(err))})
+			ferr = fmt.Errorf("could not send %s to the vault: %s", cl.typ, errCode(err))
 		}
+		if !cl.vaultMayHave() {
+			cl.fail(ferr)
+			return
+		}
+		// An earlier attempt may have been taken, its answer lost: the
+		// vault's answer to that copy may come in the next Poll. The call
+		// waits for it under its inner id, so that the request isn't made
+		// again under a new one (a second use, perhaps a second approval),
+		// and ends with this error only if none came.
+		cl.failed = ferr
+		c.addPending(cl)
+		c.unanswered = append(c.unanswered, cl)
 		return
 	}
 	c.noteRelay(nil)
 	c.log.Info("sent", "type", cl.typ, "id", id)
 	c.addPending(cl)
+}
+
+// endUnanswered ends, after a Poll has been dispatched, the calls whose
+// failed deposit may have been taken and that no answer ended (marked).
+func (c *Conn) endUnanswered() {
+	for _, cl := range c.unanswered {
+		cl.fail(cl.failed)
+	}
+	c.unanswered = nil
 }
 
 // addPending makes cl wait for the response to its inner id; a call

@@ -112,6 +112,57 @@ func TestHeldCallAnsweredByTheFirstCopy(t *testing.T) {
 	}
 }
 
+// TestFailedSendTakesTheVaultsAnswer: the first attempt of a deposit is
+// taken and its answer lost; the relay client's next attempts fail (a
+// 503, a long 429, a plain 403), so the deposit fails. The call waits
+// for the vault's answer to the copy it has until the next Poll: with
+// one, it takes that answer and the vault got one copy; with none, it
+// ends with the failed send's error, marked ErrDeposited.
+func TestFailedSendTakesTheVaultsAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		re   pairtest.RelayError
+	}{
+		{"503", pairtest.RelayError{Status: http.StatusServiceUnavailable, Code: "unavailable"}},
+		{"long 429", pairtest.RelayError{Status: http.StatusTooManyRequests, Code: "rate_limited", RetryAfter: 3600}},
+		{"403", pairtest.RelayError{Status: http.StatusForbidden, Code: "forbidden"}},
+	} {
+		for _, answers := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, vault answers %v", tc.name, answers), func(t *testing.T) {
+				e := newPaired(t)
+				if answers {
+					e.v.OnRequest = func(id, typ string, _ []byte) {
+						if typ == "test.req" {
+							if _, err := e.v.SendResponse(id, typ, []byte(`{"ok":1}`), ""); err != nil {
+								t.Error(err)
+							}
+						}
+					}
+				}
+				o := e.open(nil)
+				stop := o.run()
+				defer stop()
+				eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+				re := tc.re
+				e.v.SetLoseAnswers(1, "test.req", func() { e.v.SetDepositError(&re) })
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				r, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+				if answers {
+					if err != nil || !r.OK {
+						t.Fatalf("Request: %+v, %v; want the vault's answer", r, err)
+					}
+				} else if err == nil || !VaultMayHave(err) || errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("Request: %v, want the failed send's error, marked", err)
+				}
+				if n := count(e.v.Received(), "test.req"); n != 1 {
+					t.Fatalf("the vault got %d copies, want 1", n)
+				}
+			})
+		}
+	}
+}
+
 // TestHeldCallAnsweredAfterItsOnceMore: as above with a newer token, but
 // the vault's answer comes only after the once more went (same inner id):
 // the call takes the first answer, and the second is dropped, not handed
@@ -860,6 +911,31 @@ func TestTallyHeadersWritten(t *testing.T) {
 		if cl.vaultMayHave() != headers {
 			t.Errorf("headers written %v: may have %v", headers, cl.vaultMayHave())
 		}
+	}
+}
+
+// TestTalliedLimit: without Options.HTTP the client for the relay is
+// limited to httpTimeout, never unlimited; a caller's own client keeps
+// its limit and transport (wrapped), and isn't changed itself.
+func TestTalliedLimit(t *testing.T) {
+	c := tallied(nil)
+	if c.Timeout != httpTimeout || httpTimeout <= 0 {
+		t.Fatalf("no Options.HTTP: timeout %v, want %v", c.Timeout, httpTimeout)
+	}
+	if tt, ok := c.Transport.(*tallyTransport); !ok || tt.base != http.DefaultTransport {
+		t.Fatalf("no Options.HTTP: transport %T", c.Transport)
+	}
+	base := rtFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("unused") })
+	own := &http.Client{Timeout: 7 * time.Second, Transport: base}
+	c = tallied(own)
+	if c.Timeout != 7*time.Second || c == own {
+		t.Fatalf("own client: timeout %v, same %v", c.Timeout, c == own)
+	}
+	if tt, ok := c.Transport.(*tallyTransport); !ok || fmt.Sprintf("%p", tt.base) != fmt.Sprintf("%p", base) {
+		t.Fatalf("own client: transport %T", c.Transport)
+	}
+	if _, ok := own.Transport.(*tallyTransport); ok {
+		t.Fatal("the caller's client was changed")
 	}
 }
 
