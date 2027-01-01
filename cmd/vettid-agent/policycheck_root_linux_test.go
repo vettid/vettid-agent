@@ -11,6 +11,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"os"
@@ -23,20 +24,24 @@ import (
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/install"
-	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
 func TestRootServicePolicyCheckRealPass(t *testing.T) {
 	e := setupSvc(t)
-	// A pass ends (its record gets an end, and no marker is left) only when
-	// every pairing on the machine is written, so another pairing's folder,
-	// such as one an earlier run left, would fail the checks below for a
-	// reason that is not this pass's.
+	// Another pairing's folder, such as one an earlier run left, is one more
+	// pairing of the pass: one it can't write (its lock file is missing, say)
+	// keeps its marker and leaves the record with no end, and would fail the
+	// checks below for a reason that is not this pass's. Entries the pass
+	// doesn't take for pairings (not a folder, or not a valid name) are
+	// skipped here as there.
 	others, err := os.ReadDir(channel.ConfigRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, o := range others {
+		if !o.IsDir() || !channel.ValidName(o.Name()) {
+			continue
+		}
 		if o.Name() != e.name {
 			t.Fatalf("another pairing is installed (%s in %s): run this test on a machine with none", o.Name(), channel.ConfigRoot)
 		}
@@ -119,13 +124,12 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 	}
 	// A pass that ran whole finds no administrator and records the build, and
 	// on the images measured the part is clear with the verdict of the stock
-	// rules the scan gives there (realPassRules): "none" where the stock
-	// rules.d files are all in the scan's whitelist, and "undecided" with
-	// polkitscan:parse on the desktops that ship 20-gnome-initial-setup.rules
-	// (the scan's group verdict, recorded as it is; the run start gives the
-	// exact group rule for it, §11.4). A sandbox fault (an unreadable folder, a
-	// deadline, a lock, a missing package record) has a code of its own and
-	// must not pass for either.
+	// rules the scan gives there (expectedRules): "none", or "undecided" with
+	// polkitscan:parse where 20-gnome-initial-setup.rules holds a text listed
+	// for reach only (the scan's group verdict, recorded as it is; the run
+	// start gives the exact group rule for it, §11.4). A sandbox fault (an
+	// unreadable folder, a deadline, a lock, a missing package record) has a
+	// code of its own and must not pass for either.
 	if len(f.Policy.Admin) != 0 || f.Policy.Build == "" || f.Policy.Result != checker.ResultClear || len(f.Policy.NotChecked) != 0 || f.Policy.Detail != "" {
 		t.Errorf("the policy part: result %q, admin %v, not checked %v, detail %q, rules %+v, build %q", f.Policy.Result, f.Policy.Admin, f.Policy.NotChecked, f.Policy.Detail, f.Policy.Rules, f.Policy.Build)
 	}
@@ -152,38 +156,46 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 }
 
 // expectedRules is the verdict of the scan of the stock rules on this machine.
-// It depends on one file, measured with the scan on its own: every other stock
-// rules file of the measured images is "none" (internal/polkitscan's stock
-// desktops test). /usr/share/polkit-1/rules.d/20-gnome-initial-setup.rules is
-// not there on Fedora 45, AlmaLinux 10 and Debian 13, and the verdict is
-// "none". Where it is there, its text decides: GNOME 50's and 51's (Ubuntu
-// 26.04 desktop, Fedora 44) are listed for reach only and give "undecided",
-// polkitscan:parse; GNOME 46's (Ubuntu 24.04 desktop) is listed for both and
-// gives "none". A runner's image is not the lab's, so the file, not the
-// image's name, decides; a text that gives anything else stops the test.
+// It depends on one file: every other stock rules file of the measured images
+// is "none" (internal/polkitscan's stock desktops test). Where
+// /usr/share/polkit-1/rules.d/20-gnome-initial-setup.rules is not there
+// (Fedora 45, AlmaLinux 10 and Debian 13 as measured), the verdict is "none".
+// Where it is there, its text decides, by its sha256, fixed here so that a
+// fault in the scan can't move the expectation with it: the four texts the
+// scan's list names (internal/polkitscan/listed.go). GNOME 46's (Ubuntu 24.04
+// desktop) is listed for both properties and gives "none"; GNOME 50's (Ubuntu
+// 26.04 desktop, Fedora 44) and 51's (Fedora 45's package) are listed for
+// reach only and give "undecided", polkitscan:parse. A runner's image is not
+// the lab's, so the file, not the image's name, decides; any other text stops
+// the test.
 func expectedRules(t *testing.T) checker.AdminRules {
 	t.Helper()
-	const name = "20-gnome-initial-setup.rules"
-	b, err := os.ReadFile("/usr/share/polkit-1/rules.d/" + name)
+	const path = "/usr/share/polkit-1/rules.d/20-gnome-initial-setup.rules"
+	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return checker.AdminRules{Verdict: checker.RulesNone}
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	switch v, r := polkitscan.ScanFile(name, b); {
-	case v == polkitscan.None:
-		return checker.AdminRules{Verdict: checker.RulesNone}
-	case v == polkitscan.Undecided && r == polkitscan.ReasonParse:
-		return checker.AdminRules{Verdict: checker.RulesUndecided, Reason: string(polkitscan.ReasonParse)}
-	default:
-		t.Fatalf("%s: a text not measured: %s", name, polkitscan.Describe(v, r))
+	none := checker.AdminRules{Verdict: checker.RulesNone}
+	parse := checker.AdminRules{Verdict: checker.RulesUndecided, Reason: "polkitscan:parse"}
+	known := map[string]checker.AdminRules{
+		"e8d930c2f4ef56727ab4e64ebe21c98e3ab7aaf3a4079d15ddc6acf324a5a412": none,  // 46.3-1ubuntu3~24.04.2, Ubuntu 24.04
+		"23c736505b58fa915009a4bb6fe2b80bd72116b16d90e1993326564edf14a78d": parse, // 50.0-0ubuntu7.1, Ubuntu 26.04
+		"6241e147d107fbc2f786b7149c26abb75185cf9db5d921401e310f78f4e8bced": parse, // 50.1-1.fc44, Fedora 44
+		"97fe618c0987ec5fa08367a9ad934e86cd173be4ef05c4f4f7edebe6df566465": parse, // 51.1-1.fc45, Fedora 45
 	}
-	return checker.AdminRules{}
+	sum := sha256.Sum256(b)
+	want, ok := known[hex.EncodeToString(sum[:])]
+	if !ok {
+		t.Fatalf("%s: a text not measured (sha256 %x)", path, sum)
+	}
+	return want
 }
 
-// osImage is the ID and the major VERSION_ID of /etc/os-release, as
-// realPassRules names the images (for Ubuntu the version is "26.04").
+// osImage is the ID and the major VERSION_ID of /etc/os-release, as the
+// test's log names the images (for Ubuntu the version is "26.04").
 func osImage(t *testing.T) string {
 	t.Helper()
 	b, err := os.ReadFile("/etc/os-release")
