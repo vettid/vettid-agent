@@ -424,7 +424,7 @@ func TestMakeRefusesWhatIsNotAConfirmedPlan(t *testing.T) {
 	m := newFakeMaker()
 	for name, p := range map[string]*LinuxPlan{
 		"nil":      nil,
-		"upgrade":  {Options: LinuxOptions{Name: "work", Upgrade: true}},
+		"upgrade":  {Options: LinuxOptions{Name: "work", Upgrade: true}, MemberUID: 1000, MemberName: "alice"},
 		"no name":  {Options: LinuxOptions{Name: "work"}, MemberUID: 1000},
 		"root uid": {Options: LinuxOptions{Name: "work"}, MemberName: "root"},
 	} {
