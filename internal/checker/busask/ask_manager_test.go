@@ -7,6 +7,7 @@ package busask
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -250,8 +251,10 @@ func TestManagerAskedThenAbsentIsNotChecked(t *testing.T) {
 }
 
 // The display session changing during the question asks the whole attempt
-// again once; the second change is "could not check" for the subject, and
-// the other subjects stand.
+// again, as a change of the sessions does: an ordinary repeat among the
+// three attempts, and after the third the pass is not checked with
+// checker:logind_changed (AGENT-LINUX-RUNTIME §11.4 "One polkit question for
+// each kind of subject", point 4), not with hop_subject.
 func TestManagerDisplayChangedDuringTheQuestion(t *testing.T) {
 	// changes once: the second attempt is stable and its grant stands
 	b, h, a := managerEnv()
@@ -265,12 +268,22 @@ func TestManagerDisplayChangedDuringTheQuestion(t *testing.T) {
 	if h.hopClosed != 2 {
 		t.Errorf("once: closed %d after Close", h.hopClosed)
 	}
-	// changes twice: not checked, once asked again
+	// changes twice, stable in the third attempt: asked again, counted among
+	// the three, and the third stands
 	b, h, a = managerEnv()
-	b.display = func(n int) (string, error) { return [...]string{"", "c8", "c8", "c9"}[min(n, 3)], nil }
+	b.check = refuseAll
+	b.display = func(n int) (string, error) { return [...]string{"", "c8", "c8", "c9", "c9", "c9"}[min(n, 5)], nil }
 	got = a.Ask(context.Background(), member)
-	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) || h.hopStarted != 2 {
+	if got.Result != checker.ResultClear || h.hopStarted != 3 {
 		t.Errorf("twice: %+v, started %d", got, h.hopStarted)
+	}
+	// changes in each of the three attempts: not checked, logind_changed
+	b, h, a = managerEnv()
+	b.check = refuseAll
+	b.display = func(n int) (string, error) { return fmt.Sprintf("d%d", n), nil }
+	got = a.Ask(context.Background(), member)
+	if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogindChanged}) || h.hopStarted != 3 {
+		t.Errorf("three: %+v, started %d", got, h.hopStarted)
 	}
 	// and the others' grants stand
 	b, h, a = managerEnv()

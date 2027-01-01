@@ -46,6 +46,15 @@ type fakeBus struct {
 	closed      bool
 	leader      uint32
 	leaderErr   error
+
+	// by kind: a session's Seat and the user's State, read when keys are
+	// (SessionSeat: seats by id, else the seat the list gave; seatErr by
+	// id); userState(n) is the nth reading (from 0) of UserActive when set.
+	seats     map[string]string
+	seatErr   map[string]error
+	seatCalls int
+	userState func(n int) (bool, error)
+	userCalls int
 }
 
 func (b *fakeBus) BackendVersion(context.Context) (string, error) {
@@ -85,7 +94,34 @@ func (b *fakeBus) SessionLeader(context.Context, Session) (uint32, error) {
 	}
 	return b.leader, nil
 }
-func (b *fakeBus) UserActive(context.Context, uint32) (bool, error) { return b.userActive, b.userErr }
+func (b *fakeBus) UserActive(context.Context, uint32) (bool, error) {
+	b.mu.Lock()
+	n := b.userCalls
+	b.userCalls++
+	b.mu.Unlock()
+	if b.userState != nil {
+		return b.userState(n)
+	}
+	return b.userActive, b.userErr
+}
+func (b *fakeBus) SessionSeat(_ context.Context, s Session) (string, error) {
+	b.mu.Lock()
+	b.seatCalls++
+	b.mu.Unlock()
+	if err := b.seatErr[s.ID]; err != nil {
+		return "", err
+	}
+	if seat, ok := b.seats[s.ID]; ok {
+		return seat, nil
+	}
+	l, _ := b.sessions(0)
+	for _, x := range l {
+		if x.ID == s.ID {
+			return x.Seat, nil
+		}
+	}
+	return "", ErrNoSuchSession
+}
 func (b *fakeBus) UserDisplay(context.Context, uint32) (string, error) {
 	b.mu.Lock()
 	n := b.displayCall
@@ -154,6 +190,14 @@ type fakeHost struct {
 	// the manager's state: the nth reading (from 0); nil: active, main pid 700
 	mgrRead  func(n int) (ManagerState, error)
 	mgrReads int
+
+	// by kind: where a process's cgroup puts it. places and placeErr by pid
+	// say otherwise; by default a session's process is in that session's
+	// scope, the hop's process in the member's user slice, anything else
+	// nowhere. placeReads counts the readings of each pid.
+	places     map[int]Place
+	placeErr   map[int]error
+	placeReads map[int]int
 }
 
 const hopCgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/vettid-checker-wait-00.service"
@@ -180,6 +224,29 @@ func (h *fakeHost) InSession(p Proc, _ uint32, id string) bool {
 		return h.inSession(p, id)
 	}
 	return true
+}
+func (h *fakeHost) SubjectPlace(p Proc) (Place, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.placeReads == nil {
+		h.placeReads = map[int]int{}
+	}
+	h.placeReads[p.PID]++
+	if err := h.placeErr[p.PID]; err != nil {
+		return Place{}, err
+	}
+	if pl, ok := h.places[p.PID]; ok {
+		return pl, nil
+	}
+	for id, q := range h.procs {
+		if q.PID == p.PID {
+			return Place{Session: id}, nil
+		}
+	}
+	if p.PID == h.hopProc.PID && p.PID != 0 {
+		return Place{UserSlice: true, UID: member}, nil
+	}
+	return Place{}, nil
 }
 func (h *fakeHost) OpenPidfd(p Proc) (*os.File, error) {
 	h.mu.Lock()

@@ -47,6 +47,7 @@ const (
 	propsGet     = "org.freedesktop.DBus.Properties.Get"
 	sessionPfx   = "/org/freedesktop/login1/session/"
 	userPfx      = "/org/freedesktop/login1/user/"
+	seatPfx      = "/org/freedesktop/login1/seat/"
 	tmpAuthKey   = "polkit.temporary_authorization_id"
 )
 
@@ -295,6 +296,51 @@ func (b *dbusBus) UserActive(ctx context.Context, uid uint32) (bool, error) {
 		return false, vanished(err, ErrNoSuchUser)
 	}
 	return state == "active", nil
+}
+
+// SessionSeat reads the Session's Seat property, `(so)`: the id and path of
+// its seat, or "" and "/" for none (§11.4 "One polkit question for each kind
+// of subject", point 1).
+func (b *dbusBus) SessionSeat(ctx context.Context, s Session) (string, error) {
+	if !strings.HasPrefix(s.Path, sessionPfx) {
+		return "", ErrBadReply
+	}
+	body, err := b.call(ctx, loginName, s.Path, propsGet, dbus.FlagNoAutoStart, "org.freedesktop.login1.Session", "Seat")
+	if err != nil {
+		return "", vanished(err, ErrNoSuchSession)
+	}
+	return decodeSeatProp(body)
+}
+
+// decodeSeatProp is Properties.Get's reply for the Session's Seat: the seat's
+// id and path, or "" and "/" for none.
+func decodeSeatProp(body []any) (string, error) {
+	if len(body) != 1 {
+		return "", ErrBadReply
+	}
+	v, ok := body[0].(dbus.Variant)
+	if !ok {
+		return "", ErrBadReply
+	}
+	r, ok := v.Value().([]any)
+	if !ok || len(r) != 2 {
+		return "", ErrBadReply
+	}
+	id, ok1 := r[0].(string)
+	path, ok2 := r[1].(dbus.ObjectPath)
+	if !ok1 || !ok2 {
+		return "", ErrBadReply
+	}
+	if id == "" {
+		if path != "/" {
+			return "", ErrBadReply
+		}
+		return "", nil
+	}
+	if !okString(id) || !strings.HasPrefix(string(path), seatPfx) || !path.IsValid() || len(path) > 256 {
+		return "", ErrBadReply
+	}
+	return id, nil
 }
 
 // UserDisplay reads the User's Display property (the session logind names

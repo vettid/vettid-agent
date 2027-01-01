@@ -83,6 +83,18 @@ type CheckReply struct {
 	Authorized, Challenge, Temporary bool
 }
 
+// Place is where a process's cgroup puts it (§11.4 "One polkit question for
+// each kind of subject", point 1).
+type Place struct {
+	// Session is the id of the session-<id>.scope the process is in, "" if
+	// none.
+	Session string
+	// UserSlice says the process is in user-<UID>.slice, in no session
+	// scope (the member's service manager's processes).
+	UserSlice bool
+	UID       uint32
+}
+
 // Bus is the few bus calls the checker makes, on a private connection to
 // the system bus. Every call is bounded by ctx.
 type Bus interface {
@@ -99,6 +111,10 @@ type Bus interface {
 	SessionLeader(ctx context.Context, s Session) (uint32, error)
 	// UserActive is whether logind's State for the uid is "active".
 	UserActive(ctx context.Context, uid uint32) (bool, error)
+	// SessionSeat is the session's Seat property: its seat's id, "" when it
+	// has none (AGENT-LINUX-RUNTIME §11.4 "One polkit question for each kind
+	// of subject", point 1). A session that is gone is ErrNoSuchSession.
+	SessionSeat(ctx context.Context, s Session) (string, error)
 	// UserDisplay is the id of the member's display session, the User's
 	// Display property; "" when logind names none (or knows no such user).
 	UserDisplay(ctx context.Context, uid uint32) (string, error)
@@ -184,6 +200,10 @@ type Host interface {
 	// InSession says whether the process is still that process, still the
 	// member's, and still in the session.
 	InSession(p Proc, uid uint32, session string) bool
+	// SubjectPlace reads where /proc/<pid>/cgroup puts the process (the
+	// logind session scope, or the member's user slice), and fails when it
+	// can't be read or the pid is no longer the process p names.
+	SubjectPlace(p Proc) (Place, error)
 	// OpenPidfd opens a pidfd for the process and confirms it is still the
 	// process meant.
 	OpenPidfd(p Proc) (*os.File, error)
@@ -244,9 +264,16 @@ type BusAsker struct {
 	// finished; Close waits for them.
 	releasing []chan struct{}
 
-	// displayRetried: the questions were already asked again once because
-	// the member's display session changed during them.
-	displayRetried bool
+	// EverySubject asks every action of every subject even where by kind
+	// is allowed: today's way, kept to compare the two (AGENT-LINUX-RUNTIME
+	// §11.4 "One polkit question for each kind of subject", point 7).
+	EverySubject bool
+
+	// byKind: this Ask shares the answers of a kind (AskKinds).
+	byKind bool
+	// sawAdmin: a dropped try of this Ask found an administrator (§11.4
+	// "One polkit question for each kind of subject", point 4).
+	sawAdmin bool
 
 	call   context.Context // Ask's own, while it runs
 	mu     sync.Mutex
@@ -417,6 +444,20 @@ func okString(s string) bool {
 // sessions again. A change of the sessions during the questions discards
 // them, and they are asked again within the budget.
 func (a *BusAsker) Ask(ctx context.Context, uid uint32) checker.Answer {
+	return a.AskKinds(ctx, uid, false)
+}
+
+var _ checker.KindAsker = (*BusAsker)(nil)
+
+// AskKinds is Ask where the caller says whether one question for each kind
+// of subject is allowed (AGENT-LINUX-RUNTIME §11.4 "One polkit question for
+// each kind of subject", point 3): the pass allows it only when the scan of
+// polkit's rules found no rule that can reach the process. Allowed, every
+// kind of subject is asked once and its subjects share the answers, with
+// the exceptions of points 5 and 6; EverySubject turns it off.
+func (a *BusAsker) AskKinds(ctx context.Context, uid uint32, byKind bool) checker.Answer {
+	a.byKind = byKind && !a.EverySubject
+	defer func() { a.byKind = false }()
 	if ctx != nil {
 		a.call = ctx
 		defer func() { a.call = nil }()
@@ -539,7 +580,7 @@ func (a *BusAsker) ask(uid uint32) checker.Answer {
 	if err != nil {
 		return notCheckedAnswer(verStr, checker.CodeConditions)
 	}
-	a.displayRetried = false
+	a.sawAdmin = false
 	attempts := a.Attempts
 	if attempts <= 0 {
 		attempts = 3
@@ -549,6 +590,13 @@ func (a *BusAsker) ask(uid uint32) checker.Answer {
 			return notCheckedAnswer(verStr, checker.CodeBudget)
 		}
 		if ans, again := a.attempt(b, uid, ver, conds); !again {
+			// A dropped try found an administrator: a clear answer is not
+			// taken alone (§11.4 point 4). The finding can be false, so it
+			// doesn't make the pass admin; a later admin is admin and a
+			// later not-checked keeps its own codes.
+			if a.sawAdmin && ans.Result == checker.ResultClear {
+				ans = notCheckedAnswer("", checker.CodeLogindChanged)
+			}
 			ans.Polkit = verStr
 			return ans
 		}
@@ -700,6 +748,14 @@ type subj struct {
 	sessID string // "" for the no-session subject
 	// borrowed: the pidfd belongs to the hop, which closes it.
 	borrowed bool
+
+	// By kind (AGENT-LINUX-RUNTIME §11.4 "One polkit question for each kind
+	// of subject"): key is what logind and /proc said of the subject before
+	// the questions, and rep the representative of its kind when it isn't
+	// itself one (nil: asked for every action). A subject whose key isn't
+	// certain is its own representative.
+	key subjKey
+	rep *subj
 }
 
 // attempt is one round of §3.2 step 3 and §6's before and after. again
@@ -802,6 +858,17 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 		codes.add(checker.CodeHopSubject)
 	}
 
+	// By kind (§11.4 "One polkit question for each kind of subject", points
+	// 1, 2 and 5): each subject's key is read before the questions, and again
+	// after the last one.
+	if a.byKind {
+		keys, code := a.readKeys(b, uid, before, subs)
+		if code != "" {
+			return notCheckedAnswer("", code), false
+		}
+		planKinds(subs, keys)
+	}
+
 	answers, qcodes := a.question(b, actions, subs)
 	for _, c := range qcodes {
 		codes.add(c)
@@ -809,38 +876,74 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 	if a.Between != nil {
 		a.Between()
 	}
+	// A try that is dropped after its questions is judged first, so that an
+	// administrator it found is remembered (§11.4 point 4).
+	drop := func() (checker.Answer, bool) {
+		cc := codeSet{l: append([]string(nil), codes.l...)}
+		if j := a.judge(actions, subs, answers, conds, &cc); j.Result == checker.ResultAdmin {
+			a.sawAdmin = true
+		}
+		return checker.Answer{}, true
+	}
 	// The waiting child must still be the process asked about, in the
-	// checker's own cgroup; if it died, was killed or was moved, its answers are discarded (the others stand).
+	// checker's own cgroup; if it died, was killed or was moved, its answers are discarded (the others stand), and so
+	// are the answers copied from them.
 	if w != nil && waiterAt >= 0 && (!w.Alive() || !w.Placed()) {
 		codes.add(checker.CodeNoSessionSubj)
-		if subs[waiterAt].sub.Pidfd != nil {
-			subs[waiterAt].sub.Pidfd.Close()
-		}
-		subs = append(subs[:waiterAt:waiterAt], subs[waiterAt+1:]...)
-		answers = append(answers[:waiterAt:waiterAt], answers[waiterAt+1:]...)
+		wsb := subs[waiterAt]
+		subs, answers = without(subs, answers, func(s *subj) bool { return s == wsb || s.rep == wsb })
 	}
 	after, code := a.readSessions(b, uid)
 	if code != "" {
 		return notCheckedAnswer("", code), false
 	}
 	if !sameSessions(before, after) {
-		return checker.Answer{}, true
+		return drop()
 	}
 	for _, s := range subs {
 		if s.sessID != "" && !a.Host.InSession(s.proc, uid, s.sessID) {
-			return checker.Answer{}, true // another process, or none, for that session now
+			return drop() // another process, or none, for that session now
 		}
 	}
 	if mgr != nil {
 		keep, retry := a.managerAfter(b, uid, mgr, &codes)
 		if retry {
-			return checker.Answer{}, true
+			return drop()
 		}
 		if !keep {
-			subs, answers = subs[:len(subs)-1], answers[:len(answers)-1]
+			subs, answers = without(subs, answers, func(s *subj) bool { return s == mgr.sb || s.rep == mgr.sb })
+		}
+	}
+	if a.byKind {
+		keys, code := a.readKeys(b, uid, before, subs)
+		if code != "" {
+			return notCheckedAnswer("", code), false
+		}
+		for i, s := range subs {
+			if keys[i] != s.key {
+				return drop() // a key or a session id changed: as the sessions changing
+			}
 		}
 	}
 	return a.judge(actions, subs, answers, conds, &codes), false
+}
+
+// without drops the subjects for which gone is true, closing the pidfds
+// they own, with their answers.
+func without(subs []*subj, answers [][]admincheck.Answer, gone func(*subj) bool) ([]*subj, [][]admincheck.Answer) {
+	var s2 []*subj
+	var a2 [][]admincheck.Answer
+	for i, s := range subs {
+		if gone(s) {
+			if s.sub.Pidfd != nil && !s.borrowed {
+				s.sub.Pidfd.Close()
+				s.sub.Pidfd = nil
+			}
+			continue
+		}
+		s2, a2 = append(s2, s), append(a2, answers[i])
+	}
+	return s2, a2
 }
 
 // managerHopBound is the longest the hop to the member's manager may take
@@ -938,8 +1041,8 @@ func (a *BusAsker) startManager(b Bus, uid uint32, ver int, before []session, co
 // start time, cgroup and uids, NoNewPrivs 0, still in no session), and the
 // display session is the one read before. keep says the answers stand.
 // retry says the display session changed and the whole attempt is asked
-// again; that happens once, and then the subject is "could not check" with
-// the other subjects' answers standing.
+// again, as the sessions changing is: one of the attempts (§11.4 "One polkit
+// question for each kind of subject", point 4).
 func (a *BusAsker) managerAfter(b Bus, uid uint32, m *mgrSubj, codes *codeSet) (keep, retry bool) {
 	f, err := a.Host.ReadHop(m.hop, uid)
 	if err != nil || !hopProcOK(m.hop, f) || !f.Known || f.NoNewPrivs {
@@ -952,12 +1055,7 @@ func (a *BusAsker) managerAfter(b Bus, uid uint32, m *mgrSubj, codes *codeSet) (
 		return false, false
 	}
 	if disp != m.disp {
-		if !a.displayRetried {
-			a.displayRetried = true
-			return false, true
-		}
-		codes.add(checker.CodeHopSubject)
-		return false, false
+		return false, true
 	}
 	return true, false
 }
@@ -997,6 +1095,13 @@ func (c *codeSet) add(s string) {
 // question asks CheckAuthorization, flags 0 (no user interaction) and no
 // cancellation id, for each subject and each action, a few at once. An
 // error for an action polkit lists is "could not check polkit".
+//
+// By kind (AGENT-LINUX-RUNTIME §11.4 "One polkit question for each kind of
+// subject", points 2 and 6) a subject that has a representative is asked
+// only the gate actions, in the first round with every representative; then
+// the actions on which its representative's answer carries a temporary
+// authorization id; and every other action is the representative's answer,
+// copied under its own subject name and kind.
 func (a *BusAsker) question(b Bus, actions map[string]admincheck.Action, subs []*subj) ([][]admincheck.Answer, []string) {
 	ids := make([]string, 0, len(actions))
 	for id := range actions {
@@ -1012,44 +1117,104 @@ func (a *BusAsker) question(b Bus, actions map[string]admincheck.Action, subs []
 		par = 8
 	}
 	type job struct{ si, ai int }
-	jobs := make(chan job)
-	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var codes codeSet
-	for w := 0; w < par; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := range jobs {
-				s, id := subs[j.si], ids[j.ai]
-				ans := admincheck.Answer{Action: id, Kind: s.kind, Subject: s.name}
-				r, err := b.CheckAuthorization(a.ctx(), s.sub, id)
-				if err != nil {
-					ans.Err = "no answer"
-					mu.Lock()
-					switch {
-					case a.ctx().Err() != nil:
-						codes.add(checker.CodeBudget)
-					case errors.Is(err, ErrBadReply):
-						codes.add(checker.CodePolkitReply)
-					default:
-						codes.add(checker.CodePolkitCheck)
+	run := func(list []job) {
+		jobs := make(chan job)
+		var wg sync.WaitGroup
+		for w := 0; w < par; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobs {
+					s, id := subs[j.si], ids[j.ai]
+					ans := admincheck.Answer{Action: id, Kind: s.kind, Subject: s.name}
+					r, err := b.CheckAuthorization(a.ctx(), s.sub, id)
+					if err != nil {
+						ans.Err = "no answer"
+						mu.Lock()
+						switch {
+						case a.ctx().Err() != nil:
+							codes.add(checker.CodeBudget)
+						case errors.Is(err, ErrBadReply):
+							codes.add(checker.CodePolkitReply)
+						default:
+							codes.add(checker.CodePolkitCheck)
+						}
+						mu.Unlock()
+					} else {
+						ans.Authorized, ans.Challenge, ans.Temporary = r.Authorized, r.Challenge, r.Temporary
 					}
-					mu.Unlock()
-				} else {
-					ans.Authorized, ans.Challenge, ans.Temporary = r.Authorized, r.Challenge, r.Temporary
+					out[j.si][j.ai] = ans
 				}
-				out[j.si][j.ai] = ans
-			}
-		}()
+			}()
+		}
+		for _, j := range list {
+			jobs <- j
+		}
+		close(jobs)
+		wg.Wait()
 	}
-	for si := range subs {
-		for ai := range ids {
-			jobs <- job{si, ai}
+	if !a.byKind {
+		list := make([]job, 0, len(subs)*len(ids))
+		for si := range subs {
+			for ai := range ids {
+				list = append(list, job{si, ai})
+			}
+		}
+		run(list)
+		return out, codes.l
+	}
+	gate := map[string]bool{}
+	for _, id := range admincheck.GateActions() {
+		gate[id] = true
+	}
+	at := map[*subj]int{}
+	for si, s := range subs {
+		at[s] = si
+	}
+	// The representatives' round, with every gate action of every subject.
+	asked := make([][]bool, len(subs))
+	var first []job
+	for si, s := range subs {
+		asked[si] = make([]bool, len(ids))
+		for ai, id := range ids {
+			if s.rep == nil || gate[id] {
+				asked[si][ai] = true
+				first = append(first, job{si, ai})
+			}
 		}
 	}
-	close(jobs)
-	wg.Wait()
+	run(first)
+	// The actions on which a representative holds a temporary authorization
+	// are asked of every subject of its kind.
+	var second []job
+	for si, s := range subs {
+		if s.rep == nil {
+			continue
+		}
+		ri := at[s.rep]
+		for ai := range ids {
+			if !asked[si][ai] && out[ri][ai].Temporary {
+				asked[si][ai] = true
+				second = append(second, job{si, ai})
+			}
+		}
+	}
+	run(second)
+	for si, s := range subs {
+		if s.rep == nil {
+			continue
+		}
+		ri := at[s.rep]
+		for ai := range ids {
+			if !asked[si][ai] {
+				c := out[ri][ai]
+				c.Subject, c.Kind = s.name, s.kind
+				out[si][ai] = c
+			}
+		}
+	}
 	return out, codes.l
 }
 
