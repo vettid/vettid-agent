@@ -44,8 +44,10 @@ const (
 	// is not a regular file of the right owner, group and mode, it can't be
 	// read, or it is not the canonical bytes of the format.
 	CodePartUnread = admincheck.NExternal + ":part_unread"
-	// CodePartNotChecked: the policy part says not checked itself (whatever
-	// its own codes).
+	// CodePartNotChecked: the policy part is not clear itself: not checked
+	// (whatever its own codes), or admin, which a later part of C7h turns
+	// into the member's reasons; until then it fails closed here (chosen;
+	// not in the spec).
 	CodePartNotChecked = admincheck.NExternal + ":part_not_checked"
 	// CodePartPending: a pending marker stands for the pairing, or the
 	// pass's record does not let the part count (PartCounts), or the boot
@@ -171,14 +173,14 @@ func (e *partEnv) consistentView() (data []byte, v markerView, code string) {
 }
 
 // compare judges the policy part against the present state. It returns ""
-// when nothing differs (the part is clear or admin, stands, and matches), or
+// when nothing differs (the part is clear, stands, and matches), or
 // the code of the first difference, in this order (chosen; not in the spec):
 // the file, the part's own result, the marker, the build, subgid and
 // nsswitch.conf, the group sources.
 //
 // An admin result of the part is not turned into reasons here (the act on
-// the part's result is a later part of C7h); the hold still turns any answer
-// that is clear after this into external:policycheck.
+// the part's result is a later part of C7h): it is not clear, so it is
+// CodePartNotChecked, and the run is refused either way.
 func (e *partEnv) compare() (string, partKept) {
 	data, mv, code := e.consistentView()
 	if code != "" {
@@ -191,7 +193,7 @@ func (e *partEnv) compare() (string, partKept) {
 	p := f.Policy
 	boot, berr := e.boot()
 	kept := partKept{BootID: p.BootID, SameBoot: berr == nil && boot != "" && p.BootID == boot}
-	if p.Result == checker.ResultNotChecked {
+	if p.Result != checker.ResultClear {
 		return CodePartNotChecked, kept
 	}
 	// A boot that can't be read counts as "" (nothing lifts); a clock that
