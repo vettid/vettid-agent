@@ -284,7 +284,7 @@ func TestRootHeldGroupsProductionHoldStillSaysPolicyCheck(t *testing.T) {
 		wg := m.e.answer(func(id string) []byte {
 			return m.e.result(id, func(r *checker.Result) { r.UID = m.uid })
 		})
-		r := productionExternal(m.e.client.External, m.uid, scan)(withScanLeft(context.Background(), admincheck.Overall))
+		r := productionExternal(m.e.client.External, m.uid, scan, passPart)(withScanLeft(context.Background(), admincheck.Overall))
 		wg.Wait()
 		return r.NotChecked, r.Detail
 	}
