@@ -770,6 +770,42 @@ func TestRootMakerAccountToolsAreReadBack(t *testing.T) {
 		if inFiles(t, grp) {
 			t.Error("the group is left")
 		}
+		// It can't be taken away: named, and it stays.
+		sys := RealLinux{exec: func(prog, stdin string, args ...string) (string, int, error) {
+			switch filepath.Base(prog) {
+			case "groupadd":
+				run(prog, stdin, args...)
+				return "", -1, errors.New("groupadd ran too long")
+			case "groupdel":
+				return "", 1, nil
+			}
+			return run(prog, stdin, args...)
+		}}
+		_, err := sys.AddGroup(grp)
+		var le *LeftError
+		if !errors.As(err, &le) || !slices.Equal(le.Left, []string{grp}) {
+			t.Errorf("not named: %v", err)
+		}
+		// And when the files can't be read again, it is named too.
+		r.remove(n)
+		done := false
+		sys = RealLinux{
+			exec: func(prog, stdin string, args ...string) (string, int, error) {
+				run(prog, stdin, args...)
+				done = true
+				return "", -1, errors.New("groupadd ran too long")
+			},
+			readFile: func(p string) ([]byte, error) {
+				if done {
+					return nil, errors.New("injected")
+				}
+				return RealLinux{}.ReadFile(p)
+			},
+		}
+		_, err = sys.AddGroup(grp)
+		if !errors.As(err, &le) || !slices.Equal(le.Left, []string{grp}) {
+			t.Errorf("not named when it can't be looked at: %v", err)
+		}
 	})
 	t.Run("a member added late, and one added besides", func(t *testing.T) {
 		defer r.remove(n)
