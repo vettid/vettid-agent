@@ -8,6 +8,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // A pairing's accounts as install makes them (AGENT-LINUX-RUNTIME §2):
@@ -343,5 +346,48 @@ func TestParseAccountDBLongGroupLine(t *testing.T) {
 	// Past the bound the check fails, not cut.
 	if _, err := parseAccountDB(strings.NewReader(""), strings.NewReader("big:x:1:"+strings.Repeat("a", maxDBLine)+"\n")); err == nil {
 		t.Error("a line past the bound was read")
+	}
+}
+
+// The local databases are read only as regular files: a link at the end, a
+// FIFO (which is not waited on) or a folder in place of either file is an
+// error, never read as the database.
+func TestReadAccountDBRefusesWhatIsNotARegularFile(t *testing.T) {
+	dir := t.TempDir()
+	pw, gr := dir+"/passwd", dir+"/group"
+	if err := os.WriteFile(pw, []byte("a:x:1:1::/h:/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gr, []byte("a:x:1:\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldP, oldG := passwdPath, groupPath
+	defer func() { passwdPath, groupPath = oldP, oldG }()
+	passwdPath, groupPath = pw, gr
+	if _, err := readAccountDB(); err != nil {
+		t.Fatalf("plain files: %v", err)
+	}
+	link, fifo := dir+"/link", dir+"/fifo"
+	if err := os.Symlink(gr, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{link, fifo, dir} {
+		for _, which := range []*string{&passwdPath, &groupPath} {
+			passwdPath, groupPath = pw, gr
+			*which = bad
+			done := make(chan error, 1)
+			go func() { _, err := readAccountDB(); done <- err }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Errorf("%s was read", bad)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: the read waited", bad)
+			}
+		}
 	}
 }

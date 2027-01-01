@@ -157,6 +157,34 @@ func (h *HeldFile) StillAt(dirfd int, name string) bool {
 // Close closes the descriptor.
 func (h *HeldFile) Close() { h.f.Close() }
 
+// ReadRegularBounded reads the file at path whole, at most max bytes: it is
+// opened without following a link at the end and without blocking (a FIFO
+// does not hold the reader), and must be a regular file, or the answer is
+// ErrFile, as it is for a file longer than max.
+func ReadRegularBounded(path string, max int64) ([]byte, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), "")
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, ErrFile
+	}
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, ErrFile
+	}
+	return b, nil
+}
+
 // readRecordAt is ReadOwnedFileAt for a file of a package manager's records,
 // noted for the pass's end (readlog). It is not used for the pass's own files
 // (admin.json, the record), which the pass itself writes.
