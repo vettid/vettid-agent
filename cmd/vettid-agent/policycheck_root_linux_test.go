@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -102,18 +101,27 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 	if err != nil || f.Policy.Result == "" {
 		t.Fatalf("admin.json does not parse: %v", err)
 	}
-	// A pass that ran whole finds no administrator and records the build. The
-	// part is clear, or it is not checked for the one reason of the rules
-	// (policycheck:rules, with a verdict that is not "none": a desktop's stock
-	// rules.d files are rules the scan can find to matter or can't decide). A
-	// sandbox fault (an unreadable folder, a deadline, a lock, a missing
-	// package record) has a code of its own and must not pass for either.
-	clear := f.Policy.Result == checker.ResultClear && len(f.Policy.NotChecked) == 0
-	rules := f.Policy.Result == checker.ResultNotChecked && slices.Equal(f.Policy.NotChecked, []string{checker.CodePolicyRules}) && f.Policy.Rules.Verdict != checker.RulesNone
-	if len(f.Policy.Admin) != 0 || f.Policy.Build == "" || !clear && !rules {
-		t.Errorf("the policy part: result %q, admin %v, not checked %v, rules %+v, build %q", f.Policy.Result, f.Policy.Admin, f.Policy.NotChecked, f.Policy.Rules, f.Policy.Build)
+	// A pass that ran whole finds no administrator and records the build, and
+	// on the images measured the part is clear with the verdict of the stock
+	// rules the scan gives there (realPassRules): "none" where the stock
+	// rules.d files are all in the scan's whitelist, and "undecided" with
+	// polkitscan:parse on the desktops that ship 20-gnome-initial-setup.rules
+	// (the scan's group verdict, recorded as it is; the run start gives the
+	// exact group rule for it, §11.4). A sandbox fault (an unreadable folder, a
+	// deadline, a lock, a missing package record) has a code of its own and
+	// must not pass for either.
+	if len(f.Policy.Admin) != 0 || f.Policy.Build == "" || f.Policy.Result != checker.ResultClear || len(f.Policy.NotChecked) != 0 || f.Policy.Detail != "" {
+		t.Errorf("the policy part: result %q, admin %v, not checked %v, detail %q, rules %+v, build %q", f.Policy.Result, f.Policy.Admin, f.Policy.NotChecked, f.Policy.Detail, f.Policy.Rules, f.Policy.Build)
 	}
-	t.Logf("the policy part: result %q, rules %+v", f.Policy.Result, f.Policy.Rules)
+	img := osImage(t)
+	if want, ok := realPassRules[img]; ok {
+		if f.Policy.Rules != want {
+			t.Errorf("%s: the rules verdict is %+v, want %+v", img, f.Policy.Rules, want)
+		}
+	} else {
+		t.Logf("%s is not an image this test names: rules %+v", img, f.Policy.Rules)
+	}
+	t.Logf("%s: the policy part: result %q, rules %+v, scan %+v, codes %v, detail %q, build %q", img, f.Policy.Result, f.Policy.Rules, f.Policy.Scan, f.Policy.NotChecked, f.Policy.Detail, f.Policy.Build)
 	// the record has its end, and no marker is left
 	state := &checker.PassState{Chain: checker.StateChain()}
 	if rec, err := state.ReadRecord(); err != nil || !rec.Ended() {
@@ -128,4 +136,46 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 			t.Errorf("rpm's database file %s changed: %v", rpmFile, err)
 		}
 	}
+}
+
+// realPassRules is the verdict of the scan of the stock rules, by image (the
+// ID and the major VERSION_ID of /etc/os-release), as measured with a real
+// pass (the test binary built with a release stamp, so that a build is
+// recorded). The desktops with 20-gnome-initial-setup.rules, which the scan
+// can't read (polkitscan:parse), record "undecided"; the others, "none".
+var realPassRules = map[string]checker.AdminRules{
+	"ubuntu-26.04": {Verdict: checker.RulesUndecided, Reason: "polkitscan:parse"},
+	"fedora-44":    {Verdict: checker.RulesUndecided, Reason: "polkitscan:parse"},
+	"fedora-45":    {Verdict: checker.RulesNone},
+	"almalinux-10": {Verdict: checker.RulesNone},
+	"debian-13":    {Verdict: checker.RulesNone},
+	"ubuntu-24.04": {Verdict: checker.RulesNone},
+}
+
+// osImage is the ID and the major VERSION_ID of /etc/os-release, as
+// realPassRules names the images (for Ubuntu the version is "26.04").
+func osImage(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("/etc/os-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id, ver string
+	for _, l := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(l, "=")
+		if !ok {
+			continue
+		}
+		v = strings.Trim(v, `"`)
+		switch k {
+		case "ID":
+			id = v
+		case "VERSION_ID":
+			ver = v
+		}
+	}
+	if id != "ubuntu" {
+		ver, _, _ = strings.Cut(ver, ".")
+	}
+	return id + "-" + ver
 }

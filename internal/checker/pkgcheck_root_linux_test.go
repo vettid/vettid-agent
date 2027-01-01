@@ -87,6 +87,7 @@ func TestRootPkgStockPolicyPartHasNoFinding(t *testing.T) {
 	if p.Result != ResultClear || len(p.Admin) != 0 || len(p.Reported) != 0 || len(p.NotChecked) != 0 {
 		t.Fatalf("%+v", p)
 	}
+	p.BootID, p.Written = testBootID, 1 // the writer's stamps
 	af := AdminFile{V: 1, Result: ResultNotChecked, Policy: p}
 	af.Parts = AdminParts{Groups: UnbuiltPart("groups", 0), Kubernetes: UnbuiltPart("kubernetes", 0), Pam: UnbuiltPart("pam", 0), Snapd: UnbuiltPart("snapd", 0), Sudo: UnbuiltPart("sudo", 0)}
 	if _, err := af.Canon().Marshal(); err != nil {
