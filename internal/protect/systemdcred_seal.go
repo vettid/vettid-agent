@@ -140,23 +140,12 @@ func (s *CredSealer) SealNew(dir, n string, mode syscred.Mode) (warn, err error)
 	return s.seal(dir, n, mode, key)
 }
 
-// Trial seals a throwaway random key to the TPM, to standard output, and
-// drops the result: it says whether the TPM works. The key is zeroed.
+// Trial seals a throwaway random key to the TPM alone (--with-key=tpm2), to
+// standard output, and drops the result: it says whether the TPM works. No
+// host key is read or made, so a seal that fails says something about the
+// TPM and only about it, and the trial creates nothing on the computer
+// (AGENT-LINUX-RUNTIME §5). The key is zeroed.
 func (s *CredSealer) Trial(n string) error {
-	key := make([]byte, state.DataKeyLen)
-	defer clear(key)
-	if err := s.fill(key); err != nil {
-		return errors.New("a new key could not be made")
-	}
-	_, err := s.run(CredSealArgs(n, syscred.ModeTPM, "-"), key)
-	return err
-}
-
-// TrialTPM is Trial with the TPM alone (--with-key=tpm2): no host key is
-// read or made, so a seal that fails says something about the TPM and only
-// about it, and the trial creates nothing on the computer (chosen; not in
-// the spec).
-func (s *CredSealer) TrialTPM(n string) error {
 	key := make([]byte, state.DataKeyLen)
 	defer clear(key)
 	if err := s.fill(key); err != nil {
@@ -166,7 +155,7 @@ func (s *CredSealer) TrialTPM(n string) error {
 	return err
 }
 
-// CredTrialTPMArgs is the argument list of TrialTPM: the key on standard
+// CredTrialTPMArgs is the argument list of Trial: the key on standard
 // input, the sealed result to standard output, sealed to the TPM alone.
 func CredTrialTPMArgs(n string) []string {
 	a := CredSealArgs(n, syscred.ModeTPM, "-")

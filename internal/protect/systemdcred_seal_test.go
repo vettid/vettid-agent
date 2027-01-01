@@ -318,7 +318,7 @@ func TestSealNewMakesAndZeroesTheKey(t *testing.T) {
 			var err error
 			if strings.HasPrefix(name, "trial") {
 				err = s.Trial("work")
-				if !reflect.DeepEqual(e.args, CredSealArgs("work", syscred.ModeTPM, "-")) {
+				if !reflect.DeepEqual(e.args, CredTrialTPMArgs("work")) {
 					t.Errorf("args %q", e.args)
 				}
 			} else {
@@ -456,7 +456,7 @@ func TestCredRealExecWaitDelay(t *testing.T) {
 	}
 }
 
-// The trial for install seals to the TPM alone, so that a seal that fails
+// The trial (install and pair) seals to the TPM alone, so that a seal that fails
 // is the TPM's failure and no host key is made.
 func TestTrialTPMSealsToTheTPMAlone(t *testing.T) {
 	want := []string{"encrypt", "--name=vettid-work-data-key", "--with-key=tpm2", "--tpm2-pcrs=", "--tpm2-public-key=", "-", "-"}
@@ -467,7 +467,7 @@ func TestTrialTPMSealsToTheTPMAlone(t *testing.T) {
 	e := &execRec{}
 	s := newSealer(&log, fakeFS{}, e)
 	s.Rand = func(b []byte) error { copy(b, sealTestKey()); return nil }
-	if err := s.TrialTPM("work"); err != nil || !reflect.DeepEqual(e.args, want) || !bytes.Equal(e.stdin, sealTestKey()) {
+	if err := s.Trial("work"); err != nil || !reflect.DeepEqual(e.args, want) || !bytes.Equal(e.stdin, sealTestKey()) {
 		t.Errorf("%v %q", err, e.args)
 	}
 }

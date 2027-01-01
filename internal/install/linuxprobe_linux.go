@@ -211,12 +211,12 @@ func (r RealLinux) credSealer() *protect.CredSealer {
 func (r RealLinux) HasTPM2() (syscred.Kind, error) { return r.credSealer().HasTPM2() }
 
 // TrialSeal is the sealer's trial with the TPM alone
-// (protect.CredSealer.TrialTPM): a throwaway key sealed to the TPM 2.0 to
+// (protect.CredSealer.Trial): a throwaway key sealed to the TPM 2.0 to
 // standard output and dropped, with no host key read or made. Only a run of
 // systemd-creds that failed the seal is ErrTrialSealFailed, as the elevated
 // pair's check counts it.
 func (r RealLinux) TrialSeal(n string) error {
-	err := r.credSealer().TrialTPM(n)
+	err := r.credSealer().Trial(n)
 	var se *protect.CredSealError
 	if errors.As(err, &se) {
 		return fmt.Errorf("%w: %v", syscred.ErrTrialSealFailed, err)
