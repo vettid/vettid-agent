@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
-	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/checker"
 )
 
@@ -58,10 +57,13 @@ func TestProdPartPaths(t *testing.T) {
 	if pp.Root != "" || pp.Userdb != ViewUserdb("work") || pp.Clock != nil {
 		t.Errorf("%+v", pp)
 	}
-	gid, err := pp.GID()
-	wantGID, wantErr := channel.ConnectorGID("work")
-	if gid != wantGID || (err == nil) != (wantErr == nil) {
-		t.Errorf("the group: %d %v, want %d %v", gid, err, wantGID, wantErr)
+	// The part's group is the named pairing's connector group.
+	oldGID := connectorGID
+	t.Cleanup(func() { connectorGID = oldGID })
+	asked := ""
+	connectorGID = func(n string) (uint32, error) { asked = n; return 4242, nil }
+	if gid, err := pp.GID(); gid != 4242 || err != nil || asked != "work" {
+		t.Errorf("the group: %d %v for %q", gid, err, asked)
 	}
 	groupsRoot, groupsUserdb = "/r", "/u"
 	pp = prodPartPaths("work")

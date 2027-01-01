@@ -482,6 +482,9 @@ func sameFolder(a, b int) bool {
 	return unix.Fstat(a, &x) == nil && unix.Fstat(b, &y) == nil && x.Dev == y.Dev && x.Ino == y.Ino
 }
 
+// connectorGID is the gid of a pairing's connector group; a test replaces it.
+var connectorGID = channel.ConnectorGID
+
 // prodPartPaths is where the helper of pairing name reads in production.
 func prodPartPaths(name string) partPaths {
 	userdb := ViewUserdb(name)
@@ -491,7 +494,7 @@ func prodPartPaths(name string) partPaths {
 	return partPaths{
 		Admin:  checker.AdminChain(name),
 		State:  checker.StateChain(),
-		GID:    func() (uint32, error) { return channel.ConnectorGID(name) },
+		GID:    func() (uint32, error) { return connectorGID(name) },
 		Root:   groupsRoot,
 		Userdb: userdb,
 	}
