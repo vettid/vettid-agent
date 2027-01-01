@@ -756,6 +756,16 @@ func TestRootMakerRefusesUnsafeFolders(t *testing.T) {
 		t.Errorf("content %q", b)
 	}
 	wantFile(t, p, unix.S_IFREG, 0, 65534, 0o640)
+	// RemoveFile removes it, and a file that is not there is done.
+	if err := r.sys.RemoveFile(filepath.Join(good, "nothing")); err != nil {
+		t.Errorf("RemoveFile of a file that is not there: %v", err)
+	}
+	if err := r.sys.RemoveFile(p); err != nil || lookupExists(p) {
+		t.Errorf("RemoveFile: %v", err)
+	}
+	if err := r.sys.MakeFile(p, []byte("first"), 0, 65534, 0o640); err != nil {
+		t.Fatal(err)
+	}
 	// A link at the name is not followed.
 	l2 := filepath.Join(good, "l")
 	if err := os.Symlink(filepath.Join(good, "victim"), l2); err != nil {
