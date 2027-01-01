@@ -145,6 +145,15 @@ type Vault struct {
 	// DropDeposits closes the connection of each deposit to the vault's
 	// mailbox in session without an answer (nothing is taken).
 	DropDeposits bool
+	// receivedIDs are the inner ids of received, in the same order.
+	receivedIDs []string
+	// LoseAnswers: the next this many deposits to the vault's mailbox in
+	// session that the relay takes reach the vault, and their connection
+	// is then closed without an answer, as when the answer is lost on
+	// the way. OnLostAnswer, if set, runs (without the lock) after each
+	// is taken, before the connection is closed.
+	LoseAnswers  int
+	OnLostAnswer func()
 	// sessionJSON is the device's current access session as vault.status
 	// names it to an agent (VAULT-MESSAGING 0.41.0 §10.2): the first
 	// session of the approval, or the last device.session.granted sent.
@@ -807,6 +816,28 @@ func (v *Vault) Received() []string {
 	return append([]string(nil), v.received...)
 }
 
+// ReceivedIDs returns the inner ids of the messages Received lists, in
+// the same order.
+func (v *Vault) ReceivedIDs() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]string(nil), v.receivedIDs...)
+}
+
+// SetOnRevoked sets OnRevoked while the vault runs.
+func (v *Vault) SetOnRevoked(f func()) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.OnRevoked = f
+}
+
+// SetLoseAnswers sets LoseAnswers and OnLostAnswer while the vault runs.
+func (v *Vault) SetLoseAnswers(n int, onLost func()) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.LoseAnswers, v.OnLostAnswer = n, onLost
+}
+
 // Pending returns how many messages wait unacknowledged in the device's
 // mailbox.
 func (v *Vault) Pending() int {
@@ -941,6 +972,23 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 			if !locked {
 				v.toVault(in.Payload)
 			}
+			v.mu.Lock()
+			lose := v.LoseAnswers > 0 && v.session != nil
+			var onLost func()
+			if lose {
+				v.LoseAnswers--
+				onLost = v.OnLostAnswer
+			}
+			v.mu.Unlock()
+			if lose {
+				if onLost != nil {
+					onLost()
+				}
+				if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = c.Close()
+				}
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"msg_id": "d" + strconv.FormatInt(time.Now().UnixNano(), 10)})
 	case r.Method == http.MethodGet && p == "/v1/mailbox":
@@ -1057,6 +1105,7 @@ func (v *Vault) toVault(payload []byte) {
 		if v.session != nil {
 			if in, _, err := v.session.Open(env, now); err == nil {
 				v.received = append(v.received, in.Type)
+				v.receivedIDs = append(v.receivedIDs, in.ID)
 				if f := v.OnRequest; f != nil && in.Type != "leash.grant.list" && in.Type != "vault.status" {
 					id, typ, body := in.ID, in.Type, append([]byte(nil), in.Body...)
 					hook = func() { f(id, typ, body) }

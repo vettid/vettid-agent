@@ -48,6 +48,9 @@ var (
 	ErrAccessDenied    = &Error{Code: "access_denied", Text: "Access was declined on your phone."}
 	ErrOwnerCheck      = &Error{Code: "owner_check_required", Text: "Your vault is waiting for your daily check. Open VettID on your phone."}
 	ErrUnreachable     = &Error{Code: "vault_unreachable", Text: "Your vault did not answer. It may be locked; unlock it on your phone."}
+	// ErrRenewing is ErrUnreachable's code for a request not sent because
+	// a round is open (vaultconn.ErrRoundOpen, VAULT-MESSAGING §8.6).
+	ErrRenewing = &Error{Code: "vault_unreachable", Text: vaultconn.TextRenewing}
 	// ErrClockWrong is ErrUnreachable while the relay refuses this
 	// computer's timestamps (owner decision, Ground Control 22094).
 	ErrClockWrong = &Error{Code: "clock_wrong", Text: "Couldn't reach your vault: this computer's clock may be wrong. Check its date and time, then try again."}
@@ -836,18 +839,24 @@ func (m *Manager) request(ctx context.Context, sentAt time.Time) error {
 		var rw *vaultconn.RelayWait
 		if errors.As(err, &rw) {
 			// Not sent: it reached neither the vault nor the phone, so
-			// it does not count against the six an hour, and none is
+			// it does not count against the six an hour (unless an
+			// earlier deposit of it may have been taken), and none is
 			// sent before the relay's wait ends.
-			m.unsend(sentAt)
+			if !vaultconn.VaultMayHave(err) {
+				m.unsend(sentAt)
+			}
 			if until := m.now().Add(rw.Wait); until.After(m.relayUntil) {
 				m.relayUntil = until
 			}
 			return quiet(m.unreachable(), m.relayUntil, "the relay asked this computer to wait")
 		}
-		if errors.Is(err, vaultconn.ErrRoundOpen) {
+		if errors.Is(err, vaultconn.ErrRoundOpen) && !vaultconn.VaultMayHave(err) {
 			// Not sent either (VAULT-MESSAGING §8.6: a refused token,
-			// and a newer one may still come): it doesn't count.
+			// and a newer one may still come): it doesn't count, and the
+			// agent is told why. One an earlier deposit of which may have
+			// been taken counts, and ends as not reachable.
 			m.unsend(sentAt)
+			return ErrRenewing
 		}
 		return m.unreachable()
 	}

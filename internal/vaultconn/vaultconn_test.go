@@ -887,6 +887,10 @@ func TestErrCode(t *testing.T) {
 	if got := errCode(errors.New("Get https://relay/v1/claim/secret: EOF")); got != "transport error" {
 		t.Errorf("got %q", got)
 	}
+	// A send held back by an open round is no transport error.
+	if got := errCode(client.ErrRoundOpen); got != "round open" {
+		t.Errorf("got %q", got)
+	}
 }
 
 // accessSpy notes the access saved with each record and how many
@@ -1599,13 +1603,13 @@ func TestRoundNewerTokenRequestGoesOnceMore(t *testing.T) {
 	// The newer token reaches the mailbox as the request's deposit is
 	// refused, so the request meets the refusal first.
 	var issued sync.Once
-	e.v.OnRevoked = func() {
+	e.v.SetOnRevoked(func() {
 		issued.Do(func() {
 			if err := e.v.IssueToken(); err != nil {
 				t.Error(err)
 			}
 		})
-	}
+	})
 	e.v.RevokeTokens()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1723,14 +1727,14 @@ func TestRoundOneMoreTryRefused(t *testing.T) {
 	go func() { done <- o.conn.Run(ctx) }()
 	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
 	var issued sync.Once
-	e.v.OnRevoked = func() {
+	e.v.SetOnRevoked(func() {
 		issued.Do(func() {
 			if err := e.v.IssueToken(); err != nil {
 				t.Error(err)
 			}
 			e.v.RevokeTokens()
 		})
-	}
+	})
 	e.v.RevokeTokens()
 	rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer rcancel()
