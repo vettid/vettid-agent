@@ -707,6 +707,21 @@ func TestRootMakerRefusesUnsafeFolders(t *testing.T) {
 			t.Errorf("a link in %s: a folder was made through it: %v", what, ents)
 		}
 	}
+	// A folder with an access list is refused, though its mode looks safe.
+	if _, err := exec.LookPath("setfacl"); err == nil {
+		acl := mk("acl", 0o755, 0)
+		if out, err := exec.Command("setfacl", "-m", "u:65534:r-x", acl).CombinedOutput(); err != nil {
+			t.Fatalf("setfacl: %v %s", err, out)
+		}
+		if made, err := r.sys.MakeFolder(FolderSpec{Path: filepath.Join(acl, "x"), Mode: 0o755}); err == nil || made {
+			t.Errorf("a folder with an access list: %v %v", made, err)
+		}
+		if ents, _ := os.ReadDir(acl); len(ents) != 0 {
+			t.Errorf("a folder was made in it: %v", ents)
+		}
+	} else {
+		t.Log("no setfacl: the access list case is not tried")
+	}
 	// A path that is not clean.
 	if _, err := r.sys.MakeFolder(FolderSpec{Path: good + "/../good/x", Mode: 0o755}); err == nil {
 		t.Error("an unclean path")
