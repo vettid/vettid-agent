@@ -17,7 +17,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -131,8 +130,7 @@ func TestRootNoSwapProbeIsolates(t *testing.T) {
 	dir := t.TempDir()
 	type seen struct{ inside, outside int }
 	ch := make(chan seen, 1)
-	go func() {
-		runtime.LockOSThread() // not unlocked: the thread ends with this goroutine
+	runOffMainThread(func() { // as the probe runs: never on the main thread
 		ops := realSwapOps{}
 		if err := ops.Isolate(); err != nil {
 			t.Error(err)
@@ -149,7 +147,7 @@ func TestRootNoSwapProbeIsolates(t *testing.T) {
 		// own if the goroutine were on the main thread
 		out, _ := os.ReadFile("/proc/1/mounts")
 		ch <- seen{strings.Count(string(in), dir), strings.Count(string(out), dir)}
-	}()
+	})
 	x := <-ch
 	if x.inside != 1 || x.outside != 0 {
 		t.Errorf("the mount is seen %d times inside the probe's namespace and %d times outside", x.inside, x.outside)
