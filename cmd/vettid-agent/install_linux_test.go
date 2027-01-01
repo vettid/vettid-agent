@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vettid/vettid-agent/internal/channel"
 	installer "github.com/vettid/vettid-agent/internal/install"
 	"github.com/vettid/vettid-agent/internal/syscred"
 )
@@ -63,11 +64,57 @@ func (f fakeInstallSystem) CheckRunPaths(p []string) ([]string, error) {
 	return p, nil
 }
 
+// countMaker is a computer that install makes things on: every call is
+// counted, and the one named in fail gives an error.
+type countMaker struct {
+	calls []string
+	fail  string
+	next  uint32
+}
+
+func (m *countMaker) rec(k string) error {
+	m.calls = append(m.calls, k)
+	if strings.HasPrefix(k, m.fail) && m.fail != "" {
+		return errors.New("refused")
+	}
+	return nil
+}
+func (m *countMaker) CheckTools() error { return m.rec("CheckTools") }
+func (m *countMaker) AddGroup(n string) (uint32, error) {
+	m.next++
+	return m.next, m.rec("AddGroup " + n)
+}
+func (m *countMaker) AddUser(n string) (uint32, uint32, error) {
+	m.next++
+	return m.next, m.next, m.rec("AddUser " + n)
+}
+func (m *countMaker) AddToGroup(u, g string) error      { return m.rec("AddToGroup") }
+func (m *countMaker) RemoveFromGroup(u, g string) error { return m.rec("RemoveFromGroup") }
+func (m *countMaker) RemoveUser(n string) error         { return m.rec("RemoveUser") }
+func (m *countMaker) RemoveGroup(n string) error        { return m.rec("RemoveGroup") }
+func (m *countMaker) MakeFolder(f installer.FolderSpec) (bool, error) {
+	return true, m.rec("MakeFolder")
+}
+func (m *countMaker) RemoveFolder(string) error { return m.rec("RemoveFolder") }
+func (m *countMaker) MakeLock(string) (bool, error) {
+	return true, m.rec("MakeLock")
+}
+func (m *countMaker) MakeFile(string, []byte, uint32, uint32, uint32) error {
+	return m.rec("MakeFile")
+}
+func (m *countMaker) CopyProgram(string) (bool, error) { return true, m.rec("CopyProgram") }
+func (m *countMaker) RemoveFile(string) error          { return m.rec("RemoveFile") }
+func (m *countMaker) CheckApart(string, channel.ServiceConfig, uint32) error {
+	return m.rec("CheckApart")
+}
+
+var theMaker = &countMaker{}
+
 func runWith(t *testing.T, sys fakeInstallSystem, stdin string, args ...string) (int, string, string) {
 	t.Helper()
-	oldSys, oldIn := installSystem, installStdin
-	defer func() { installSystem, installStdin = oldSys, oldIn }()
-	installSystem, installStdin = sys, strings.NewReader(stdin)
+	oldSys, oldIn, oldMk := installSystem, installStdin, installMaker
+	defer func() { installSystem, installStdin, installMaker = oldSys, oldIn, oldMk }()
+	installSystem, installStdin, installMaker = sys, strings.NewReader(stdin), theMaker
 	var out, errOut bytes.Buffer
 	code := runInstall(args, &out, &errOut)
 	return code, out.String(), errOut.String()
@@ -76,6 +123,7 @@ func runWith(t *testing.T, sys fakeInstallSystem, stdin string, args ...string) 
 const stubText = "vettid-agent install: not yet available on this system\n"
 
 func TestInstallTaggedBuild(t *testing.T) {
+	*theMaker = countMaker{}
 	good := fakeInstallSystem{kernel: "6.8.0"}
 	// Everything passes and is confirmed: the stub's text and exit 2.
 	code, out, errOut := runWith(t, good, "", "--name", "work", "--member", "alice", "--yes")
@@ -111,5 +159,45 @@ func TestInstallTaggedBuild(t *testing.T) {
 	var o, e bytes.Buffer
 	if code := runUninstall(nil, &o, &e); code != 2 || e.String() != "vettid-agent uninstall: not yet available on this system\n" {
 		t.Errorf("uninstall: %d %q", code, e.String())
+	}
+}
+
+// Nothing is made before the person agreed, or when a check refuses, or for
+// --upgrade; after the confirmation the accounts, folders and files are made;
+// a step that fails ends the command with its text and not the stub's.
+func TestInstallMakesOnlyAfterTheConfirmation(t *testing.T) {
+	good := fakeInstallSystem{kernel: "6.8.0"}
+	for name, tc := range map[string]struct {
+		sys   fakeInstallSystem
+		stdin string
+		args  []string
+	}{
+		"answered no":     {good, "n\n", []string{"--name", "work", "--member", "alice"}},
+		"no answer":       {good, "", []string{"--name", "work", "--member", "alice"}},
+		"a check refuses": {fakeInstallSystem{kernel: "5.13.0"}, "", []string{"--name", "work", "--member", "alice", "--yes"}},
+		"not root":        {fakeInstallSystem{euid: 1000, kernel: "6.8.0"}, "", []string{"--name", "work", "--member", "alice", "--yes"}},
+		"upgrade":         {good, "", []string{"--upgrade", "--name", "work"}},
+		"usage":           {good, "", nil},
+	} {
+		*theMaker = countMaker{}
+		runWith(t, tc.sys, tc.stdin, tc.args...)
+		if len(theMaker.calls) != 0 {
+			t.Errorf("%s: made %v", name, theMaker.calls)
+		}
+	}
+	*theMaker = countMaker{}
+	code, _, errOut := runWith(t, good, "y\n", "--name", "work", "--member", "alice")
+	if code != 2 || errOut != stubText || len(theMaker.calls) == 0 || theMaker.calls[0] != "CheckTools" || theMaker.calls[len(theMaker.calls)-1] != "CheckApart" {
+		t.Errorf("answered y: %d %q %v", code, errOut, theMaker.calls)
+	}
+	// A step that fails: its text, exit 1, and what was made is undone.
+	*theMaker = countMaker{fail: "CopyProgram"}
+	code, out, errOut := runWith(t, good, "", "--name", "work", "--member", "alice", "--yes")
+	if code != 1 || !strings.HasPrefix(errOut, "vettid-agent install: The connector could not copy the program to /usr/local/libexec/vettid-agent/vettid-agent (refused).") ||
+		strings.Contains(errOut, "not yet available") || !strings.Contains(out, "(uid 1000)") {
+		t.Errorf("a failed step: %d %q %q", code, out, errOut)
+	}
+	if last := theMaker.calls[len(theMaker.calls)-1]; last != "RemoveUser" {
+		t.Errorf("not undone: %v", theMaker.calls)
 	}
 }
