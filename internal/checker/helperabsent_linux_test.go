@@ -80,6 +80,16 @@ func TestPkgAbsentHelperIsRecordedAbsent(t *testing.T) {
 	}
 }
 
+// A helper whose missing component admin.json can't hold is not recorded
+// absent: it can't be checked.
+func TestPkgAbsentHelperWithAnUnwritableNameIsUnreadable(t *testing.T) {
+	f := newFakeSys(t)
+	f.mkdir("usr/libexec")
+	if got := one(f, "/usr/libexec/ctl\x01missing"); got.Status != PkgUnreadable || got.Records != nil {
+		t.Fatalf("%+v", got)
+	}
+}
+
 // What is not an absent helper gets no absent record: a link to nothing that
 // no package lists is a finding, and a `.policy` file that is gone gets no
 // record at all.
