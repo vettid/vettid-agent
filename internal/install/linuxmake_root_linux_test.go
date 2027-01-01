@@ -885,6 +885,24 @@ func TestRootMakerCopiesTheProgram(t *testing.T) {
 	if b, _ := os.ReadFile(src); string(b) != "the program" {
 		t.Error("the file behind the link was changed")
 	}
+	// A FIFO in the place is refused, not opened (an open would wait for a writer).
+	os.Remove(dst)
+	if err := unix.Mkfifo(dst, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := sys.CopyProgram(dst); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a FIFO in the program's place was accepted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("CopyProgram waited on a FIFO")
+	}
 	// A source that is not a regular file.
 	if _, err := (RealLinux{program: base}).CopyProgram(filepath.Join(base, "other")); err == nil {
 		t.Error("a folder was copied as a program")
