@@ -52,6 +52,14 @@ jobs:
       - name: go vet with the differential tags
         if: runner.os == 'Linux'
         run: go vet -tags pacmandiff,rpmdiff,nssdiff ./internal/checker
+      # The Linux install's checks are built only behind the tag linuxinstall
+      # (A5.6 install, part 1): vetted and tested with it as well.
+      - name: go vet with the linuxinstall tag
+        if: runner.os == 'Linux'
+        run: go vet -tags linuxinstall ./cmd/vettid-agent/ ./internal/install/
+      - name: go test with the linuxinstall tag
+        if: runner.os == 'Linux'
+        run: go test -tags linuxinstall -count=1 -timeout 10m ./cmd/vettid-agent/ ./internal/install/
       # The runner's user is an administrator, for whom every folder can be
       # changed, so internal/run's on-disk access checks skip in "go test".
       # Here the package's tests run again as a new standard user, and the
@@ -521,6 +529,21 @@ jobs:
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/install-root.txt"; then echo "::error::a checker units root test skipped"; exit 1; fi
+      # The real probes of install's checks (A5.6 install, part 1), as root on
+      # this runner: VETTID_TEST_LINUX_CI=1 makes the test enforce what the
+      # runner must meet (Linux 5.14 or later, cgroup v2, systemd 252 or
+      # later, a private /dev/mqueue, a package manager, vm.memfd_noexec below
+      # 2, a noswap probe that can be made, no mount or folder left behind);
+      # polkit, a TPM 2.0 and the core handler are logged only. The step
+      # fails unless the test passed (not skipped).
+      - name: install's real probes as root
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/install-probes.test" ./internal/install
+          sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_LINUX_CI=1 "$RUNNER_TEMP/install-probes.test" -test.run '^TestRootRealProbes$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/install-probes-root.txt"
+          grep -q -- "--- PASS: TestRootRealProbes " "$RUNNER_TEMP/install-probes-root.txt" || { echo "::error::TestRootRealProbes did not pass"; exit 1; }
+          if grep -- '--- SKIP' "$RUNNER_TEMP/install-probes-root.txt"; then echo "::error::the real probes test skipped"; exit 1; fi
       # The policy check's watches on a real systemd (AGENT-LINUX-RUNTIME §2,
       # §11.4 "What the watches don't see"): one path unit for each watched
       # path, so that with most of those paths absent a replaced helper (a
