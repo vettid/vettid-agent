@@ -1008,8 +1008,9 @@ func displayKind(disp string, sessions []session) admincheck.Kind {
 // session) and reads the display session, all before the question
 // (§11.4). nil is no subject: only called where the manager's state at the
 // start was active, so any failure, ErrNoManager (the manager has gone since)
-// included, is CodeHopSubject (with the hop's own code, if it has one), and
-// the other subjects stand.
+// included, is CodeHopSubject (with the hop's own code, if it has one), except
+// a display session that can't be read, which is CodeLogind; either way only
+// this subject is lost and the other subjects stand.
 func (a *BusAsker) startManager(b Bus, uid uint32, ver int, before []session, codes *codeSet) *mgrSubj {
 	bound := min(managerHopBound, a.left())
 	if bound <= 0 {

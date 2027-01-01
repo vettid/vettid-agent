@@ -115,8 +115,9 @@ const (
 	// bound, or more than one (C7g2b1).
 	CodeHopPidCount = "checker:hop_pid_count"
 	// CodeHopSubject is any failure of the manager subject alone (C7g2b1):
-	// the hop, a check of its process before or after the question, or the
-	// display session. It comes with the hop's own code when there is one.
+	// the hop, or a check of its process before or after the question. It
+	// comes with the hop's own code when there is one. The display session
+	// that can't be read is CodeLogind instead (the subject alone is lost).
 	CodeHopSubject = "checker:hop_subject"
 )
 

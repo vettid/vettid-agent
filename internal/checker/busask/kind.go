@@ -98,6 +98,9 @@ func (a *BusAsker) readKeys(b Bus, uid uint32, before []session, subs []*subj) (
 			}
 			if !haveActive {
 				active, err = b.UserActive(a.ctx(), uid)
+				if errors.Is(err, ErrNoSuchUser) && a.ctx().Err() == nil {
+					return nil, "", true // the user's sessions all ended: as the sessions changing
+				}
 				if err != nil {
 					return nil, a.logindCode(err), false
 				}

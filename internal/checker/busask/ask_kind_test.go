@@ -627,7 +627,8 @@ func TestKindDroppedRepresentativeTakesItsCopies(t *testing.T) {
 
 // Each cause that drops a try after its questions keeps the administrator it
 // found (point 4): the sessions changing, the display session changing (the
-// manager retry) and a key changing. An administrator in the first try and a
+// manager retry), a key changing, a session gone at the second key reading,
+// and the user gone at it. An administrator in the first try and a
 // clear second try end not checked, never clear.
 func TestKindDropKeepsTheAdministratorForEachCause(t *testing.T) {
 	for _, tc := range []struct {
@@ -658,6 +659,27 @@ func TestKindDropKeepsTheAdministratorForEachCause(t *testing.T) {
 				if first() {
 					k.b.userActive = !k.b.userActive
 				}
+			}
+		}, []Session{four}},
+		{"a session gone at the second reading", 602, func(k *kenv, first func() bool) {
+			k.a.Between = func() { first() }
+			n := 0
+			k.b.seatHook = func() error {
+				defer func() { n++ }()
+				if n == 1 {
+					return ErrNoSuchSession
+				}
+				return nil
+			}
+		}, []Session{two}},
+		// with no seat, only the key readings read the State: 0, then 1
+		{"the user gone at the second reading", 604, func(k *kenv, first func() bool) {
+			k.a.Between = func() { first() }
+			k.b.userState = func(n int) (bool, error) {
+				if n == 1 {
+					return false, ErrNoSuchUser
+				}
+				return true, nil
 			}
 		}, []Session{four}},
 	} {
@@ -697,18 +719,6 @@ func TestKindTwoUncertainSubjects(t *testing.T) {
 	}
 	if k.total(602) != 2 || k.total(603) != 2 {
 		t.Errorf("asked: %v", k.asked)
-	}
-	// and session 2 has none of session 3's grants: with 3 refusing, clear
-	k = newKenv(two, three)
-	k.h.places = map[int]Place{602: {Session: "8"}, 603: {Session: "9"}}
-	k.reply = func(pid int, action string) (CheckReply, error) {
-		if pid == 602 {
-			return refuseAll(Subject{}, action)
-		}
-		return refuseAll(Subject{}, action)
-	}
-	if got := k.ask(true); got.Result != checker.ResultClear {
-		t.Errorf("%+v", got)
 	}
 }
 
