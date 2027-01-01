@@ -9,7 +9,11 @@ package busask
 // admincheck.Kind: that one folds every session with no seat into one kind
 // and reads the user's State only when there is a seat.
 
-import "github.com/vettid/vettid-agent/internal/admincheck"
+import (
+	"errors"
+
+	"github.com/vettid/vettid-agent/internal/admincheck"
+)
 
 // kindKey is the kind of subject polkitd answers by (point 1).
 type kindKey struct {
@@ -37,9 +41,12 @@ type subjKey struct {
 // session's Seat and the user's State. A subject whose cgroup can't be read,
 // whose session or Display isn't among the member's sessions listed at the
 // attempt's start (before), whose Display is missing or whose user slice is
-// another user's is not certain. A logind property that can't be read is the
-// pass's code "logind": not asked around, as today.
-func (a *BusAsker) readKeys(b Bus, uid uint32, before []session, subs []*subj) ([]subjKey, string) {
+// another user's is not certain; its session id is kept all the same, so a
+// move from one session that isn't listed to another is seen on the second
+// reading. A logind property that can't be read is the pass's code "logind":
+// not asked around, as today. A session that is gone by the time its Seat is
+// read is the sessions changing: gone is true, and the attempt is repeated.
+func (a *BusAsker) readKeys(b Bus, uid uint32, before []session, subs []*subj) (keys []subjKey, code string, gone bool) {
 	listed := map[string]session{}
 	for _, s := range before {
 		listed[s.ID] = s
@@ -61,7 +68,7 @@ func (a *BusAsker) readKeys(b Bus, uid uint32, before []session, subs []*subj) (
 			if !haveDisplay {
 				d, code := a.displayOf(b, uid)
 				if code != "" {
-					return nil, code
+					return nil, code, false
 				}
 				display, haveDisplay = d, true
 			}
@@ -74,13 +81,17 @@ func (a *BusAsker) readKeys(b Bus, uid uint32, before []session, subs []*subj) (
 		if sess != "" {
 			ls, ok := listed[sess]
 			if !ok {
-				continue // not certain
+				out[i] = subjKey{sess: sess} // not certain
+				continue
 			}
 			l, ok := local[sess]
 			if !ok {
 				seat, err := b.SessionSeat(a.ctx(), Session{ID: ls.ID, Path: ls.Path})
+				if errors.Is(err, ErrNoSuchSession) && a.ctx().Err() == nil {
+					return nil, "", true
+				}
 				if err != nil || !okString(seat) {
-					return nil, a.logindCode(err)
+					return nil, a.logindCode(err), false
 				}
 				l = seat != ""
 				local[sess] = l
@@ -88,7 +99,7 @@ func (a *BusAsker) readKeys(b Bus, uid uint32, before []session, subs []*subj) (
 			if !haveActive {
 				active, err = b.UserActive(a.ctx(), uid)
 				if err != nil {
-					return nil, a.logindCode(err)
+					return nil, a.logindCode(err), false
 				}
 				haveActive = true
 			}
@@ -96,7 +107,7 @@ func (a *BusAsker) readKeys(b Bus, uid uint32, before []session, subs []*subj) (
 		}
 		out[i] = k
 	}
-	return out, ""
+	return out, "", false
 }
 
 // displayOf reads the user's Display session; a property that can't be read

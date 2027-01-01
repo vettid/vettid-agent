@@ -867,7 +867,10 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 	// 1, 2 and 5): each subject's key is read before the questions, and again
 	// after the last one.
 	if a.byKind {
-		keys, code := a.readKeys(b, uid, before, subs)
+		keys, code, gone := a.readKeys(b, uid, before, subs)
+		if gone {
+			return checker.Answer{}, true // nothing asked yet: as the sessions changing
+		}
 		if code != "" {
 			return notCheckedAnswer("", code), false
 		}
@@ -916,11 +919,17 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 			return drop()
 		}
 		if !keep {
+			// The manager is asked last, so no subject has its answers today
+			// (s.rep == mgr.sb can't hold); kept so that a change of that
+			// order can't leave copies of answers that were dropped.
 			subs, answers = without(subs, answers, func(s *subj) bool { return s == mgr.sb || s.rep == mgr.sb })
 		}
 	}
 	if a.byKind {
-		keys, code := a.readKeys(b, uid, before, subs)
+		keys, code, gone := a.readKeys(b, uid, before, subs)
+		if gone {
+			return drop() // a session ended during the try: as the sessions changing
+		}
 		if code != "" {
 			return notCheckedAnswer("", code), false
 		}
@@ -1038,7 +1047,10 @@ func (a *BusAsker) startManager(b Bus, uid uint32, ver int, before []session, co
 	}
 	disp, err := b.UserDisplay(a.ctx(), uid)
 	if err != nil || !okString(disp) {
-		return fail()
+		// A logind property that can't be read: the pass's code (§11.4 "One
+		// polkit question for each kind of subject", point 5).
+		codes.add(a.logindCode(err))
+		return nil
 	}
 	sb := &subj{name: "service manager", kind: displayKind(disp, before), proc: hop.Proc, borrowed: true,
 		sub: Subject{PID: hop.Proc.PID, Start: hop.Proc.Start, UID: uid}}
@@ -1063,7 +1075,7 @@ func (a *BusAsker) managerAfter(b Bus, uid uint32, m *mgrSubj, codes *codeSet) (
 	}
 	disp, err := b.UserDisplay(a.ctx(), uid)
 	if err != nil || !okString(disp) {
-		codes.add(checker.CodeHopSubject)
+		codes.add(a.logindCode(err)) // as in startManager
 		return false, false
 	}
 	if disp != m.disp {

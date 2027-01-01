@@ -436,8 +436,7 @@ func TestKindUncertainSubjects(t *testing.T) {
 func TestKindLogindPropertyUnreadable(t *testing.T) {
 	bad := errors.New("no reply")
 	for name, setup := range map[string]func(k *kenv){
-		"Seat":           func(k *kenv) { k.b.seatErr = map[string]error{"2": bad} },
-		"a gone session": func(k *kenv) { k.b.seatErr = map[string]error{"2": ErrNoSuchSession} },
+		"Seat": func(k *kenv) { k.b.seatErr = map[string]error{"2": bad} },
 		"State": func(k *kenv) {
 			k.b.userState = func(n int) (bool, error) {
 				if n >= 2 { // readSessions reads it twice, with a seat
@@ -461,6 +460,37 @@ func TestKindLogindPropertyUnreadable(t *testing.T) {
 		got := k.ask(true)
 		if got.Result != checker.ResultNotChecked || !slices.Contains(got.NotChecked, checker.CodeLogind) {
 			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+// A session that is gone when its Seat is read, before the questions or
+// after them, is the sessions changing: the attempt is repeated (three in
+// all, then checker:logind_changed), and the pass doesn't end with
+// checker:logind.
+func TestKindSessionGoneIsTheRepeat(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		goneAt []int // the Seat readings (from 0) that find the session gone
+		want   string
+		codes  []string
+	}{
+		{"before the questions, once", []int{0}, checker.ResultClear, nil},
+		{"after the questions, once", []int{1}, checker.ResultClear, nil},
+		{"every time", []int{0, 1, 2, 3, 4, 5}, checker.ResultNotChecked, []string{checker.CodeLogindChanged}},
+	} {
+		k := newKenv(two)
+		n := 0
+		k.b.seatHook = func() error {
+			defer func() { n++ }()
+			if slices.Contains(tc.goneAt, n) {
+				return ErrNoSuchSession
+			}
+			return nil
+		}
+		got := k.ask(true)
+		if got.Result != tc.want || !slices.Equal(got.NotChecked, tc.codes) {
+			t.Errorf("%s: %+v", tc.name, got)
 		}
 	}
 }
@@ -592,5 +622,205 @@ func TestKindDroppedRepresentativeTakesItsCopies(t *testing.T) {
 	}
 	if k.total(hopPID) != 0 {
 		t.Errorf("the manager subject was asked %d", k.total(hopPID))
+	}
+}
+
+// Each cause that drops a try after its questions keeps the administrator it
+// found (point 4): the sessions changing, the display session changing (the
+// manager retry) and a key changing. An administrator in the first try and a
+// clear second try end not checked, never clear.
+func TestKindDropKeepsTheAdministratorForEachCause(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		admin int // the pid granted in the first try
+		setup func(k *kenv, first func() bool)
+		sess  []Session
+	}{
+		{"the sessions", 602, func(k *kenv, first func() bool) {
+			k.a.Between = func() {
+				if first() {
+					k.b.sessions = func(int) ([]Session, error) { return []Session{two}, nil }
+				}
+			}
+		}, []Session{two, three}},
+		{"the display session", 602, func(k *kenv, first func() bool) {
+			k.a.ManagerSubject = true
+			disp := "2"
+			k.b.display = func(int) (string, error) { return disp, nil }
+			k.a.Between = func() {
+				if first() {
+					disp = "3"
+				}
+			}
+		}, []Session{two, three}},
+		{"a key", 604, func(k *kenv, first func() bool) {
+			k.a.Between = func() {
+				if first() {
+					k.b.userActive = !k.b.userActive
+				}
+			}
+		}, []Session{four}},
+	} {
+		k := newKenv(tc.sess...)
+		tries := 0
+		first := func() bool { tries++; return tries == 1 }
+		tc.setup(k, first)
+		k.reply = func(pid int, action string) (CheckReply, error) {
+			if tries == 0 && pid == tc.admin {
+				return CheckReply{Authorized: true}, nil
+			}
+			return refuseAll(Subject{}, action)
+		}
+		got := k.ask(true)
+		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogindChanged}) {
+			t.Errorf("%s: %+v", tc.name, got)
+		}
+		if tries != 2 {
+			t.Errorf("%s: %d tries", tc.name, tries)
+		}
+	}
+}
+
+// Two uncertain subjects in one pass: neither represents the other, and each
+// is asked every action itself.
+func TestKindTwoUncertainSubjects(t *testing.T) {
+	k := newKenv(two, three)
+	k.h.places = map[int]Place{602: {Session: "8"}, 603: {Session: "9"}}
+	k.reply = func(pid int, action string) (CheckReply, error) {
+		if pid == 603 {
+			return CheckReply{Authorized: true}, nil
+		}
+		return refuseAll(Subject{}, action)
+	}
+	if got := k.ask(true); got.Result != checker.ResultAdmin {
+		t.Errorf("%+v (session 3's grant was not judged)", got)
+	}
+	if k.total(602) != 2 || k.total(603) != 2 {
+		t.Errorf("asked: %v", k.asked)
+	}
+	// and session 2 has none of session 3's grants: with 3 refusing, clear
+	k = newKenv(two, three)
+	k.h.places = map[int]Place{602: {Session: "8"}, 603: {Session: "9"}}
+	k.reply = func(pid int, action string) (CheckReply, error) {
+		if pid == 602 {
+			return refuseAll(Subject{}, action)
+		}
+		return refuseAll(Subject{}, action)
+	}
+	if got := k.ask(true); got.Result != checker.ResultClear {
+		t.Errorf("%+v", got)
+	}
+}
+
+// A logind property that fails at the second key reading, and the user's
+// State that can't be read at either reading, end not checked with
+// checker:logind.
+func TestKindSecondReadingFails(t *testing.T) {
+	bad := errors.New("no reply")
+	for name, setup := range map[string]func(k *kenv){
+		"Seat, second reading": func(k *kenv) {
+			n := 0
+			k.b.seatHook = func() error {
+				defer func() { n++ }()
+				if n == 1 {
+					return bad
+				}
+				return nil
+			}
+		},
+		// with no seat, only the key readings read the State: 0, then 1
+		"State, first reading": func(k *kenv) {
+			k.b.userState = func(n int) (bool, error) {
+				if n == 0 {
+					return false, bad
+				}
+				return true, nil
+			}
+		},
+		"State, second reading": func(k *kenv) {
+			k.b.userState = func(n int) (bool, error) {
+				if n == 1 {
+					return false, bad
+				}
+				return true, nil
+			}
+		},
+	} {
+		sessions := []Session{four}
+		if name == "Seat, second reading" {
+			sessions = []Session{two}
+		}
+		k := newKenv(sessions...)
+		setup(k)
+		got := k.ask(true)
+		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogind}) {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+// Two sessions on different seats are one kind (the key has whether there is
+// a seat, not which).
+func TestKindTwoSeatsAreOneKind(t *testing.T) {
+	k := newKenv(two, sess("3", "seat1"))
+	if got := k.ask(true); got.Result != checker.ResultClear {
+		t.Fatalf("%+v", got)
+	}
+	if k.total(602) != 2 || k.total(603) != 0 {
+		t.Errorf("asked: %v", k.asked)
+	}
+}
+
+// A two-step implication (A implies B, B implies C; A granted, B granted
+// only through A, C refused whatever its defaults) with a kept authorization on C held by a
+// session that isn't its kind's representative. polkitd follows one level of
+// imply, so the kept C gives nothing beyond B, which is no grant of its own:
+// clear is polkitd's answer. Asking every subject reads that session's own
+// kept C and, finding no granted implier of C, says administrator (the limit,
+// on the side of refusing); by kind, the session has its representative's
+// refusal of C, and the pass is clear. Both results are pinned.
+func TestKindTwoStepImplicationDependsOnTheRepresentative(t *testing.T) {
+	const units = "org.freedesktop.systemd1.manage-units" // refuses whatever its defaults
+	acts := map[string]admincheck.Action{
+		"org.example.a": {ID: "org.example.a", Any: admincheck.No, Inactive: admincheck.No, Active: admincheck.Yes,
+			Implies: []string{"org.example.b"}},
+		"org.example.b": {ID: "org.example.b", Any: admincheck.AuthAdmin, Inactive: admincheck.AuthAdmin,
+			Active: admincheck.AuthAdmin, Implies: []string{units}},
+		units: {ID: units, Any: admincheck.AuthAdmin, Inactive: admincheck.AuthAdmin, Active: admincheck.AuthAdminKeep},
+	}
+	reply := func(pid int, action string) (CheckReply, error) {
+		switch {
+		case (action == "org.example.a" || action == "org.example.b") && (pid == 602 || pid == 603):
+			return CheckReply{Authorized: true}, nil
+		case action == units && pid == 603:
+			return CheckReply{Authorized: true, Temporary: true}, nil
+		}
+		return refuseAll(Subject{}, action)
+	}
+	want := map[bool]string{false: checker.ResultAdmin, true: checker.ResultClear}
+	for _, byKind := range []bool{false, true} {
+		k := newKenv(two, three)
+		k.b.actions = acts
+		k.reply = reply
+		if got := k.ask(byKind); got.Result != want[byKind] {
+			t.Errorf("by kind %v: %+v, want %s", byKind, got, want[byKind])
+		}
+	}
+}
+
+// A subject that moves from one session that isn't listed to another is a
+// changed session id (its key is uncertain both times): the repeat.
+func TestKindUnlistedSessionMoveIsTheRepeat(t *testing.T) {
+	k := newKenv(two, three)
+	k.h.places = map[int]Place{602: {Session: "8"}}
+	moved := 1
+	k.a.Between = func() {
+		if moved > 0 {
+			moved--
+			k.h.places = map[int]Place{602: {Session: "9"}}
+		}
+	}
+	if got := k.ask(true); got.Result != checker.ResultClear || k.h.started != 2 {
+		t.Errorf("%+v, %d attempts", got, k.h.started)
 	}
 }

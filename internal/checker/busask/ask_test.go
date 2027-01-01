@@ -50,8 +50,11 @@ type fakeBus struct {
 	// by kind: a session's Seat and the user's State, read when keys are
 	// (SessionSeat: seats by id, else the seat the list gave; seatErr by
 	// id); userState(n) is the nth reading (from 0) of UserActive when set.
-	seats     map[string]string
-	seatErr   map[string]error
+	seats   map[string]string
+	seatErr map[string]error
+	// seatHook, when set, is called at each SessionSeat; an error it gives
+	// is the reply.
+	seatHook  func() error
 	seatCalls int
 	userState func(n int) (bool, error)
 	userCalls int
@@ -107,7 +110,13 @@ func (b *fakeBus) UserActive(context.Context, uint32) (bool, error) {
 func (b *fakeBus) SessionSeat(_ context.Context, s Session) (string, error) {
 	b.mu.Lock()
 	b.seatCalls++
+	hook := b.seatHook
 	b.mu.Unlock()
+	if hook != nil {
+		if err := hook(); err != nil {
+			return "", err
+		}
+	}
 	if err := b.seatErr[s.ID]; err != nil {
 		return "", err
 	}

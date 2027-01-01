@@ -1146,40 +1146,45 @@ func TestRootByKindMatchesEverySubject(t *testing.T) {
 		t.Logf("run %d: every subject %v, %d questions; by kind %v, %d questions", i,
 			every[i].took, every[i].questions, kinds[i].took, kinds[i].questions)
 	}
-	e, k := every[0], kinds[0]
-	t.Logf("%d sessions opened: every subject %+v; by kind %+v; %d answers each", sessions, e.ans, k.ans, len(e.got))
-	if e.ans.Result != k.ans.Result || !slices.Equal(e.ans.Reasons, k.ans.Reasons) || !slices.Equal(e.ans.NotChecked, k.ans.NotChecked) {
-		t.Errorf("the results differ: every subject %+v, by kind %+v", e.ans, k.ans)
-	}
-	if len(e.got) == 0 {
-		t.Fatal("no answers were read")
-	}
-	keys := map[string]bool{}
-	for key := range e.got {
-		keys[key] = true
-	}
-	for key := range k.got {
-		keys[key] = true
-	}
-	var l []string
-	for key := range keys {
-		l = append(l, key)
-	}
-	sort.Strings(l)
-	differ := 0
-	for _, key := range l {
-		x, xok := e.got[key]
-		y, yok := k.got[key]
-		if xok != yok || x.Authorized != y.Authorized || x.Challenge != y.Challenge || x.Temporary != y.Temporary || x.Err != y.Err {
-			differ++
-			t.Logf("DIFFERS %s: every subject %+v (%v), by kind %+v (%v)", key, x, xok, y, yok)
+	// Every pair is compared: the two ways, asked one after the other in the
+	// same run.
+	compared, differ := 0, 0
+	for i := range every {
+		e, k := every[i], kinds[i]
+		t.Logf("run %d, %d sessions opened: every subject %+v; by kind %+v; %d answers each", i, sessions, e.ans, k.ans, len(e.got))
+		if e.ans.Result != k.ans.Result || !slices.Equal(e.ans.Reasons, k.ans.Reasons) || !slices.Equal(e.ans.NotChecked, k.ans.NotChecked) {
+			t.Errorf("run %d: the results differ: every subject %+v, by kind %+v", i, e.ans, k.ans)
+		}
+		if len(e.got) == 0 {
+			t.Fatalf("run %d: no answers were read", i)
+		}
+		keys := map[string]bool{}
+		for key := range e.got {
+			keys[key] = true
+		}
+		for key := range k.got {
+			keys[key] = true
+		}
+		var l []string
+		for key := range keys {
+			l = append(l, key)
+		}
+		sort.Strings(l)
+		for _, key := range l {
+			x, xok := e.got[key]
+			y, yok := k.got[key]
+			if xok != yok || x.Authorized != y.Authorized || x.Challenge != y.Challenge || x.Temporary != y.Temporary || x.Err != y.Err {
+				differ++
+				t.Logf("run %d DIFFERS %s: every subject %+v (%v), by kind %+v (%v)", i, key, x, xok, y, yok)
+			}
+		}
+		compared += len(l)
+		if sessions >= 2 && k.questions >= e.questions {
+			t.Errorf("run %d: by kind asked %d questions, every subject %d", i, k.questions, e.questions)
 		}
 	}
-	t.Logf("%d answers compared, %d differ", len(l), differ)
+	t.Logf("%d answers compared over %d runs, %d differ", compared, len(every), differ)
 	if differ > 0 {
 		t.Errorf("%d answers differ between the two ways", differ)
-	}
-	if sessions >= 2 && k.questions >= e.questions {
-		t.Errorf("by kind asked %d questions, every subject %d", k.questions, e.questions)
 	}
 }

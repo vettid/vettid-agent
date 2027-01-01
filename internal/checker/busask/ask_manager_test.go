@@ -292,7 +292,9 @@ func TestManagerDisplayChangedDuringTheQuestion(t *testing.T) {
 	if got := a.Ask(context.Background(), member); got.Result != checker.ResultAdmin {
 		t.Errorf("others: %+v", got)
 	}
-	// a display session that can't be read, before or after
+	// a display session that can't be read, before or after: a logind
+	// property, so the pass's code (§11.4 "One polkit question for each kind
+	// of subject", point 5)
 	for _, when := range []int{0, 1} {
 		b, _, a := managerEnv()
 		b.display = func(n int) (string, error) {
@@ -302,7 +304,7 @@ func TestManagerDisplayChangedDuringTheQuestion(t *testing.T) {
 			return "", nil
 		}
 		got := a.Ask(context.Background(), member)
-		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeHopSubject}) {
+		if got.Result != checker.ResultNotChecked || !slices.Equal(got.NotChecked, []string{checker.CodeLogind}) {
 			t.Errorf("unreadable display, read %d: %+v", when, got)
 		}
 	}
