@@ -7,6 +7,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	installer "github.com/vettid/vettid-agent/internal/install"
+	"github.com/vettid/vettid-agent/internal/syscred"
 )
 
 // fakeInstallSystem is a computer that passes every check, or fails one.
@@ -31,16 +34,18 @@ func (f fakeInstallSystem) ReadFile(p string) ([]byte, error) {
 	}
 	return nil, errors.New("no such file")
 }
-func (f fakeInstallSystem) Exists(p string) bool {
+func (f fakeInstallSystem) Stat(p string, _ bool) (installer.FileStat, bool, error) {
 	switch p {
-	case "/usr/bin/systemctl", "/usr/bin/pkaction", "/usr/bin/systemd-creds", "/usr/bin/dpkg", "/var/lib/dpkg/status",
-		"/etc/passwd", "/etc/group", "/proc/sys/kernel/core_pattern", "/proc/sys/vm/memfd_noexec":
-		return true
+	case "/usr/bin/systemctl", "/usr/bin/pkaction", "/usr/bin/dpkg":
+		return installer.FileStat{Regular: true, Exec: true, Size: 1}, true, nil
+	case "/var/lib/dpkg/status", "/etc/passwd", "/etc/group", "/proc/sys/kernel/core_pattern", "/proc/sys/vm/memfd_noexec":
+		return installer.FileStat{Regular: true, Size: 1}, true, nil
 	}
-	return false
+	return installer.FileStat{}, false, nil
 }
-func (f fakeInstallSystem) KernelRelease() (string, error) { return f.kernel, nil }
-func (f fakeInstallSystem) CgroupV2() (bool, error)        { return true, nil }
+func (f fakeInstallSystem) ReadDir(string) ([]string, error) { return nil, nil }
+func (f fakeInstallSystem) KernelRelease() (string, error)   { return f.kernel, nil }
+func (f fakeInstallSystem) CgroupV2() (bool, error)          { return true, nil }
 func (f fakeInstallSystem) Output(prog string, _ ...string) (string, int, error) {
 	switch prog {
 	case "/usr/bin/systemctl":
@@ -48,11 +53,12 @@ func (f fakeInstallSystem) Output(prog string, _ ...string) (string, int, error)
 	case "/usr/bin/pkaction":
 		return "pkaction version 124\n", 0, nil
 	}
-	return "yes\n+firmware\n+driver\n+system\n+subsystem\n+libraries\n", 0, nil
+	return "", 1, nil
 }
-func (f fakeInstallSystem) TrialSeal(string) error       { return nil }
-func (f fakeInstallSystem) PrivateMqueue() (bool, error) { return true, nil }
-func (f fakeInstallSystem) NoSwap() (bool, error)        { return true, nil }
+func (f fakeInstallSystem) HasTPM2() (syscred.Kind, error) { return syscred.TPMUsable, nil }
+func (f fakeInstallSystem) TrialSeal(string) error         { return nil }
+func (f fakeInstallSystem) PrivateMqueue() (bool, error)   { return true, nil }
+func (f fakeInstallSystem) NoSwap() (bool, error)          { return true, nil }
 
 func runWith(t *testing.T, sys fakeInstallSystem, stdin string, args ...string) (int, string, string) {
 	t.Helper()
