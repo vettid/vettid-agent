@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -520,11 +521,20 @@ func TestRunRefusals(t *testing.T) {
 	if out, code, err := run("/bin/sh", "", "-c", "echo hi; exit 3"); err != nil || code != 3 || out != "hi\n" {
 		t.Errorf("exit 3: %q %d %v", out, code, err)
 	}
-	if _, _, err := run("/bin/sh", "", "-c", "kill -9 $$"); err == nil || !strings.Contains(err.Error(), "signal") {
+	if _, _, err := run("/bin/sh", "", "-c", "kill -9 $$"); err == nil || !strings.Contains(err.Error(), "was ended by a signal") {
 		t.Errorf("signal: %v", err)
 	}
 	if _, _, err := run("/bin/sh", "", "-c", "head -c 2000000 /dev/zero"); !errors.Is(err, errTooLong) {
 		t.Errorf("long output: %v", err)
+	}
+	// A program that leaves another holding its output open is cut off.
+	old := probeWaitDelay
+	probeWaitDelay = 200 * time.Millisecond
+	start := time.Now()
+	_, _, err := run("/bin/sh", "", "-c", "sleep 3 & exit 0")
+	probeWaitDelay = old
+	if err == nil || time.Since(start) > 2*time.Second {
+		t.Errorf("a held pipe: %v after %v", err, time.Since(start))
 	}
 	if out, _, err := run("/bin/sh", "", "-c", "cat"); err != nil || out != "" {
 		t.Errorf("stdin empty: %q %v", out, err)
@@ -545,6 +555,10 @@ func TestRealLinuxStat(t *testing.T) {
 	}
 	if _, ok, err := r.Stat("/etc/hostname/x", false); ok || err != nil {
 		t.Errorf("ENOTDIR: %v %v", ok, err)
+	}
+	// Any other error is an error: a name that is too long is not "absent".
+	if _, ok, err := r.Stat("/"+strings.Repeat("a", 300), false); ok || err == nil {
+		t.Errorf("ENAMETOOLONG: %v %v", ok, err)
 	}
 	if st, ok, err := r.Stat(dir, true); !ok || err != nil || !st.Dir {
 		t.Errorf("dir: %+v %v %v", st, ok, err)

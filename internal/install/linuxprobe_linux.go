@@ -30,10 +30,11 @@ import (
 const (
 	probeTimeout = 60 * time.Second
 	runtimeMaxS  = "RuntimeMaxSec=30"
-	// probeWaitDelay bounds the wait for a program's output after it ended
-	// or was killed (a program it started may keep the pipe open).
-	probeWaitDelay = 5 * time.Second
 )
+
+// probeWaitDelay bounds the wait for a program's output after it ended or
+// was killed (a program it started may keep the pipe open); a var for tests.
+var probeWaitDelay = 5 * time.Second
 
 // maxProbeOut bounds what a probe reads of a program's output or of a file.
 const maxProbeOut = 1 << 20

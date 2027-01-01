@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -119,4 +120,43 @@ func mountsWith(t *testing.T, s string) int {
 		t.Fatal(err)
 	}
 	return strings.Count(string(b), s)
+}
+
+// The noswap probe's namespace is its own: a mount made after Isolate is
+// seen by the thread that made it and by no other thread of the process.
+func TestRootNoSwapProbeIsolates(t *testing.T) {
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+	dir := t.TempDir()
+	type seen struct{ inside, outside int }
+	ch := make(chan seen, 1)
+	go func() {
+		runtime.LockOSThread() // not unlocked: the thread ends with this goroutine
+		ops := realSwapOps{}
+		if err := ops.Isolate(); err != nil {
+			t.Error(err)
+			ch <- seen{}
+			return
+		}
+		if err := ops.Mount("tmpfs", dir, "size=1M", 0); err != nil {
+			t.Error(err)
+			ch <- seen{}
+			return
+		}
+		in, _ := os.ReadFile("/proc/thread-self/mounts")
+		other := make(chan int)
+		go func() {
+			b, _ := os.ReadFile("/proc/self/mounts")
+			other <- strings.Count(string(b), dir)
+		}()
+		ch <- seen{strings.Count(string(in), dir), <-other}
+	}()
+	x := <-ch
+	if x.inside != 1 || x.outside != 0 {
+		t.Errorf("the mount is seen %d times inside the probe's namespace and %d times outside", x.inside, x.outside)
+	}
+	if b, _ := os.ReadFile("/proc/self/mounts"); strings.Contains(string(b), dir) {
+		t.Errorf("the mount is in the host's namespace")
+	}
 }
