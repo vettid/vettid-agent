@@ -146,6 +146,10 @@ func withGroupScan(ext admincheck.External, member uint32, scan groupScan) admin
 		// The caller's context ends the scan too (its values are kept).
 		sctx, cancel := context.WithTimeout(ctx, left)
 		defer cancel()
+		if se := stageEndOf(ctx); se != nil {
+			// The comparison that follows has what is left of this time.
+			se.at, _ = sctx.Deadline()
+		}
 		code, detail := scan(sctx, member, managerFrom(pid, start), start)
 		if code == "" && sctx.Err() != nil {
 			// A clean answer that came after the time was up is not clean:
@@ -164,11 +168,19 @@ func withGroupScan(ext admincheck.External, member uint32, scan groupScan) admin
 }
 
 // productionExternal is the helper's check in a release build: the checker's
-// result, then the helper's own scan, then the hold of the policy-check
-// oneshot's half (so a process that differs shows its own code, not the
-// hold's, and a clean member is still held until the list in
-// AGENT-LINUX-RUNTIME §11.4, "Before `external:policycheck` is lifted", is
-// done).
-func productionExternal(ext admincheck.External, member uint32, scan groupScan) admincheck.External {
-	return holdPolicyCheck(withGroupScan(ext, member, scan))
+// result, then the helper's own scan, then the comparison of the policy part
+// (withPartCompare), then the hold of the policy-check oneshot's half (so a
+// process that differs shows its own code, a part that differs shows its own,
+// not the hold's, and a clean member whose part matches is still held until
+// the list in AGENT-LINUX-RUNTIME §11.4, "Before `external:policycheck` is
+// lifted", is done).
+func productionExternal(ext admincheck.External, member uint32, scan groupScan, cmp partCompare) admincheck.External {
+	chain := holdPolicyCheck(withPartCompare(withGroupScan(ext, member, scan), cmp))
+	return func(ctx context.Context) admincheck.ExternalResult {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ctx, _ = withStageEnd(ctx)
+		return chain(ctx)
+	}
 }

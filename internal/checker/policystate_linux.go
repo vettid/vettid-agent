@@ -167,6 +167,24 @@ func (s *PassState) ClearMarker(n string) error {
 	return s.remove(PendingPrefix + n)
 }
 
+// HasMarker says pending-<n> is there, or that it can't be told: only
+// "doesn't exist" (ENOENT) means no marker, and any other error, a folder
+// that can't be walked or is missing included, counts as one (§11.4, "The
+// pass's record and the pending marker"). It changes nothing.
+func (s *PassState) HasMarker(n string) bool {
+	if !channel.ValidName(n) {
+		return true
+	}
+	dirfd, err := s.Chain.Open()
+	if err != nil {
+		return true
+	}
+	defer unix.Close(dirfd)
+	var st unix.Stat_t
+	err = unix.Fstatat(dirfd, PendingPrefix+n, &st, unix.AT_SYMLINK_NOFOLLOW)
+	return !errors.Is(err, unix.ENOENT)
+}
+
 var markerRE = regexp.MustCompile(`^` + PendingPrefix + `(.+)$`)
 
 // Markers lists the pairings that have a marker, by name.

@@ -50,6 +50,7 @@ func runRunHelper(args []string, _, stderr io.Writer) int {
 	// cwd or a name), to standard error, which systemd sends to the
 	// journal under SyslogIdentifier=.
 	logger := slog.New(&eventLogHandler{sink: &journalSink{w: stderr}, name: *name})
+	runhelper.SetOwnBuild(buildString(readVersion()))
 	h, l, code, err := runhelper.Start(*name, logger)
 	if err != nil {
 		// The error's own text can name a path; the log carries the code.

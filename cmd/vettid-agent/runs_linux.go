@@ -339,7 +339,16 @@ func checkerFailure(reasons []string) (string, bool) {
 // of it lands: the policy checker's (external:polkit, external:policycheck)
 // and the checker's own (no_bus, groups_unchecked). Waiting a minute changes
 // nothing about those, so the text says the check is not available.
+//
+// The codes of the run helper's comparison of the policy part
+// (external:part_*) count too, for as long as external:policycheck stands:
+// no run is cleared in this build whatever the comparison says, so a
+// difference is not one a retry in a minute would change. When the hold is
+// lifted they are real "not checked" answers and leave this list.
 func buildHold(r string) bool {
+	if strings.HasPrefix(r, runhelper.CodePartPrefix) {
+		return true
+	}
 	switch r {
 	case admincheck.NExternal + ":polkit", admincheck.NExternal + ":" + admincheck.NPolicyCheck,
 		checker.CodeNoBus, checker.CodeGroupsUnchecked:

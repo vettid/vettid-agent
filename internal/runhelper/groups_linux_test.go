@@ -262,11 +262,11 @@ func TestManagerPIDNeedsTheStartTime(t *testing.T) {
 func TestHelperScanComesBeforeThePolicyHold(t *testing.T) {
 	var seen scanSeen
 	clear := extOf(admincheck.ExternalResult{})
-	r := productionExternal(clear, 1001, fakeScan(&seen, "", ""))(fullScan())
+	r := productionExternal(clear, 1001, fakeScan(&seen, "", ""), passPart)(fullScan())
 	if !slices.Equal(r.NotChecked, []string{CodePolicyCheck}) || seen.calls != 1 {
 		t.Errorf("clean: %+v", r)
 	}
-	r = productionExternal(clear, 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)"))(fullScan())
+	r = productionExternal(clear, 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)"), passPart)(fullScan())
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (x)" {
 		t.Errorf("differs: %+v", r)
 	}
@@ -316,7 +316,7 @@ func TestHelperHoldStaysWhileAdminJSONIsClear(t *testing.T) {
 	clear := extOf(admincheck.ExternalResult{})
 	for name, ctx := range map[string]context.Context{"start": withKind(fullScan(), askStart), "check": withKind(fullScan(), askCheck)} {
 		var seen scanSeen
-		r := productionExternal(clear, 1001, fakeScan(&seen, "", ""))(ctx)
+		r := productionExternal(clear, 1001, fakeScan(&seen, "", ""), passPart)(ctx)
 		if !slices.Equal(r.NotChecked, []string{CodePolicyCheck}) || len(r.Admin) != 0 || seen.calls != 1 {
 			t.Errorf("%s: %+v", name, r)
 		}

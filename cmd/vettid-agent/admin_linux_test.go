@@ -396,6 +396,18 @@ func TestCheckerFailuresTextAndNoWait(t *testing.T) {
 			t.Errorf("%s: %v", code, err)
 		}
 	}
+	// The codes of the run helper's comparison of the policy part are holds
+	// of this build too while external:policycheck stands: the text says
+	// the check is not available.
+	for _, code := range []string{runhelper.CodePartMissing, runhelper.CodePartUnread, runhelper.CodePartNotChecked,
+		runhelper.CodePartPending, runhelper.CodePartBuild, runhelper.CodePartSubgidNotChecked, runhelper.CodePartSubgidOverlap,
+		runhelper.CodePartSubgidUndecided, runhelper.CodePartGroupSources, runhelper.CodePartView} {
+		lr = newAdminRuns()
+		lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, code))
+		if err := lr.gate(); err == nil || err.Error() != textAdminNotAvailable {
+			t.Errorf("%s: %v", code, err)
+		}
+	}
 	// A checker failure mixed with another reason waits like any other.
 	lr = newAdminRuns()
 	lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, "checker:timeout", "timeout"))

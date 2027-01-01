@@ -94,7 +94,75 @@ func ReadFileAt(dirfd int, name string, max int64, owner uint32) ([]byte, error)
 // wider mode: with gid not -1 the file's group must be gid, and its mode
 // must be exactly mode.
 func ReadOwnedFileAt(dirfd int, name string, max int64, owner uint32, gid int64, mode uint32) ([]byte, error) {
+	h, err := ReadOwnedFileHeld(dirfd, name, max, owner, gid, mode)
+	if err != nil {
+		return nil, err
+	}
+	defer h.Close()
+	return h.Data, nil
+}
+
+// HeldFile is a file read whole through one descriptor that stays open until
+// Close, so that the file it names can be compared with the path it was
+// found at afterward (StillAt). The open descriptor keeps the inode from
+// being reused, so a file that was renamed over the name can't share its
+// device and inode.
+type HeldFile struct {
+	Data []byte
+	f    *os.File
+	dev  uint64
+	ino  uint64
+}
+
+// ReadOwnedFileHeld is ReadOwnedFileAt that keeps the descriptor open: the
+// caller closes it. The checks and the read are the same, on that one
+// descriptor.
+func ReadOwnedFileHeld(dirfd int, name string, max int64, owner uint32, gid int64, mode uint32) (*HeldFile, error) {
 	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), "")
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != owner || st.Nlink != 1 || st.Mode&0o7777 != mode || st.Size > max ||
+		(gid >= 0 && int64(st.Gid) != gid) {
+		f.Close()
+		return nil, ErrFile
+	}
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil || int64(len(b)) > max {
+		f.Close()
+		if err == nil {
+			err = ErrFile
+		}
+		return nil, err
+	}
+	return &HeldFile{Data: b, f: f, dev: uint64(st.Dev), ino: uint64(st.Ino)}, nil
+}
+
+// StillAt says name beneath dirfd (not followed, if it is a link) is the
+// file that was read: the same device and inode. Any error is false.
+func (h *HeldFile) StillAt(dirfd int, name string) bool {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return false
+	}
+	return uint64(st.Dev) == h.dev && uint64(st.Ino) == h.ino
+}
+
+// Close closes the descriptor.
+func (h *HeldFile) Close() { h.f.Close() }
+
+// ReadRegularBounded reads the file at path whole, at most max bytes: it is
+// opened without following a link at the end and without blocking (a FIFO
+// does not hold the reader), and must be a regular file, or the answer is
+// ErrFile, as it is for a file longer than max.
+func ReadRegularBounded(path string, max int64) ([]byte, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -104,8 +172,7 @@ func ReadOwnedFileAt(dirfd int, name string, max int64, owner uint32, gid int64,
 	if err := unix.Fstat(fd, &st); err != nil {
 		return nil, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != owner || st.Nlink != 1 || st.Mode&0o7777 != mode || st.Size > max ||
-		(gid >= 0 && int64(st.Gid) != gid) {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return nil, ErrFile
 	}
 	b, err := io.ReadAll(io.LimitReader(f, max+1))
