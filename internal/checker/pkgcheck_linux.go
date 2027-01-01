@@ -453,6 +453,7 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		alt   string // the link in /etc/alternatives that counts, if any
 		bad   string
 		gone  bool
+		stop  string // where a path that is gone stops: the component that is not there
 	}
 	plans := make([]plan, len(inputs))
 	want := map[string]bool{}
@@ -470,7 +471,7 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		default:
 			// A link met on the way is judged even when what it leads to
 			// is not there: a dangling link no package lists is unowned.
-			pl.steps, pl.final, pl.gone = steps, final, gone
+			pl.steps, pl.final, pl.gone, pl.stop = steps, final, gone, stop
 			if in.Kind == PkgPolicy && len(in.LinkDirs) > 0 {
 				if pl.alt, pl.bad = c.judgeLinks(in, steps, final, gone, stop); pl.bad != "" {
 					pl.stat = PkgLinkOutside
@@ -505,7 +506,7 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 		if err := ctx.Err(); err != nil {
 			return b, nil, err
 		}
-		out[i] = c.judge(ctx, b, db, pl.in, pl.steps, pl.final, pl.stat, pl.alt)
+		out[i] = c.judge(ctx, b, db, pl.in, pl.steps, pl.final, pl.stop, pl.stat, pl.alt)
 		out[i].Detail = pl.bad
 		// A file outside the watched folders is not judged against the
 		// database, but its content is read when asked for (and the file is
@@ -532,6 +533,13 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 
 // judge applies §11.4's rules to one path.
 //
+// stop is, for a path that is gone, the component that is not there. An
+// allowed helper that is gone, with every link on the way judged ok, is
+// recorded as absent (§11.4 "A helper that isn't there"): its links as they
+// are and stop with the digest FileAbsent, so that a helper absent when
+// judged is told from one never recorded. A `.policy` file that is gone gets
+// no record: polkitd loads none, and the folders it would be in are in D.
+//
 // altStep is the link in /etc/alternatives that judgeLinks let count: the
 // update-alternatives program makes it, and no package lists it, so it is not
 // asked for an owner, nor is the link that leads into it (update-alternatives
@@ -539,7 +547,7 @@ func (c *PkgChecker) check(ctx context.Context, inputs []PkgInput) (PkgBackend, 
 // list is judged like any link (its state, its recorded target, a file or
 // folder it replaces), and the file the chain ends at is the one whose owner
 // is judged.
-func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final string, stat PkgStatus, altStep string) PkgFile {
+func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgEntry, in PkgInput, steps []linkStep, final, stop string, stat PkgStatus, altStep string) PkgFile {
 	f := PkgFile{PkgInput: in, Status: stat, Final: final}
 	if stat != "" && stat != PkgAbsent {
 		return f
@@ -583,8 +591,14 @@ func (c *PkgChecker) judge(ctx context.Context, b PkgBackend, db map[string]PkgE
 		recs = append(recs, FileDigest{Path: s.path, Digest: targetSum(s.target), Link: s.target})
 	}
 	if gone {
+		if in.Kind == PkgHelper && !plainText(stop) { // admin.json can't hold it
+			worse(PkgUnreadable)
+		}
 		if f.Status == PkgOK {
 			f.Status = PkgAbsent
+			if in.Kind == PkgHelper {
+				f.Records = append(recs, FileDigest{Path: stop, Digest: FileAbsent})
+			}
 		}
 		return f
 	}
