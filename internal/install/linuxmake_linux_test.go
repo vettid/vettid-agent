@@ -446,3 +446,25 @@ func TestMakeTextNamesNoValueAndEscapes(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+func TestMakeChecksWhatItWillWriteBeforeMakingFiles(t *testing.T) {
+	m := newFakeMaker()
+	plan := goodPlan()
+	plan.RunEnv = map[string]string{"A": "secret\x00value"}
+	_, err := MakeLinux(plan, m)
+	var me *MakeError
+	if !errors.As(err, &me) || me.Step != "write the configuration" {
+		t.Fatalf("error %v", err)
+	}
+	if strings.Contains(MakeRefusal(err), "secret") {
+		t.Errorf("a value in the text: %q", MakeRefusal(err))
+	}
+	for _, c := range m.calls {
+		if strings.HasPrefix(c, "MakeFolder") || strings.HasPrefix(c, "MakeFile") || strings.HasPrefix(c, "MakeLock") {
+			t.Errorf("%s ran for a configuration the service would refuse", c)
+		}
+	}
+	if left := m.emptyOf(); left != "" {
+		t.Errorf("left: %s", left)
+	}
+}
