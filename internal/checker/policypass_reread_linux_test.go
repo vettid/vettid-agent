@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -435,14 +436,46 @@ func TestPassLateEndIsSharedByTheRunAndTheSettledRun(t *testing.T) {
 			t.Error(err)
 		}
 	}
+	// the deadline of each wait under the late end (one that ends after the
+	// pass's own end), by run: the late end itself, not the time the pass
+	// took, so that a slow machine can't fail this and two ends always do
+	var mu sync.Mutex
+	run := 0
+	late := map[int][]time.Time{}
+	p.env.NewRun = func() { mu.Lock(); run++; mu.Unlock() }
+	p.onWaitCtx = func(ctx context.Context) {
+		d, ok := ctx.Deadline()
+		if !ok || !d.After(p.env.hardEnd.Add(-p.env.LateTime)) {
+			return
+		}
+		mu.Lock()
+		late[run] = append(late[run], d)
+		mu.Unlock()
+	}
 	p.hold("alpha")
 	started := time.Now()
 	p.run()
-	d := time.Since(started)
 	if !p.logged("keeps its parts not checked") {
 		t.Fatalf("the run was not settled: %v", p.logs)
 	}
-	if d > 700*time.Millisecond { // two late rounds of 400 ms would be about 850
+	mu.Lock()
+	defer mu.Unlock()
+	if run != 2 || len(late[1]) == 0 || len(late[2]) == 0 {
+		t.Fatalf("%d runs, late waits by run %v: want the first run and the settled run each to wait late", run, late)
+	}
+	one := late[1][0]
+	for r, ds := range late {
+		for _, d := range ds {
+			if !d.Equal(one) {
+				t.Errorf("run %d waited late until %v, the first late wait until %v: not one late end", r, d.Sub(one), one)
+			}
+		}
+	}
+	if one.After(p.env.hardEnd) {
+		t.Errorf("the late end is %v past the hard end", one.Sub(p.env.hardEnd))
+	}
+	// a hang guard only, far from any real time
+	if d := time.Since(started); d > 30*time.Second {
 		t.Errorf("took %v", d)
 	}
 }
