@@ -3,6 +3,7 @@
 package runhelper
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -113,7 +114,7 @@ func (f *partFS) writePart(mut func(*checker.AdminPolicy)) {
 
 func (f *partFS) want(want string) {
 	f.t.Helper()
-	if got, _ := f.env.compare(); got != want {
+	if got, _ := f.env.compare(context.Background()); got != want {
 		f.t.Errorf("got %q, want %q", got, want)
 	}
 }
@@ -283,7 +284,7 @@ func TestPartCompareCost(t *testing.T) {
 	code := ""
 	for i := 0; i < n; i++ {
 		start := time.Now()
-		code, _ = f.env.compare()
+		code, _ = f.env.compare(context.Background())
 		d := time.Since(start)
 		total += d
 		worst = max(worst, d)

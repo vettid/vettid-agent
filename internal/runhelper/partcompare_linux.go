@@ -22,8 +22,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -146,49 +144,72 @@ type partEnv struct {
 	sources  func() checker.GroupSources
 }
 
-// consistentView reads the marker, then the part, then the marker again and
-// the part's path against the descriptor it read. The two markers must be
-// equal and the path must still name the file read: a marker that appeared
-// or went, or a part replaced, in between gives one reread, and a second
-// time "not checked" with CodePartView. So a pass that finishes in between
-// never gives "old part, no marker" (§11.4: the pass removes its marker only
-// after its write). A part that is missing or unusable is its own answer at
-// once: the file is replaced by rename, so there is no older or partial one
-// to fall back to.
-func (e *partEnv) consistentView() (data []byte, v markerView, code string) {
-	for i := 0; i < maxViewAttempts; i++ {
-		m1 := e.markers()
-		h, err := e.openPart()
-		if err != nil {
-			if errors.Is(err, errPartMissing) {
-				return nil, markerView{}, CodePartMissing
-			}
-			return nil, markerView{}, CodePartUnread
-		}
-		m2 := e.markers()
-		same := h.still()
-		h.close()
-		if m1 == m2 && same {
-			return h.data, m1, ""
-		}
-	}
-	return nil, markerView{}, CodePartView
-}
-
-// compare judges the policy part against the present state. It returns ""
-// when nothing differs (the part is clear, stands, and matches), or
-// the code of the first difference, in this order (chosen; not in the spec):
-// the file, the part's own result, the marker, the build, subgid and
-// nsswitch.conf, the group sources.
+// compare judges the policy part against the present state, in at most
+// maxViewAttempts consistent views of the marker, the record and the part
+// (attempt). It returns "" when nothing differs (the part is clear, stands,
+// and matches), or the code of the first difference, in this order (chosen;
+// not in the spec): the file, the part's own result, the boot, the marker,
+// the build, subgid and nsswitch.conf, the group sources. A view that is not
+// kept for both attempts is CodePartView.
 //
 // An admin result of the part is not turned into reasons here (the act on
 // the part's result is a later part of C7h): it is not clear, so it is
 // CodePartNotChecked, and the run is refused either way.
-func (e *partEnv) compare() (string, partKept) {
-	data, mv, code := e.consistentView()
-	if code != "" {
-		return code, partKept{}
+func (e *partEnv) compare(ctx context.Context) (string, partKept) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	for i := 0; i < maxViewAttempts; i++ {
+		if code, kept, settled := e.attempt(ctx); settled {
+			return code, kept
+		}
+	}
+	return CodePartView, partKept{}
+}
+
+// attempt is one view: it reads the marker, then the part, then the marker
+// again and the part's path against the descriptor it read, and judges the
+// part while it holds that descriptor open. After the last live read
+// (subgid, nsswitch.conf, /etc/group, the group sources) it looks at the
+// marker, the record and the path once more. Any look that differs from the
+// first, or a path that no longer names the file read, means the view was not
+// settled: a pass that finished, or started, in between (§11.4: the pass
+// removes its marker only after its write). It is not settled then, and the
+// caller reads again, once. So a pass that finishes in between never gives
+// "old part, no marker", and one that finishes during the last live read is
+// not missed. A part that is missing or unusable is its own answer at once:
+// the file is replaced by rename, so there is no older or partial one to fall
+// back to. A clear answer that comes after ctx has ended is the budget's.
+func (e *partEnv) attempt(ctx context.Context) (code string, kept partKept, settled bool) {
+	m1 := e.markers()
+	h, err := e.openPart()
+	if err != nil {
+		if errors.Is(err, errPartMissing) {
+			return CodePartMissing, partKept{}, true
+		}
+		return CodePartUnread, partKept{}, true
+	}
+	defer h.close()
+	m2 := e.markers()
+	same := h.still()
+	if m1 != m2 || !same {
+		return "", partKept{}, false
+	}
+	code, kept = e.judge(ctx, h.data, m1)
+	m3 := e.markers()
+	if same = h.still(); m3 != m1 || !same {
+		return "", partKept{}, false
+	}
+	if code == "" && ctx.Err() != nil {
+		code = checker.CodeBudget
+	}
+	return code, kept, true
+}
+
+// judge compares the part that was read, with the marker's view, to the
+// present state. Each live read is made only while ctx has time left: the
+// reads take no context, so the time is looked at between them.
+func (e *partEnv) judge(ctx context.Context, data []byte, mv markerView) (string, partKept) {
 	f, err := checker.ParseAdmin(data)
 	if err != nil {
 		return CodePartUnread, partKept{}
@@ -199,14 +220,16 @@ func (e *partEnv) compare() (string, partKept) {
 	if p.Result != checker.ResultClear {
 		return CodePartNotChecked, kept
 	}
-	// A boot that can't be read counts as "" (nothing lifts); a clock that
-	// can't be read counts as before every record's start (nothing is fresh).
+	// A boot that can't be read is refused, so that "unknown boot" is never
+	// taken for "another boot" (chosen; not in the spec). A clock that
+	// can't be read counts as before every record's start (nothing is
+	// fresh).
+	if berr != nil || boot == "" {
+		return CodePartPending, kept
+	}
 	now, nerr := e.now()
 	if nerr != nil {
 		now = -1
-	}
-	if berr != nil {
-		boot = ""
 	}
 	if !checker.PartCounts(mv.rec, mv.recErr(), mv.file, p, boot, now) {
 		return CodePartPending, kept
@@ -214,10 +237,16 @@ func (e *partEnv) compare() (string, partKept) {
 	if e.build == "" || p.Build != e.build {
 		return CodePartBuild, kept
 	}
+	if ctx.Err() != nil {
+		return checker.CodeBudget, kept
+	}
 	state, lerr := e.subgid()
 	nss, nerr := e.nsswitch()
 	if nerr != nil {
 		nss = "" // no digest: SubgidNotChecked
+	}
+	if ctx.Err() != nil {
+		return checker.CodeBudget, kept
 	}
 	local, gerr := e.local()
 	if _, c, _ := checker.DecideSubgidFrom(p, state, lerr, nss, local, gerr); c != "" {
@@ -228,6 +257,9 @@ func (e *partEnv) compare() (string, partKept) {
 			return CodePartSubgidUndecided, kept
 		}
 		return CodePartSubgidNotChecked, kept
+	}
+	if ctx.Err() != nil {
+		return checker.CodeBudget, kept
 	}
 	if gs := e.sources(); gs.Refuse || p.GroupSrc == "" || gs.Digest != p.GroupSrc {
 		return CodePartGroupSources, kept
@@ -241,9 +273,29 @@ type partCompare func(ctx context.Context) string
 
 // Compare is e's comparison as a partCompare. The part's kept stamp is not
 // used yet.
-func (e *partEnv) Compare(context.Context) string {
-	code, _ := e.compare()
+func (e *partEnv) Compare(ctx context.Context) string {
+	code, _ := e.compare(ctx)
 	return code
+}
+
+// stageEndKey carries the end of the time the helper's own scan and the
+// comparison share: one budget, the time left of admincheck.Overall
+// (withScanLeft), which the scan starts and the comparison goes on with.
+type stageEndKey struct{}
+
+// stageEnd is where the scan says the shared time ends; the zero time until
+// it says.
+type stageEnd struct{ at time.Time }
+
+// withStageEnd is ctx carrying a new stageEnd.
+func withStageEnd(ctx context.Context) (context.Context, *stageEnd) {
+	se := &stageEnd{}
+	return context.WithValue(ctx, stageEndKey{}, se), se
+}
+
+func stageEndOf(ctx context.Context) *stageEnd {
+	se, _ := ctx.Value(stageEndKey{}).(*stageEnd)
+	return se
 }
 
 // withPartCompare makes the comparison the decision on a clear result of ext
@@ -252,6 +304,10 @@ func (e *partEnv) Compare(context.Context) string {
 // comparison's code. An admin or not-checked result is not touched, and
 // compares nothing (chosen; not in the spec: the comparison can only turn
 // clear into not checked). A missing comparison fails closed.
+//
+// The comparison has what is left of the scan's time (the end the scan set
+// in ctx, if it did): a clear answer that comes after that time is
+// checker:budget, not clear (chosen; not in the spec).
 func withPartCompare(ext admincheck.External, cmp partCompare) admincheck.External {
 	return func(ctx context.Context) admincheck.ExternalResult {
 		if ctx == nil {
@@ -261,13 +317,22 @@ func withPartCompare(ext admincheck.External, cmp partCompare) admincheck.Extern
 		if len(r.Admin) != 0 || len(r.NotChecked) != 0 {
 			return r
 		}
+		if se := stageEndOf(ctx); se != nil && !se.at.IsZero() {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, se.at)
+			defer cancel()
+		}
 		switch {
 		case cmp == nil:
 			r.NotChecked = []string{CodePartUnread}
 		case ctx.Err() != nil:
 			r.NotChecked = []string{checker.CodeBudget}
 		default:
-			if code := cmp(ctx); code != "" {
+			code := cmp(ctx)
+			if code == "" && ctx.Err() != nil {
+				code = checker.CodeBudget
+			}
+			if code != "" {
 				r.NotChecked = []string{code}
 			}
 		}
@@ -299,12 +364,6 @@ const maxGroupFile = checker.MaxSubgid
 // on the system.
 func newPartEnv(name string, member uint32, build string, pp partPaths) *partEnv {
 	state := &checker.PassState{Chain: pp.State}
-	clock := func() int64 {
-		if t, err := checker.Boottime(); err == nil {
-			return t
-		}
-		return 1 << 62 // no clock: every bound is over
-	}
 	return &partEnv{
 		build: build,
 		markers: func() markerView {
@@ -357,17 +416,25 @@ func newPartEnv(name string, member uint32, build string, pp partPaths) *partEnv
 			return checker.LoadSubgid(pp.Root+checker.SubgidPath, pp.Root+"/etc/passwd", member)
 		},
 		nsswitch: func() (string, error) {
+			// FileSum takes its deadline from the same clock: a clock that
+			// can't be read gives no digest (the answer is then "not
+			// checked"), and one that fails during the read ends the bound.
+			start, err := checker.Boottime()
+			if err != nil {
+				return "", err
+			}
+			clock := func() int64 {
+				if t, err := checker.Boottime(); err == nil {
+					return t
+				}
+				return start + int64(time.Hour)
+			}
 			return checker.FileSum(pp.Root+checker.NsswitchPath, clock, int64(time.Second))
 		},
 		local: func() ([]admincheck.Group, error) {
-			f, err := os.Open(pp.Root + "/etc/group")
+			b, err := checker.ReadRegularBounded(pp.Root+"/etc/group", maxGroupFile)
 			if err != nil {
 				return nil, err
-			}
-			defer f.Close()
-			b, err := io.ReadAll(io.LimitReader(f, maxGroupFile+1))
-			if err != nil || len(b) > maxGroupFile {
-				return nil, errors.New("/etc/group can't be read")
 			}
 			acc, err := admincheck.ParseAccounts("", string(b))
 			if err != nil {

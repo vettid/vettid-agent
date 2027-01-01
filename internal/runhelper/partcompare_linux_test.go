@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/checker"
@@ -74,6 +75,12 @@ type partWorld struct {
 
 	reads int
 	after map[int]func()
+
+	// onLive is run at the nth call (from 1) of the named live read
+	// ("subgid", "nsswitch", "local", "sources"), after the read's answer
+	// is taken: the world as it changes during the last live reads.
+	onLive map[string]map[int]func()
+	live   map[string]int
 }
 
 func newPartWorld(t *testing.T) *partWorld {
@@ -83,7 +90,24 @@ func newPartWorld(t *testing.T) *partWorld {
 		boot: pcBoot, now: pcNow,
 		sub: checker.SubgidState{Sum: pcSub}, nss: pcNss, sources: checker.GroupSources{Digest: pcGrp},
 		build: pcBuild, after: map[int]func(){},
+		onLive: map[string]map[int]func(){}, live: map[string]int{},
 	}
+}
+
+// liveDone counts a live read and runs the event set for it.
+func (w *partWorld) liveDone(name string) {
+	w.live[name]++
+	if f := w.onLive[name][w.live[name]]; f != nil {
+		f()
+	}
+}
+
+// at sets f to run after the nth call of the live read name.
+func (w *partWorld) at(name string, n int, f func()) {
+	if w.onLive[name] == nil {
+		w.onLive[name] = map[int]func(){}
+	}
+	w.onLive[name][n] = f
 }
 
 func (w *partWorld) tick() {
@@ -117,12 +141,28 @@ func (w *partWorld) env() *partEnv {
 				return same
 			}, close: func() {}}, nil
 		},
-		boot:     func() (string, error) { return w.boot, w.bootErr },
-		now:      func() (int64, error) { return w.now, w.nowErr },
-		subgid:   func() (checker.SubgidState, error) { return w.sub, w.subErr },
-		nsswitch: func() (string, error) { return w.nss, w.nssErr },
-		local:    func() ([]admincheck.Group, error) { return w.local, w.localEr },
-		sources:  func() checker.GroupSources { return w.sources },
+		boot: func() (string, error) { return w.boot, w.bootErr },
+		now:  func() (int64, error) { return w.now, w.nowErr },
+		subgid: func() (checker.SubgidState, error) {
+			v, err := w.sub, w.subErr
+			w.liveDone("subgid")
+			return v, err
+		},
+		nsswitch: func() (string, error) {
+			v, err := w.nss, w.nssErr
+			w.liveDone("nsswitch")
+			return v, err
+		},
+		local: func() ([]admincheck.Group, error) {
+			v, err := w.local, w.localEr
+			w.liveDone("local")
+			return v, err
+		},
+		sources: func() checker.GroupSources {
+			v := w.sources
+			w.liveDone("sources")
+			return v
+		},
 	}
 }
 
@@ -130,7 +170,7 @@ func passPart(context.Context) string { return "" }
 
 func mustCode(t *testing.T, w *partWorld, want string) {
 	t.Helper()
-	if got, _ := w.env().compare(); got != want {
+	if got, _ := w.env().compare(context.Background()); got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
@@ -140,7 +180,7 @@ func mustCode(t *testing.T, w *partWorld, want string) {
 // chain still holds it with external:policycheck, after the comparison.
 func TestPartCompareClearPassesToTheHold(t *testing.T) {
 	w := newPartWorld(t)
-	code, kept := w.env().compare()
+	code, kept := w.env().compare(context.Background())
 	if code != "" || kept != (partKept{BootID: pcBoot, SameBoot: true}) {
 		t.Fatalf("%q %+v", code, kept)
 	}
@@ -179,13 +219,19 @@ func TestPartCompareOtherBootIsKept(t *testing.T) {
 	p := clearPolicyFor()
 	p.BootID = pcOtherBoot
 	w.file = adminBytes(t, p)
-	code, kept := w.env().compare()
+	code, kept := w.env().compare(context.Background())
 	if code != "" || kept != (partKept{BootID: pcOtherBoot, SameBoot: false}) {
 		t.Errorf("%q %+v", code, kept)
 	}
+	// A boot id that can't be read is refused, never taken for another
+	// boot (chosen; not in the spec), and nothing is kept as the same boot.
 	w.bootErr = errors.New("no boot id")
-	if code, kept := w.env().compare(); code != CodePartPending && code != "" || kept.SameBoot {
+	if code, kept := w.env().compare(context.Background()); code != CodePartPending || kept.SameBoot {
 		t.Errorf("boot unreadable: %q %+v", code, kept)
+	}
+	w.bootErr, w.boot = nil, ""
+	if code, kept := w.env().compare(context.Background()); code != CodePartPending || kept.SameBoot {
+		t.Errorf("boot empty: %q %+v", code, kept)
 	}
 }
 
@@ -321,6 +367,14 @@ func TestPartCompareRecordRule(t *testing.T) {
 	mustCode(t, w, CodePartPending)
 }
 
+// The reads of one settled view: the marker, the part, the marker, the part's
+// path, and, after the last live read, the marker and the path again; and of
+// a view given up after the first four.
+const (
+	viewReads    = 6
+	abortedReads = 4
+)
+
 // The view of the marker and the part is one consistent view: a pass that
 // finishes between any two of the four reads (the marker, the part, the
 // marker again, the part's path) gives one reread and then the new part's
@@ -339,7 +393,7 @@ func TestPartCompareConsistentView(t *testing.T) {
 			w.mv.file = true // the pass is under way: its marker stands
 			w.after[read] = func() { w.mv.file = false; w.replace(adminBytes(t, newPart)) }
 			mustCode(t, w, "")
-			if w.reads != 8 {
+			if w.reads != viewReads+abortedReads {
 				t.Errorf("%d reads: the first view was used, or no reread was made", w.reads)
 			}
 		})
@@ -348,18 +402,16 @@ func TestPartCompareConsistentView(t *testing.T) {
 			// twice, so the reread, which sees the marker both times.
 			w := newPartWorld(t)
 			w.after[read] = func() { w.mv.file = true }
-			if read == 3 {
-				// After the second look at the marker the view is done: a
-				// marker set later is a later view, and this one stands.
-				mustCode(t, w, "")
-				if w.reads != 4 {
-					t.Errorf("%d reads", w.reads)
-				}
-				return
-			}
+			// Whichever read it follows, the marker is there in the reread's
+			// view (and after read 3 it is the look after the last live read
+			// that sees it), so the answer is the marker's.
 			mustCode(t, w, CodePartPending)
-			if w.reads != 8 {
-				t.Errorf("%d reads", w.reads)
+			want := viewReads + abortedReads
+			if read == 3 {
+				want = 2 * viewReads
+			}
+			if w.reads != want {
+				t.Errorf("%d reads, want %d", w.reads, want)
 			}
 		})
 	}
@@ -372,14 +424,14 @@ func TestPartCompareConsistentView(t *testing.T) {
 	// A consistent first view is not read again.
 	w = newPartWorld(t)
 	mustCode(t, w, "")
-	if w.reads != 4 {
+	if w.reads != viewReads {
 		t.Errorf("%d reads of a consistent view", w.reads)
 	}
 	// The record changing is a different view too.
 	w = newPartWorld(t)
 	w.after[1] = func() { w.mv.rec.End = 70 }
 	mustCode(t, w, "")
-	if w.reads != 8 {
+	if w.reads != viewReads+abortedReads {
 		t.Errorf("%d reads", w.reads)
 	}
 }
@@ -424,5 +476,139 @@ func TestWithPartCompareFailsClosed(t *testing.T) {
 	r := withPartCompare(clear, func(context.Context) string { calls++; return "" })(ctx)
 	if !slices.Equal(r.NotChecked, []string{checker.CodeBudget}) || calls != 0 {
 		t.Errorf("ended context: %+v (%d)", r, calls)
+	}
+}
+
+// A pass that finishes during the last live read is not missed: the marker,
+// the record and the path are looked at once more after it, and a change
+// counts as the one reread. The old part here has the group sources' digest
+// of another time, so that an answer made from it would be a refusal, and
+// the new part's answer is clear.
+func TestPartCompareAPassFinishingDuringTheLastLiveRead(t *testing.T) {
+	oldPart := clearPolicyFor()
+	oldPart.GroupSrc = strings.Repeat("9", 64)
+	finish := func(w *partWorld) func() {
+		return func() { w.mv.rec.End = 70; w.replace(adminBytes(t, clearPolicyFor())) }
+	}
+	for _, name := range []string{"sources", "local"} {
+		w := newPartWorld(t)
+		w.file = adminBytes(t, oldPart)
+		w.at(name, 1, finish(w))
+		mustCode(t, w, "")
+		if w.reads != 2*viewReads {
+			t.Errorf("%s: %d reads", name, w.reads)
+		}
+	}
+	// Only the marker changes: it appears during the last live read, so the
+	// reread sees it both times.
+	w := newPartWorld(t)
+	w.at("sources", 1, func() { w.mv.file = true })
+	mustCode(t, w, CodePartPending)
+	// Only the record: a pass started and ended.
+	w = newPartWorld(t)
+	w.at("sources", 1, func() { w.mv.rec.End = 70 })
+	mustCode(t, w, "")
+	if w.reads != 2*viewReads {
+		t.Errorf("%d reads", w.reads)
+	}
+	// The part is replaced during the last live read and nothing else
+	// changes: the path names another file, so the reread.
+	w = newPartWorld(t)
+	w.at("sources", 1, func() { w.replace(w.file) })
+	mustCode(t, w, "")
+	if w.reads != 2*viewReads {
+		t.Errorf("%d reads", w.reads)
+	}
+	// A change during the last live read of the reread too: not settled in
+	// two views, and there is no third.
+	w = newPartWorld(t)
+	w.file = adminBytes(t, oldPart)
+	w.at("sources", 1, finish(w))
+	w.at("sources", 2, func() { w.mv.file = !w.mv.file })
+	mustCode(t, w, CodePartView)
+	if w.reads != 2*viewReads {
+		t.Errorf("%d reads", w.reads)
+	}
+}
+
+// The comparison looks at the time between its live reads, and a clear answer
+// that comes after the time is checker:budget; a difference is still the
+// difference.
+func TestPartCompareTimeBudget(t *testing.T) {
+	for _, name := range []string{"subgid", "nsswitch", "local", "sources"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		w := newPartWorld(t)
+		w.at(name, 1, cancel)
+		got, _ := w.env().compare(ctx)
+		if got != checker.CodeBudget {
+			t.Errorf("time ends during %s: %q", name, got)
+		}
+		cancel()
+	}
+	// Ended before the first read, a difference that needs no live read is
+	// still its own.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := newPartWorld(t)
+	w.build = "other"
+	if got, _ := w.env().compare(ctx); got != CodePartBuild {
+		t.Errorf("%q", got)
+	}
+	// And one found by the last live read keeps its code.
+	ctx, cancel = context.WithCancel(context.Background())
+	w = newPartWorld(t)
+	w.sources.Digest = strings.Repeat("e", 64)
+	w.at("sources", 1, cancel)
+	if got, _ := w.env().compare(ctx); got != CodePartGroupSources {
+		t.Errorf("%q", got)
+	}
+	cancel()
+}
+
+// The scan and the comparison share the time that is left: the comparison's
+// context ends where the scan's does, and a comparison that is slower than
+// that leaves the result not checked with checker:budget, even if it says
+// clear.
+func TestStageSharesTheScanTime(t *testing.T) {
+	clear := extOf(admincheck.ExternalResult{})
+	var seen scanSeen
+	var deadline time.Time
+	var ok bool
+	cmp := func(ctx context.Context) string { deadline, ok = ctx.Deadline(); return "" }
+	start := time.Now()
+	ctx := withScanLeft(context.Background(), 300*time.Millisecond)
+	r := productionExternal(clear, 1001, fakeScan(&seen, "", ""), cmp)(ctx)
+	if !ok || deadline.After(start.Add(300*time.Millisecond+50*time.Millisecond)) || deadline.Before(start) {
+		t.Errorf("the comparison's deadline %v (ok %v) is not the scan's, %v from the start", deadline, ok, deadline.Sub(start))
+	}
+	if !slices.Equal(r.NotChecked, []string{CodePolicyCheck}) {
+		t.Errorf("%+v", r)
+	}
+	// A scan that uses most of the time leaves the comparison the rest, and a
+	// comparison that runs past it answers budget.
+	slowScan := func(ctx context.Context, uid uint32, mp func(context.Context, uint32) (int, error), s uint64) (string, string) {
+		time.Sleep(150 * time.Millisecond)
+		return "", ""
+	}
+	var left time.Duration
+	cmp = func(ctx context.Context) string {
+		d, _ := ctx.Deadline()
+		left = time.Until(d)
+		<-ctx.Done()
+		return ""
+	}
+	start = time.Now()
+	r = withPartCompare(withGroupScan(clear, 1001, slowScan), cmp)(func() context.Context {
+		c, _ := withStageEnd(withScanLeft(context.Background(), 300*time.Millisecond))
+		return c
+	}())
+	if !slices.Equal(r.NotChecked, []string{checker.CodeBudget}) || left > 200*time.Millisecond || time.Since(start) > 2*time.Second {
+		t.Errorf("%+v: %v left for the comparison after %v", r, left, time.Since(start))
+	}
+	// The comparison says clear as the time ends: budget.
+	ctx, cancel := context.WithCancel(context.Background())
+	r = withPartCompare(clear, func(context.Context) string { cancel(); return "" })(ctx)
+	if !slices.Equal(r.NotChecked, []string{checker.CodeBudget}) {
+		t.Errorf("a late clear: %+v", r)
 	}
 }

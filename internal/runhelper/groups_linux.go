@@ -146,6 +146,10 @@ func withGroupScan(ext admincheck.External, member uint32, scan groupScan) admin
 		// The caller's context ends the scan too (its values are kept).
 		sctx, cancel := context.WithTimeout(ctx, left)
 		defer cancel()
+		if se := stageEndOf(ctx); se != nil {
+			// The comparison that follows has what is left of this time.
+			se.at, _ = sctx.Deadline()
+		}
 		code, detail := scan(sctx, member, managerFrom(pid, start), start)
 		if code == "" && sctx.Err() != nil {
 			// A clean answer that came after the time was up is not clean:
@@ -171,5 +175,12 @@ func withGroupScan(ext admincheck.External, member uint32, scan groupScan) admin
 // the list in AGENT-LINUX-RUNTIME §11.4, "Before `external:policycheck` is
 // lifted", is done).
 func productionExternal(ext admincheck.External, member uint32, scan groupScan, cmp partCompare) admincheck.External {
-	return holdPolicyCheck(withPartCompare(withGroupScan(ext, member, scan), cmp))
+	chain := holdPolicyCheck(withPartCompare(withGroupScan(ext, member, scan), cmp))
+	return func(ctx context.Context) admincheck.ExternalResult {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ctx, _ = withStageEnd(ctx)
+		return chain(ctx)
+	}
 }
