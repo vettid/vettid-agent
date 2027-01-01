@@ -378,8 +378,8 @@ jobs:
           #   checkout's commit and "untagged": a test binary has no version
           #   control stamp of its own, so it would record no build and the
           #   policy part could not be clear;
-          # - the runner's image is built with /usr/share opened to every
-          #   account (chmod -R 777), so polkit's stock rules files there are
+          # - the runner's image leaves /usr/share writable by other accounts,
+          #   so polkit's stock rules files there are
           #   writable by all and the scan rightly calls them untrusted. On this
           #   runner only, polkit's folder and files are made as a distribution
           #   ships them (the bus step below does it again after it installs
