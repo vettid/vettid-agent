@@ -114,12 +114,9 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 		t.Errorf("the policy part: result %q, admin %v, not checked %v, detail %q, rules %+v, build %q", f.Policy.Result, f.Policy.Admin, f.Policy.NotChecked, f.Policy.Detail, f.Policy.Rules, f.Policy.Build)
 	}
 	img := osImage(t)
-	if want, ok := realPassRules[img]; ok {
-		if f.Policy.Rules != want {
-			t.Errorf("%s: the rules verdict is %+v, want %+v", img, f.Policy.Rules, want)
-		}
-	} else {
-		t.Logf("%s is not an image this test names: rules %+v", img, f.Policy.Rules)
+	want := expectedRules()
+	if f.Policy.Rules != want {
+		t.Errorf("%s: the rules verdict is %+v, want %+v", img, f.Policy.Rules, want)
 	}
 	t.Logf("%s: the policy part: result %q, rules %+v, scan %+v, codes %v, detail %q, build %q", img, f.Policy.Result, f.Policy.Rules, f.Policy.Scan, f.Policy.NotChecked, f.Policy.Detail, f.Policy.Build)
 	// the record has its end, and no marker is left
@@ -138,18 +135,19 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 	}
 }
 
-// realPassRules is the verdict of the scan of the stock rules, by image (the
-// ID and the major VERSION_ID of /etc/os-release), as measured with a real
-// pass (the test binary built with a release stamp, so that a build is
-// recorded). The desktops with 20-gnome-initial-setup.rules, which the scan
-// can't read (polkitscan:parse), record "undecided"; the others, "none".
-var realPassRules = map[string]checker.AdminRules{
-	"ubuntu-26.04": {Verdict: checker.RulesUndecided, Reason: "polkitscan:parse"},
-	"fedora-44":    {Verdict: checker.RulesUndecided, Reason: "polkitscan:parse"},
-	"fedora-45":    {Verdict: checker.RulesNone},
-	"almalinux-10": {Verdict: checker.RulesNone},
-	"debian-13":    {Verdict: checker.RulesNone},
-	"ubuntu-24.04": {Verdict: checker.RulesNone},
+// expectedRules is the verdict of the scan of the stock rules on this machine.
+// It depends on one file, measured with the scan on its own: on every image
+// where /usr/share/polkit-1/rules.d/20-gnome-initial-setup.rules is there
+// (Ubuntu 26.04 desktop and Fedora 44 on the lab's images) the scan completes
+// with "undecided", polkitscan:parse, and every other stock file is "none";
+// where it is not (Fedora 45, AlmaLinux 10, Debian 13, Ubuntu 24.04 on the
+// lab's images), the verdict is "none". A runner's image is not the lab's, so
+// the file's presence, not the image's name, decides.
+func expectedRules() checker.AdminRules {
+	if _, err := os.Lstat("/usr/share/polkit-1/rules.d/20-gnome-initial-setup.rules"); err == nil {
+		return checker.AdminRules{Verdict: checker.RulesUndecided, Reason: "polkitscan:parse"}
+	}
+	return checker.AdminRules{Verdict: checker.RulesNone}
 }
 
 // osImage is the ID and the major VERSION_ID of /etc/os-release, as
