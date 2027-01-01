@@ -13,6 +13,20 @@ package runhelper
 // part from another boot is not refused for that ("Who asks": no run is
 // refused for being the first after a boot).
 //
+// What must still exist before the hold external:policycheck goes (item 7 of
+// "Before `external:policycheck` is lifted", §11.4; partComparesDAndM says
+// the first of these is done):
+//   - the comparison of D and M, and of each allowed helper program's file,
+//     recorded present or absent;
+//   - the helper's request for a new pass of the policy check when the
+//     comparison finds a difference, and its wait for the answer (the
+//     helper's act on "not checked", "C7h" point 5);
+//   - the reasons of an admin part, which this part turns into "not
+//     checked" without naming them (CodePartNotChecked);
+//   - the member's text for each code of the comparison, which the
+//     connector gives as "not available in this build" until then
+//     (buildHold).
+//
 // The comparison comes before the build hold (holdPolicyCheck), so each
 // mismatch has its own code while external:policycheck stays (chosen; not in
 // the spec). It runs in the same places as the helper's own scan: at a run
@@ -77,6 +91,12 @@ const (
 	// (a pass finished in between, both times).
 	CodePartView = CodePartPrefix + "view"
 )
+
+// partComparesDAndM says the comparison compares D and M (AGENT-LINUX-RUNTIME
+// §11.4, "What is compared at a run's start") and the part's allowed helper
+// programs. It is false until a later part does: a test fails if the hold
+// external:policycheck leaves productionExternal while it is false.
+const partComparesDAndM = false
 
 // maxViewAttempts is the reads of the marker and the part that one
 // comparison makes at most: the first, and one reread (chosen; not in the
@@ -354,8 +374,9 @@ type partPaths struct {
 	Admin  checker.Chain // the pairing's configuration folder
 	State  checker.Chain // /var/lib/vettid-policycheck
 	GID    func() (uint32, error)
-	Root   string // "" is the system's; the files below /etc are read under it
-	Userdb string // systemd's userdb folder, as the group scan reads it
+	Root   string                // "" is the system's; the files below /etc are read under it
+	Userdb string                // systemd's userdb folder, as the group scan reads it
+	Clock  func() (int64, error) // CLOCK_BOOTTIME; nil is the system's
 }
 
 const maxGroupFile = checker.MaxSubgid
@@ -419,15 +440,24 @@ func newPartEnv(name string, member uint32, build string, pp partPaths) *partEnv
 			// FileSum takes its deadline from the same clock: a clock that
 			// can't be read gives no digest (the answer is then "not
 			// checked"), and one that fails during the read ends the bound.
-			start, err := checker.Boottime()
+			boottime := pp.Clock
+			if boottime == nil {
+				boottime = checker.Boottime
+			}
+			start, err := boottime()
 			if err != nil {
 				return "", err
 			}
+			first := true
 			clock := func() int64 {
-				if t, err := checker.Boottime(); err == nil {
+				if first { // the deadline is made from the start that was read
+					first = false
+					return start
+				}
+				if t, err := boottime(); err == nil {
 					return t
 				}
-				return start + int64(time.Hour)
+				return start + int64(time.Hour) // past the deadline: the bound is over
 			}
 			return checker.FileSum(pp.Root+checker.NsswitchPath, clock, int64(time.Second))
 		},
@@ -467,8 +497,18 @@ func prodPartPaths(name string) partPaths {
 	}
 }
 
+// partPathsFor gives the paths the helper of pairing name reads; a test
+// replaces it.
+var partPathsFor = prodPartPaths
+
+// partEnvFor is the comparison's environment for pairing name, whose member
+// is uid member: the helper's own build and the paths it reads.
+func partEnvFor(name string, member uint32) *partEnv {
+	return newPartEnv(name, member, ownBuild, partPathsFor(name))
+}
+
 // partCompareFor is the helper's comparison for pairing name; a test
 // replaces it.
 var partCompareFor = func(name string, member uint32) partCompare {
-	return newPartEnv(name, member, ownBuild, prodPartPaths(name)).Compare
+	return partEnvFor(name, member).Compare
 }
