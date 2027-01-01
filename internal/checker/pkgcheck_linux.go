@@ -175,9 +175,12 @@ type PkgInput struct {
 // PkgFile is the verdict on one input, with the records it adds to
 // admin.json: one for each link on the way (its path, the SHA-256 of its
 // target string as the digest, the target string) and one for the final
-// file (its SHA-256, no link). A path with a verdict other than ok records
-// nothing (chosen; not in the spec: a file in the list is a file that
-// passed, so a helper that exists and is not in the list did not).
+// file (its SHA-256, no link). An allowed helper that is absent, with every
+// link on the way ok, records its links and, in place of the final file, the
+// component that is not there with the digest FileAbsent (see judge). Any
+// other path with a verdict other than ok records nothing (chosen; not in the
+// spec: a file in the list is a file that passed, so a helper that exists and
+// is not in the list did not).
 type PkgFile struct {
 	PkgInput
 	Status  PkgStatus
@@ -650,7 +653,12 @@ func linkReplacesSomething(s linkStep, e PkgEntry) bool {
 }
 
 // RecordsOf collects the records of the files that passed, one for each
-// path (a link or a file several inputs lead through is recorded once).
+// path (a link or a file several inputs lead through is recorded once, and so
+// is a missing component several absent helpers stop at). Where two inputs of
+// one round give the same path different records (a component that appeared
+// between them), the first stands; the other round then reads it there, so
+// the two rounds differ and the result is external:policy_changed, never
+// clear.
 func RecordsOf(files []PkgFile) []FileDigest {
 	seen := map[string]FileDigest{}
 	var out []FileDigest

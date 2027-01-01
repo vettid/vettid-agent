@@ -11,7 +11,7 @@ package checker
 //	{"v":1,"made":<unix seconds>,"result":"clear"|"admin"|"not_checked",
 //	 "policy":{"made":..,"result":..,"admin":[..],"not_checked":[..],"reported":[..],
 //	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>","groupsrc":"<sha-256>","build":"<text>",
-//	           "files":[{"path":"/..","digest":"<sha-256>","link":"<target>"},..]},
+//	           "files":[{"path":"/..","digest":"<sha-256>"|"absent","link":"<target>"},..]},
 //	 "parts":{"groups":{..},"kubernetes":{..},"pam":{..},"snapd":{..},"sudo":{..}}}
 //
 // Only "policy" is the policy-check oneshot's: it rewrites that part and
@@ -82,6 +82,10 @@ type AdminPart struct {
 // An allowed helper that is not there is recorded at the component that is
 // not there, with the digest FileAbsent and no link (§11.4 "A helper that
 // isn't there"; the word in the digest's place is chosen, not in the spec).
+// That record stands under the missing component, not under the helper's
+// path, and several helpers may share it: a reader that compares a helper
+// walks its path again and compares each link and the component it stops at.
+// A lookup by the helper's path alone finds nothing for an absent helper.
 type FileDigest struct {
 	Path   string `json:"path"`
 	Digest string `json:"digest"`
