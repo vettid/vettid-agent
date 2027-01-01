@@ -111,6 +111,41 @@ func TestJudgeKeptAuthorizationUnderAnImplyingGrant(t *testing.T) {
 			t.Errorf("one implier granted, the other an error: %s (%s)", v.Result, v.Reason)
 		}
 	}
+	// The implier of another kind's subject: looked up within the kind.
+	inactive := func(id string, temp bool) Answer {
+		return Answer{Action: id, Kind: Inactive, Subject: "s", Authorized: true, Temporary: temp}
+	}
+	if v := verdict(Judge(actions, []Answer{inactive(units, true), inactive(implier, false)}, met), units, Inactive); v.Result != Refuse {
+		t.Errorf("an inactive subject: %s (%s)", v.Result, v.Reason)
+	}
+	// An allowlisted action whose condition isn't met refuses as a plain yes,
+	// and no implied grant lifts it: kept, it is judged again as well.
+	const hostname = "org.freedesktop.hostname1.set-hostname"
+	cond := map[string]Action{
+		hostname: {ID: hostname, Any: AuthAdminKeep, Inactive: AuthAdminKeep, Active: AuthAdminKeep},
+		implier:  {ID: implier, Any: No, Inactive: No, Active: Yes, Implies: []string{hostname}},
+	}
+	if v := verdict(Judge(cond, []Answer{kept(hostname), granted("s", implier)}, Conditions{}), hostname, Active); v.Result != Refuse || !strings.Contains(v.Reason, "allowlisted only while not") {
+		t.Errorf("an allowlisted action, its condition unmet: %s (%s)", v.Result, v.Reason)
+	}
+	if v := verdict(Judge(cond, []Answer{kept(hostname), granted("s", implier)}, met), hostname, Active); v.Result != Report {
+		t.Errorf("an allowlisted action, its condition met: %s (%s)", v.Result, v.Reason)
+	}
+	// A recorded-yes action is reported as a plain yes: kept, it stays as it
+	// is, and it accepts nothing it implies.
+	const register = "org.freedesktop.machine1.register-machine"
+	rec := map[string]Action{
+		register:      {ID: register, Any: AuthAdmin, Inactive: AuthAdmin, Active: AuthAdminKeep, Implies: []string{"org.x.admin"}},
+		implier:       {ID: implier, Any: No, Inactive: No, Active: Yes, Implies: []string{register}},
+		"org.x.admin": {ID: "org.x.admin", Any: AuthAdmin, Inactive: AuthAdmin, Active: AuthAdmin},
+	}
+	vs = Judge(rec, []Answer{kept(register), granted("s", implier), granted("s", "org.x.admin")}, met)
+	if v := verdict(vs, register, Active); v.Result != Report || v.Reason != "a kept authorization (a caching window)" {
+		t.Errorf("a recorded-yes action kept: %s (%s)", v.Result, v.Reason)
+	}
+	if v := verdict(vs, "org.x.admin", Active); v.Result != Refuse {
+		t.Errorf("what a kept recorded-yes action implies: %s (%s)", v.Result, v.Reason)
+	}
 	// An action that doesn't refuse whatever its defaults stays reported
 	// when kept, even with a granted implier: its own judgment would lift it.
 	actions["org.x.plain"] = Action{ID: "org.x.plain", Any: No, Inactive: No, Active: AuthAdminKeep}

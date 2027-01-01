@@ -237,8 +237,12 @@ func judge(actions map[string]Action, ans Answer, c Conditions) Verdict {
 }
 
 // unkeep judges again a kept authorization (polkit.temporary_authorization_id)
-// on an action that refuses whatever its defaults (alwaysRefuses, the
-// ExecPathIf helpers among them). polkitd looks in its store of kept
+// on an action whose plain yes would refuse the member and that no implied
+// grant lifts: judged as a yes, it gives Refuse and is not adminDefault (an
+// action that refuses whatever its defaults, the ExecPathIf helpers among
+// them, or an allowlisted one whose condition isn't met). An action whose
+// plain yes is reported, or refused only as an administrator's default that
+// lift may lift, is left as it is. polkitd looks in its store of kept
 // authorizations before it follows `org.freedesktop.policykit.imply`, so a
 // kept one hides the yes that another action granted to the same subject
 // implies for it (AGENT-LINUX-RUNTIME §11.1, "Reported, not counted", the
@@ -252,6 +256,12 @@ func judge(actions map[string]Action, ans Answer, c Conditions) Verdict {
 //
 // It runs before lift, on the first verdicts only, so that a refusal it makes
 // goes through lift's rules as any refusal does.
+//
+// A limit, on the side of refusing: where A implies B and B implies C, A is
+// granted, B is granted only through A and C is kept, C is refused as implied
+// by B, though polkitd follows one level only and C's yes comes from the kept
+// authorization. The result is an administrator, never a clear, and it ends
+// with the kept authorization.
 func unkeep(actions map[string]Action, vs []Verdict, c Conditions) {
 	type key struct {
 		subject, action string
@@ -263,11 +273,13 @@ func unkeep(actions map[string]Action, vs []Verdict, c Conditions) {
 	}
 	first := append([]Verdict(nil), vs...)
 	for i, v := range first {
-		a, known := actions[v.Action]
-		if !known || v.Err != "" || !v.Authorized || !v.Temporary {
+		if _, known := actions[v.Action]; !known || v.Err != "" || !v.Authorized || !v.Temporary {
 			continue
 		}
-		if _, refuses := alwaysRefuses(a); !refuses {
+		plain := v.Answer
+		plain.Temporary = false
+		w := judge(actions, plain, c)
+		if w.Result != Refuse || w.adminDefault {
 			continue
 		}
 		var by, doubt string
@@ -289,9 +301,6 @@ func unkeep(actions map[string]Action, vs []Verdict, c Conditions) {
 		}
 		switch {
 		case by != "":
-			ans := v.Answer
-			ans.Temporary = false
-			w := judge(actions, ans, c)
 			w.Reason = "a kept authorization, and implied by " + by + " granted without one: " + w.Reason
 			vs[i] = w
 		case doubt != "":
