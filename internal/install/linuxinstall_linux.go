@@ -157,6 +157,10 @@ const (
 	// textRunEnvForm is the Windows install's text for a --run-env that is
 	// not NAME=VALUE.
 	textRunEnvForm = "--run-env: give each as NAME=VALUE, with a name"
+	// The texts for bytes that are not UTF-8 (chosen; not in the spec). The
+	// value is never printed.
+	textRunPathUTF8 = "--run-path: give each folder as text in UTF-8"
+	textRunEnvUTF8  = "--run-env: give each as text in UTF-8"
 )
 
 const mqueueWhat = "a systemd that gives each service its own message queues (/dev/mqueue); this one (%s) doesn't, so a program run with a secret could leave a message other programs read"
@@ -323,6 +327,20 @@ func CheckLinux(args []string, sys LinuxSystem, stdin io.Reader, stdout, stderr 
 	}
 	if o.Upgrade {
 		return &LinuxPlan{Options: o}, 0
+	}
+	// What is written down is text: a name or value that is not valid UTF-8
+	// would be stored changed, so it is refused (the value is not printed).
+	for _, p := range o.RunPath {
+		if !utf8.ValidString(p) {
+			fmt.Fprintf(stderr, "vettid-agent install: %s\n", textRunPathUTF8)
+			return nil, 2
+		}
+	}
+	for _, v := range o.RunEnv {
+		if !utf8.ValidString(v) {
+			fmt.Fprintf(stderr, "vettid-agent install: %s\n", textRunEnvUTF8)
+			return nil, 2
+		}
 	}
 	// The run variables and the run path, checked as the service checks
 	// them at each start (the texts are internal/run's, as on Windows; a

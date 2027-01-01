@@ -78,3 +78,36 @@ func TestCheckLinuxRunEnvAndRunPath(t *testing.T) {
 		t.Errorf("upgrade with a run path: %d", code)
 	}
 }
+
+// Bytes that are not UTF-8 in --run-path or --run-env would be stored changed:
+// they are refused before anything is checked or made, and never printed.
+func TestCheckLinuxRefusesBytesThatAreNotUTF8(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"run path":       {[]string{"--run-path", "/opt/b\xffin"}, "--run-path: give each folder as text in UTF-8"},
+		"second path":    {[]string{"--run-path", "/opt/ok", "--run-path", "/opt/\xc0"}, "--run-path: give each folder as text in UTF-8"},
+		"run env value":  {[]string{"--run-env", "A=s3cr3t\xff"}, "--run-env: give each as text in UTF-8"},
+		"run env name":   {[]string{"--run-env", "A\xfe=1"}, "--run-env: give each as text in UTF-8"},
+		"a cut sequence": {[]string{"--run-env", "A=\xe2\x82"}, "--run-env: give each as text in UTF-8"},
+	} {
+		f := goodSys()
+		plan, code, out, errOut := check(f, "", append(append([]string{}, base...), tc.args...)...)
+		if plan != nil || code != 2 || out != "" || errOut != "vettid-agent install: "+tc.want+"\n" {
+			t.Errorf("%s: %d %q %q", name, code, out, errOut)
+		}
+		if len(f.ran) != 0 || len(f.runPathCall) != 0 {
+			t.Errorf("%s: something was looked at: %v %v", name, f.ran, f.runPathCall)
+		}
+		if strings.Contains(errOut, "s3cr3t") || strings.ContainsAny(errOut, "\xff\xfe\xc0") {
+			t.Errorf("%s: the value was printed: %q", name, errOut)
+		}
+	}
+	// Text that is valid, multi-byte included, is kept as it is.
+	f := goodSys()
+	plan, code, _, errOut := check(f, "", append(append([]string{}, base...), "--run-env", "A=héllo ✓")...)
+	if plan == nil || code != 0 || plan.RunEnv["A"] != "héllo ✓" {
+		t.Errorf("valid UTF-8: %d %q %+v", code, errOut, plan)
+	}
+}
