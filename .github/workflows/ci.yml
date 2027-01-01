@@ -371,7 +371,22 @@ jobs:
           # -tags runtest: the run helper's polkit half is a clear fake (the real one
           # reads the policy checker's result file, a later part); without it the
           # helper refuses every run as "not checked: external:polkit".
-          CGO_ENABLED=0 go test -tags runtest -c -o "$RUNNER_TEMP/service.test" ./cmd/vettid-agent
+          # TestRootServicePolicyCheckRealPass runs a real pass, which records
+          # the agent's build and reads polkit's stock rules:
+          # - the binary is stamped as a release build is (scripts/build-release
+          #   gives "vettid-agent-release/<version>/<commit>"), with this
+          #   checkout's commit and "untagged": a test binary has no version
+          #   control stamp of its own, so it would record no build and the
+          #   policy part could not be clear;
+          # - the runner's image is built with /usr/share opened to every
+          #   account (chmod -R 777), so polkit's stock rules files there are
+          #   writable by all and the scan rightly calls them untrusted. On this
+          #   runner only, polkit's folder and files are made as a distribution
+          #   ships them (the bus step below does it again after it installs
+          #   polkitd). Later steps run on the same runner.
+          if [ -d /usr/share/polkit-1 ]; then sudo chmod -R go-w /usr/share/polkit-1; fi
+          stamp="vettid-agent-release/untagged/$(git rev-parse HEAD)"
+          CGO_ENABLED=0 go test -tags runtest -ldflags "-X github.com/vettid/vettid-agent/cmd/vettid-agent.releaseStamp=$stamp" -c -o "$RUNNER_TEMP/service.test" ./cmd/vettid-agent
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootService' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/service-root.txt"
           for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal TestRootServicePolicyCheckRealPass; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/service-root.txt" || { echo "::error::$t did not pass"; exit 1; }
