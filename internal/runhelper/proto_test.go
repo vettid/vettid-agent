@@ -3,6 +3,7 @@ package runhelper
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -179,6 +180,23 @@ func TestCheckCorePattern(t *testing.T) {
 	for _, bad := range []string{"", "\n", "|/usr/share/apport/apport -p%p -s%s -c%c -d%d -P%P -u%u -g%g -- %E", "|/usr/bin/other", "|", "| ", "@/run/coredump.sock", "@@/run/x", "|/lib/systemd/systemd-coredump-evil"} {
 		if err := CheckCorePattern(bad); err == nil {
 			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// A refused core pattern names its handler, and says when it is apport
+// (install's texts).
+func TestCheckCorePatternNamesTheHandler(t *testing.T) {
+	for p, want := range map[string]CoreHandlerError{
+		"|/usr/share/apport/apport -p%p -- %E": {Handler: "/usr/share/apport/apport", Apport: true},
+		"|/opt/x/handler %p\n":                 {Handler: "/opt/x/handler"},
+		"@/run/x.sock":                         {Handler: "@/run/x.sock"},
+		"@@/run/x.sock":                        {Handler: "@@/run/x.sock"},
+		"|/lib/systemd/systemd-coredump-evil":  {Handler: "/lib/systemd/systemd-coredump-evil"},
+	} {
+		var he *CoreHandlerError
+		if err := CheckCorePattern(p); !errors.As(err, &he) || he.Handler != want.Handler || he.Apport != want.Apport {
+			t.Errorf("%q: %v", p, err)
 		}
 	}
 }
