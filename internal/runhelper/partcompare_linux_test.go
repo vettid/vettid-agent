@@ -213,6 +213,12 @@ func TestPartCompareNotCheckedCodes(t *testing.T) {
 			w.mv.file = true
 		}, CodePartNotChecked},
 		{"a pending marker", func(w *partWorld) { w.mv.file = true }, CodePartPending},
+		{"no build on either side", func(w *partWorld) {
+			p := clearPolicyFor()
+			p.Result, p.Admin, p.Build = checker.ResultAdmin, []string{"sudo_nopasswd"}, ""
+			w.file = adminBytes(t, p)
+			w.build = ""
+		}, CodePartBuild},
 		{"another build", func(w *partWorld) { w.build = "v0.1.3/ffff" }, CodePartBuild},
 		{"the helper's build not known", func(w *partWorld) { w.build = "" }, CodePartBuild},
 		{"subgid differs", func(w *partWorld) { w.sub.Sum = strings.Repeat("e", 64) }, CodePartSubgidNotChecked},

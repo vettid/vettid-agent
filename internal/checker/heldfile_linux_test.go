@@ -118,6 +118,19 @@ func TestHasMarker(t *testing.T) {
 	if err := os.Chmod(filepath.Join(p.root, "state"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// A look that fails with another error than "doesn't exist" (no search
+	// right in the folder: root has no such failure) is a marker.
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(filepath.Join(p.root, "state"), 0o400); err != nil {
+			t.Fatal(err)
+		}
+		if !s.HasMarker("bravo") {
+			t.Error("a look that failed with EACCES is no marker")
+		}
+		if err := os.Chmod(filepath.Join(p.root, "state"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.Rename(filepath.Join(p.root, "state"), filepath.Join(p.root, "gone")); err != nil {
 		t.Fatal(err)
 	}
