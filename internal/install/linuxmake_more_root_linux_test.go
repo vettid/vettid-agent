@@ -692,7 +692,76 @@ func TestRootMakerAccountToolsAreReadBack(t *testing.T) {
 			t.Error("an account that was there before was taken away")
 		}
 	})
+	t.Run("an account that is not as asked and can't be taken away", func(t *testing.T) {
+		defer r.remove(n)
+		sys := RealLinux{exec: func(prog, stdin string, args ...string) (string, int, error) {
+			switch filepath.Base(prog) {
+			case "useradd":
+				out, code, err := run(prog, stdin, args...)
+				sh(t, "/usr/sbin/usermod", "-s", "/bin/sh", name)
+				return out, code, err
+			case "userdel":
+				return "", 1, nil
+			}
+			return run(prog, stdin, args...)
+		}}
+		_, _, err := sys.AddUser(name)
+		var le *LeftError
+		if !errors.As(err, &le) || !slices.Equal(le.Left, []string{name}) || !strings.Contains(err.Error(), "another home or shell") {
+			t.Errorf("not named: %v", err)
+		}
+	})
 	grp := channel.MemberGroup(n)
+	t.Run("a group that was there is not touched", func(t *testing.T) {
+		defer r.remove(n)
+		sh(t, "/usr/sbin/groupadd", "--system", grp)
+		if _, err := toolsThat("groupadd", nil, func() (string, int, error) { return "", -1, errors.New("groupadd ran too long") }).AddGroup(grp); err == nil {
+			t.Error("no error")
+		}
+		if !inFiles(t, grp) {
+			t.Error("a group that was there before was taken away")
+		}
+	})
+	t.Run("a group that is made and can't be read back", func(t *testing.T) {
+		defer r.remove(n)
+		made := false
+		sys := RealLinux{
+			exec: func(prog, stdin string, args ...string) (string, int, error) {
+				out, code, err := run(prog, stdin, args...)
+				made = made || filepath.Base(prog) == "groupadd"
+				return out, code, err
+			},
+			readFile: func(p string) ([]byte, error) {
+				if made && p == groupFile {
+					return nil, errors.New("injected")
+				}
+				return RealLinux{}.ReadFile(p)
+			},
+		}
+		// The read fails again for the removal's own look; the tool still runs.
+		if _, err := sys.AddGroup(grp); err == nil {
+			t.Error("no error")
+		}
+		if inFiles(t, grp) {
+			t.Error("the group is left")
+		}
+		// And when the group can't be taken away, it is named.
+		made = false
+		sys.exec = func(prog, stdin string, args ...string) (string, int, error) {
+			switch filepath.Base(prog) {
+			case "groupdel":
+				return "", 1, nil
+			case "groupadd":
+				made = true
+			}
+			return run(prog, stdin, args...)
+		}
+		_, err := sys.AddGroup(grp)
+		var le *LeftError
+		if !errors.As(err, &le) || !slices.Equal(le.Left, []string{grp}) {
+			t.Errorf("not named: %v", err)
+		}
+	})
 	t.Run("a group made late", func(t *testing.T) {
 		defer r.remove(n)
 		if _, err := toolsThat("groupadd", nil, func() (string, int, error) { return "", -1, errors.New("groupadd ran too long") }).AddGroup(grp); err == nil {

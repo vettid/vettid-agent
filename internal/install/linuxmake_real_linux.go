@@ -192,8 +192,8 @@ func atou(s string) (uint32, error) {
 	return uint32(v), nil
 }
 
-// There is a name in the files: whether the user, and the group, of that name
-// are in /etc/passwd and /etc/group now.
+// namesThere says whether a user, and a group, of the name are in /etc/passwd
+// and /etc/group now.
 func (r RealLinux) namesThere(name string) (user, group bool, err error) {
 	b, err := r.ReadFile(passwdFile)
 	if err != nil {

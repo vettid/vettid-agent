@@ -54,6 +54,8 @@ type RealLinux struct {
 	sealer *protect.CredSealer
 	// program is the program CopyProgram copies; empty is this one.
 	program string
+	// readFile, if set, stands for ReadFile (tests of the read-back).
+	readFile func(p string) ([]byte, error)
 	// installLock is the file LockInstall locks; empty is installLockPath.
 	installLock string
 }
@@ -63,7 +65,10 @@ func (RealLinux) Euid() int { return os.Geteuid() }
 
 // ReadFile reads a file of at most maxProbeOut bytes; a longer one is an
 // error.
-func (RealLinux) ReadFile(p string) ([]byte, error) {
+func (r RealLinux) ReadFile(p string) ([]byte, error) {
+	if r.readFile != nil {
+		return r.readFile(p)
+	}
 	f, err := os.Open(p)
 	if err != nil {
 		return nil, err
