@@ -59,6 +59,9 @@ func (f fakeInstallSystem) HasTPM2() (syscred.Kind, error) { return syscred.TPMU
 func (f fakeInstallSystem) TrialSeal(string) error         { return nil }
 func (f fakeInstallSystem) PrivateMqueue() (bool, error)   { return true, nil }
 func (f fakeInstallSystem) NoSwap() (bool, error)          { return true, nil }
+func (f fakeInstallSystem) CheckRunPaths(p []string) ([]string, error) {
+	return p, nil
+}
 
 func runWith(t *testing.T, sys fakeInstallSystem, stdin string, args ...string) (int, string, string) {
 	t.Helper()

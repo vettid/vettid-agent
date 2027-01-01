@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/protect"
+	runpkg "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/syscred"
 )
 
@@ -410,4 +411,12 @@ func runOffMainThread(f func()) {
 		f() // the thread is not unlocked: it ends with this goroutine
 	}()
 	<-done
+}
+
+// CheckRunPaths is internal/run's --run-path check under the separate-
+// account rules, which only a folder owned by root with no group or other
+// write, and with no access list, passes (AGENT-PLAN §4.9).
+func (RealLinux) CheckRunPaths(paths []string) ([]string, error) {
+	runpkg.UseServiceRules()
+	return runpkg.CheckRunPaths(paths)
 }
