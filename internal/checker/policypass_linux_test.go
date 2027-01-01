@@ -47,6 +47,8 @@ type passT struct {
 	failDel  func(name string) error
 	failAdm  func() error
 	onWait   func() // runs in each wait of the pass
+	// onWaitCtx runs in each wait of the pass, with the wait's context
+	onWaitCtx func(ctx context.Context)
 }
 
 func newPassT(t *testing.T, names ...string) *passT {
@@ -116,10 +118,13 @@ func newPassT(t *testing.T, names ...string) *passT {
 			p.mu.Lock()
 			p.waits = append(p.waits, d)
 			p.now += int64(d)
-			hook := p.onWait
+			hook, hookCtx := p.onWait, p.onWaitCtx
 			p.mu.Unlock()
 			if hook != nil {
 				hook()
+			}
+			if hookCtx != nil {
+				hookCtx(ctx)
 			}
 			time.Sleep(time.Millisecond)
 			return ctx.Err()
@@ -492,30 +497,43 @@ func TestPassLateEndIsAbsolute(t *testing.T) {
 // order_boottime across a reboot: a part from another boot counts as the
 // oldest; a deadline part carries the order forward only within the boot it
 // was written in, and after a reboot writes 0.
+//
+// Every part of the first pass is written under the late end, since the round
+// lasts until the pass's deadline: the late time is long, so that slow writes
+// (a loaded machine's fsync) still end before it; the late end itself is not
+// what this tests. With the harness's 300 ms, writes that took 60 ms each left
+// the last pairings unwritten.
 func TestPassOrderAcrossAReboot(t *testing.T) {
-	p := newPassT(t, "alpha", "bravo", "charlie")
-	p.seed("alpha", bootA, 100, 100) // from before the reboot
-	p.seed("bravo", bootB, 900, 900) // this boot's
-	p.seed("charlie", bootB, 800, 800)
-	p.boot = bootB
-	p.env.PassTime = 20 * time.Millisecond
-	p.round = func(ctx context.Context) *PkgRound {
-		<-ctx.Done()
-		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+	for _, slow := range []time.Duration{0, 60 * time.Millisecond} {
+		t.Run(fmt.Sprintf("writes taking %v", slow), func(t *testing.T) {
+			p := newPassT(t, "alpha", "bravo", "charlie")
+			p.seed("alpha", bootA, 100, 100) // from before the reboot
+			p.seed("bravo", bootB, 900, 900) // this boot's
+			p.seed("charlie", bootB, 800, 800)
+			p.boot = bootB
+			p.env.PassTime = 20 * time.Millisecond
+			p.env.LateTime = 30 * time.Second
+			p.failPut = func(string) error { time.Sleep(slow); return nil }
+			p.round = func(ctx context.Context) *PkgRound {
+				<-ctx.Done()
+				return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+			}
+			p.run()
+			eq(t, "alpha, from another boot, is first, then the oldest by order", p.order, []string{"alpha", "charlie", "bravo"})
+			for n, order := range map[string]int64{"alpha": 0, "bravo": 900, "charlie": 800} {
+				got, _ := p.admin(n)
+				if got.Order != order || got.BootID != bootB || !slices.Equal(got.NotChecked, []string{CodePolicyDeadline}) {
+					t.Errorf("%s: order %d boot %s %v, want order %d", n, got.Order, got.BootID, got.NotChecked, order)
+				}
+			}
+			// the next pass: alpha (0, written this boot) is oldest, then charlie, bravo
+			p.env.PassTime = 0
+			p.round = nil
+			p.failPut = nil
+			p.run()
+			eq(t, "order", p.order, []string{"alpha", "charlie", "bravo"})
+		})
 	}
-	p.run()
-	eq(t, "alpha, from another boot, is first, then the oldest by order", p.order, []string{"alpha", "charlie", "bravo"})
-	for n, order := range map[string]int64{"alpha": 0, "bravo": 900, "charlie": 800} {
-		got, _ := p.admin(n)
-		if got.Order != order || got.BootID != bootB || !slices.Equal(got.NotChecked, []string{CodePolicyDeadline}) {
-			t.Errorf("%s: order %d boot %s %v, want order %d", n, got.Order, got.BootID, got.NotChecked, order)
-		}
-	}
-	// the next pass: alpha (0, written this boot) is oldest, then charlie, bravo
-	p.env.PassTime = 0
-	p.round = nil
-	p.run()
-	eq(t, "order", p.order, []string{"alpha", "charlie", "bravo"})
 
 	// a part from another boot counts as older than any of this boot's
 	q := newPassT(t, "x1", "x2")

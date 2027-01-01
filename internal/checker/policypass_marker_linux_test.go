@@ -5,6 +5,7 @@ package checker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -255,23 +256,37 @@ func TestPassHardEndIsSetByRun(t *testing.T) {
 // A pairing that is locked when the pass's time runs out is waited for under
 // the late end, and its result is written as it was worked out, not as a
 // deadline.
+//
+// The pass's time is on the real clock, so it must hold all the pass's work
+// but the locked pairing's wait, on a loaded machine too: with 50 ms, two
+// package rounds that took longer made every part a deadline. The lock is
+// let go at the first wait under the late end (a wait whose context ends
+// after the pass's own end), not at a time guessed from the start.
 func TestPassLockedPairingIsWrittenInTheLateWaitWithItsOwnResult(t *testing.T) {
-	p := newPassT(t, "alpha", "bravo")
-	p.env.PassTime = 50 * time.Millisecond
-	p.env.LateTime = 5 * time.Second
-	rel := p.hold("alpha")
-	start := time.Now()
-	p.onWait = func() {
-		if time.Since(start) > 150*time.Millisecond && rel != nil {
-			rel()
-			rel = nil
-		}
-	}
-	sum := p.run()
-	eq(t, "written (the free one first)", sum.Written, []string{"bravo", "alpha"})
-	eq(t, "no deadline", sum.Deadline, nil)
-	if got, _ := p.admin("alpha"); got.Result != ResultClear {
-		t.Errorf("%+v", got)
+	for _, slow := range []time.Duration{0, 200 * time.Millisecond} {
+		t.Run(fmt.Sprintf("rounds taking %v", slow), func(t *testing.T) {
+			p := newPassT(t, "alpha", "bravo")
+			p.env.PassTime = time.Second
+			p.env.LateTime = 30 * time.Second
+			p.onRound = func(int) { time.Sleep(slow) }
+			rel := p.hold("alpha")
+			var late atomic.Bool
+			p.onWaitCtx = func(ctx context.Context) {
+				if d, ok := ctx.Deadline(); ok && d.After(p.env.hardEnd.Add(-p.env.LateTime+time.Millisecond)) {
+					late.Store(true)
+					rel()
+				}
+			}
+			sum := p.run()
+			if !late.Load() {
+				t.Error("the lock was never waited for under the late end")
+			}
+			eq(t, "written (the free one first)", sum.Written, []string{"bravo", "alpha"})
+			eq(t, "no deadline", sum.Deadline, nil)
+			if got, _ := p.admin("alpha"); got.Result != ResultClear {
+				t.Errorf("%+v", got)
+			}
+		})
 	}
 }
 
