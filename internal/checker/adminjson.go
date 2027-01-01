@@ -10,7 +10,7 @@ package checker
 //
 //	{"v":1,"made":<unix seconds>,"result":"clear"|"admin"|"not_checked",
 //	 "policy":{"made":..,"result":..,"admin":[..],"not_checked":[..],"reported":[..],
-//	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>","groupsrc":"<sha-256>",
+//	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>","groupsrc":"<sha-256>","build":"<text>",
 //	           "files":[{"path":"/..","digest":"<sha-256>","link":"<target>"},..]},
 //	 "parts":{"groups":{..},"kubernetes":{..},"pam":{..},"snapd":{..},"sudo":{..}}}
 //
@@ -20,10 +20,11 @@ package checker
 // findings of the other checks, each with the shape of a part's first five
 // keys. The top-level "result" is the merge of all six.
 //
-// The policy part's "result", "admin" and "not_checked" also carry the
-// member's service-manager subject's result (§11.4, "Who asks"), which is
-// not built, so today it comes in through the code external:policycheck. The
-// subgid scan's verdict (§11.4) has a field of its own, "subgid_scan"
+// The policy part's "result", "admin" and "not_checked" are the policy
+// check's own. The member's service-manager subject is the checker oneshot's,
+// asked at each run's request (§11.4, "C7h"), and the run helper's
+// external:policycheck hold is not written here. The policy part is clear
+// only where PkgRound.Apply's decideClear says so. The subgid scan's verdict (§11.4) has a field of its own, "subgid_scan"
 // (AdminScan; chosen, not in the spec), bound to the digests of /etc/subgid
 // and nsswitch.conf it was read under.
 //
@@ -56,6 +57,7 @@ const (
 	maxAdminFiles   = 2048    // entries of policy.files
 	maxAdminCodes   = 256     // codes in one list
 	maxAdminPathLen = 4096    // a path or a link's target (PATH_MAX)
+	maxBuildLen     = 128     // bytes of the agent's build
 )
 
 // ErrBadAdmin is any admin.json that is not exactly the format.
@@ -135,7 +137,72 @@ func RulesFrom(v polkitscan.Verdict, r polkitscan.Reason) AdminRules {
 			return AdminRules{Verdict: string(v), Reason: string(r)}
 		}
 	}
-	return AdminRules{Verdict: RulesUndecided, Reason: string(polkitscan.ReasonRead)}
+	return AdminRules{Verdict: RulesUndecided, Reason: string(polkitscan.ReasonInternal)}
+}
+
+// Completed says whether the scan of the rules ran to its end over the files
+// it was given, so that its verdict, whatever it is, is the scan's own answer
+// and stands in a clear part (§11.4: "found" and "undecided" are the exact
+// group rule's to handle, and the files that can reach the process are
+// refused beside it, by CodePolicyRuleReachesProcess). A scan that was not
+// completed is one that was not read, has no digest, whose files changed, that
+// was canceled or never set (the reasons "external:..."), or that failed
+// itself (polkitscan:internal). A scan that ran but met a folder or file it
+// could not read or trust (polkitscan:read, :untrusted and the like) is
+// completed: it says so as its verdict, and the same file is a rules file that
+// can reach the process (CodePolicyRuleReachesProcess), which is refused beside
+// it. "none" is always completed.
+func (r AdminRules) Completed() bool {
+	switch r.Verdict {
+	case RulesNone:
+		return true
+	case RulesFound, RulesUndecided:
+		return strings.HasPrefix(r.Reason, "polkitscan:") &&
+			r.Reason != string(polkitscan.ReasonInternal)
+	}
+	return false
+}
+
+// The closed list of verdict and reason pairs a clear part may hold
+// (AdminRules.StandsInClear). The recorded "none" carries no reason (RulesFrom
+// drops the scan's "clear", "own_file", "not_loaded" and a listed file's
+// reason); "found" is one of the two grants the scan proves; "undecided" is
+// only a reason about the content of a file that was read in full and did not
+// fit the grammar. Every other reason of the scan is about a file or folder
+// that was not read or trusted (and is refused beside it by
+// CodePolicyRuleReachesProcess), about the scan itself, or about reach alone,
+// and is not on the list. A new reason is refused until someone adds it here.
+var (
+	clearFoundReasons = []string{
+		string(polkitscan.ReasonAbsence), string(polkitscan.ReasonEarlyReturn),
+	}
+	clearUndecidedReasons = []string{
+		string(polkitscan.ReasonParse), string(polkitscan.ReasonUnterminated), string(polkitscan.ReasonTemplate),
+		string(polkitscan.ReasonRegex), string(polkitscan.ReasonEscape), string(polkitscan.ReasonHTMLComment),
+		string(polkitscan.ReasonUnicode), string(polkitscan.ReasonUnknownToken), string(polkitscan.ReasonUnknownCall),
+		string(polkitscan.ReasonEval), string(polkitscan.ReasonAlias), string(polkitscan.ReasonLoop),
+		string(polkitscan.ReasonHelper), string(polkitscan.ReasonComputed), string(polkitscan.ReasonGroupName),
+		string(polkitscan.ReasonNegGroup), string(polkitscan.ReasonNonYesGroup), string(polkitscan.ReasonAdminGroup),
+		string(polkitscan.ReasonReturnLine), string(polkitscan.ReasonDeep),
+	}
+)
+
+// StandsInClear says whether the verdict and reason are a pair of the closed
+// list above, the only ones a clear part may hold: checked by Validate and by
+// decideClear. It is not Completed: Completed is wider on purpose, because the
+// base adds the reach code (with its file as the detail) for every completed
+// scan, and an untrusted, gone or unreadable file must keep its own code and
+// detail; such a scan is completed but never stands in a clear part.
+func (r AdminRules) StandsInClear() bool {
+	switch r.Verdict {
+	case RulesNone:
+		return r.Reason == ""
+	case RulesFound:
+		return slices.Contains(clearFoundReasons, r.Reason)
+	case RulesUndecided:
+		return slices.Contains(clearUndecidedReasons, r.Reason)
+	}
+	return false
 }
 
 // Undecided is the field for a verdict nobody can rely on, with the reason.
@@ -215,14 +282,19 @@ func (r AdminRules) valid() bool {
 // not-checked part may hold.
 type AdminPolicy struct {
 	AdminPart
-	D        string       `json:"d"`
-	M        string       `json:"m"`
-	Subgid   string       `json:"subgid"`
-	Nsswitch string       `json:"nsswitch"`
-	GroupSrc string       `json:"groupsrc"` // GroupSources.Digest
-	Files    []FileDigest `json:"files"`
-	Rules    AdminRules   `json:"rules"`
-	Scan     AdminScan    `json:"subgid_scan"`
+	D        string `json:"d"`
+	M        string `json:"m"`
+	Subgid   string `json:"subgid"`
+	Nsswitch string `json:"nsswitch"`
+	GroupSrc string `json:"groupsrc"` // GroupSources.Digest
+	// Build is the agent's own build, as `vettid-agent version` knows it
+	// (§11.4, "what each run's start compares": the agent's build; chosen
+	// layout, not in the spec). A clear part holds one; "" is a part
+	// written by something that did not know it.
+	Build string       `json:"build"`
+	Files []FileDigest `json:"files"`
+	Rules AdminRules   `json:"rules"`
+	Scan  AdminScan    `json:"subgid_scan"`
 	// Where and when the part was written (§11.4, "What an old clear stands
 	// for"; chosen; not in the spec's format): the boot's id, the time of the
 	// writing in CLOCK_BOOTTIME (nanoseconds), and the time of the last part
@@ -240,6 +312,27 @@ type AdminPolicy struct {
 	// it). It is left out when empty.
 	Detail string `json:"detail,omitempty"`
 }
+
+// The codes of a part that is not clear for a reason no other code names
+// (chosen; not in the spec, which has the part "not checked" and no code for
+// these).
+const (
+	// CodePolicyRules: the scan of polkit's rules was not completed (not read,
+	// no D or M, what it read changed, canceled, or failed itself;
+	// AdminRules.Completed).
+	CodePolicyRules = "policycheck:rules"
+	// CodePolicyScan: the subgid scan is not clean.
+	CodePolicyScan = "policycheck:scan"
+	// CodePolicyDigests: the group sources' digest is missing (a missing D or M
+	// is the rules verdict's, a missing subgid or nsswitch digest the scan's).
+	CodePolicyDigests = "policycheck:digests"
+	// CodePolicyStamp: the boot's id or the time could not be read when the
+	// part was written, so it has no stamp a run start can compare.
+	CodePolicyStamp = "policycheck:stamp"
+	// CodePolicyBuild: the agent's build is not recorded (the part's "build"
+	// is empty or not one the format takes).
+	CodePolicyBuild = "policycheck:build"
+)
 
 // CodePolicyRuleReachesProcess is the policy part's code for a rules file
 // that can reach the process (the checker oneshot's is
@@ -431,6 +524,20 @@ func (p AdminPart) valid() bool {
 	return len(p.NotChecked) > 0
 }
 
+// validBuild says whether b is a build the format takes: not empty, at most
+// maxBuildLen bytes, printable ASCII only (a space is allowed).
+func validBuild(b string) bool {
+	if b == "" || len(b) > maxBuildLen {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] < 0x20 || b[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 func plainText(s string) bool {
 	if len(s) > maxAdminPathLen || !utf8.ValidString(s) {
 		return false
@@ -465,13 +572,23 @@ func (f AdminFile) Validate() error {
 			return bad()
 		}
 	}
+	// The agent's build is recorded in a clear part; where there is one it is
+	// a build the format takes.
+	if f.Policy.Build != "" && !validBuild(f.Policy.Build) || f.Policy.Result == ResultClear && f.Policy.Build == "" {
+		return bad()
+	}
 	if !f.Policy.Rules.valid() || f.Policy.Rules.Verdict != RulesUndecided && (f.Policy.D == "" || f.Policy.M == "") {
 		return bad()
 	}
 	// The scan's verdict is bound to the two digests it was read under, and
 	// a policy that says clear says it only over a clean scan.
 	if !f.Policy.Scan.valid() || f.Policy.Scan.Verdict != ScanUndecided && (f.Policy.Subgid == "" || f.Policy.Nsswitch == "") ||
-		f.Policy.Result == ResultClear && f.Policy.Scan.Verdict != ScanClean {
+		f.Policy.Result == ResultClear && (f.Policy.Scan.Verdict != ScanClean || !f.Policy.Rules.StandsInClear()) {
+		return bad()
+	}
+	// A clear part is written with both stamps: the run start decides by the
+	// boot's id whether M is compared (§11.4).
+	if f.Policy.Result == ResultClear && (f.Policy.BootID == "" || f.Policy.Written <= 0) {
 		return bad()
 	}
 	if f.Policy.BootID != "" && !bootIDRE.MatchString(f.Policy.BootID) || f.Policy.Written < 0 || f.Policy.Order < 0 {

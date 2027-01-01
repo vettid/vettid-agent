@@ -3,6 +3,8 @@ package checker
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -10,6 +12,12 @@ import (
 )
 
 const hexD = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// testBuild is the agent build the tests record.
+const testBuild = "test-build/0"
+
+// testBootID is the boot id the clear fixtures are stamped with.
+const testBootID = "11111111-1111-1111-1111-111111111111"
 
 func clearPart() AdminPart { return AdminPart{Made: 5, Result: ResultClear} }
 
@@ -209,8 +217,8 @@ func TestAdminRulesRoundTrip(t *testing.T) {
 		{polkitscan.None, polkitscan.ReasonOwnFile, AdminRules{Verdict: RulesNone}},
 		{polkitscan.Found, polkitscan.ReasonAbsence, AdminRules{Verdict: RulesFound, Reason: "polkitscan:absence_grant"}},
 		{polkitscan.Undecided, polkitscan.ReasonParse, AdminRules{Verdict: RulesUndecided, Reason: "polkitscan:parse"}},
-		{polkitscan.Verdict("odd"), polkitscan.ReasonClear, AdminRules{Verdict: RulesUndecided, Reason: "polkitscan:read"}},
-		{polkitscan.Found, polkitscan.Reason("text of a rule"), AdminRules{Verdict: RulesUndecided, Reason: "polkitscan:read"}},
+		{polkitscan.Verdict("odd"), polkitscan.ReasonClear, AdminRules{Verdict: RulesUndecided, Reason: "polkitscan:internal"}},
+		{polkitscan.Found, polkitscan.Reason("text of a rule"), AdminRules{Verdict: RulesUndecided, Reason: "polkitscan:internal"}},
 	} {
 		if got := RulesFrom(c.v, c.r); got != c.want {
 			t.Errorf("%v %v: %+v", c.v, c.r, got)
@@ -304,7 +312,9 @@ func TestAdminMergeRanking(t *testing.T) {
 		f := sampleAdmin()
 		f.Policy.AdminPart = part(ResultClear, nil, nil)
 		f.Policy.Reported = nil
-		f.Policy.Scan = AdminScan{Verdict: ScanClean} // a clear policy part says it over a clean scan
+		f.Policy.Scan = AdminScan{Verdict: ScanClean}                              // a clear policy part says it over a clean scan,
+		f.Policy.Rules, f.Policy.Build = AdminRules{Verdict: RulesNone}, testBuild // rules that matter to none, and a build
+		f.Policy.BootID, f.Policy.Written = testBootID, 1                          // and the stamps
 		f.Parts = AdminParts{Groups: clr, Kubernetes: clr, Pam: clr, Snapd: c.a, Sudo: c.b}
 		if got := f.Merge(); got != c.want {
 			t.Errorf("%s: %s", name, got)
@@ -494,5 +504,173 @@ func TestAdminPolicyDetailPkgLocked(t *testing.T) {
 		Scan: AdminScan{Verdict: ScanClean}, Detail: "/var/lib/dpkg/lock"}
 	if _, err := clear.Marshal(); err == nil {
 		t.Error("a lock file in a clear part")
+	}
+}
+
+// The build of the policy part: a clear part holds one; where there is one it
+// is printable ASCII of at most maxBuildLen bytes, in any part.
+func TestAdminBuildRules(t *testing.T) {
+	for name, c := range map[string]struct {
+		build string
+		clear bool
+		ok    bool
+	}{
+		"clear with a build":        {"v1.2.3/abc", true, true},
+		"clear with spaces":         {"v 1/a b", true, true},
+		"clear at the limit":        {strings.Repeat("x", maxBuildLen), true, true},
+		"clear over the limit":      {strings.Repeat("x", maxBuildLen+1), true, false},
+		"clear with no build":       {"", true, false},
+		"clear with a newline":      {"v1\nx", true, false},
+		"clear with a tab":          {"v1\tx", true, false},
+		"clear with a DEL":          {"v1\x7fx", true, false},
+		"clear with a non-ASCII":    {"v1/é", true, false},
+		"not clear with no build":   {"", false, true},
+		"not clear with a build":    {"v1/abc", false, true},
+		"not clear, a bad build":    {"v1\n", false, false},
+		"not clear over the limit":  {strings.Repeat("x", maxBuildLen+1), false, false},
+		"not clear with a non-UTF8": {"v1\xff", false, false},
+	} {
+		f := allClear(AdminScan{Verdict: ScanClean})
+		if !c.clear {
+			f.Policy.AdminPart = AdminPart{Made: 9, Result: ResultNotChecked, NotChecked: []string{CodePolicyBuild}}
+			f.Result = ResultNotChecked
+		}
+		f.Policy.Build = c.build
+		b, err := f.Marshal()
+		if (err == nil) != c.ok {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if err == nil {
+			if got, err := ParseAdmin(b); err != nil || got.Policy.Build != c.build {
+				t.Errorf("%s: read back %v", name, err)
+			}
+		}
+	}
+	// "build" is a field of its own, in the canonical form
+	b := mustMarshal(t, allClear(AdminScan{Verdict: ScanClean}))
+	if !strings.Contains(string(b), `"groupsrc":"`+hexD+`","build":"`+testBuild+`","files":`) {
+		t.Errorf("%s", b)
+	}
+	// a file with the field missing, or in another case, is refused
+	for name, s := range map[string]string{
+		"missing":     strings.Replace(string(b), `"build":"`+testBuild+`",`, ``, 1),
+		"capitalized": strings.Replace(string(b), `"build"`, `"Build"`, 1),
+		"repeated":    strings.Replace(string(b), `"build":"`+testBuild+`",`, `"build":"`+testBuild+`","build":"`+testBuild+`",`, 1),
+	} {
+		if _, err := ParseAdmin([]byte(s)); err == nil {
+			t.Errorf("%s: read", name)
+		}
+	}
+}
+
+var rulesFoundSample = AdminRules{Verdict: RulesFound, Reason: "polkitscan:absence_grant"}
+
+// Completed and StandsInClear are two questions. Completed is whether the
+// scan ran to its end (the base adds the reach code, with its file, for every
+// completed scan); StandsInClear is the closed list of pairs a clear part may
+// hold. The first is wider on purpose: an untrusted file is completed and
+// never stands in a clear part.
+func TestAdminRulesCompletedAndStandsInClear(t *testing.T) {
+	for name, c := range map[string]struct {
+		r            AdminRules
+		done, stands bool
+	}{
+		"none":                    {AdminRules{Verdict: RulesNone}, true, true},
+		"none with a reason":      {AdminRules{Verdict: RulesNone, Reason: "polkitscan:clear"}, true, false},
+		"found, absence grant":    {AdminRules{Verdict: RulesFound, Reason: "polkitscan:absence_grant"}, true, true},
+		"found, early return":     {AdminRules{Verdict: RulesFound, Reason: "polkitscan:early_return"}, true, true},
+		"found, clear":            {AdminRules{Verdict: RulesFound, Reason: "polkitscan:clear"}, true, false},
+		"found, parse":            {AdminRules{Verdict: RulesFound, Reason: "polkitscan:parse"}, true, false},
+		"undecided, parse":        {UndecidedRules("polkitscan:parse"), true, true},
+		"undecided, neg_group":    {UndecidedRules("polkitscan:neg_group"), true, true},
+		"undecided, untrusted":    {UndecidedRules("polkitscan:untrusted"), true, false},
+		"undecided, gone":         {UndecidedRules("polkitscan:gone"), true, false},
+		"undecided, read":         {UndecidedRules("polkitscan:read"), true, false},
+		"undecided, encoding":     {UndecidedRules("polkitscan:encoding"), true, false},
+		"undecided, hidden_name":  {UndecidedRules("polkitscan:hidden_name"), true, false},
+		"undecided, a new reason": {UndecidedRules("polkitscan:brand_new"), true, false},
+		"undecided, internal":     {UndecidedRules("polkitscan:internal"), false, false},
+		"not read":                {UndecidedRules(RulesReasonUnset), false, false},
+		"no digest":               {UndecidedRules(RulesReasonNoDigest), false, false},
+		"changed":                 {UndecidedRules(RulesReasonChanged), false, false},
+		"canceled":                {UndecidedRules(RulesReasonCanceled), false, false},
+		"unrecordable":            {UndecidedRules(RulesReasonUnrecordable), false, false},
+		"found, with an external": {AdminRules{Verdict: RulesFound, Reason: "external:x"}, false, false},
+		"no verdict":              {AdminRules{}, false, false},
+	} {
+		if got := c.r.Completed(); got != c.done {
+			t.Errorf("%s: Completed %v", name, got)
+		}
+		if got := c.r.StandsInClear(); got != c.stands {
+			t.Errorf("%s: StandsInClear %v", name, got)
+		}
+		f := allClear(AdminScan{Verdict: ScanClean})
+		f.Policy.Rules = c.r
+		if _, err := f.Marshal(); (err == nil) != c.stands {
+			t.Errorf("%s: a clear part over it: %v", name, err)
+		}
+	}
+}
+
+// Every reason the scan of the rules has is sorted: on the closed list of a
+// clear part or not. The reasons are read from the scan's own source, so a new
+// one is refused (and this test fails) until someone decides which it is.
+func TestEveryScanReasonIsSortedForClear(t *testing.T) {
+	src, err := os.ReadFile("../polkitscan/scan.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onList := map[string]bool{}
+	for _, r := range clearFoundReasons {
+		onList[r] = true
+	}
+	for _, r := range clearUndecidedReasons {
+		onList[r] = true
+	}
+	// none's reasons, which the record drops; reach-only reasons; and every
+	// reason about a file or folder that was not read or trusted, about the
+	// scan itself, or a file's bytes rather than its rules
+	notOnList := map[string]bool{
+		"polkitscan:clear": true, "polkitscan:own_file": true, "polkitscan:not_loaded": true,
+		"polkitscan:gone": true, "polkitscan:untrusted": true, "polkitscan:too_large": true,
+		"polkitscan:too_many": true, "polkitscan:not_regular": true, "polkitscan:symlink": true,
+		"polkitscan:read": true, "polkitscan:internal": true, "polkitscan:hidden_name": true,
+		"polkitscan:encoding": true, "polkitscan:system_unit": true, "polkitscan:no_new_privileges": true,
+	}
+	seen := 0
+	for _, m := range regexp.MustCompile(`Reason[A-Za-z]*\s+Reason = "(polkitscan:[a-z_]+)"`).FindAllStringSubmatch(string(src), -1) {
+		seen++
+		r := m[1]
+		if onList[r] == notOnList[r] {
+			t.Errorf("%s: on the list %v and on the excluded list %v; it must be on exactly one", r, onList[r], notOnList[r])
+		}
+	}
+	if seen < 30 || seen != len(onList)+len(notOnList) {
+		t.Errorf("%d reasons in the scan, %d on the two lists", seen, len(onList)+len(notOnList))
+	}
+}
+
+// A clear part holds both stamps and every digest, the group sources' among
+// them.
+func TestAdminClearNeedsStampsAndDigests(t *testing.T) {
+	for name, mut := range map[string]func(*AdminPolicy){
+		"no boot id":           func(p *AdminPolicy) { p.BootID = "" },
+		"no written time":      func(p *AdminPolicy) { p.Written = 0 },
+		"no group sources":     func(p *AdminPolicy) { p.GroupSrc = "" },
+		"no D":                 func(p *AdminPolicy) { p.D = "" },
+		"no M":                 func(p *AdminPolicy) { p.M = "" },
+		"no subgid digest":     func(p *AdminPolicy) { p.Subgid = "" },
+		"no nsswitch digest":   func(p *AdminPolicy) { p.Nsswitch = "" },
+		"a scan that overlaps": func(p *AdminPolicy) { p.Scan = AdminScan{Verdict: ScanOverlap, Reason: ScanReasonOverlap} },
+	} {
+		f := allClear(AdminScan{Verdict: ScanClean})
+		mut(&f.Policy)
+		if _, err := f.Marshal(); err == nil {
+			t.Errorf("%s: a clear part written", name)
+		}
+	}
+	if _, err := allClear(AdminScan{Verdict: ScanClean}).Marshal(); err != nil {
+		t.Fatal(err)
 	}
 }

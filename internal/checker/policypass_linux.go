@@ -61,6 +61,7 @@ type PassEnv struct {
 	Member       func(n string) (uint32, error)                     // the member's uid from service.json
 	Base         func(p *Pairing) func(context.Context) AdminPolicy // a pairing's own parts of one check
 	Round        func(ctx context.Context) *PkgRound                // one reading of the package records
+	Build        string                                             // the agent's own build (§11.4), put in the parts that come through Apply (see decideClear)
 	Boot         func() (string, error)
 	BootNow      func() (int64, error)
 	Wall         func() time.Time
@@ -109,6 +110,16 @@ type PassEnv struct {
 	// (their group could not be resolved), kept open to the end of the pass,
 	// so that an admin.json that can't be marked is removed (§11.4).
 	skippedFD map[string]int
+}
+
+// base is a pairing's own parts of one check, with the agent's build in them.
+func (e *PassEnv) base(p *Pairing) func(context.Context) AdminPolicy {
+	b := e.Base(p)
+	return func(ctx context.Context) AdminPolicy {
+		a := b(ctx)
+		a.Build = e.Build
+		return a
+	}
 }
 
 func (e *PassEnv) passTime() time.Duration { return orDur(e.PassTime, PolicyPassDeadline) }
@@ -667,7 +678,7 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 		if p.ConfigErr != nil {
 			continue
 		}
-		base := e.Base(p)
+		base := e.base(p)
 		a[p.Name] = RunCheck(ctx, func(c context.Context) AdminPolicy { return roundA.Apply(c, base(c)) })
 	}
 	var roundB *PkgRound
@@ -703,14 +714,14 @@ func (e *PassEnv) sweep(ctx, root context.Context, ps []*Pairing, sum *PassSumma
 		case roundB.Whole():
 			// the second look found the package check as a whole not made
 			// (the lock held): that is the result, not a change between the two
-			base := e.Base(p)
+			base := e.base(p)
 			b := RunCheck(ctx, func(c context.Context) AdminPolicy { return roundB.Apply(c, base(c)) })
 			var ok bool
 			if g, ok = SettledPolicy(b); !ok {
 				g = NotCheckedAgreed(CodePolicyDeadline)
 			}
 		default:
-			base := e.Base(p)
+			base := e.base(p)
 			b := RunCheck(ctx, func(c context.Context) AdminPolicy { return roundB.Apply(c, base(c)) })
 			g, _ = AgreePolicy(a[p.Name], b)
 		}

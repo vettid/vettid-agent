@@ -68,6 +68,7 @@ func newPassT(t *testing.T, names ...string) *passT {
 	}
 	owner := uint32(os.Geteuid())
 	p.env = &PassEnv{
+		Build:        testBuild,
 		State:        &PassState{Chain: Chain{Start: root, Rel: []string{"state"}, Owner: owner}},
 		Root:         Chain{Start: root, Rel: []string{"etc"}, Owner: owner},
 		PairingChain: func(n string) Chain { return Chain{Start: root, Rel: []string{"etc", n}, Owner: owner} },
@@ -304,7 +305,7 @@ func TestPassWholeRoundHasNoSecondRound(t *testing.T) {
 	p.env.Base = func(pr *Pairing) func(context.Context) AdminPolicy { // as production's: never clear
 		return func(ctx context.Context) AdminPolicy {
 			q := base(pr)(ctx)
-			q.Result, q.NotChecked = ResultNotChecked, []string{CodePolicyCheck}
+			q.Result, q.NotChecked = ResultNotChecked, []string{CodePolicyReadChanged}
 			return q
 		}
 	}
@@ -655,7 +656,7 @@ func TestPassNothingCanBeWritten(t *testing.T) {
 		p.env.Base = func(pr *Pairing) func(context.Context) AdminPolicy {
 			return func(ctx context.Context) AdminPolicy {
 				q := base(pr)(ctx)
-				q.Result, q.NotChecked = ResultNotChecked, []string{CodePolicyCheck}
+				q.Result, q.NotChecked = ResultNotChecked, []string{CodePolicyReadChanged}
 				return q
 			}
 		}
@@ -1158,7 +1159,7 @@ func TestPassSecondRoundWholeIsItsOwnResult(t *testing.T) {
 	p.env.Base = func(pr *Pairing) func(context.Context) AdminPolicy {
 		return func(ctx context.Context) AdminPolicy {
 			q := base(pr)(ctx)
-			q.Result, q.NotChecked = ResultNotChecked, []string{CodePolicyCheck}
+			q.Result, q.NotChecked = ResultNotChecked, []string{CodePolicyReadChanged}
 			return q
 		}
 	}
@@ -1516,5 +1517,22 @@ func TestPassTraceByRecordKind(t *testing.T) {
 				t.Errorf("this pass's start is not on disk when the first check begins: %+v %v", rec, recErr)
 			}
 		})
+	}
+}
+
+// A pass with no build to record (the empty PassEnv.Build) writes a part that
+// is not clear, with policycheck:build; with one, a clear part carrying it.
+func TestPassRecordsTheBuild(t *testing.T) {
+	p := newPassT(t, "alpha")
+	p.run()
+	if got, ok := p.admin("alpha"); !ok || got.Result != ResultClear || got.Build != testBuild {
+		t.Fatalf("%v %+v", ok, got)
+	}
+	q := newPassT(t, "alpha")
+	q.env.Build = ""
+	q.run()
+	got, ok := q.admin("alpha")
+	if !ok || got.Result != ResultNotChecked || !slices.Equal(got.NotChecked, []string{CodePolicyBuild}) || got.Build != "" {
+		t.Fatalf("%v %+v", ok, got)
 	}
 }

@@ -25,7 +25,7 @@ func TestPolicyDeadlineConstants(t *testing.T) {
 
 // Each new code is one the format takes, in the part's not-checked list.
 func TestPolicyCodesAreValid(t *testing.T) {
-	for _, code := range []string{CodePolicyDeadline, CodePolicyManagerUnbuilt, CodePolicyConfig} {
+	for _, code := range []string{CodePolicyDeadline, CodePolicyReadChanged, CodePolicyConfig} {
 		if !codeRE.MatchString(code) {
 			t.Fatalf("%q is not a code", code)
 		}
@@ -38,7 +38,7 @@ func TestPolicyCodesAreValid(t *testing.T) {
 			t.Fatalf("%s: %+v", code, f)
 		}
 	}
-	if CodePolicyDeadline != "policycheck:deadline" || CodePolicyManagerUnbuilt != "policycheck:manager_unbuilt" || CodePolicyConfig != "policycheck:config" {
+	if CodePolicyDeadline != "policycheck:deadline" || CodePolicyReadChanged != "policycheck:read_changed" || CodePolicyConfig != "policycheck:config" {
 		t.Fatal("the codes are spelled as the spec's")
 	}
 }
@@ -93,17 +93,16 @@ func clearParts() AdminParts {
 	return p
 }
 
-// managerUnbuilt is the policy part as the pass leaves it while the member's
-// service-manager subject is not built: every digest read, the code the one
-// reason.
-func managerUnbuilt() AdminPolicy {
+// readChangedPolicy is the policy part as the pass leaves it when what it
+// read changed while it ran: every digest read, the code the one reason.
+func readChangedPolicy() AdminPolicy {
 	p := clearPolicy(hexD)
-	p.Result, p.NotChecked = ResultNotChecked, []string{CodePolicyManagerUnbuilt}
+	p.Result, p.NotChecked = ResultNotChecked, []string{CodePolicyReadChanged}
 	return p
 }
 
-func TestManagerUnbuiltIsNeverClear(t *testing.T) {
-	f := AdminFile{V: 1, Made: 1, Parts: clearParts(), Policy: managerUnbuilt()}
+func TestReadChangedIsNeverClear(t *testing.T) {
+	f := AdminFile{V: 1, Made: 1, Parts: clearParts(), Policy: readChangedPolicy()}
 	if got := f.Canon().Merge(); got != ResultNotChecked {
 		t.Fatalf("every other part clear and the merge is %q", got)
 	}
@@ -115,7 +114,7 @@ func TestManagerUnbuiltIsNeverClear(t *testing.T) {
 
 // An older admin.json with a clear policy and clear parts does not lift it:
 // the part the pass writes is the one that counts.
-func TestManagerUnbuiltOverAnOlderClearFile(t *testing.T) {
+func TestReadChangedOverAnOlderClearFile(t *testing.T) {
 	e := newAdminEnv(t)
 	old := AdminFile{V: 1, Made: 5, Parts: clearParts(), Policy: clearPolicy(hexD)}
 	old.Result = old.Canon().Merge()
@@ -123,12 +122,12 @@ func TestManagerUnbuiltOverAnOlderClearFile(t *testing.T) {
 		t.Fatalf("the old file is meant to be clear: %q", old.Result)
 	}
 	e.put(old)
-	if _, err := e.w.WritePolicy(context.Background(), agreed(managerUnbuilt())); err != nil {
+	if _, err := e.w.WritePolicy(context.Background(), agreed(readChangedPolicy())); err != nil {
 		t.Fatal(err)
 	}
 	got := e.read()
 	if got.Result != ResultNotChecked || got.Merge() != ResultNotChecked || got.Policy.Result != ResultNotChecked ||
-		!slices.Equal(got.Policy.NotChecked, []string{CodePolicyManagerUnbuilt}) {
+		!slices.Equal(got.Policy.NotChecked, []string{CodePolicyReadChanged}) {
 		t.Fatalf("%+v", got)
 	}
 	// the other parts are carried forward as they were
@@ -140,7 +139,7 @@ func TestManagerUnbuiltOverAnOlderClearFile(t *testing.T) {
 // A foreign admin.json is not carried forward, so it can't lift anything:
 // every part reads "not checked" and so does the whole, even where the
 // foreign file says clear throughout.
-func TestManagerUnbuiltOverAForeignFile(t *testing.T) {
+func TestReadChangedOverAForeignFile(t *testing.T) {
 	clearFile := func() []byte {
 		f := AdminFile{V: 1, Made: 5, Parts: clearParts(), Policy: clearPolicy(hexD)}
 		f.Result = f.Canon().Merge()
@@ -227,7 +226,7 @@ func TestManagerUnbuiltOverAForeignFile(t *testing.T) {
 			if _, found, err := e.w.Read(); err != nil || found {
 				t.Fatalf("a foreign file is read as found=%v err=%v", found, err)
 			}
-			if _, err := e.w.WritePolicy(context.Background(), agreed(managerUnbuilt())); err != nil {
+			if _, err := e.w.WritePolicy(context.Background(), agreed(readChangedPolicy())); err != nil {
 				t.Fatal(err)
 			}
 			got := e.read()
@@ -294,7 +293,7 @@ func TestAgreePolicySealed(t *testing.T) {
 func TestPkgRoundEndedIsTheDeadline(t *testing.T) {
 	base := func() AdminPolicy {
 		p := clearPolicy(hexD)
-		p.Result, p.NotChecked = ResultNotChecked, []string{CodePolicyCheck}
+		p.Result, p.NotChecked = ResultNotChecked, []string{CodePolicyReadChanged}
 		return p
 	}
 	for name, r := range map[string]*PkgRound{

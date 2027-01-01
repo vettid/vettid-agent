@@ -105,7 +105,7 @@ func TestPassNoClearWhenTheMarkerAndTheRecordBothFail(t *testing.T) {
 		p.env.Base = func(pr *Pairing) func(context.Context) AdminPolicy {
 			return func(ctx context.Context) AdminPolicy {
 				q := base(pr)(ctx)
-				q.Result, q.NotChecked = ResultNotChecked, []string{CodePolicyCheck}
+				q.Result, q.NotChecked = ResultNotChecked, []string{CodePolicyReadChanged}
 				return q
 			}
 		}

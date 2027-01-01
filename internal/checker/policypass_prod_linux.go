@@ -13,11 +13,11 @@ import (
 
 // ProdPassEnv is the pass as production has it: the pairings under
 // /etc/vettid-agent, the record and markers under /var/lib/vettid-policycheck,
-// the package check of the system's manager, and each pairing's subgid scan
+// the package check of the system's manager, the agent's own build (build), and each pairing's subgid scan
 // of its member (made once for the pass's two checks, as the scanner keeps
 // its answer).
-func ProdPassEnv(logf func(format string, a ...any)) *PassEnv {
-	e, _ := prodPassEnv(logf)
+func ProdPassEnv(build string, logf func(format string, a ...any)) *PassEnv {
+	e, _ := prodPassEnv(build, logf)
 	return e
 }
 
@@ -50,7 +50,7 @@ func (s *scannerSet) For(p *Pairing) *SubgidScanner {
 	return sc
 }
 
-func prodPassEnv(logf func(format string, a ...any)) (*PassEnv, *scannerSet) {
+func prodPassEnv(build string, logf func(format string, a ...any)) (*PassEnv, *scannerSet) {
 	in := DefaultInputs()
 	pkg := NewPkgChecker()
 	helpers := HelperPrograms()
@@ -66,8 +66,9 @@ func prodPassEnv(logf func(format string, a ...any)) (*PassEnv, *scannerSet) {
 			return c.MemberUID, err
 		},
 		Base: func(p *Pairing) func(context.Context) AdminPolicy {
-			return UnbuiltPolicyScan(in, SubgidPath, NsswitchPath, polkitscan.OSSource{}, scanners.For(p))
+			return PolicyBaseScan(in, SubgidPath, NsswitchPath, polkitscan.OSSource{}, scanners.For(p))
 		},
+		Build:   build,
 		Round:   func(ctx context.Context) *PkgRound { return pkg.PackageRound(ctx, in, helpers) },
 		Boot:    BootID,
 		BootNow: Boottime,

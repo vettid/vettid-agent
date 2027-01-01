@@ -298,7 +298,7 @@ func TestPolicyScanStopsAtTheNextFile(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	src := &countSource{cancel: cancel}
-	p := UnbuiltPolicyScan(InputsUnder(polk), filepath.Join(root, "subgid"), filepath.Join(root, "nss"), src, nil)(ctx)
+	p := PolicyBaseScan(InputsUnder(polk), filepath.Join(root, "subgid"), filepath.Join(root, "nss"), src, nil)(ctx)
 	if src.reads != 1 {
 		t.Fatalf("%d files read after the cancel", src.reads)
 	}
@@ -309,7 +309,7 @@ func TestPolicyScanStopsAtTheNextFile(t *testing.T) {
 	pre, stop := context.WithCancel(context.Background())
 	stop()
 	src2 := &countSource{cancel: func() {}}
-	q := UnbuiltPolicyScan(InputsUnder(polk), filepath.Join(root, "subgid"), filepath.Join(root, "nss"), src2, nil)(pre)
+	q := PolicyBaseScan(InputsUnder(polk), filepath.Join(root, "subgid"), filepath.Join(root, "nss"), src2, nil)(pre)
 	if src2.reads != 0 || !slices.Equal(q.NotChecked, []string{CodePolicyDeadline}) {
 		t.Fatalf("%d %+v", src2.reads, q)
 	}
@@ -323,7 +323,7 @@ func TestPackagePolicyCanceledIsNotChecked(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	base := func(context.Context) AdminPolicy {
-		return AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}}}
+		return AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyReadChanged}}}
 	}
 	p := c.PackagePolicy(base, Inputs{}, []string{"/usr/lib/h"})(ctx)
 	if !reflect.DeepEqual(p, NotCheckedPolicy(CodePolicyDeadline)) {
@@ -568,7 +568,7 @@ func TestPolicyCheckReadsNothingAfterTheCancel(t *testing.T) {
 	policyClock = func() (int64, error) { reads++; return Boottime() }
 	defer func() { policyClock = old }()
 	run := func(ctx context.Context, src polkitscan.Source) AdminPolicy {
-		return UnbuiltPolicyScan(InputsUnder(polk), filepath.Join(root, "subgid"), filepath.Join(root, "nss"), src, nil)(ctx)
+		return PolicyBaseScan(InputsUnder(polk), filepath.Join(root, "subgid"), filepath.Join(root, "nss"), src, nil)(ctx)
 	}
 
 	// cancel while the rules are read
@@ -614,7 +614,7 @@ func TestScanRulesAroundCanceled(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	got := scanRulesAround(ctx, in, &countSource{cancel: func() {}}, d, m, func() int64 { t, _ := Boottime(); return t })
+	got, _ := scanRulesAround(ctx, in, &countSource{cancel: func() {}}, d, m, func() int64 { t, _ := Boottime(); return t })
 	if got != UndecidedRules(RulesReasonCanceled) {
 		t.Fatalf("%+v", got)
 	}
@@ -627,7 +627,7 @@ func TestNotCheckedPolicyReasons(t *testing.T) {
 		rules, scan string
 	}{
 		{CodePolicyDeadline, RulesReasonCanceled, ScanReasonCanceled},
-		{CodePolicyManagerUnbuilt, RulesReasonUnset, ScanReasonUnset},
+		{CodePolicyReadChanged, RulesReasonUnset, ScanReasonUnset},
 		{CodePolicyConfig, RulesReasonUnset, ScanReasonUnset},
 	} {
 		p := NotCheckedPolicy(c.code)

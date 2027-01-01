@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -102,14 +101,24 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 	if err != nil || f.Policy.Result == "" {
 		t.Fatalf("admin.json does not parse: %v", err)
 	}
-	// The codes of a pass that ran whole on a stock machine: the policy part
-	// is "not checked" only for the one reason this build gives (the polkit
-	// half is later), with no finding. A sandbox fault (an unreadable folder,
-	// a deadline, a lock, a missing package record) has a code of its own and
-	// must not pass for it.
-	if f.Policy.Result != checker.ResultNotChecked || len(f.Policy.Admin) != 0 || !slices.Equal(f.Policy.NotChecked, []string{checker.CodePolicyCheck}) {
-		t.Errorf("the policy part: result %q, admin %v, not checked %v; want not_checked with only %q", f.Policy.Result, f.Policy.Admin, f.Policy.NotChecked, checker.CodePolicyCheck)
+	// A pass that ran whole finds no administrator and records the build, and
+	// on the images measured the part is clear with the verdict of the stock
+	// rules the scan gives there (realPassRules): "none" where the stock
+	// rules.d files are all in the scan's whitelist, and "undecided" with
+	// polkitscan:parse on the desktops that ship 20-gnome-initial-setup.rules
+	// (the scan's group verdict, recorded as it is; the run start gives the
+	// exact group rule for it, §11.4). A sandbox fault (an unreadable folder, a
+	// deadline, a lock, a missing package record) has a code of its own and
+	// must not pass for either.
+	if len(f.Policy.Admin) != 0 || f.Policy.Build == "" || f.Policy.Result != checker.ResultClear || len(f.Policy.NotChecked) != 0 || f.Policy.Detail != "" {
+		t.Errorf("the policy part: result %q, admin %v, not checked %v, detail %q, rules %+v, build %q", f.Policy.Result, f.Policy.Admin, f.Policy.NotChecked, f.Policy.Detail, f.Policy.Rules, f.Policy.Build)
 	}
+	img := osImage(t)
+	want := expectedRules()
+	if f.Policy.Rules != want {
+		t.Errorf("%s: the rules verdict is %+v, want %+v", img, f.Policy.Rules, want)
+	}
+	t.Logf("%s: the policy part: result %q, rules %+v, scan %+v, codes %v, detail %q, build %q", img, f.Policy.Result, f.Policy.Rules, f.Policy.Scan, f.Policy.NotChecked, f.Policy.Detail, f.Policy.Build)
 	// the record has its end, and no marker is left
 	state := &checker.PassState{Chain: checker.StateChain()}
 	if rec, err := state.ReadRecord(); err != nil || !rec.Ended() {
@@ -124,4 +133,47 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 			t.Errorf("rpm's database file %s changed: %v", rpmFile, err)
 		}
 	}
+}
+
+// expectedRules is the verdict of the scan of the stock rules on this machine.
+// It depends on one file, measured with the scan on its own: on every image
+// where /usr/share/polkit-1/rules.d/20-gnome-initial-setup.rules is there
+// (Ubuntu 26.04 desktop and Fedora 44 on the lab's images) the scan completes
+// with "undecided", polkitscan:parse, and every other stock file is "none";
+// where it is not (Fedora 45, AlmaLinux 10, Debian 13, Ubuntu 24.04 on the
+// lab's images), the verdict is "none". A runner's image is not the lab's, so
+// the file's presence, not the image's name, decides.
+func expectedRules() checker.AdminRules {
+	if _, err := os.Lstat("/usr/share/polkit-1/rules.d/20-gnome-initial-setup.rules"); err == nil {
+		return checker.AdminRules{Verdict: checker.RulesUndecided, Reason: "polkitscan:parse"}
+	}
+	return checker.AdminRules{Verdict: checker.RulesNone}
+}
+
+// osImage is the ID and the major VERSION_ID of /etc/os-release, as
+// realPassRules names the images (for Ubuntu the version is "26.04").
+func osImage(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("/etc/os-release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id, ver string
+	for _, l := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(l, "=")
+		if !ok {
+			continue
+		}
+		v = strings.Trim(v, `"`)
+		switch k {
+		case "ID":
+			id = v
+		case "VERSION_ID":
+			ver = v
+		}
+	}
+	if id != "ubuntu" {
+		ver, _, _ = strings.Cut(ver, ".")
+	}
+	return id + "-" + ver
 }

@@ -37,7 +37,7 @@ func TestPolicyHasYes(t *testing.T) {
 }
 
 func stubBase(context.Context) AdminPolicy {
-	return AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}}, D: strings.Repeat("a", 64), M: strings.Repeat("d", 64), Subgid: strings.Repeat("b", 64), Nsswitch: strings.Repeat("c", 64), GroupSrc: strings.Repeat("e", 64)}
+	return AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked}, Rules: AdminRules{Verdict: RulesNone}, Scan: AdminScan{Verdict: ScanClean}, Build: testBuild, D: strings.Repeat("a", 64), M: strings.Repeat("d", 64), Subgid: strings.Repeat("b", 64), Nsswitch: strings.Repeat("c", 64), GroupSrc: strings.Repeat("e", 64)}
 }
 
 const actionsDir = "/usr/share/polkit-1/actions"
@@ -87,8 +87,8 @@ func TestPackagePolicyClean(t *testing.T) {
 	f := newFakeSys(t)
 	f.install("polkit", actionsDir+"/ok.policy", policyXML("ok.act", "no", "no", "yes"))
 	p := f.checker().PackagePolicy(stubBase, InputsUnder(""), HelperPrograms())(context.Background())
-	// Never clear: three parts of the policy check are not built.
-	if p.Result != ResultNotChecked || len(p.Admin) != 0 || len(p.Reported) != 0 || len(p.Files) != 1 || len(p.NotChecked) != 1 || p.NotChecked[0] != CodePolicyCheck {
+	// Everything is found as it should be: the part is clear (decideClear).
+	if p.Result != ResultClear || len(p.Admin) != 0 || len(p.Reported) != 0 || len(p.Files) != 1 || len(p.NotChecked) != 0 {
 		t.Fatalf("%+v", p)
 	}
 }
