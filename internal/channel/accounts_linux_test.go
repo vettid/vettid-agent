@@ -420,11 +420,14 @@ func TestCheckAccountsFilesIgnoresTheCallersGroups(t *testing.T) {
 	if err := os.WriteFile(gr, []byte(strings.Join(b.group, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := reasonOf(CheckAccountsFiles(n, goodCfg(), 990)); got == "" {
-		t.Error("a member in the connector's group passed")
+	if got := reasonOf(CheckAccountsFiles(n, goodCfg(), 990)); got != ReasonMemberInConnector {
+		t.Errorf("a member in the connector's group: %q", got)
 	}
+	// Databases that can't be read are an error of another kind than a
+	// refusal of the accounts.
 	passwdPath = dir + "/missing"
-	if err := CheckAccountsFiles(n, goodCfg(), 990); err == nil {
-		t.Error("unreadable databases passed")
+	var ae *AccountsError
+	if err := CheckAccountsFiles(n, goodCfg(), 990); err == nil || errors.As(err, &ae) {
+		t.Errorf("unreadable databases: %v", err)
 	}
 }

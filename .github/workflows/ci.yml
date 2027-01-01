@@ -576,9 +576,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -o pipefail
+          # The access list cases need setfacl; a skipped case fails the step.
+          command -v setfacl >/dev/null || sudo apt-get install -y acl
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/install-make.test" ./internal/install
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/install-make.test" -test.run '^(TestRootMakeLinux|TestRootLockInAnExistingFolder|TestRootPassEndsOverTheLockInstallMade|TestRootMaker)' -test.count=1 -test.v -test.timeout=900s | tee "$RUNNER_TEMP/install-make-root.txt"
-          for t in TestRootMakeLinuxMakesAndTakesAway TestRootMakeLinuxRollsBackAndLeavesWhatWasThere TestRootMakeLinuxExistingPairingFolderAndAccounts TestRootLockInAnExistingFolder TestRootPassEndsOverTheLockInstallMade TestRootMakerRefusesUnsafeFolders TestRootMakerCopiesTheProgram; do
+          for t in TestRootMakeLinuxMakesAndTakesAway TestRootMakeLinuxRollsBackAndLeavesWhatWasThere TestRootMakeLinuxExistingPairingFolderAndAccounts TestRootLockInAnExistingFolder TestRootPassEndsOverTheLockInstallMade TestRootMakerRefusesUnsafeFolders TestRootMakerCopiesTheProgram TestRootMakerCopiesTheRunningFileNotThePath TestRootMakerRefusesALinkToTheSameProgram TestRootMakerNeverReplacesAFileThatAppears TestRootMakerTakesAwayAfterAFailedStepAndNamesWhatIsLeft TestRootMakerConfigFoldersFollowTheReadersRule TestRootMakerRefusesAccessListsOnFolders TestRootMakerInstallLock TestRootMakerRemoveLock TestRootMakerAccountToolsAreReadBack TestRootMakeLinuxKeepsWhatFilesAreLeftAndNamesAHeldLock TestRootMakeLinuxWaitsForNoOne; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-make-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/install-make-root.txt"; then echo "::error::an install make root test skipped"; exit 1; fi
