@@ -81,18 +81,6 @@ var (
 	afterLocked func()
 )
 
-// toolStatus is an account tool that exited with a status other than success.
-type toolStatus struct {
-	prog string
-	code int
-}
-
-func (e *toolStatus) Error() string { return fmt.Sprintf("%s exited with status %d", e.prog, e.code) }
-
-// statusNameThere is the exit status of useradd and groupadd for a name that
-// is in use.
-const statusNameThere = 9
-
 func (r RealLinux) tool(paths []string) (string, error) {
 	for _, p := range paths {
 		st, ok, err := r.Stat(p, true)
@@ -140,7 +128,7 @@ func (r RealLinux) do(paths []string, ok []int, args ...string) error {
 			return nil
 		}
 	}
-	return &toolStatus{prog: path.Base(prog), code: code}
+	return fmt.Errorf("%s exited with status %d", path.Base(prog), code)
 }
 
 // passwdLine is the one line of /etc/passwd of name, as fields.
@@ -227,12 +215,9 @@ func (r RealLinux) namesThere(name string) (user, group bool, err error) {
 // group failed, and takes away what this call made, whatever the tool said:
 // a tool that ended late, or timed out, or failed in a script after it wrote
 // the files, leaves the account behind. A name that was there before the call
-// is not touched. The error is the tool's, with what could not be taken away.
+// is not touched, which is also the case of a name the tool found in use
+// (exit status 9). The error is the tool's, with what could not be taken away.
 func (r RealLinux) afterFailedAdd(name string, hadUser, hadGroup bool, cause error) error {
-	var ts *toolStatus
-	if errors.As(cause, &ts) && ts.code == statusNameThere {
-		return cause
-	}
 	user, group, err := r.namesThere(name)
 	if err != nil {
 		return &LeftError{Err: cause, Left: []string{name}}
