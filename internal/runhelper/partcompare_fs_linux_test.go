@@ -5,11 +5,15 @@ package runhelper
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/checker"
 )
@@ -286,8 +290,225 @@ func TestPartCompareCost(t *testing.T) {
 		start := time.Now()
 		code, _ = f.env.compare(context.Background())
 		d := time.Since(start)
+		// Every sample is a comparison that answered clear: a time taken
+		// by a comparison that stopped early says nothing.
+		if code != "" {
+			t.Fatalf("sample %d: %q, not clear (%v)", i, code, d)
+		}
 		total += d
 		worst = max(worst, d)
 	}
 	t.Logf("%d comparisons: mean %v, worst %v, last code %q, uid %s", n, total/n, worst, code, strconv.Itoa(int(uid)))
+}
+
+// subgidWorld makes the tree the member-uid tests read: two accounts with
+// a range each, and a part that says the scan saw both ranges.
+func subgidWorld(t *testing.T) *partFS {
+	t.Helper()
+	f := newPartFS(t)
+	putFile(t, filepath.Join(f.root, "etc/passwd"), "alice:x:1001:1001::/home/alice:/bin/sh\nbob:x:1002:1002::/home/bob:/bin/sh\n", 0o644)
+	putFile(t, filepath.Join(f.root, "etc/subgid"), "alice:100000:10\nbob:200000:10\n", 0o644)
+	ranges := checker.FormatRanges([]checker.SubRange{{Start: 100000, Count: 10}, {Start: 200000, Count: 10}})
+	f.writePart(func(p *checker.AdminPolicy) { p.Scan.Ranges = ranges })
+	return f
+}
+
+func (f *partFS) wantFor(member uint32, want string) {
+	f.t.Helper()
+	e := newPartEnv("work", member, f.build, f.pp)
+	if got, _ := e.compare(context.Background()); got != want {
+		f.t.Errorf("member %d: got %q, want %q", member, got, want)
+	}
+}
+
+// The member's own ranges are the ones judged against the local groups: a
+// local group in alice's range is an overlap for alice and not for bob, and
+// the other way round, and /etc/group read as empty or its parse error
+// swallowed would each let one through.
+func TestPartCompareSubgidIsTheMembers(t *testing.T) {
+	f := subgidWorld(t)
+	f.wantFor(1001, "")
+	f.wantFor(1002, "")
+	putFile(t, filepath.Join(f.root, "etc/group"), "root:x:0:\nsub:x:100005:\n", 0o644)
+	f.wantFor(1001, CodePartSubgidOverlap)
+	f.wantFor(1002, "")
+	putFile(t, filepath.Join(f.root, "etc/group"), "root:x:0:\nsub:x:200005:\n", 0o644)
+	f.wantFor(1001, "")
+	f.wantFor(1002, CodePartSubgidOverlap)
+	// A group line that does not parse is undecided, for either member.
+	putFile(t, filepath.Join(f.root, "etc/group"), "root:x:0:\nnot a group line\n", 0o644)
+	f.wantFor(1001, CodePartSubgidUndecided)
+	f.wantFor(1002, CodePartSubgidUndecided)
+	// A member with no line in /etc/subgid has no range to overlap: the
+	// part's ranges need not cover it.
+	putFile(t, filepath.Join(f.root, "etc/group"), "root:x:0:\nsub:x:100005:\n", 0o644)
+	putFile(t, filepath.Join(f.root, "etc/passwd"), "alice:x:1001:1001::/home/alice:/bin/sh\nbob:x:1002:1002::/home/bob:/bin/sh\ncarol:x:1003:1003::/h:/bin/sh\n", 0o644)
+	f.writePart(func(p *checker.AdminPolicy) {
+		p.Scan.Ranges = checker.FormatRanges([]checker.SubRange{{Start: 100000, Count: 10}, {Start: 200000, Count: 10}})
+	})
+	f.wantFor(1003, "")
+}
+
+// /etc/group is read as a regular file only: a link, a FIFO and a folder in
+// its place are undecided, and none is waited on.
+func TestPartCompareGroupFileMustBeRegular(t *testing.T) {
+	f := newPartFS(t)
+	grp := filepath.Join(f.root, "etc/group")
+	real := filepath.Join(f.root, "etc/group.real")
+	putFile(t, real, "root:x:0:\n", 0o644)
+	fifo := filepath.Join(f.root, "etc/group.fifo")
+	if err := unix.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(f.root, "etc/group.dir")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"link": real, "fifo": fifo, "folder": dir} {
+		if err := os.Remove(grp); err != nil {
+			t.Fatal(err)
+		}
+		if name == "link" {
+			if err := os.Symlink(target, grp); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.Rename(target, grp); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan string, 1)
+		go func() { c, _ := f.env.compare(context.Background()); done <- c }()
+		select {
+		case got := <-done:
+			if got != CodePartSubgidUndecided {
+				t.Errorf("%s: %q", name, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the read waited", name)
+		}
+	}
+}
+
+// The limit of /etc/group: a file of exactly the limit is read, one byte more
+// is not.
+func TestPartCompareGroupFileLimit(t *testing.T) {
+	f := newPartFS(t)
+	grp := filepath.Join(f.root, "etc/group")
+	comments := func(n int) string { // n bytes of comment lines of 64 bytes, and a last one to fit
+		var b strings.Builder
+		for b.Len()+64 <= n {
+			b.WriteString("#" + strings.Repeat("c", 62) + "\n")
+		}
+		if r := n - b.Len(); r > 0 {
+			b.WriteString(strings.Repeat("#", r-1) + "\n")
+		}
+		return b.String()
+	}
+	putFile(t, grp, comments(maxGroupFile), 0o644)
+	if fi, _ := os.Stat(grp); fi.Size() != maxGroupFile {
+		t.Fatalf("size %d", fi.Size())
+	}
+	f.want("")
+	putFile(t, grp, comments(maxGroupFile+1), 0o644)
+	f.want(CodePartSubgidUndecided)
+}
+
+// The part's group is the connector's: a part of another group is not
+// used.
+func TestPartCompareChecksThePartsGroup(t *testing.T) {
+	f := newPartFS(t)
+	f.want("")
+	gid := f.pp.GID
+	f.pp.GID = func() (uint32, error) { g, _ := gid(); return g + 1, nil }
+	f.env = newPartEnv("work", 1001, f.build, f.pp)
+	f.want(CodePartUnread)
+	f.pp.GID = func() (uint32, error) { return 0, errors.New("no such group") }
+	f.env = newPartEnv("work", 1001, f.build, f.pp)
+	f.want(CodePartUnread)
+}
+
+// A part replaced in its folder, and the folder replaced by another that
+// holds the same file, are each seen by the look at the path.
+func TestPartCompareSeesAReplacedFolder(t *testing.T) {
+	f := newPartFS(t)
+	h, err := f.env.openPart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	if !h.still() {
+		t.Fatal("not still there")
+	}
+	work := filepath.Join(f.root, "etc/vettid-agent/work")
+	next := work + ".next"
+	if err := os.Mkdir(next, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(next, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The same file, by a second name in the new folder: only the folder
+	// differs.
+	if err := os.Link(filepath.Join(work, checker.AdminName), filepath.Join(next, checker.AdminName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(work, work+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, work); err != nil {
+		t.Fatal(err)
+	}
+	if h.still() {
+		t.Error("a folder replaced by another with the same file is the one that was read")
+	}
+}
+
+// The path is checked as it stands: a link that replaces the folder is not
+// the folder that was read either.
+func TestPartCompareSeesAFolderLink(t *testing.T) {
+	f := newPartFS(t)
+	h, err := f.env.openPart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	work := filepath.Join(f.root, "etc/vettid-agent/work")
+	if err := os.Rename(work, work+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(work+".old", work); err != nil {
+		t.Fatal(err)
+	}
+	if h.still() {
+		t.Error("a link in the place of the folder is the folder that was read")
+	}
+}
+
+// A clock that can't be read gives no digest of nsswitch.conf (the part is
+// then "not checked"), and a clock that fails during the read ends its bound;
+// neither is a bound that never ends.
+func TestPartCompareDeadClock(t *testing.T) {
+	f := newPartFS(t)
+	f.want("")
+	f.pp.Clock = func() (int64, error) { return 0, errors.New("no clock") }
+	f.env = newPartEnv("work", 1001, f.build, f.pp)
+	if _, err := f.env.nsswitch(); err == nil {
+		t.Error("a digest was made with no clock")
+	}
+	calls := 0
+	f.pp.Clock = func() (int64, error) {
+		calls++
+		if calls > 1 {
+			return 0, errors.New("the clock went")
+		}
+		return 1000, nil
+	}
+	f.env = newPartEnv("work", 1001, f.build, f.pp)
+	if sum, err := f.env.nsswitch(); err == nil {
+		t.Errorf("the bound did not end: %q", sum)
+	}
+	// With the clock read by the comparison (the record's freshness uses the
+	// env's own), the answer is the undecided digest's.
+	f.pp.Clock = func() (int64, error) { return 0, errors.New("no clock") }
+	f.env = newPartEnv("work", 1001, f.build, f.pp)
+	f.want(CodePartSubgidNotChecked)
 }

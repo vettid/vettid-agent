@@ -138,3 +138,106 @@ func TestHasMarker(t *testing.T) {
 		t.Error("a missing state folder is a marker")
 	}
 }
+
+// StillAt compares the device as well as the inode: the same inode number on
+// another device is another file.
+func TestHeldFileStillAtComparesDeviceAndInode(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "f"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	h, err := ReadOwnedFileHeld(fd, "f", 10, uint32(os.Geteuid()), -1, 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if !h.StillAt(fd, "f") {
+		t.Fatal("the file is not still there")
+	}
+	dev, ino := h.dev, h.ino
+	h.dev = dev + 1
+	if h.StillAt(fd, "f") {
+		t.Error("the same inode on another device is the file that was read")
+	}
+	h.dev, h.ino = dev, ino+1
+	if h.StillAt(fd, "f") {
+		t.Error("another inode on the same device is the file that was read")
+	}
+}
+
+// The file's group is checked when one is asked for, and not when it is -1.
+func TestReadOwnedFileHeldChecksTheGroup(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "f")
+	if err := os.WriteFile(p, []byte("x"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(p, &st); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	owner := uint32(os.Geteuid())
+	for _, c := range []struct {
+		gid  int64
+		want bool
+	}{{int64(st.Gid), true}, {-1, true}, {int64(st.Gid) + 1, false}} {
+		h, err := ReadOwnedFileHeld(fd, "f", 10, owner, c.gid, 0o640)
+		if (err == nil) != c.want {
+			t.Errorf("gid %d: %v", c.gid, err)
+		}
+		if err == nil {
+			h.Close()
+		}
+	}
+}
+
+// The limit holds for what was read, not only for the size the file says: a
+// file of /proc says 0 and has more. Both readers refuse it.
+func TestReadLimitAfterTheRead(t *testing.T) {
+	fd, err := unix.Open("/proc", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Skip("no /proc:", err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstatat(fd, "self/status", &st, 0); err != nil || st.Size != 0 {
+		t.Skipf("/proc/self/status says a size (%v, %d)", err, st.Size)
+	}
+	if h, err := ReadOwnedFileHeld(fd, "self/status", 1<<16, st.Uid, -1, st.Mode&0o7777); err != nil || len(h.Data) < 20 {
+		t.Skipf("the file can't be read as a held file here: %v", err)
+	} else {
+		h.Close()
+	}
+	if h, err := ReadOwnedFileHeld(fd, "self/status", 10, st.Uid, -1, st.Mode&0o7777); err == nil {
+		h.Close()
+		t.Error("ReadOwnedFileHeld: a read past the limit was kept")
+	}
+	if _, err := ReadRegularBounded("/proc/self/status", 10); err == nil {
+		t.Error("ReadRegularBounded: a read past the limit was kept")
+	}
+	if b, err := ReadRegularBounded("/proc/self/status", 1<<16); err != nil || len(b) < 20 {
+		t.Errorf("a read within the limit: %d %v", len(b), err)
+	}
+}
