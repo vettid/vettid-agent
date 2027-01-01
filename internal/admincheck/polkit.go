@@ -9,6 +9,8 @@
 package admincheck
 
 import (
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -163,6 +165,7 @@ func Judge(actions map[string]Action, answers []Answer, c Conditions) []Verdict 
 		}
 		out = append(out, judge(actions, ans, c))
 	}
+	unkeep(actions, out, c)
 	lift(actions, out)
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Result != out[j].Result {
@@ -231,6 +234,70 @@ func judge(actions map[string]Action, ans Answer, c Conditions) Verdict {
 	v.Result, v.Reason = Nothing, "its default for "+ans.Kind.String()+" is "+string(def)
 	v.accepted = def == Yes
 	return v
+}
+
+// unkeep judges again a kept authorization (polkit.temporary_authorization_id)
+// on an action that refuses whatever its defaults (alwaysRefuses, the
+// ExecPathIf helpers among them). polkitd looks in its store of kept
+// authorizations before it follows `org.freedesktop.policykit.imply`, so a
+// kept one hides the yes that another action granted to the same subject
+// implies for it (AGENT-LINUX-RUNTIME §11.1, "Reported, not counted", the
+// exception). For each action that implies it, one level as polkitd follows
+// an implication:
+//   - granted to the same subject, of the same kind, with no temporary id: the
+//     kept one is judged as that yes, as if it had no temporary id;
+//   - not asked for that subject and kind, or answered with an error: it can't
+//     be told, and the kept one is not checked;
+//   - refused, or itself only kept: nothing, and the kept one stays reported.
+//
+// It runs before lift, on the first verdicts only, so that a refusal it makes
+// goes through lift's rules as any refusal does.
+func unkeep(actions map[string]Action, vs []Verdict, c Conditions) {
+	type key struct {
+		subject, action string
+		kind            Kind
+	}
+	at := map[key]int{}
+	for i, v := range vs {
+		at[key{v.Subject, v.Action, v.Kind}] = i
+	}
+	first := append([]Verdict(nil), vs...)
+	for i, v := range first {
+		a, known := actions[v.Action]
+		if !known || v.Err != "" || !v.Authorized || !v.Temporary {
+			continue
+		}
+		if _, refuses := alwaysRefuses(a); !refuses {
+			continue
+		}
+		var by, doubt string
+		for _, id := range slices.Sorted(maps.Keys(actions)) {
+			if !implies(actions[id], v.Action) {
+				continue
+			}
+			j, asked := at[key{v.Subject, id, v.Kind}]
+			switch {
+			case !asked || first[j].Err != "":
+				if doubt == "" {
+					doubt = id
+				}
+			case first[j].Authorized && !first[j].Temporary:
+				if by == "" {
+					by = id
+				}
+			}
+		}
+		switch {
+		case by != "":
+			ans := v.Answer
+			ans.Temporary = false
+			w := judge(actions, ans, c)
+			w.Reason = "a kept authorization, and implied by " + by + " granted without one: " + w.Reason
+			vs[i] = w
+		case doubt != "":
+			vs[i].Result, vs[i].Reason = NotChecked, "a kept authorization, and whether "+doubt+" (which implies it) is granted is not known"
+		}
+	}
 }
 
 // lift reports two kinds of refusal that follow from other answers
