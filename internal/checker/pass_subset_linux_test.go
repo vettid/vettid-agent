@@ -48,6 +48,12 @@ func (f fileFolder) Names() ([]string, error) {
 }
 
 func (f fileFolder) ReadFile(name string, max int) ([]byte, error) {
+	// As the real source: only a regular file is read, so a FIFO or a
+	// device among the rules (a test of the digest's odd entries) never
+	// blocks the scan, which every pass now makes before its questions.
+	if st, err := os.Stat(filepath.Join(f.dir, name)); err == nil && !st.Mode().IsRegular() {
+		return nil, polkitscan.ErrNotRegular
+	}
 	b, err := os.ReadFile(filepath.Join(f.dir, name))
 	if err != nil {
 		return nil, errors.Join(polkitscan.ErrAbsent, err)

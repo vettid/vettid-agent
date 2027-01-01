@@ -34,6 +34,15 @@ type Asker interface {
 	Ask(ctx context.Context, uid uint32) Answer
 }
 
+// KindAsker is an Asker that can ask one polkit question for each kind of
+// subject instead of each subject (AGENT-LINUX-RUNTIME §11.4 "One polkit
+// question for each kind of subject"). The pass says whether that is
+// allowed: only when its scan of polkit's rules found no rule that can
+// reach the process (point 3). An asker that is not one is asked by Ask.
+type KindAsker interface {
+	AskKinds(ctx context.Context, uid uint32, byKind bool) Answer
+}
+
 // NoBusAsker answers "not checked" with one fixed code, as part C1 did: no
 // bus question is made. It stays for builds and tests with no bus.
 type NoBusAsker struct{}

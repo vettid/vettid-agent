@@ -218,17 +218,36 @@ func Run(c Config) {
 			ans = notChecked(code)
 			break
 		}
+		// The scan of polkit's rules is made first, after the first reading
+		// and before the questions (AGENT-LINUX-RUNTIME §11.4 "One polkit
+		// question for each kind of subject", point 3): one question for each
+		// kind of subject is allowed only where no rule can reach the process.
+		// It gives both answers from one walk: the group verdict (the subset
+		// rule needs it) and whether a rule can reach the process. No time
+		// left counts as Undecided for the first, and as not allowed for the
+		// second; the pass says late below.
+		scanV, scanR, reach := p.scanRules(deadline)
 		left := deadline - p.now()
 		if p.clockErr != nil {
 			ans = notChecked(CodeNoClock)
 			break
 		}
 		if left <= 0 {
-			ans = notChecked(CodeLate) // no budget left to ask in
+			// No budget left to ask in. If what the scan read changed while it
+			// read, that is said, as when the budget ends during the
+			// questions: a rules file that never settles is "changed".
+			ans = notChecked(CodeLate)
+			if again, serr := p.snapshot(); p.clockErr == nil && serr == nil && again != snap {
+				ans = notChecked(CodeChanged)
+			}
 			break
 		}
 		actx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
-		ans = c.Asker.Ask(actx, uid)
+		if ka, ok := c.Asker.(KindAsker); ok {
+			ans = ka.AskKinds(actx, uid, reach.OK)
+		} else {
+			ans = c.Asker.Ask(actx, uid)
+		}
 		cancel()
 		// The scan of the groups the member holds (AGENT-LINUX-RUNTIME
 		// §11.5; AGENT-LINUX-CHECKER §3.2 step 3) decides a clear answer
@@ -250,16 +269,16 @@ func Run(c Config) {
 				// No time to scan in: never clear without the scan.
 				ans = notChecked(CodeLate)
 			default:
-				// The scan of polkit's rules runs here, after the first reading
-				// and before the second, so a rules change after it makes the
-				// answer not checked. It gives both answers from one walk: the
-				// group verdict (the subset rule needs it) and whether a rule
-				// can reach the process (AGENT-LINUX-RUNTIME §11.4). No time
-				// left counts as Undecided for the first: the exact rule, and
-				// as late below.
+				// The scan of polkit's rules was made before the questions,
+				// after the first reading and before the second, so a rules
+				// change after it makes the answer not checked; its group
+				// verdict (the subset rule needs it) and whether a rule can
+				// reach the process (AGENT-LINUX-RUNTIME §11.4) are used here.
+				// No time left counted as Undecided for the first: the exact
+				// rule, and as late below.
 				subset := false
 				ss, canSubset := c.Groups.(SubsetGroupScan)
-				v, r, reach := p.scanRules(deadline)
+				v, r := scanV, scanR
 				if canSubset {
 					subset = v == polkitscan.None
 					// Said once per pass, and again only when it changes.
