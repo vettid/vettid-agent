@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,6 +71,10 @@ func (f *fakeConn) setContact(t time.Time) {
 
 func (f *fakeConn) NewID() (string, error) { return envelope.NewULID(time.Now()) }
 
+// errQueued, from a fakeConn answer, makes the copy wait unsent until
+// its attempt ends, as one still in the connection's queue.
+var errQueued = errors.New("test: queued")
+
 func (f *fakeConn) RequestWithID(ctx context.Context, id, typ string, body json.RawMessage) (*vaultconn.Response, error) {
 	if typ != "agent.request" {
 		return nil, errors.New("unexpected type " + typ)
@@ -80,12 +85,19 @@ func (f *fakeConn) RequestWithID(ctx context.Context, id, typ string, body json.
 	ans := f.answer
 	f.mu.Unlock()
 	r, err := ans(n, id)
+	if err == errQueued {
+		// Never deposited: it waited in the connection's queue until its
+		// attempt ended.
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		return nil, err
 	}
 	if r == nil {
+		// Deposited, and no answer came: the connection marks it so.
 		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, fmt.Errorf("%w (%w)", ctx.Err(), vaultconn.ErrDeposited)
 	}
 	f.mu.Lock()
 	f.bodies = append(f.bodies, r.Body)
@@ -634,6 +646,141 @@ func TestRefusedOrStopped(t *testing.T) {
 		}
 		if n := len(e.conn.copies()); n != 1 {
 			t.Errorf("%v: %d copies", tc.err, n)
+		}
+	}
+}
+
+// TestRefusedAfterSendMayBeDone: refused after the request was sent (the
+// relay took it, or its deposit got no answer): still "refused" with no
+// request_id, but the text says it may already have been carried out. One
+// never deposited gets the plain refusal.
+func TestRefusedAfterSendMayBeDone(t *testing.T) {
+	unanswered := fmt.Errorf("could not send agent.request to the vault: timeout: %w", vaultconn.ErrUnanswered)
+	for _, tc := range []struct {
+		name  string
+		copy  func(int, string) (*vaultconn.Response, error)
+		maybe bool
+	}{
+		{"sent, then refused", func(int, string) (*vaultconn.Response, error) { return nil, vaultconn.ErrRefusedAfterSend }, true},
+		{"no answer, then refused", func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				return nil, unanswered
+			}
+			return nil, vaultconn.ErrRefused
+		}, true},
+		{"given, unanswered in its attempt, then refused", func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				return nil, nil // the fake waits until the attempt ends
+			}
+			return nil, vaultconn.ErrRefused
+		}, true},
+		{"never deposited", func(int, string) (*vaultconn.Response, error) { return nil, vaultconn.ErrRefused }, false},
+		{"queued past its attempt, then refused", func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				return nil, errQueued
+			}
+			return nil, vaultconn.ErrRefused
+		}, false},
+	} {
+		e := newEnv(t, tc.copy, func(o *Options) { o.Attempt = 50 * time.Millisecond })
+		_, err := e.c.Get(context.Background(), itemID, nil)
+		var re *Error
+		if !errors.As(err, &re) || re.Code != "refused" || re.RequestID != "" {
+			t.Fatalf("%s: %#v", tc.name, err)
+		}
+		want := vaultconn.TextRefused
+		if tc.maybe {
+			want += " " + TextMaybeDone
+		}
+		if re.Text != want {
+			t.Errorf("%s: text %q, want %q", tc.name, re.Text, want)
+		}
+	}
+}
+
+// TestRoundOpenIsUnreachableWithoutID: while the vault client reads for a
+// newer token after a refused one (VAULT-MESSAGING §8.6), the connection
+// answers ErrRoundOpen and nothing is deposited: the agent gets
+// vault_unreachable without a request_id, since nothing is in flight to
+// check later, and not refused.
+func TestRoundOpenIsUnreachableWithoutID(t *testing.T) {
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return nil, vaultconn.ErrRoundOpen }, nil)
+	_, err := e.c.Get(context.Background(), itemID, nil)
+	var re *Error
+	if !errors.As(err, &re) || re.Code != ErrUnreachable.Code || re.RequestID != "" || errors.Is(err, ErrRefused) {
+		t.Fatalf("Get: %#v", err)
+	}
+	if re.Text != vaultconn.TextRenewing {
+		t.Errorf("text %q, want %q", re.Text, vaultconn.TextRenewing)
+	}
+	// Ended at once: no other copy meets the round again, or goes out
+	// after the agent was told.
+	if n := len(e.conn.copies()); n != 1 {
+		t.Errorf("%d copies, want 1", n)
+	}
+}
+
+// TestRoundOpenAfterACopyMayBeTaken: the round is open, but an earlier
+// copy may have been taken (the connection marks the error so, a copy was
+// given and unanswered, or a deposit went unanswered): "refused" with the
+// sentence that it may have been carried out, and no request_id.
+func TestRoundOpenAfterACopyMayBeTaken(t *testing.T) {
+	marked := fmt.Errorf("%w (%w)", vaultconn.ErrRoundOpen, vaultconn.ErrDeposited)
+	unanswered := fmt.Errorf("could not send agent.request to the vault: timeout: %w", vaultconn.ErrUnanswered)
+	for _, tc := range []struct {
+		name string
+		copy func(int, string) (*vaultconn.Response, error)
+	}{
+		{"marked by the connection", func(int, string) (*vaultconn.Response, error) { return nil, marked }},
+		{"given, unanswered in its attempt, then round open", func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				return nil, nil
+			}
+			return nil, vaultconn.ErrRoundOpen
+		}},
+		{"no answer, then round open", func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				return nil, unanswered
+			}
+			return nil, vaultconn.ErrRoundOpen
+		}},
+	} {
+		e := newEnv(t, tc.copy, func(o *Options) { o.Attempt = 50 * time.Millisecond })
+		_, err := e.c.Get(context.Background(), itemID, nil)
+		var re *Error
+		if !errors.As(err, &re) || re.Code != "refused" || re.RequestID != "" ||
+			re.Text != vaultconn.TextRefused+" "+TextMaybeDone {
+			t.Errorf("%s: %#v", tc.name, err)
+		}
+	}
+}
+
+// TestQueuedAttemptsNotDeposited: every copy's attempt ran out while it
+// waited in the connection's queue, so the vault was never given one: its
+// silence says nothing, and OnUnanswered isn't called.
+func TestQueuedAttemptsNotDeposited(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		deposited bool
+	}{{"queued", false}, {"deposited (the check's control)", true}} {
+		var told atomic.Int32
+		e := newEnv(t, func(int, string) (*vaultconn.Response, error) {
+			if tc.deposited {
+				return nil, nil // deposited, no answer: marked ErrDeposited
+			}
+			return nil, errQueued
+		}, func(o *Options) {
+			o.Attempt, o.Wait = 50*time.Millisecond, 5*time.Second
+			o.OnUnanswered = func(time.Time) { told.Add(1) }
+		})
+		e.conn.alive = false // a silent vault: its silence would be judged
+		_, err := e.c.Get(context.Background(), itemID, nil)
+		var re *Error
+		if !errors.As(err, &re) || re.Code != ErrUnreachable.Code {
+			t.Fatalf("%s: Get: %#v", tc.name, err)
+		}
+		if n := told.Load(); (n != 0) != tc.deposited {
+			t.Fatalf("%s: OnUnanswered called %d times", tc.name, n)
 		}
 	}
 }
