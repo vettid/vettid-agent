@@ -543,6 +543,13 @@ func TestPartCompareTimeBudget(t *testing.T) {
 		if got != checker.CodeBudget {
 			t.Errorf("time ends during %s: %q", name, got)
 		}
+		// The reads after it are not made.
+		later := map[string][]string{"subgid": {"local", "sources"}, "nsswitch": {"local", "sources"}, "local": {"sources"}}
+		for _, l := range later[name] {
+			if w.live[l] != 0 {
+				t.Errorf("time ends during %s: %s was read", name, l)
+			}
+		}
 		cancel()
 	}
 	// Ended before the first read, a difference that needs no live read is
@@ -594,7 +601,10 @@ func TestStageSharesTheScanTime(t *testing.T) {
 	cmp = func(ctx context.Context) string {
 		d, _ := ctx.Deadline()
 		left = time.Until(d)
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
 		return ""
 	}
 	start = time.Now()
