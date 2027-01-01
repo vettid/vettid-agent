@@ -147,6 +147,58 @@ func cgroupSession(cg string) string {
 	return ""
 }
 
+// cgroupPlace is where a /proc/<pid>/cgroup puts a process (§11.4 "One polkit
+// question for each kind of subject", point 1): in a session scope (the
+// session's id), else in a user-<uid>.slice (the member's service manager's
+// processes), else nowhere. ok is false for a cgroup file that gives no
+// unified line.
+func cgroupPlace(cg string) (Place, bool) {
+	if id := cgroupSession(cg); id != "" {
+		return Place{Session: id}, true
+	}
+	for _, line := range strings.Split(cg, "\n") {
+		path, ok := strings.CutPrefix(line, "0::")
+		if !ok {
+			continue
+		}
+		for _, c := range strings.Split(path, "/") {
+			n, ok := strings.CutPrefix(c, "user-")
+			if !ok {
+				continue
+			}
+			n, ok = strings.CutSuffix(n, ".slice")
+			if !ok || n == "" || len(n) > 10 {
+				continue
+			}
+			u, err := strconv.ParseUint(n, 10, 32)
+			if err != nil || strconv.FormatUint(u, 10) != n {
+				continue
+			}
+			return Place{UserSlice: true, UID: uint32(u)}, true
+		}
+		return Place{}, true
+	}
+	return Place{}, false
+}
+
+// SubjectPlace reads the process's cgroup, and confirms after it that the
+// pid is still the process p names (a pid reused in between has another
+// start time).
+func (h *SysHost) SubjectPlace(p Proc) (Place, error) {
+	cg, err := h.readProc(p.PID, "cgroup")
+	if err != nil {
+		return Place{}, err
+	}
+	pl, ok := cgroupPlace(string(cg))
+	if !ok {
+		return Place{}, errors.New("no cgroup line")
+	}
+	if t, err := h.ProcStartTicks(p.PID); err != nil || t != p.Start {
+		return Place{}, errors.New("the process is not the one meant")
+	}
+	return pl, nil
+}
+
 // eligible says whether the process is the member's (all four uids), alive,
 // and in the session; start is its start time.
 func (h *SysHost) eligible(pid int, uid uint32, session string) (start uint64, ok bool) {

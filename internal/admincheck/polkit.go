@@ -628,6 +628,24 @@ var ExecPathIf = map[string]struct{ id, action, why string }{
 	"/usr/lib/gvfsd-admin": {"org.gtk.vfs.file-operations-helper", "org.gtk.vfs.file-operations", "gvfs's admin backend"},
 }
 
+// GateActions are the actions that gate an ExecPathIf helper: the `action`
+// field of its entries, sorted and without repeats. One polkit question
+// for each kind of subject asks them of every subject, never shares a
+// kind's answer (AGENT-LINUX-RUNTIME §11.4 "One polkit question for each
+// kind of subject", point 6).
+func GateActions() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, g := range ExecPathIf {
+		if !seen[g.action] {
+			seen[g.action] = true
+			out = append(out, g.action)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // RulesFile names the actions the rules file (testdata/40-vettid-agent.rules,
 // §11.4) makes ask for an administrator (AUTH_ADMIN): 19 actions (GC
 // #16894, #16914).
