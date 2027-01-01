@@ -97,7 +97,7 @@ func TestPackagePolicyHalfInstalledOwnerIsNotChecked(t *testing.T) {
 	f.flush()
 	// polkitd's own package is "polkitd"; leave it installed
 	p := f.checker().PackagePolicy(stubBase, InputsUnder(""), HelperPrograms())(context.Background())
-	if !slicesHas(p.NotChecked, "pkg_half_installed:ok.policy") || len(p.Admin) != 0 || len(p.Files) != 0 ||
+	if !slicesHas(p.NotChecked, "pkg_half_installed:ok.policy") || len(p.Admin) != 0 || len(presentRecords(p.Files)) != 0 ||
 		strings.Join(p.Reported, " ") != "pkg_helper:gsd-backlight-helper" {
 		t.Fatalf("%+v", p)
 	}

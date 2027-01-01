@@ -11,7 +11,7 @@ package checker
 //	{"v":1,"made":<unix seconds>,"result":"clear"|"admin"|"not_checked",
 //	 "policy":{"made":..,"result":..,"admin":[..],"not_checked":[..],"reported":[..],
 //	           "d":"<sha-256>","m":"<sha-256>","subgid":"<sha-256>","nsswitch":"<sha-256>","groupsrc":"<sha-256>","build":"<text>",
-//	           "files":[{"path":"/..","digest":"<sha-256>","link":"<target>"},..]},
+//	           "files":[{"path":"/..","digest":"<sha-256>"|"absent","link":"<target>"},..]},
 //	 "parts":{"groups":{..},"kubernetes":{..},"pam":{..},"snapd":{..},"sudo":{..}}}
 //
 // Only "policy" is the policy-check oneshot's: it rewrites that part and
@@ -79,11 +79,22 @@ type AdminPart struct {
 // record (§11.4): its path and SHA-256, and for a link the target string
 // (dpkg doesn't record a link's target, so it is recorded here and a
 // changed one counts as a changed file); "" for a file that is not a link.
+// An allowed helper that is not there is recorded at the component that is
+// not there, with the digest FileAbsent and no link (§11.4 "A helper that
+// isn't there"; the word in the digest's place is chosen, not in the spec).
+// That record stands under the missing component, not under the helper's
+// path, and several helpers may share it: a reader that compares a helper
+// walks its path again and compares each link and the component it stops at.
+// A lookup by the helper's path alone finds nothing for an absent helper.
 type FileDigest struct {
 	Path   string `json:"path"`
 	Digest string `json:"digest"`
 	Link   string `json:"link"`
 }
+
+// FileAbsent is the digest of the record of a path that is not there. No
+// SHA-256 in hex is a word, so it can't be taken for a file's digest.
+const FileAbsent = "absent"
 
 // The verdicts of the scan of polkit's rules (internal/polkitscan), and the
 // codes of the reasons this file gives itself for an "undecided" (chosen; not
@@ -611,7 +622,8 @@ func (f AdminFile) Validate() error {
 		return bad()
 	}
 	for i, e := range f.Policy.Files {
-		if !path.IsAbs(e.Path) || path.Clean(e.Path) != e.Path || !plainText(e.Path) || !plainText(e.Link) || !digestRE.MatchString(e.Digest) {
+		absent := e.Digest == FileAbsent && e.Link == ""
+		if !path.IsAbs(e.Path) || path.Clean(e.Path) != e.Path || !plainText(e.Path) || !plainText(e.Link) || !digestRE.MatchString(e.Digest) && !absent {
 			return bad()
 		}
 		if i > 0 && f.Policy.Files[i-1].Path >= e.Path {

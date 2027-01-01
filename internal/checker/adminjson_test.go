@@ -173,6 +173,9 @@ func TestAdminValidateRefuses(t *testing.T) {
 		"a link with a control character":      mk(func(f *AdminFile) { f.Policy.Files[1].Link = "a\nb" }),
 		"a path of 4097 bytes":                 mk(func(f *AdminFile) { f.Policy.Files[0].Path = longPath }),
 		"a link of 4097 bytes":                 mk(func(f *AdminFile) { f.Policy.Files[1].Link = strings.Repeat("a", maxAdminPathLen+1) }),
+		"an absent record with a link":         mk(func(f *AdminFile) { f.Policy.Files[1].Digest = FileAbsent }),
+		"an absent record in capitals":         mk(func(f *AdminFile) { f.Policy.Files[0].Digest = "ABSENT" }),
+		"an empty digest":                      mk(func(f *AdminFile) { f.Policy.Files[0].Digest = "" }),
 	} {
 		if _, err := f.Marshal(); err == nil {
 			t.Errorf("%s: written", name)
@@ -184,6 +187,10 @@ func TestAdminValidateRefuses(t *testing.T) {
 	})
 	if _, err := ok.Marshal(); err != nil {
 		t.Errorf("the longest path and link: %v", err)
+	}
+	absent := mk(func(f *AdminFile) { f.Policy.Files[0].Digest = FileAbsent })
+	if _, err := absent.Marshal(); err != nil {
+		t.Errorf("an absent record: %v", err)
 	}
 }
 
