@@ -484,11 +484,27 @@ func TestRootLockInAnExistingFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	lock := dir + "/lock"
+	// Made under a strict umask, in a folder whose group the new file would
+	// inherit: owner, group and mode are set on the descriptor.
+	if err := os.Chown(dir, 0, 65534); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o2755); err != nil {
+		t.Fatal(err)
+	}
+	old := unix.Umask(0o277)
 	made, err := EnsureLock(r.sys, n)
+	unix.Umask(old)
 	if err != nil || !made {
 		t.Fatalf("made %v, %v", made, err)
 	}
 	wantFile(t, lock, unix.S_IFREG, 0, 0, 0o600)
+	if err := os.Chown(dir, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	// Again: the same file, not made.
 	ino := statOf(t, lock).Ino
 	made, err = EnsureLock(r.sys, n)
