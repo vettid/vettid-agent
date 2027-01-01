@@ -118,4 +118,7 @@ func TestJudgeKeptAuthorizationUnderAnImplyingGrant(t *testing.T) {
 	if v := verdict(Judge(actions, []Answer{kept("org.x.plain"), granted("s", implier)}, met), "org.x.plain", Active); v.Result != Report {
 		t.Errorf("a kept authorization on an action that doesn't always refuse: %s (%s)", v.Result, v.Reason)
 	}
+	if v := verdict(Judge(actions, []Answer{kept("org.x.plain")}, met), "org.x.plain", Active); v.Result != Report || v.Reason != "a kept authorization (a caching window)" {
+		t.Errorf("a kept authorization on an action that doesn't always refuse, its implier not asked: %s (%s)", v.Result, v.Reason)
+	}
 }
