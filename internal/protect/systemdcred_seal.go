@@ -114,6 +114,10 @@ type CredSealer struct {
 	// it with `systemctl --version`. A report of `has-tpm2` is read by it
 	// (systemd 252 and 253 print no libraries line).
 	Systemd func() int
+	// Systemctl gives systemctl's path, for Systemd's nil case; nil looks in
+	// /usr/bin and /bin. Tests replace it, so that none asks the computer it
+	// runs on.
+	Systemctl func() (string, error)
 	// Rand fills a key with random bytes; nil is the system's source
 	// (getrandom). Tests replace it.
 	Rand func([]byte) error
@@ -171,7 +175,11 @@ func (s *CredSealer) systemdVersion() int {
 	if s.Systemd != nil {
 		return s.Systemd()
 	}
-	tool, err := findCredTool(credSystemctlPaths)
+	find := s.Systemctl
+	if find == nil {
+		find = func() (string, error) { return findCredTool(credSystemctlPaths) }
+	}
+	tool, err := find()
 	if err != nil {
 		return 0
 	}

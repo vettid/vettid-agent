@@ -132,8 +132,9 @@ const (
 	textCoreRead     = "The connector could not read where this computer hands the memory of crashed programs (%s), so it can't tell whether a secret would be protected. Nothing was installed."
 	textCoreEmpty    = "This computer's core pattern is empty, so the connector can't tell where the memory of a crashed program goes, and a program run with a secret could leave the secret where the connector can't protect it. Nothing was installed."
 	textLook         = "The connector could not look at %s (%s), so it can't tell whether this computer can run it. Nothing was installed."
-	textMemberRoot   = "%s is the administrator account (uid 0), and the connector can't run in it. Choose the account the agent runs in, which is not an administrator's. Nothing was installed."
+	textMemberRoot   = "%s is the administrator account (uid 0), and the connector in its own account can't protect anything from the administrator. Choose the account the agent runs in, which is not an administrator's. Nothing was installed."
 	textMemberNobody = "%s is the account for nobody (uid 65534), which many programs share, so the connector can't use it as the member. Choose the account the agent runs in. Nothing was installed."
+	textMemberNoUID  = "%s has the uid 4294967295, which the system takes to mean no uid at all, so the connector can't use it as the member. Choose the account the agent runs in. Nothing was installed."
 	textMemberTwice  = "%s is on more than one line of /etc/passwd, so the connector can't tell which account it is. Nothing was installed."
 	textMemberUIDTwo = "%s has a uid (%d) that another name in /etc/passwd has too, so the connector can't tell which of them is the member. Nothing was installed."
 	textSwapProbe    = "The connector could not try whether this computer can keep the connector's run folder out of swap (%s). Nothing was installed."
@@ -397,7 +398,7 @@ func readAccounts(sys LinuxSystem) (*admincheck.Accounts, error) {
 
 // memberOf finds the member in /etc/passwd: text is the refusal, "" if it
 // is a local account the connector can use. The member is refused when it
-// is uid 0 or 65534, when its name is on more than one line, and when its
+// is uid 0, 65534 or 4294967295, when its name is on more than one line, and when its
 // uid has more than one name (chosen; not in the spec). System accounts
 // such as bin are allowed.
 func memberOf(db *admincheck.Accounts, name string) (u admincheck.User, text string) {
@@ -419,6 +420,8 @@ func memberOf(db *admincheck.Accounts, name string) (u admincheck.User, text str
 		return u, fmt.Sprintf(textMemberRoot, esc(name))
 	case u.UID == 65534:
 		return u, fmt.Sprintf(textMemberNobody, esc(name))
+	case u.UID == 4294967295: // (uid_t)-1: "no change" to the kernel
+		return u, fmt.Sprintf(textMemberNoUID, esc(name))
 	}
 	for _, x := range db.Users {
 		if x.UID == u.UID && x.Name != name {

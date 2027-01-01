@@ -371,23 +371,43 @@ func probeNoSwap(ops swapOps) (bool, error) {
 	return true, nil
 }
 
-// NoSwap runs probeNoSwap on a thread that is never given back: the thread,
-// and the mount namespace it made, end with the goroutine.
+// NoSwap runs probeNoSwap on a thread that is never given back, and never
+// the process's main thread: the thread, and the mount namespace it made,
+// end with the goroutine.
 func (r RealLinux) NoSwap() (bool, error) {
 	ops := r.swap
 	if ops == nil {
 		ops = realSwapOps{}
 	}
-	type result struct {
-		ok  bool
-		err error
-	}
-	ch := make(chan result, 1)
+	var ok bool
+	var err error
+	runOffMainThread(func() { ok, err = probeNoSwap(ops) })
+	return ok, err
+}
+
+// isMainThread says the calling thread is the process's main thread (its
+// thread id is the process id). Tests replace it.
+var isMainThread = func() bool { return unix.Gettid() == unix.Getpid() }
+
+// runOffMainThread runs f on a thread locked to it and never unlocked, so the
+// thread ends when f's goroutine does and takes whatever f changed in it (a
+// mount namespace) with it. Go doesn't end the main thread that way: it
+// parks it, and its namespace would last until the process ends, where
+// /proc/self would show it. So a goroutine that finds itself on the main
+// thread holds it, which keeps any other goroutine off it, and runs f from a
+// goroutine of its own, on another thread; then it gives the main thread
+// back, unchanged.
+func runOffMainThread(f func()) {
+	done := make(chan struct{})
 	go func() {
-		runtime.LockOSThread() // not unlocked: the thread ends with this goroutine
-		ok, err := probeNoSwap(ops)
-		ch <- result{ok, err}
+		defer close(done)
+		runtime.LockOSThread()
+		if isMainThread() {
+			runOffMainThread(f)
+			runtime.UnlockOSThread()
+			return
+		}
+		f() // the thread is not unlocked: it ends with this goroutine
 	}()
-	x := <-ch
-	return x.ok, x.err
+	<-done
 }

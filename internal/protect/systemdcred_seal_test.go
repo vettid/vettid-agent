@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -89,7 +90,8 @@ func (e *execRec) run(_ context.Context, tool string, args, env []string, stdin 
 
 func newSealer(log *[]string, f fakeFS, e *execRec) *CredSealer {
 	f.log, e.log = log, log
-	return &CredSealer{Exec: e.run, FS: f, Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil }}
+	return &CredSealer{Exec: e.run, FS: f, Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil },
+		Systemctl: func() (string, error) { return "", errors.New("no systemctl in tests") }}
 }
 
 func TestSealSequence(t *testing.T) {
@@ -487,5 +489,41 @@ func TestHasTPM2ReadsTheSystemdVersion(t *testing.T) {
 		if k, err := s.HasTPM2(); err != nil || k != c.want {
 			t.Errorf("systemd %d: %v %v", c.version, k, err)
 		}
+	}
+}
+
+// With no Systemd hook the version is read with `systemctl --version`; a
+// non-zero exit, or output that isn't a version, is "not known" (0).
+func TestSystemdVersionFromSystemctl(t *testing.T) {
+	for _, c := range []struct {
+		out  string
+		exit int
+		want int
+	}{
+		{"systemd 252 (252.39-1~deb12u2)\n+PAM +AUDIT\n", 0, 252},
+		{"systemd 252 (252.39-1~deb12u2)\n", 1, 0},
+		{"systemd 252~rc1 (x)\n", 0, 0},
+		{"", 0, 0},
+	} {
+		var asked []string
+		s := &CredSealer{
+			Systemctl: func() (string, error) { return "/usr/bin/systemctl", nil },
+			Exec: func(_ context.Context, tool string, args, _ []string, _ []byte) ([]byte, []byte, int, error) {
+				asked = append(asked, tool+" "+strings.Join(args, " "))
+				return []byte(c.out), nil, c.exit, nil
+			},
+		}
+		if got := s.systemdVersion(); got != c.want || !slices.Equal(asked, []string{"/usr/bin/systemctl --version"}) {
+			t.Errorf("%q exit %d: %d %q", c.out, c.exit, got, asked)
+		}
+	}
+	// no systemctl: not known, and nothing is run
+	s := &CredSealer{Systemctl: func() (string, error) { return "", errors.New("none") },
+		Exec: func(context.Context, string, []string, []string, []byte) ([]byte, []byte, int, error) {
+			t.Error("ran")
+			return nil, nil, 0, nil
+		}}
+	if got := s.systemdVersion(); got != 0 {
+		t.Errorf("%d", got)
 	}
 }

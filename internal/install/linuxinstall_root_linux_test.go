@@ -145,18 +145,26 @@ func TestRootNoSwapProbeIsolates(t *testing.T) {
 			return
 		}
 		in, _ := os.ReadFile("/proc/thread-self/mounts")
-		other := make(chan int)
-		go func() {
-			b, _ := os.ReadFile("/proc/self/mounts")
-			other <- strings.Count(string(b), dir)
-		}()
-		ch <- seen{strings.Count(string(in), dir), <-other}
+		// the host's namespace is init's; /proc/self would be this thread's
+		// own if the goroutine were on the main thread
+		out, _ := os.ReadFile("/proc/1/mounts")
+		ch <- seen{strings.Count(string(in), dir), strings.Count(string(out), dir)}
 	}()
 	x := <-ch
 	if x.inside != 1 || x.outside != 0 {
 		t.Errorf("the mount is seen %d times inside the probe's namespace and %d times outside", x.inside, x.outside)
 	}
-	if b, _ := os.ReadFile("/proc/self/mounts"); strings.Contains(string(b), dir) {
+	if b, _ := os.ReadFile("/proc/1/mounts"); strings.Contains(string(b), dir) {
 		t.Errorf("the mount is in the host's namespace")
+	}
+	// the real probe leaves the process's main thread in the host's
+	// namespace
+	if _, err := (RealLinux{}).NoSwap(); err != nil {
+		t.Fatal(err)
+	}
+	self, _ := os.Readlink("/proc/self/ns/mnt")
+	host, _ := os.Readlink("/proc/1/ns/mnt")
+	if self == "" || self != host {
+		t.Errorf("after the probe the main thread's mount namespace is %q, the host's %q", self, host)
 	}
 }

@@ -541,8 +541,10 @@ jobs:
         run: |
           set -o pipefail
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/install-probes.test" ./internal/install
-          sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_LINUX_CI=1 "$RUNNER_TEMP/install-probes.test" -test.run '^TestRootRealProbes$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/install-probes-root.txt"
-          grep -q -- "--- PASS: TestRootRealProbes " "$RUNNER_TEMP/install-probes-root.txt" || { echo "::error::TestRootRealProbes did not pass"; exit 1; }
+          sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_LINUX_CI=1 "$RUNNER_TEMP/install-probes.test" -test.run '^(TestRootRealProbes|TestRootNoSwapProbeIsolates)$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/install-probes-root.txt"
+          for t in TestRootRealProbes TestRootNoSwapProbeIsolates; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-probes-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
           if grep -- '--- SKIP' "$RUNNER_TEMP/install-probes-root.txt"; then echo "::error::the real probes test skipped"; exit 1; fi
       # The policy check's watches on a real systemd (AGENT-LINUX-RUNTIME §2,
       # §11.4 "What the watches don't see"): one path unit for each watched

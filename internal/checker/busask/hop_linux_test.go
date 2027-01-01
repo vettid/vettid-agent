@@ -895,7 +895,8 @@ func TestHopLateReadIsATimeError(t *testing.T) {
 
 // A read that comes back after the poll's own bound with nothing in it is
 // "no pid" while Start's deadline is not reached (a busy machine's slow read
-// doesn't change the code), and a time error once it is.
+// doesn't change the code), and a time error once it is; a late read that
+// failed is a time error too.
 func TestHopLateEmptyReadIsNoPid(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -904,11 +905,16 @@ func TestHopLateEmptyReadIsNoPid(t *testing.T) {
 	}{
 		{"the poll's own bound", 2 * time.Second, 80 * time.Millisecond, checker.CodeHopPidCount},
 		{"Start's deadline", 150 * time.Millisecond, 5 * time.Second, checker.CodeHopTime},
+		{"a late read that failed", 2 * time.Second, 80 * time.Millisecond, checker.CodeHopTime},
 	} {
 		r := newRig(t)
 		r.h.Bound, r.h.PollBound = tc.bound, tc.poll
+		failed := strings.Contains(tc.name, "failed")
 		r.h.ReadProcs = func(string) ([]byte, error) {
 			time.Sleep(300 * time.Millisecond)
+			if failed {
+				return nil, errors.New("the read failed")
+			}
 			return nil, nil
 		}
 		r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {

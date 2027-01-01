@@ -3,6 +3,7 @@
 package install
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/vettid/vettid-agent/internal/protect"
 	"github.com/vettid/vettid-agent/internal/syscred"
 )
 
@@ -27,15 +29,17 @@ func TestMemberAccount(t *testing.T) {
 		want   string // "" passes
 	}{
 		{"root", goodPasswd, "root",
-			"root is the administrator account (uid 0), and the connector can't run in it. Choose the account the agent runs in, which is not an administrator's. Nothing was installed."},
+			"root is the administrator account (uid 0), and the connector in its own account can't protect anything from the administrator. Choose the account the agent runs in, which is not an administrator's. Nothing was installed."},
 		{"nobody", goodPasswd + "nobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n", "nobody",
 			"nobody is the account for nobody (uid 65534), which many programs share, so the connector can't use it as the member. Choose the account the agent runs in. Nothing was installed."},
+		{"uid 4294967295", goodPasswd + "nouid:x:4294967295:4294967295::/nonexistent:/usr/sbin/nologin\n", "nouid",
+			"nouid has the uid 4294967295, which the system takes to mean no uid at all, so the connector can't use it as the member. Choose the account the agent runs in. Nothing was installed."},
 		{"a name on two lines", goodPasswd + "alice:x:1001:1001::/home/a2:/bin/sh\n", "alice",
 			"alice is on more than one line of /etc/passwd, so the connector can't tell which account it is. Nothing was installed."},
 		{"a uid with two names", goodPasswd + "alias:x:1000:1000::/home/alice:/bin/sh\n", "alice",
 			"alice has a uid (1000) that another name in /etc/passwd has too, so the connector can't tell which of them is the member. Nothing was installed."},
 		{"a second name for root's uid is root's", goodPasswd + "toor:x:0:0::/root:/bin/sh\n", "toor",
-			"toor is the administrator account (uid 0), and the connector can't run in it. Choose the account the agent runs in, which is not an administrator's. Nothing was installed."},
+			"toor is the administrator account (uid 0), and the connector in its own account can't protect anything from the administrator. Choose the account the agent runs in, which is not an administrator's. Nothing was installed."},
 		{"a system account stays allowed", goodPasswd + "bin:x:2:2:bin:/bin:/usr/sbin/nologin\n", "bin", ""},
 		{"uid 1", goodPasswd + "daemon:x:1:1::/usr/sbin:/usr/sbin/nologin\n", "daemon", ""},
 		{"a name with a control character is shown escaped", goodPasswd, "a\x1b[31mb",
@@ -583,5 +587,62 @@ func TestRealLinuxStat(t *testing.T) {
 func TestSystemdFloorMatchesSyscred(t *testing.T) {
 	if _, ok := syscred.ParseSystemdVersion("systemd 252\n"); !ok || minSystemd != 252 {
 		t.Error("floor")
+	}
+}
+
+// The probe never runs on the process's main thread: a goroutine that lands
+// there holds it and runs the probe from another goroutine on another thread,
+// then gives the main thread back.
+func TestRunOffMainThread(t *testing.T) {
+	old := isMainThread
+	defer func() { isMainThread = old }()
+	var tids []int
+	calls := 0
+	isMainThread = func() bool {
+		calls++
+		tids = append(tids, unix.Gettid())
+		return calls == 1 // the first goroutine "is" on the main thread
+	}
+	ran, ranOn := 0, 0
+	runOffMainThread(func() { ran++; ranOn = unix.Gettid() })
+	if ran != 1 || calls != 2 {
+		t.Fatalf("f ran %d times, the thread was looked at %d times", ran, calls)
+	}
+	if ranOn != tids[1] || ranOn == tids[0] {
+		t.Errorf("f ran on %d; the held thread was %d, the second %d", ranOn, tids[0], tids[1])
+	}
+	// on a thread that isn't the main one, f runs there at once
+	isMainThread = func() bool { return false }
+	ran = 0
+	runOffMainThread(func() { ran++ })
+	if ran != 1 {
+		t.Errorf("f ran %d times", ran)
+	}
+}
+
+// RealLinux.TrialSeal counts only a run of systemd-creds that failed the
+// seal as syscred.ErrTrialSealFailed; a tool that isn't there says nothing.
+func TestRealTrialSealFailure(t *testing.T) {
+	fail := &protect.CredSealer{
+		Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil },
+		Exec: func(context.Context, string, []string, []string, []byte) ([]byte, []byte, int, error) {
+			return nil, []byte("no TPM"), 1, nil
+		},
+	}
+	if err := (RealLinux{sealer: fail}).TrialSeal("work"); !errors.Is(err, syscred.ErrTrialSealFailed) {
+		t.Errorf("a failed seal: %v", err)
+	}
+	none := &protect.CredSealer{Tool: func() (string, error) { return "", errors.New("not found") }}
+	if err := (RealLinux{sealer: none}).TrialSeal("work"); err == nil || errors.Is(err, syscred.ErrTrialSealFailed) {
+		t.Errorf("no tool: %v", err)
+	}
+	ok := &protect.CredSealer{
+		Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil },
+		Exec: func(context.Context, string, []string, []string, []byte) ([]byte, []byte, int, error) {
+			return nil, nil, 0, nil
+		},
+	}
+	if err := (RealLinux{sealer: ok}).TrialSeal("work"); err != nil {
+		t.Errorf("a seal that works: %v", err)
 	}
 }
