@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1076,5 +1077,104 @@ func TestRootStartWaiterAndPassInCheckerUnit(t *testing.T) {
 	t.Logf("%+v", got)
 	if got.Result != checker.ResultClear || len(got.NotChecked) != 0 || len(got.Reasons) != 0 {
 		t.Errorf("a pass in the checker's unit: %+v", got)
+	}
+}
+
+// Both ways give the same answers (AGENT-LINUX-RUNTIME §11.4 "One polkit
+// question for each kind of subject", point 7): N sessions of the test
+// member are opened (VETTID_TEST_KIND_SESSIONS, 3 by default) and the same
+// member is asked both ways, today's (every subject, BusAsker.EverySubject)
+// and by kind. Every subject's answer to every action is compared (Authorized,
+// Challenge, Temporary and the error), and the times and the counts of
+// questions of each way are logged, VETTID_TEST_KIND_RUNS times each (3 by
+// default). The sessions have no seat, so the kinds are few; that is what
+// the test can open here.
+//
+//	sudo env VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_CHECKER_MEMBER=<account> \
+//	  ./busask.test -test.run '^TestRootByKindMatchesEverySubject$' -test.v -test.timeout 20m
+func TestRootByKindMatchesEverySubject(t *testing.T) {
+	u := testMember(t)
+	sessions, runs := min(envInt("VETTID_TEST_KIND_SESSIONS", 3), MaxMemberSessions-1), envInt("VETTID_TEST_KIND_RUNS", 3)
+	if inUnit(t) {
+		return
+	}
+	for i := 0; i < sessions; i++ {
+		openSession(t, u)
+	}
+	uid := uidOf(t, u)
+	type result struct {
+		ans       checker.Answer
+		got       map[string]admincheck.Answer // "subject | action"
+		questions int64
+		took      time.Duration
+	}
+	do := func(every bool) result {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		a := realAsker(ctx)
+		a.ManagerSubject = true
+		a.EverySubject = every
+		var questions atomic.Int64
+		open := a.Open
+		a.Open = func(ctx context.Context) (Bus, error) {
+			b, err := open(ctx)
+			return countBus{b, &questions}, err
+		}
+		r := result{got: map[string]admincheck.Answer{}}
+		a.Answered = func(answers []admincheck.Answer) {
+			r.got = map[string]admincheck.Answer{}
+			for _, x := range answers {
+				r.got[x.Subject+" | "+x.Action] = x
+			}
+		}
+		defer a.Close()
+		start := time.Now()
+		r.ans = a.AskKinds(ctx, uid, true)
+		r.took, r.questions = time.Since(start), questions.Load()
+		return r
+	}
+	var every, kinds []result
+	for i := 0; i < runs; i++ {
+		every, kinds = append(every, do(true)), append(kinds, do(false))
+	}
+	for i := range every {
+		t.Logf("run %d: every subject %v, %d questions; by kind %v, %d questions", i,
+			every[i].took, every[i].questions, kinds[i].took, kinds[i].questions)
+	}
+	e, k := every[0], kinds[0]
+	t.Logf("%d sessions: every subject %+v; by kind %+v; %d answers each", sessions, e.ans, k.ans, len(e.got))
+	if e.ans.Result != k.ans.Result || !slices.Equal(e.ans.Reasons, k.ans.Reasons) || !slices.Equal(e.ans.NotChecked, k.ans.NotChecked) {
+		t.Errorf("the results differ: every subject %+v, by kind %+v", e.ans, k.ans)
+	}
+	if len(e.got) == 0 {
+		t.Fatal("no answers were read")
+	}
+	keys := map[string]bool{}
+	for key := range e.got {
+		keys[key] = true
+	}
+	for key := range k.got {
+		keys[key] = true
+	}
+	var l []string
+	for key := range keys {
+		l = append(l, key)
+	}
+	sort.Strings(l)
+	differ := 0
+	for _, key := range l {
+		x, xok := e.got[key]
+		y, yok := k.got[key]
+		if xok != yok || x.Authorized != y.Authorized || x.Challenge != y.Challenge || x.Temporary != y.Temporary || x.Err != y.Err {
+			differ++
+			t.Logf("DIFFERS %s: every subject %+v (%v), by kind %+v (%v)", key, x, xok, y, yok)
+		}
+	}
+	t.Logf("%d answers compared, %d differ", len(l), differ)
+	if differ > 0 {
+		t.Errorf("%d answers differ between the two ways", differ)
+	}
+	if sessions >= 2 && k.questions >= e.questions {
+		t.Errorf("by kind asked %d questions, every subject %d", k.questions, e.questions)
 	}
 }

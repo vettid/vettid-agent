@@ -269,6 +269,11 @@ type BusAsker struct {
 	// §11.4 "One polkit question for each kind of subject", point 7).
 	EverySubject bool
 
+	// Answered, if set, is given every answer of the try that is judged
+	// (copied ones included, each under its subject's name): the root test
+	// that compares the two ways reads them here.
+	Answered func(answers []admincheck.Answer)
+
 	// byKind: this Ask shares the answers of a kind (AskKinds).
 	byKind bool
 	// sawAdmin: a dropped try of this Ask found an administrator (§11.4
@@ -924,6 +929,13 @@ func (a *BusAsker) attempt(b Bus, uid uint32, ver int, conds admincheck.Conditio
 				return drop() // a key or a session id changed: as the sessions changing
 			}
 		}
+	}
+	if a.Answered != nil {
+		var all []admincheck.Answer
+		for i := range subs {
+			all = append(all, answers[i]...)
+		}
+		a.Answered(all)
 	}
 	return a.judge(actions, subs, answers, conds, &codes), false
 }
