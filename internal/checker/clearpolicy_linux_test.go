@@ -380,7 +380,7 @@ func TestPolicyBaseOwnFailureCodes(t *testing.T) {
 	// slow: every reading of the clock is two seconds later than the last
 	var tick int64
 	policyClock = func() (int64, error) { tick += 2 * int64(time.Second); return tick, nil }
-	if p := run(good); len(p.NotChecked) == 0 || !strings.HasPrefix(p.NotChecked[0], CodeSlow) || p.Result != ResultNotChecked {
+	if p := run(good); len(p.NotChecked) == 0 || p.NotChecked[0] != CodeSlow+good.Inputs[0].Label || p.Result != ResultNotChecked {
 		t.Errorf("slow: %+v", p.NotChecked)
 	}
 	policyClock = old
