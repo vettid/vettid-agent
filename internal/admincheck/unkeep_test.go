@@ -58,6 +58,7 @@ func TestJudgeKeptAuthorizationUnderAnImplyingGrant(t *testing.T) {
 		{"kept, and the implier refused", []Answer{kept(units), refused("s", implier)}, units, Report, "a kept authorization"},
 		{"kept, and the implier granted to another subject only", []Answer{kept(units), refused("s", implier), granted("t", implier)}, units, Report, "a kept authorization"},
 		{"kept, and the implier not asked", []Answer{kept(units)}, units, NotChecked, "whether " + implier},
+		{"granted with no kept authorization, and the implier not asked", []Answer{granted("s", units)}, units, Refuse, "starts units as root"},
 		{"kept, and the implier an error", []Answer{kept(units), {Action: implier, Kind: Active, Subject: "s", Err: "timeout"}}, units, NotChecked, "whether " + implier},
 		// the gated helper: judged as the implied yes, it then goes through
 		// the gate's rule as any refusal does
