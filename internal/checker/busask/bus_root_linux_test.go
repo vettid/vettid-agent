@@ -1094,8 +1094,13 @@ func TestRootStartWaiterAndPassInCheckerUnit(t *testing.T) {
 //	  ./busask.test -test.run '^TestRootByKindMatchesEverySubject$' -test.v -test.timeout 20m
 func TestRootByKindMatchesEverySubject(t *testing.T) {
 	u := testMember(t)
-	sessions, runs := min(envInt("VETTID_TEST_KIND_SESSIONS", 3), MaxMemberSessions-1), envInt("VETTID_TEST_KIND_RUNS", 3)
-	if inUnit(t) {
+	// the sessions opened, beside the member's own (0 for none)
+	sessions := 3
+	if n, err := strconv.Atoi(os.Getenv("VETTID_TEST_KIND_SESSIONS")); err == nil && n >= 0 {
+		sessions = min(n, MaxMemberSessions-1)
+	}
+	runs := envInt("VETTID_TEST_KIND_RUNS", 3)
+	if inUnitEnv(t, fmt.Sprintf("VETTID_TEST_KIND_SESSIONS=%d", sessions), fmt.Sprintf("VETTID_TEST_KIND_RUNS=%d", runs)) {
 		return
 	}
 	for i := 0; i < sessions; i++ {
@@ -1142,7 +1147,7 @@ func TestRootByKindMatchesEverySubject(t *testing.T) {
 			every[i].took, every[i].questions, kinds[i].took, kinds[i].questions)
 	}
 	e, k := every[0], kinds[0]
-	t.Logf("%d sessions: every subject %+v; by kind %+v; %d answers each", sessions, e.ans, k.ans, len(e.got))
+	t.Logf("%d sessions opened: every subject %+v; by kind %+v; %d answers each", sessions, e.ans, k.ans, len(e.got))
 	if e.ans.Result != k.ans.Result || !slices.Equal(e.ans.Reasons, k.ans.Reasons) || !slices.Equal(e.ans.NotChecked, k.ans.NotChecked) {
 		t.Errorf("the results differ: every subject %+v, by kind %+v", e.ans, k.ans)
 	}
