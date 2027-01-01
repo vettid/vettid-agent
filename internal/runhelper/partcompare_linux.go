@@ -33,48 +33,51 @@ import (
 	"github.com/vettid/vettid-agent/internal/checker"
 )
 
+// CodePartPrefix begins every code of the comparison below.
+const CodePartPrefix = admincheck.NExternal + ":part_"
+
 // The codes of the comparison, all "external:<word>" like the hold's
 // (chosen; not in the spec, which has the part "not checked" and no word for
 // each case).
 const (
 	// CodePartMissing: there is no admin.json (a pairing no pass has
 	// written for yet).
-	CodePartMissing = admincheck.NExternal + ":part_missing"
+	CodePartMissing = CodePartPrefix + "missing"
 	// CodePartUnread: the file can't be used: its folder chain is wrong, it
 	// is not a regular file of the right owner, group and mode, it can't be
 	// read, or it is not the canonical bytes of the format.
-	CodePartUnread = admincheck.NExternal + ":part_unread"
+	CodePartUnread = CodePartPrefix + "unread"
 	// CodePartNotChecked: the policy part is not clear itself: not checked
 	// (whatever its own codes), or admin, which a later part of C7h turns
 	// into the member's reasons; until then it fails closed here (chosen;
 	// not in the spec).
-	CodePartNotChecked = admincheck.NExternal + ":part_not_checked"
+	CodePartNotChecked = CodePartPrefix + "not_checked"
 	// CodePartPending: a pending marker stands for the pairing, or the
 	// pass's record does not let the part count (PartCounts), or the boot
 	// or the clock needed to tell could not be read.
-	CodePartPending = admincheck.NExternal + ":part_pending"
+	CodePartPending = CodePartPrefix + "pending"
 	// CodePartBuild: the part was written by another build of the agent, or
 	// the helper's own build is not known.
-	CodePartBuild = admincheck.NExternal + ":part_build"
+	CodePartBuild = CodePartPrefix + "build"
 	// CodePartSubgidNotChecked: the digest of /etc/subgid or of
 	// nsswitch.conf differs from the part's (or the member's ranges are not
 	// within what the scan saw): not checked until the oneshot has scanned
 	// again (checker.SubgidNotChecked).
-	CodePartSubgidNotChecked = admincheck.NExternal + ":part_" + checker.SubgidNotChecked
+	CodePartSubgidNotChecked = CodePartPrefix + checker.SubgidNotChecked
 	// CodePartSubgidOverlap: a gid of the member's subgid ranges is in the
 	// local /etc/group, or the part's scan found an overlap
 	// (checker.SubgidOverlap; "could not check polkit", §11.4).
-	CodePartSubgidOverlap = admincheck.NExternal + ":part_" + checker.SubgidOverlap
+	CodePartSubgidOverlap = CodePartPrefix + checker.SubgidOverlap
 	// CodePartSubgidUndecided: /etc/subgid or /etc/group could not be read
 	// as needed, or the part's scan did not decide (checker.SubgidUndecided).
-	CodePartSubgidUndecided = admincheck.NExternal + ":part_" + checker.SubgidUndecided
+	CodePartSubgidUndecided = CodePartPrefix + checker.SubgidUndecided
 	// CodePartGroupSources: the group sources' digest differs from the
 	// part's, or the sources can't be read as the rule needs (§11.4, "Group
 	// sources").
-	CodePartGroupSources = admincheck.NExternal + ":part_groupsrc"
+	CodePartGroupSources = CodePartPrefix + "groupsrc"
 	// CodePartView: the marker and the part were not seen together twice
 	// (a pass finished in between, both times).
-	CodePartView = admincheck.NExternal + ":part_view"
+	CodePartView = CodePartPrefix + "view"
 )
 
 // maxViewAttempts is the reads of the marker and the part that one
