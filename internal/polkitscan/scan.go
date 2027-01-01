@@ -80,6 +80,18 @@ const (
 	ReasonHiddenName   Reason = "polkitscan:hidden_name"       // Undecided: a rules file whose name begins with "." or "#" (polkitd loads it at a start but doesn't watch it)
 )
 
+// ContentReasons are the undecided reasons about the content of a file that
+// was read in full and did not fit the grammar: the answers of a scan that ran
+// to its end on the file's text. The others are about a file or folder that was
+// not read or trusted, about the scan itself, or about reach alone. The checker
+// keeps its list of the reasons a clear part may hold from this one.
+var ContentReasons = []Reason{
+	ReasonParse, ReasonUnterminated, ReasonTemplate, ReasonRegex, ReasonEscape, ReasonHTMLComment,
+	ReasonUnicode, ReasonUnknownToken, ReasonUnknownCall, ReasonEval, ReasonAlias, ReasonLoop,
+	ReasonHelper, ReasonComputed, ReasonGroupName, ReasonNegGroup, ReasonNonYesGroup, ReasonAdminGroup,
+	ReasonReturnLine, ReasonDeep,
+}
+
 // The bounds: past them the answer is Undecided.
 const (
 	MaxFileSize = 256 << 10 // bytes of one rules file

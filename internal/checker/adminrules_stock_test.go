@@ -13,8 +13,7 @@ import (
 // (internal/polkitscan/testdata/stock/SOURCE.md) completes as the field says
 // it may in a clear part: none, a proved grant, or an undecided about the
 // file's content. This reads the scan's own answer per file against
-// clearUndecidedReasons, so a reason the scan gains, or one dropped from the
-// list, shows here (polkitscan keeps its own copy of the 20 content reasons).
+// clearUndecidedReasons, which is derived from polkitscan.ContentReasons.
 func TestStockDesktopsStandInClear(t *testing.T) {
 	root := filepath.Join("..", "polkitscan", "testdata", "stock")
 	n := 0

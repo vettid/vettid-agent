@@ -141,16 +141,6 @@ var realPassDesktops = []desktop{
 	}},
 }
 
-// The 20 reasons about the content of a file read in full that a clear part
-// may hold (the same list as clearUndecidedReasons of internal/checker, which
-// TestStockDesktopsStandInClear there checks against the whole scan).
-var contentReasons = []Reason{
-	ReasonParse, ReasonUnterminated, ReasonTemplate, ReasonRegex, ReasonEscape, ReasonHTMLComment,
-	ReasonUnicode, ReasonUnknownToken, ReasonUnknownCall, ReasonEval, ReasonAlias, ReasonLoop,
-	ReasonHelper, ReasonComputed, ReasonGroupName, ReasonNegGroup, ReasonNonYesGroup, ReasonAdminGroup,
-	ReasonReturnLine, ReasonDeep,
-}
-
 func desktopFolder(t *testing.T, d string) string {
 	t.Helper()
 	switch d {
@@ -184,7 +174,7 @@ func TestStockDesktopsOfTheRealPass(t *testing.T) {
 			v, r := ScanFile(f.name, stockText(t, f.fixture))
 			ok := v == None ||
 				(v == Found && (r == ReasonAbsence || r == ReasonEarlyReturn)) ||
-				(v == Undecided && slices.Contains(contentReasons, r))
+				(v == Undecided && slices.Contains(ContentReasons, r))
 			if !ok {
 				t.Errorf("%s %s/%s: %s does not complete", d.name, f.dir, f.name, Describe(v, r))
 			}
@@ -197,7 +187,7 @@ var polkitResult = regexp.MustCompile(`polkit\.Result\.([A-Z_]+)`)
 // oneTokenNone are the changes of one polkit.Result.<X> (X not YES) to
 // polkit.Result.YES, counted from 0 in the file, that the scan still says
 // none to: "<fixture>#<index>". Each was read in its rule's text, and each
-// makes a YES for every subject, or for one action or one user, under no
+// makes a YES for every subject, or for one action, under no
 // group test. polkitd gives such a YES to the subject the check asks about as
 // well, so the check's own questions see it; the scan's "none" speaks only of
 // grants that depend on a group, which those questions can't see (a YES on a
@@ -285,5 +275,129 @@ func TestStockOneChangedTokenIsNotClearWrongly(t *testing.T) {
 		if !slices.Contains(found, k) {
 			t.Errorf("%s: in the table, but no longer none", k)
 		}
+	}
+}
+
+// skipQuoted returns the index after a string literal or a comment that
+// starts at i, or i if none does.
+func skipQuoted(s []byte, i int) int {
+	switch {
+	case s[i] == '"' || s[i] == '\'':
+		for j := i + 1; j < len(s); j++ {
+			if s[j] == '\\' {
+				j++
+			} else if s[j] == s[i] {
+				return j + 1
+			}
+		}
+		return len(s)
+	case s[i] == '/' && i+1 < len(s) && s[i+1] == '/':
+		for i < len(s) && s[i] != '\n' {
+			i++
+		}
+		return i
+	case s[i] == '/' && i+1 < len(s) && s[i+1] == '*':
+		if j := strings.Index(string(s[i+2:]), "*/"); j >= 0 {
+			return i + 2 + j + 2
+		}
+		return len(s)
+	}
+	return i
+}
+
+// matchClose returns the index of the bracket that closes the one at s[i].
+func matchClose(s []byte, i int) int {
+	open := s[i]
+	cl := map[byte]byte{'(': ')', '{': '}'}[open]
+	depth := 0
+	for j := i; j < len(s); j++ {
+		if k := skipQuoted(s, j); k != j {
+			j = k - 1
+			continue
+		}
+		switch s[j] {
+		case open:
+			depth++
+		case cl:
+			depth--
+			if depth == 0 {
+				return j
+			}
+		}
+	}
+	return -1
+}
+
+// underGroupTest says whether the text at pos is in the body of an "if"
+// whose condition holds a group test (isInGroup).
+func underGroupTest(s []byte, pos int) bool {
+	ifRE := regexp.MustCompile(`\bif\s*\(`)
+	for _, loc := range ifRE.FindAllIndex(s[:pos], -1) {
+		open := loc[1] - 1
+		end := matchClose(s, open)
+		if end < 0 || end >= pos || !strings.Contains(string(s[open:end]), "isInGroup") {
+			continue
+		}
+		k := end + 1
+		for k < len(s) && (s[k] == ' ' || s[k] == '\n' || s[k] == '\t' || s[k] == '\r') {
+			k++
+		}
+		if k < len(s) && s[k] == '{' {
+			if c := matchClose(s, k); c >= pos {
+				return true
+			}
+		} else if j := strings.IndexByte(string(s[k:]), ';'); j >= 0 && k+j >= pos {
+			return true
+		}
+	}
+	return false
+}
+
+// A group test negated, or a YES under a group test made NO or AUTH_ADMIN, one
+// change at a time, in every stock fixture, is never none: the first is a
+// negated group predicate (a grant on a group's absence, or one the scan can't
+// tell), the others a non-YES return under a group.
+func TestStockGroupChangesAreNeverNone(t *testing.T) {
+	root := filepath.Join("testdata", "stock")
+	isInGroup := regexp.MustCompile(`\b[A-Za-z_]+\.isInGroup\(`)
+	yes := regexp.MustCompile(`polkit\.Result\.YES`)
+	var neg, non int
+	err := filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
+		if err != nil || fi.IsDir() || !strings.HasSuffix(p, ".rules") {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		src, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		try := func(kind string, i int, loc []int, with string) {
+			mut := append(append(append([]byte{}, src[:loc[0]]...), with...), src[loc[1]:]...)
+			if v, r := ScanFile(fi.Name(), mut); v == None {
+				t.Errorf("%s: %s #%d gives %s", filepath.ToSlash(rel), kind, i, Describe(v, r))
+			}
+		}
+		for i, loc := range isInGroup.FindAllIndex(src, -1) {
+			neg++
+			try("negated group test", i, loc, "!"+string(src[loc[0]:loc[1]]))
+		}
+		i := 0
+		for _, loc := range yes.FindAllIndex(src, -1) {
+			if !underGroupTest(src, loc[0]) {
+				continue
+			}
+			non++
+			try("NO under a group", i, loc, "polkit.Result.NO")
+			try("AUTH_ADMIN under a group", i, loc, "polkit.Result.AUTH_ADMIN")
+			i++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d negated group tests, %d YES under a group tried", neg, non)
+	if neg < 40 || non < 40 {
+		t.Errorf("only %d negated group tests and %d YES under a group tried", neg, non)
 	}
 }
