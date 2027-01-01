@@ -52,6 +52,8 @@ type RealLinux struct {
 	stat   func(p string, follow bool) (FileStat, bool, error)
 	swap   swapOps
 	sealer *protect.CredSealer
+	// program is the program CopyProgram copies; empty is this one.
+	program string
 }
 
 // Euid is the effective uid.

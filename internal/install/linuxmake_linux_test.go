@@ -1,0 +1,448 @@
+//go:build linux
+
+package install
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/runhelper"
+)
+
+// fakeMaker is a computer that install makes things on: it keeps what
+// exists, and every call in order. Users, groups, folders and files that
+// are in pre* were there before the run.
+type fakeMaker struct {
+	calls []string
+	fail  map[string]error // "Method arg" -> the error that call gives
+
+	users   map[string]uint32 // name -> uid (its own group has the same gid)
+	groups  map[string]uint32
+	members map[string]bool // "user group"
+	folders map[string]FolderSpec
+	files   map[string]fileMade
+	next    uint32
+
+	preFolders map[string]bool // folders that are there before
+	preLock    bool            // the lock file is there before
+	preProgram bool
+
+	apartCfg channel.ServiceConfig
+	apartOwn uint32
+}
+
+type fileMade struct {
+	data               string
+	owner, group, mode uint32
+}
+
+func newFakeMaker() *fakeMaker {
+	return &fakeMaker{
+		fail: map[string]error{}, users: map[string]uint32{}, groups: map[string]uint32{},
+		members: map[string]bool{}, folders: map[string]FolderSpec{}, files: map[string]fileMade{},
+		preFolders: map[string]bool{}, next: 900,
+	}
+}
+
+func (m *fakeMaker) call(k string) error {
+	m.calls = append(m.calls, k)
+	return m.fail[k]
+}
+
+func (m *fakeMaker) CheckTools() error { return m.call("CheckTools") }
+func (m *fakeMaker) AddGroup(name string) (uint32, error) {
+	if err := m.call("AddGroup " + name); err != nil {
+		return 0, err
+	}
+	m.next++
+	m.groups[name] = m.next
+	return m.next, nil
+}
+func (m *fakeMaker) AddUser(name string) (uint32, uint32, error) {
+	if err := m.call("AddUser " + name); err != nil {
+		return 0, 0, err
+	}
+	m.next++
+	m.users[name], m.groups[name] = m.next, m.next
+	return m.next, m.next, nil
+}
+func (m *fakeMaker) AddToGroup(u, g string) error {
+	if err := m.call("AddToGroup " + u + " " + g); err != nil {
+		return err
+	}
+	m.members[u+" "+g] = true
+	return nil
+}
+func (m *fakeMaker) RemoveFromGroup(u, g string) error {
+	if err := m.call("RemoveFromGroup " + u + " " + g); err != nil {
+		return err
+	}
+	delete(m.members, u+" "+g)
+	return nil
+}
+func (m *fakeMaker) RemoveUser(name string) error {
+	if err := m.call("RemoveUser " + name); err != nil {
+		return err
+	}
+	delete(m.users, name)
+	delete(m.groups, name)
+	return nil
+}
+func (m *fakeMaker) RemoveGroup(name string) error {
+	if err := m.call("RemoveGroup " + name); err != nil {
+		return err
+	}
+	delete(m.groups, name)
+	return nil
+}
+func (m *fakeMaker) MakeFolder(f FolderSpec) (bool, error) {
+	if err := m.call("MakeFolder " + f.Path); err != nil {
+		return false, err
+	}
+	if m.preFolders[f.Path] {
+		return false, nil
+	}
+	m.folders[f.Path] = f
+	return true, nil
+}
+func (m *fakeMaker) RemoveFolder(p string) error {
+	if err := m.call("RemoveFolder " + p); err != nil {
+		return err
+	}
+	delete(m.folders, p)
+	return nil
+}
+func (m *fakeMaker) MakeLock(dir string) (bool, error) {
+	if err := m.call("MakeLock " + dir); err != nil {
+		return false, err
+	}
+	if m.preLock {
+		return false, nil
+	}
+	m.files[dir+"/lock"] = fileMade{owner: 0, group: 0, mode: 0o600}
+	return true, nil
+}
+func (m *fakeMaker) MakeFile(p string, data []byte, owner, group, mode uint32) error {
+	if err := m.call("MakeFile " + p); err != nil {
+		return err
+	}
+	m.files[p] = fileMade{string(data), owner, group, mode}
+	return nil
+}
+func (m *fakeMaker) CopyProgram(dst string) (bool, error) {
+	if err := m.call("CopyProgram " + dst); err != nil {
+		return false, err
+	}
+	if m.preProgram {
+		return false, nil
+	}
+	m.files[dst] = fileMade{mode: 0o755}
+	return true, nil
+}
+func (m *fakeMaker) RemoveFile(p string) error {
+	if err := m.call("RemoveFile " + p); err != nil {
+		return err
+	}
+	delete(m.files, p)
+	return nil
+}
+func (m *fakeMaker) CheckApart(n string, cfg channel.ServiceConfig, own uint32) error {
+	m.apartCfg, m.apartOwn = cfg, own
+	return m.call("CheckApart")
+}
+
+// emptyOf says nothing this run made is left.
+func (m *fakeMaker) emptyOf() string {
+	switch {
+	case len(m.users) != 0:
+		return fmt.Sprintf("users %v", m.users)
+	case len(m.groups) != 0:
+		return fmt.Sprintf("groups %v", m.groups)
+	case len(m.members) != 0:
+		return fmt.Sprintf("members %v", m.members)
+	case len(m.folders) != 0:
+		return fmt.Sprintf("folders %v", m.folders)
+	case len(m.files) != 0:
+		return fmt.Sprintf("files %v", m.files)
+	}
+	return ""
+}
+
+func goodPlan() *LinuxPlan {
+	return &LinuxPlan{
+		Options:    LinuxOptions{Name: "work", Member: "alice"},
+		MemberUID:  1000,
+		MemberName: "alice",
+	}
+}
+
+// h is the account hash of "work".
+var h = channel.AccountHash("work")
+
+func wantCalls() []string {
+	return []string{
+		"CheckTools",
+		"AddUser vettid-c-" + h,
+		"AddUser vettid-r-" + h + "-1",
+		"AddUser vettid-r-" + h + "-2",
+		"AddGroup vettid-m-" + h,
+		"AddToGroup alice vettid-m-" + h,
+		"MakeFolder /etc/vettid-agent",
+		"MakeFolder /etc/vettid-agent/work",
+		"MakeLock /etc/vettid-agent/work",
+		"MakeFile /etc/vettid-agent/work/service.json",
+		"MakeFolder /var/lib/vettid-agent",
+		"MakeFolder /var/lib/vettid-agent/work",
+		"MakeFolder /var/lib/vettid-agent-run",
+		"MakeFolder /var/lib/vettid-agent-run/work",
+		"MakeFolder /usr/local/libexec",
+		"MakeFolder /usr/local/libexec/vettid-agent",
+		"CopyProgram /usr/local/libexec/vettid-agent/vettid-agent",
+		"CheckApart",
+	}
+}
+
+func TestMakeOrderAndWhatIsMade(t *testing.T) {
+	m := newFakeMaker()
+	plan := goodPlan()
+	plan.Options.NoTPM = true
+	plan.RunPath = []string{"/opt/tools/bin"}
+	plan.RunEnv = map[string]string{"MY_SETTING": "v1"}
+	made, err := MakeLinux(plan, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.calls, wantCalls()) {
+		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(m.calls, "\n"), strings.Join(wantCalls(), "\n"))
+	}
+	cuid := m.users["vettid-c-"+h]
+	cfgFile := m.files["/etc/vettid-agent/work/service.json"]
+	// service.json: root, the connector's group, 0640, and what the service reads.
+	if cfgFile.owner != 0 || cfgFile.group != cuid || cfgFile.mode != 0o640 {
+		t.Errorf("service.json: %+v", cfgFile)
+	}
+	c, err := channel.DecodeServiceConfig([]byte(cfgFile.data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MemberUID != 1000 || c.ConnectorUID != cuid || len(c.RunnerUIDs) != 2 ||
+		c.RunnerUIDs[0] != m.users["vettid-r-"+h+"-1"] || c.RunnerUIDs[1] != m.users["vettid-r-"+h+"-2"] ||
+		!slices.Equal(c.RunPath, []string{"/opt/tools/bin"}) || c.RunEnv["MY_SETTING"] != "v1" || !c.NoTPM {
+		t.Errorf("configuration %+v", c)
+	}
+	if m.apartOwn != cuid || m.apartCfg.ConnectorUID != cuid {
+		t.Errorf("the accounts check got %+v, %d", m.apartCfg, m.apartOwn)
+	}
+	// The folders' owners and modes (AGENT-LINUX-RUNTIME §2).
+	for path, want := range map[string]FolderSpec{
+		"/etc/vettid-agent":               {Path: "/etc/vettid-agent", Mode: 0o755, Shared: true},
+		"/etc/vettid-agent/work":          {Path: "/etc/vettid-agent/work", Mode: 0o755},
+		"/var/lib/vettid-agent":           {Path: "/var/lib/vettid-agent", Mode: 0o755, Shared: true},
+		"/var/lib/vettid-agent/work":      {Path: "/var/lib/vettid-agent/work", Owner: cuid, Group: cuid, Mode: 0o700},
+		runhelper.RunRootBase:             {Path: runhelper.RunRootBase, Mode: 0o711, Shared: true},
+		runhelper.RunRootPath("work"):     {Path: runhelper.RunRootPath("work"), Mode: 0o711},
+		"/usr/local/libexec":              {Path: "/usr/local/libexec", Mode: 0o755, Shared: true},
+		"/usr/local/libexec/vettid-agent": {Path: "/usr/local/libexec/vettid-agent", Mode: 0o755, Shared: true},
+	} {
+		if got := m.folders[path]; got != want {
+			t.Errorf("%s: %+v, want %+v", path, got, want)
+		}
+	}
+	if lk := m.files["/etc/vettid-agent/work/lock"]; lk.owner != 0 || lk.mode != 0o600 {
+		t.Errorf("lock: %+v", lk)
+	}
+	if !m.members["alice vettid-m-"+h] {
+		t.Error("the member is not in the member group")
+	}
+	if made.ConnectorGID != cuid || made.MemberGroupGID != m.groups["vettid-m-"+h] || made.ConfigDir != "/etc/vettid-agent/work" {
+		t.Errorf("result %+v", made)
+	}
+	// No --run-path, no --run-env, no --no-tpm: none in the file.
+	m2 := newFakeMaker()
+	if _, err := MakeLinux(goodPlan(), m2); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := channel.DecodeServiceConfig([]byte(m2.files["/etc/vettid-agent/work/service.json"].data))
+	if err != nil || c2.RunPath != nil || c2.RunEnv != nil || c2.NoTPM {
+		t.Errorf("plain configuration %+v %v", c2, err)
+	}
+}
+
+// undoneBy is the calls that take away what a run made before the call at
+// index i failed, in the order they must come.
+func TestMakeFailureAtEachStepLeavesNothing(t *testing.T) {
+	steps := wantCalls()
+	for i, key := range steps {
+		m := newFakeMaker()
+		m.fail[key] = errors.New("boom")
+		_, err := MakeLinux(goodPlan(), m)
+		var me *MakeError
+		if !errors.As(err, &me) {
+			t.Fatalf("%s: error %v", key, err)
+		}
+		if len(me.Left) != 0 {
+			t.Errorf("%s: left %v", key, me.Left)
+		}
+		if left := m.emptyOf(); left != "" {
+			t.Errorf("%s: left behind: %s", key, left)
+		}
+		// Nothing after the failed call ran except undoing.
+		ran := m.calls[i+1:]
+		for _, c := range ran {
+			if !strings.HasPrefix(c, "Remove") {
+				t.Errorf("%s: %q ran after the failure", key, c)
+			}
+		}
+		text := MakeRefusal(err)
+		if !strings.HasSuffix(text, "and nothing was installed.") || !strings.Contains(text, "boom") {
+			t.Errorf("%s: text %q", key, text)
+		}
+	}
+}
+
+func TestMakeUndoIsInReverseOrder(t *testing.T) {
+	m := newFakeMaker()
+	m.fail["CheckApart"] = errors.New("apart")
+	if _, err := MakeLinux(goodPlan(), m); err == nil {
+		t.Fatal("no error")
+	}
+	want := []string{
+		"RemoveFile /usr/local/libexec/vettid-agent/vettid-agent",
+		"RemoveFolder /usr/local/libexec/vettid-agent",
+		"RemoveFolder /usr/local/libexec",
+		"RemoveFolder /var/lib/vettid-agent-run/work",
+		"RemoveFolder /var/lib/vettid-agent-run",
+		"RemoveFolder /var/lib/vettid-agent/work",
+		"RemoveFolder /var/lib/vettid-agent",
+		"RemoveFile /etc/vettid-agent/work/service.json",
+		"RemoveFile /etc/vettid-agent/work/lock",
+		"RemoveFolder /etc/vettid-agent/work",
+		"RemoveFolder /etc/vettid-agent",
+		"RemoveFromGroup alice vettid-m-" + h,
+		"RemoveGroup vettid-m-" + h,
+		"RemoveUser vettid-r-" + h + "-2",
+		"RemoveUser vettid-r-" + h + "-1",
+		"RemoveUser vettid-c-" + h,
+	}
+	if got := m.calls[len(wantCalls()):]; !slices.Equal(got, want) {
+		t.Errorf("undo:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestMakeLeavesWhatWasThereBefore(t *testing.T) {
+	m := newFakeMaker()
+	for _, p := range []string{"/etc/vettid-agent", "/etc/vettid-agent/work", "/var/lib/vettid-agent", "/usr/local/libexec", "/usr/local/libexec/vettid-agent"} {
+		m.preFolders[p] = true
+	}
+	m.preLock, m.preProgram = true, true
+	m.fail["CheckApart"] = errors.New("apart")
+	if _, err := MakeLinux(goodPlan(), m); err == nil {
+		t.Fatal("no error")
+	}
+	for _, c := range m.calls {
+		switch c {
+		case "RemoveFolder /etc/vettid-agent", "RemoveFolder /etc/vettid-agent/work", "RemoveFolder /var/lib/vettid-agent",
+			"RemoveFolder /usr/local/libexec", "RemoveFolder /usr/local/libexec/vettid-agent",
+			"RemoveFile /etc/vettid-agent/work/lock", "RemoveFile /usr/local/libexec/vettid-agent/vettid-agent":
+			t.Errorf("%s: it was there before", c)
+		}
+	}
+	// What this run made in them is gone.
+	if left := m.emptyOf(); left != "" {
+		t.Errorf("left: %s", left)
+	}
+	// The same, when service.json is where the run fails: the folder and
+	// the lock that were there stay.
+	m = newFakeMaker()
+	m.preFolders["/etc/vettid-agent/work"], m.preLock = true, true
+	m.fail["MakeFile /etc/vettid-agent/work/service.json"] = errors.New("exists")
+	if _, err := MakeLinux(goodPlan(), m); err == nil {
+		t.Fatal("no error")
+	}
+	if slices.Contains(m.calls, "RemoveFile /etc/vettid-agent/work/lock") || slices.Contains(m.calls, "RemoveFolder /etc/vettid-agent/work") {
+		t.Errorf("an existing pairing folder or lock was removed: %v", m.calls)
+	}
+}
+
+func TestMakeLockIsMadeInAnExistingFolderAndInANewOne(t *testing.T) {
+	// In a folder that is there already, only the lock is made (by EnsureLock).
+	m := newFakeMaker()
+	made, err := EnsureLock(m, "work")
+	if err != nil || !made || !slices.Equal(m.calls, []string{"MakeLock /etc/vettid-agent/work"}) {
+		t.Fatalf("%v %v %v", made, err, m.calls)
+	}
+	// A second time: idempotent, not made again.
+	m.preLock = true
+	if made, err := EnsureLock(m, "work"); err != nil || made {
+		t.Errorf("second: %v %v", made, err)
+	}
+	if _, err := EnsureLock(m, "Bad Name"); err == nil {
+		t.Error("a bad name was accepted")
+	}
+	// In a new folder, the install makes it before service.json, so the
+	// folder never stands without it.
+	m = newFakeMaker()
+	if _, err := MakeLinux(goodPlan(), m); err != nil {
+		t.Fatal(err)
+	}
+	li, si := slices.Index(m.calls, "MakeLock /etc/vettid-agent/work"), slices.Index(m.calls, "MakeFile /etc/vettid-agent/work/service.json")
+	fi := slices.Index(m.calls, "MakeFolder /etc/vettid-agent/work")
+	if !(fi >= 0 && fi < li && li < si) {
+		t.Errorf("order: folder %d, lock %d, service.json %d", fi, li, si)
+	}
+}
+
+func TestMakeUndoThatFailsIsNamed(t *testing.T) {
+	m := newFakeMaker()
+	m.fail["CheckApart"] = errors.New("apart")
+	m.fail["RemoveUser vettid-r-"+h+"-1"] = errors.New("busy")
+	m.fail["RemoveFolder /var/lib/vettid-agent/work"] = errors.New("busy")
+	_, err := MakeLinux(goodPlan(), m)
+	var me *MakeError
+	if !errors.As(err, &me) {
+		t.Fatal(err)
+	}
+	if !slices.Equal(me.Left, []string{"/var/lib/vettid-agent/work", "vettid-r-" + h + "-1"}) {
+		t.Errorf("left %v", me.Left)
+	}
+	// The other undos still ran, including the ones after the failed ones.
+	if !slices.Contains(m.calls, "RemoveUser vettid-c-"+h) || !slices.Contains(m.calls, "RemoveFile /etc/vettid-agent/work/lock") {
+		t.Errorf("an undo after the failed one did not run: %v", m.calls)
+	}
+	text := MakeRefusal(err)
+	want := "The connector could not check that the accounts are kept apart (apart), and could not take away all it had made: /var/lib/vettid-agent/work, vettid-r-" + h + "-1. Take these away by hand, as an administrator, before running this again."
+	if text != want {
+		t.Errorf("text %q", text)
+	}
+}
+
+func TestMakeRefusesWhatIsNotAConfirmedPlan(t *testing.T) {
+	m := newFakeMaker()
+	for name, p := range map[string]*LinuxPlan{
+		"nil":      nil,
+		"upgrade":  {Options: LinuxOptions{Name: "work", Upgrade: true}},
+		"no name":  {Options: LinuxOptions{Name: "work"}, MemberUID: 1000},
+		"root uid": {Options: LinuxOptions{Name: "work"}, MemberName: "root"},
+	} {
+		if _, err := MakeLinux(p, m); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if len(m.calls) != 0 {
+		t.Errorf("calls %v", m.calls)
+	}
+}
+
+func TestMakeTextNamesNoValueAndEscapes(t *testing.T) {
+	text := MakeRefusal(&MakeError{Step: "make the folder /x", Err: errors.New("bad\x1b[2Jname")})
+	if strings.Contains(text, "\x1b") {
+		t.Errorf("a control character in %q", text)
+	}
+	if got := MakeRefusal(errors.New("plain")); got != "The connector could not install (plain). What it had made was taken away again, and nothing was installed." {
+		t.Errorf("%q", got)
+	}
+}
