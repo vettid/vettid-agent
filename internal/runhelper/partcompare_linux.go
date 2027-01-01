@@ -18,9 +18,10 @@ package runhelper
 // the first of these is done):
 //   - the comparison of D and M, and of each allowed helper program's file,
 //     recorded present or absent;
-//   - the helper's request for a new pass of the policy check when the
-//     comparison finds a difference, and its wait for the answer (the
-//     helper's act on "not checked", "C7h" point 5);
+//   - (done: partask_linux.go) the helper's request for a new pass of the
+//     policy check when the comparison finds a difference, on the schedule of
+//     "Who tries again", with no wait; the member's second text (CodePartStill)
+//     is the connector's, behind the same hold;
 //   - the reasons of an admin part, which this part turns into "not
 //     checked" without naming them (CodePartNotChecked);
 //   - the member's text for each code of the comparison, which the
@@ -90,6 +91,12 @@ const (
 	// CodePartView: the marker and the part were not seen together twice
 	// (a pass finished in between, both times).
 	CodePartView = CodePartPrefix + "view"
+	// CodePartStill follows the code of the comparison as a second reason
+	// when five minutes have passed since the helper's first request for a
+	// pass without a settled check (AGENT-LINUX-RUNTIME §11.4, "Who tries
+	// again"): the connector's text then says to ask the administrator. It
+	// is not a difference of its own (chosen; not in the spec).
+	CodePartStill = CodePartPrefix + "still"
 )
 
 // partComparesDAndM says the comparison compares D and M (AGENT-LINUX-RUNTIME
@@ -148,6 +155,33 @@ var (
 type partKept struct {
 	BootID   string
 	SameBoot bool
+	// note is what the comparison says to the helper's schedule (partNote);
+	// noteAuto leaves it to the code.
+	note partNote
+}
+
+// partNote is what a comparison says to the schedule of requests for a
+// pass (AGENT-LINUX-RUNTIME §11.4, "Who tries again").
+type partNote uint8
+
+const (
+	noteAuto    partNote = iota // decided by the code: "" settles, a budget says nothing, any other asks
+	noteNone                    // the comparison did not finish: nothing asks and nothing settles
+	noteAsk                     // the part is not checked, or a marker stands, or a digest differs
+	noteSettled                 // clear or admin, every digest matches, no marker
+)
+
+// noteOf is the note of a comparison that ended with code.
+func noteOf(code string, kept partKept) partNote {
+	switch {
+	case kept.note != noteAuto:
+		return kept.note
+	case code == "":
+		return noteSettled
+	case code == checker.CodeBudget:
+		return noteNone
+	}
+	return noteAsk
 }
 
 // partEnv is what the comparison reads, as small functions so that a test
@@ -162,6 +196,7 @@ type partEnv struct {
 	nsswitch func() (string, error)
 	local    func() ([]admincheck.Group, error)
 	sources  func() checker.GroupSources
+	sched    *askSchedule // nil: no request for a pass is made
 }
 
 // compare judges the policy part against the present state, in at most
@@ -181,10 +216,11 @@ func (e *partEnv) compare(ctx context.Context) (string, partKept) {
 	}
 	for i := 0; i < maxViewAttempts; i++ {
 		if code, kept, settled := e.attempt(ctx); settled {
+			kept.note = noteOf(code, kept)
 			return code, kept
 		}
 	}
-	return CodePartView, partKept{}
+	return CodePartView, partKept{note: noteAsk}
 }
 
 // attempt is one view: it reads the marker, then the part, then the marker
@@ -221,7 +257,7 @@ func (e *partEnv) attempt(ctx context.Context) (code string, kept partKept, sett
 		return "", partKept{}, false
 	}
 	if code == "" && ctx.Err() != nil {
-		code = checker.CodeBudget
+		code, kept.note = checker.CodeBudget, noteNone
 	}
 	return code, kept, true
 }
@@ -237,28 +273,52 @@ func (e *partEnv) judge(ctx context.Context, data []byte, mv markerView) (string
 	p := f.Policy
 	boot, berr := e.boot()
 	kept := partKept{BootID: p.BootID, SameBoot: berr == nil && boot != "" && p.BootID == boot}
-	if p.Result != checker.ResultClear {
+	switch p.Result {
+	case checker.ResultClear:
+		return e.judgeDigests(ctx, p, mv, boot, berr), kept
+	case checker.ResultAdmin:
+		// An admin part is refused, with its reasons not given yet; its
+		// digests are compared all the same, so that the schedule of
+		// requests knows whether it stands ("Who tries again": the first
+		// request's time restarts at a clear or admin part whose digests
+		// match).
+		switch c := e.judgeDigests(ctx, p, mv, boot, berr); c {
+		case "":
+			kept.note = noteSettled
+		case checker.CodeBudget:
+			kept.note = noteNone
+		default:
+			kept.note = noteAsk
+		}
 		return CodePartNotChecked, kept
 	}
+	return CodePartNotChecked, kept
+}
+
+// judgeDigests compares what a clear or admin part stands on with the
+// present state, in the order of compare's description: the boot, the marker
+// and the record, the build, subgid and nsswitch.conf, the group sources. It
+// returns "" if nothing differs.
+func (e *partEnv) judgeDigests(ctx context.Context, p checker.AdminPolicy, mv markerView, boot string, berr error) string {
 	// A boot that can't be read is refused, so that "unknown boot" is never
 	// taken for "another boot" (chosen; not in the spec). A clock that
 	// can't be read counts as before every record's start (nothing is
 	// fresh).
 	if berr != nil || boot == "" {
-		return CodePartPending, kept
+		return CodePartPending
 	}
 	now, nerr := e.now()
 	if nerr != nil {
 		now = -1
 	}
 	if !checker.PartCounts(mv.rec, mv.recErr(), mv.file, p, boot, now) {
-		return CodePartPending, kept
+		return CodePartPending
 	}
 	if e.build == "" || p.Build != e.build {
-		return CodePartBuild, kept
+		return CodePartBuild
 	}
 	if ctx.Err() != nil {
-		return checker.CodeBudget, kept
+		return checker.CodeBudget
 	}
 	state, lerr := e.subgid()
 	nss, nerr := e.nsswitch()
@@ -266,35 +326,52 @@ func (e *partEnv) judge(ctx context.Context, data []byte, mv markerView) (string
 		nss = "" // no digest: SubgidNotChecked
 	}
 	if ctx.Err() != nil {
-		return checker.CodeBudget, kept
+		return checker.CodeBudget
 	}
 	local, gerr := e.local()
 	if _, c, _ := checker.DecideSubgidFrom(p, state, lerr, nss, local, gerr); c != "" {
 		switch c {
 		case checker.SubgidOverlap:
-			return CodePartSubgidOverlap, kept
+			return CodePartSubgidOverlap
 		case checker.SubgidUndecided:
-			return CodePartSubgidUndecided, kept
+			return CodePartSubgidUndecided
 		}
-		return CodePartSubgidNotChecked, kept
+		return CodePartSubgidNotChecked
 	}
 	if ctx.Err() != nil {
-		return checker.CodeBudget, kept
+		return checker.CodeBudget
 	}
 	if gs := e.sources(); gs.Refuse || p.GroupSrc == "" || gs.Digest != p.GroupSrc {
-		return CodePartGroupSources, kept
+		return CodePartGroupSources
 	}
-	return "", kept
+	return ""
 }
 
 // partCompare is the comparison as the stage calls it: "" for no difference,
 // or the code of the first.
 type partCompare func(ctx context.Context) string
 
-// Compare is e's comparison as a partCompare. The part's kept stamp is not
-// used yet.
+// Compare is e's comparison as a partCompare. When the part is not checked
+// (or a marker stands, or a digest differs) it asks for a new pass on the
+// schedule of askSchedule, and when the part stands and matches it restarts
+// the schedule's first time. It asks whatever else the run start finds, and
+// never waits: the run is refused by the code either way. If five minutes have
+// passed since the first request it says so in the stage's ctx, and the
+// result then carries CodePartStill.
 func (e *partEnv) Compare(ctx context.Context) string {
-	code, _ := e.compare(ctx)
+	code, kept := e.compare(ctx)
+	if e.sched != nil {
+		switch kept.note {
+		case noteAsk:
+			if e.sched.Ask() {
+				if se := stageEndOf(ctx); se != nil {
+					se.still = true
+				}
+			}
+		case noteSettled:
+			e.sched.Settle()
+		}
+	}
 	return code
 }
 
@@ -305,7 +382,10 @@ type stageEndKey struct{}
 
 // stageEnd is where the scan says the shared time ends; the zero time until
 // it says.
-type stageEnd struct{ at time.Time }
+type stageEnd struct {
+	at    time.Time
+	still bool // the comparison says five minutes have passed since the first request
+}
 
 // withStageEnd is ctx carrying a new stageEnd.
 func withStageEnd(ctx context.Context) (context.Context, *stageEnd) {
@@ -354,6 +434,9 @@ func withPartCompare(ext admincheck.External, cmp partCompare) admincheck.Extern
 			}
 			if code != "" {
 				r.NotChecked = []string{code}
+				if se := stageEndOf(ctx); se != nil && se.still && code != checker.CodeBudget {
+					r.NotChecked = append(r.NotChecked, CodePartStill)
+				}
 			}
 		}
 		return r
@@ -377,6 +460,12 @@ type partPaths struct {
 	Root   string                // "" is the system's; the files below /etc are read under it
 	Userdb string                // systemd's userdb folder, as the group scan reads it
 	Clock  func() (int64, error) // CLOCK_BOOTTIME; nil is the system's
+	// Pairing is the checker's folder of the pairing (its state/ holds
+	// policycheck.json) and Policy the shared policy-check folder, where
+	// the request for a pass is written. A zero Start is no schedule: the
+	// comparison asks for nothing (a test's).
+	Pairing checker.Chain
+	Policy  checker.Chain
 }
 
 const maxGroupFile = checker.MaxSubgid
@@ -385,8 +474,13 @@ const maxGroupFile = checker.MaxSubgid
 // on the system.
 func newPartEnv(name string, member uint32, build string, pp partPaths) *partEnv {
 	state := &checker.PassState{Chain: pp.State}
+	var sched *askSchedule
+	if pp.Pairing.Start != "" && pp.Policy.Start != "" {
+		sched = newAskSchedule(pp.Pairing, pp.Policy, state)
+	}
 	return &partEnv{
 		build: build,
+		sched: sched,
 		markers: func() markerView {
 			v := markerView{file: state.HasMarker(name)}
 			switch rec, err := state.ReadRecord(); {
@@ -497,6 +591,9 @@ func prodPartPaths(name string) partPaths {
 		GID:    func() (uint32, error) { return connectorGID(name) },
 		Root:   groupsRoot,
 		Userdb: userdb,
+		// The helper's requests for a pass.
+		Pairing: checker.ProdChain(name),
+		Policy:  checker.ProdPolicyChain(),
 	}
 }
 
