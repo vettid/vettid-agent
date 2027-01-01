@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -414,36 +415,88 @@ func TestPassHasOneLockBudgetAndOneLateEnd(t *testing.T) {
 // The late end is one for the pass: a run that runs out of time and writes
 // late, and the settled run after it, share the late time, not one each.
 func TestPassLateEndIsSharedByTheRunAndTheSettledRun(t *testing.T) {
-	p := newPassT(t, "alpha")
-	f := filepath.Join(p.root, "input")
-	if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	p.env.PassTime = 50 * time.Millisecond
-	p.env.LateTime = 400 * time.Millisecond
-	p.env.RerunMin = time.Hour // the settled run follows the first
-	p.round = func(ctx context.Context) *PkgRound {
-		<-ctx.Done()
-		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
-	}
-	// the file is noted and changed while the late round waits for the lock
-	n := 0
-	p.onWait = func() {
-		readlog.File(f)
-		n++
-		if err := os.WriteFile(f, []byte{byte('a' + n)}, 0o644); err != nil {
-			t.Error(err)
-		}
-	}
-	p.hold("alpha")
-	started := time.Now()
-	p.run()
-	d := time.Since(started)
-	if !p.logged("keeps its parts not checked") {
-		t.Fatalf("the run was not settled: %v", p.logs)
-	}
-	if d > 700*time.Millisecond { // two late rounds of 400 ms would be about 850
-		t.Errorf("took %v", d)
+	for _, pause := range latePauses {
+		t.Run(pause, func(t *testing.T) {
+			p := newPassT(t, "alpha")
+			f := filepath.Join(p.root, "input")
+			if err := os.WriteFile(f, []byte("0"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			p.env.PassTime = 50 * time.Millisecond
+			p.env.LateTime = 20 * time.Second
+			p.env.RerunMin = time.Hour // the settled run follows the first
+			// Every late end is cut to the hard end (the start plus the pass's time
+			// plus the late time), so an end for each would still end there. The late
+			// end's first use is dated back 19 s of the 20: the one end comes 1 s
+			// after that use, with 19 s of room before the hard end, so a pause on
+			// a slow machine fails neither. The pauses show it.
+			p.env.lateStart = func() time.Time {
+				if pause == pauseBefore {
+					time.Sleep(400 * time.Millisecond)
+				}
+				at := time.Now().Add(-19 * time.Second)
+				if pause == pauseBetween {
+					time.Sleep(400 * time.Millisecond)
+				}
+				return at
+			}
+			p.round = func(ctx context.Context) *PkgRound {
+				<-ctx.Done()
+				return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+			}
+			// the file is noted and changed while the late round waits for the lock
+			n := 0
+			p.onWait = func() {
+				readlog.File(f)
+				n++
+				if err := os.WriteFile(f, []byte{byte('a' + n)}, 0o644); err != nil {
+					t.Error(err)
+				}
+			}
+			// the deadline of each wait under the late end (one that ends after the
+			// pass's own end), by run: the late end itself, not the time the pass
+			// took, so that a slow machine can't fail this and an end for each run
+			// always does (the settled run would then wait late, until a later end)
+			var mu sync.Mutex
+			run := 0
+			late := map[int][]time.Time{}
+			p.env.NewRun = func() { mu.Lock(); run++; mu.Unlock() }
+			p.onWaitCtx = func(ctx context.Context) {
+				d, ok := ctx.Deadline()
+				if !ok || !d.After(p.env.hardEnd.Add(-p.env.LateTime)) {
+					return
+				}
+				mu.Lock()
+				late[run] = append(late[run], d)
+				mu.Unlock()
+			}
+			p.hold("alpha")
+			started := time.Now()
+			p.run()
+			if !p.logged("keeps its parts not checked") {
+				t.Fatalf("the run was not settled: %v", p.logs)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			// the first run waits late until the end; the settled run, finding that
+			// end passed, doesn't wait (with an end of its own it would, until later)
+			if run != 2 || len(late[1]) == 0 {
+				t.Fatalf("%d runs, %d late waits in the first: want two runs, the first waiting late", run, len(late[1]))
+			}
+			one := late[1][0]
+			for r, ds := range late {
+				if i := slices.IndexFunc(ds, func(d time.Time) bool { return !d.Equal(one) }); i >= 0 {
+					t.Errorf("run %d waited late until %v after the first late wait's end: not one late end", r, ds[i].Sub(one))
+				}
+			}
+			if !one.Before(p.env.hardEnd) {
+				t.Errorf("the late end is %v past the hard end: it hides an end for each run", one.Sub(p.env.hardEnd))
+			}
+			// a hang guard only, far from any real time
+			if d := time.Since(started); d > 30*time.Second {
+				t.Errorf("took %v", d)
+			}
+		})
 	}
 }
 
