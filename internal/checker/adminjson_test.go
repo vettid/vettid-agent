@@ -3,6 +3,8 @@ package checker
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -564,38 +566,88 @@ func TestAdminBuildRules(t *testing.T) {
 
 var rulesFoundSample = AdminRules{Verdict: RulesFound, Reason: "polkitscan:absence_grant"}
 
-// A clear part holds a completed scan of the rules, whatever its verdict
-// (§11.4), recorded as it is; a scan that was not completed does not stand in
-// one.
-func TestAdminClearRulesCompleted(t *testing.T) {
+// Completed and StandsInClear are two questions. Completed is whether the
+// scan ran to its end (the base adds the reach code, with its file, for every
+// completed scan); StandsInClear is the closed list of pairs a clear part may
+// hold. The first is wider on purpose: an untrusted file is completed and
+// never stands in a clear part.
+func TestAdminRulesCompletedAndStandsInClear(t *testing.T) {
 	for name, c := range map[string]struct {
-		r  AdminRules
-		ok bool
+		r            AdminRules
+		done, stands bool
 	}{
-		"none":                    {AdminRules{Verdict: RulesNone}, true},
-		"found":                   {AdminRules{Verdict: RulesFound, Reason: "polkitscan:absence_grant"}, true},
-		"found, early return":     {AdminRules{Verdict: RulesFound, Reason: "polkitscan:early_return"}, true},
-		"undecided, parse":        {UndecidedRules("polkitscan:parse"), true},
-		"undecided, neg_group":    {UndecidedRules("polkitscan:neg_group"), true},
-		"undecided, untrusted":    {UndecidedRules("polkitscan:untrusted"), true}, // refused by the reach code, not the format
-		"undecided, gone":         {UndecidedRules("polkitscan:gone"), true},
-		"undecided, read":         {UndecidedRules("polkitscan:read"), true}, // refused by the reach code
-		"undecided, internal":     {UndecidedRules("polkitscan:internal"), false},
-		"not read":                {UndecidedRules(RulesReasonUnset), false},
-		"no digest":               {UndecidedRules(RulesReasonNoDigest), false},
-		"changed":                 {UndecidedRules(RulesReasonChanged), false},
-		"canceled":                {UndecidedRules(RulesReasonCanceled), false},
-		"unrecordable":            {UndecidedRules(RulesReasonUnrecordable), false},
-		"found, with an external": {AdminRules{Verdict: RulesFound, Reason: "external:x"}, false},
+		"none":                    {AdminRules{Verdict: RulesNone}, true, true},
+		"none with a reason":      {AdminRules{Verdict: RulesNone, Reason: "polkitscan:clear"}, true, false},
+		"found, absence grant":    {AdminRules{Verdict: RulesFound, Reason: "polkitscan:absence_grant"}, true, true},
+		"found, early return":     {AdminRules{Verdict: RulesFound, Reason: "polkitscan:early_return"}, true, true},
+		"found, clear":            {AdminRules{Verdict: RulesFound, Reason: "polkitscan:clear"}, true, false},
+		"found, parse":            {AdminRules{Verdict: RulesFound, Reason: "polkitscan:parse"}, true, false},
+		"undecided, parse":        {UndecidedRules("polkitscan:parse"), true, true},
+		"undecided, neg_group":    {UndecidedRules("polkitscan:neg_group"), true, true},
+		"undecided, untrusted":    {UndecidedRules("polkitscan:untrusted"), true, false},
+		"undecided, gone":         {UndecidedRules("polkitscan:gone"), true, false},
+		"undecided, read":         {UndecidedRules("polkitscan:read"), true, false},
+		"undecided, encoding":     {UndecidedRules("polkitscan:encoding"), true, false},
+		"undecided, hidden_name":  {UndecidedRules("polkitscan:hidden_name"), true, false},
+		"undecided, a new reason": {UndecidedRules("polkitscan:brand_new"), true, false},
+		"undecided, internal":     {UndecidedRules("polkitscan:internal"), false, false},
+		"not read":                {UndecidedRules(RulesReasonUnset), false, false},
+		"no digest":               {UndecidedRules(RulesReasonNoDigest), false, false},
+		"changed":                 {UndecidedRules(RulesReasonChanged), false, false},
+		"canceled":                {UndecidedRules(RulesReasonCanceled), false, false},
+		"unrecordable":            {UndecidedRules(RulesReasonUnrecordable), false, false},
+		"found, with an external": {AdminRules{Verdict: RulesFound, Reason: "external:x"}, false, false},
+		"no verdict":              {AdminRules{}, false, false},
 	} {
-		if got := c.r.Completed(); got != c.ok {
+		if got := c.r.Completed(); got != c.done {
 			t.Errorf("%s: Completed %v", name, got)
+		}
+		if got := c.r.StandsInClear(); got != c.stands {
+			t.Errorf("%s: StandsInClear %v", name, got)
 		}
 		f := allClear(AdminScan{Verdict: ScanClean})
 		f.Policy.Rules = c.r
-		if _, err := f.Marshal(); (err == nil) != c.ok {
+		if _, err := f.Marshal(); (err == nil) != c.stands {
 			t.Errorf("%s: a clear part over it: %v", name, err)
 		}
+	}
+}
+
+// Every reason the scan of the rules has is sorted: on the closed list of a
+// clear part or not. The reasons are read from the scan's own source, so a new
+// one is refused (and this test fails) until someone decides which it is.
+func TestEveryScanReasonIsSortedForClear(t *testing.T) {
+	src, err := os.ReadFile("../polkitscan/scan.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onList := map[string]bool{}
+	for _, r := range clearFoundReasons {
+		onList[r] = true
+	}
+	for _, r := range clearUndecidedReasons {
+		onList[r] = true
+	}
+	// none's reasons, which the record drops; reach-only reasons; and every
+	// reason about a file or folder that was not read or trusted, about the
+	// scan itself, or a file's bytes rather than its rules
+	notOnList := map[string]bool{
+		"polkitscan:clear": true, "polkitscan:own_file": true, "polkitscan:not_loaded": true,
+		"polkitscan:gone": true, "polkitscan:untrusted": true, "polkitscan:too_large": true,
+		"polkitscan:too_many": true, "polkitscan:not_regular": true, "polkitscan:symlink": true,
+		"polkitscan:read": true, "polkitscan:internal": true, "polkitscan:hidden_name": true,
+		"polkitscan:encoding": true, "polkitscan:system_unit": true, "polkitscan:no_new_privileges": true,
+	}
+	seen := 0
+	for _, m := range regexp.MustCompile(`Reason[A-Za-z]*\s+Reason = "(polkitscan:[a-z_]+)"`).FindAllStringSubmatch(string(src), -1) {
+		seen++
+		r := m[1]
+		if onList[r] == notOnList[r] {
+			t.Errorf("%s: on the list %v and on the excluded list %v; it must be on exactly one", r, onList[r], notOnList[r])
+		}
+	}
+	if seen < 30 || seen != len(onList)+len(notOnList) {
+		t.Errorf("%d reasons in the scan, %d on the two lists", seen, len(onList)+len(notOnList))
 	}
 }
 

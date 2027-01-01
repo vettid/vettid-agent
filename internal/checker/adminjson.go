@@ -163,6 +163,48 @@ func (r AdminRules) Completed() bool {
 	return false
 }
 
+// The closed list of verdict and reason pairs a clear part may hold
+// (AdminRules.StandsInClear). The recorded "none" carries no reason (RulesFrom
+// drops the scan's "clear", "own_file", "not_loaded" and a listed file's
+// reason); "found" is one of the two grants the scan proves; "undecided" is
+// only a reason about the content of a file that was read in full and did not
+// fit the grammar. Every other reason of the scan is about a file or folder
+// that was not read or trusted (and is refused beside it by
+// CodePolicyRuleReachesProcess), about the scan itself, or about reach alone,
+// and is not on the list. A new reason is refused until someone adds it here.
+var (
+	clearFoundReasons = []string{
+		string(polkitscan.ReasonAbsence), string(polkitscan.ReasonEarlyReturn),
+	}
+	clearUndecidedReasons = []string{
+		string(polkitscan.ReasonParse), string(polkitscan.ReasonUnterminated), string(polkitscan.ReasonTemplate),
+		string(polkitscan.ReasonRegex), string(polkitscan.ReasonEscape), string(polkitscan.ReasonHTMLComment),
+		string(polkitscan.ReasonUnicode), string(polkitscan.ReasonUnknownToken), string(polkitscan.ReasonUnknownCall),
+		string(polkitscan.ReasonEval), string(polkitscan.ReasonAlias), string(polkitscan.ReasonLoop),
+		string(polkitscan.ReasonHelper), string(polkitscan.ReasonComputed), string(polkitscan.ReasonGroupName),
+		string(polkitscan.ReasonNegGroup), string(polkitscan.ReasonNonYesGroup), string(polkitscan.ReasonAdminGroup),
+		string(polkitscan.ReasonReturnLine), string(polkitscan.ReasonDeep),
+	}
+)
+
+// StandsInClear says whether the verdict and reason are a pair of the closed
+// list above, the only ones a clear part may hold: checked by Validate and by
+// decideClear. It is not Completed: Completed is wider on purpose, because the
+// base adds the reach code (with its file as the detail) for every completed
+// scan, and an untrusted, gone or unreadable file must keep its own code and
+// detail; such a scan is completed but never stands in a clear part.
+func (r AdminRules) StandsInClear() bool {
+	switch r.Verdict {
+	case RulesNone:
+		return r.Reason == ""
+	case RulesFound:
+		return slices.Contains(clearFoundReasons, r.Reason)
+	case RulesUndecided:
+		return slices.Contains(clearUndecidedReasons, r.Reason)
+	}
+	return false
+}
+
 // Undecided is the field for a verdict nobody can rely on, with the reason.
 func UndecidedRules(reason string) AdminRules {
 	return AdminRules{Verdict: RulesUndecided, Reason: reason}
@@ -541,7 +583,7 @@ func (f AdminFile) Validate() error {
 	// The scan's verdict is bound to the two digests it was read under, and
 	// a policy that says clear says it only over a clean scan.
 	if !f.Policy.Scan.valid() || f.Policy.Scan.Verdict != ScanUndecided && (f.Policy.Subgid == "" || f.Policy.Nsswitch == "") ||
-		f.Policy.Result == ResultClear && (f.Policy.Scan.Verdict != ScanClean || !f.Policy.Rules.Completed()) {
+		f.Policy.Result == ResultClear && (f.Policy.Scan.Verdict != ScanClean || !f.Policy.Rules.StandsInClear()) {
 		return bad()
 	}
 	// A clear part is written with both stamps: the run start decides by the

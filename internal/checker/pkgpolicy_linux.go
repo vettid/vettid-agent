@@ -487,13 +487,17 @@ func (r *PkgRound) Apply(ctx context.Context, p AdminPolicy) AdminPolicy {
 //     lock, the manager, the database, a folder) or of a file that could not
 //     be judged;
 //  2. no admin reason is in it;
-//  3. the scan of polkit's rules was completed (AdminRules.Completed) and
-//     bound to D and M, both in the part: it was read between two readings of
-//     D and M that agreed (the base's scanRulesAround), and its verdict,
-//     "none", "found" or "undecided" with the scan's own reason, stands as it
-//     is recorded (the run start gives the exact group rule for the last
+//  3. the scan of polkit's rules was completed and bound to D and M, both in
+//     the part: it was read between two readings of D and M that agreed (the
+//     base's scanRulesAround), and its verdict and reason are a pair of the
+//     closed list (AdminRules.StandsInClear): "none" (recorded with no
+//     reason), "found" with absence_grant or early_return, and "undecided" with
+//     a reason about the content of a fully read file. The verdict stands as
+//     it is recorded (the run start gives the exact group rule for the last
 //     two, §11.4). A scan that was not read, has no digest, whose files
-//     changed, that was canceled or never set does not stand;
+//     changed, that was canceled, never set or failed itself, one with a file
+//     or folder it could not read or trust, and a reason not on the list,
+//     does not stand;
 //  4. no rules file can reach the process: the code
 //     CodePolicyRuleReachesProcess, with its detail, is not in the part (the
 //     base writes it from the same scan; a file that is untrusted, gone,
@@ -538,7 +542,7 @@ func decideClear(p AdminPolicy) AdminPolicy {
 	reaches := slices.Contains(p.NotChecked, CodePolicyRuleReachesProcess)
 	if len(p.NotChecked) == 0 {
 		switch {
-		case !p.Rules.Completed() || p.D == "" || p.M == "":
+		case !p.Rules.StandsInClear() || p.D == "" || p.M == "":
 			p.NotChecked = append(p.NotChecked, CodePolicyRules)
 		case p.Scan.Verdict != ScanClean:
 			p.NotChecked = append(p.NotChecked, CodePolicyScan)

@@ -93,12 +93,42 @@ func TestClearPolicyEachConditionBreaksClear(t *testing.T) {
 	}
 }
 
-// 3: a completed scan stands in a clear part with the verdict it has, found
-// and undecided too, recorded as it is.
-func TestClearPolicyCompletedScanStandsWhateverItsVerdict(t *testing.T) {
-	for _, r := range []AdminRules{rulesNone, rulesFound, UndecidedRules("polkitscan:parse"), UndecidedRules("polkitscan:neg_group")} {
+// 3: each pair of the closed list stands in a clear part as it is recorded:
+// none, found (absence_grant, early_return) and undecided for each reason about
+// a fully read file's content.
+func TestClearPolicyEveryListedPairStands(t *testing.T) {
+	pairs := []AdminRules{rulesNone}
+	for _, r := range clearFoundReasons {
+		pairs = append(pairs, AdminRules{Verdict: RulesFound, Reason: r})
+	}
+	for _, r := range clearUndecidedReasons {
+		pairs = append(pairs, UndecidedRules(r))
+	}
+	if len(pairs) != 1+2+20 {
+		t.Fatalf("%d pairs", len(pairs))
+	}
+	for _, r := range pairs {
 		p := clearFx(t).checker().PackagePolicy(withBase(func(p *AdminPolicy) { p.Rules = r }), InputsUnder(""), HelperPrograms())(context.Background())
 		if p.Result != ResultClear || p.Rules != r || len(p.NotChecked) != 0 {
+			t.Errorf("%+v: %+v", r, p)
+		}
+	}
+}
+
+// 3: a pair off the list is not clear (policycheck:rules): the reasons about a
+// file or folder not read or trusted, the scan itself, a reach-only reason, a
+// found with a reason it does not have, and a reason nobody has listed.
+func TestClearPolicyPairsOffTheListAreNotClear(t *testing.T) {
+	for _, r := range []AdminRules{
+		UndecidedRules("polkitscan:untrusted"), UndecidedRules("polkitscan:read"), UndecidedRules("polkitscan:gone"),
+		UndecidedRules("polkitscan:symlink"), UndecidedRules("polkitscan:not_regular"), UndecidedRules("polkitscan:too_large"),
+		UndecidedRules("polkitscan:too_many"), UndecidedRules("polkitscan:hidden_name"), UndecidedRules("polkitscan:encoding"),
+		UndecidedRules("polkitscan:internal"), UndecidedRules("polkitscan:system_unit"), UndecidedRules("polkitscan:brand_new"),
+		{Verdict: RulesFound, Reason: "polkitscan:clear"}, {Verdict: RulesFound, Reason: "polkitscan:parse"},
+		{Verdict: RulesNone, Reason: "polkitscan:clear"},
+	} {
+		p := clearFx(t).checker().PackagePolicy(withBase(func(p *AdminPolicy) { p.Rules = r }), InputsUnder(""), HelperPrograms())(context.Background())
+		if p.Result != ResultNotChecked || !slices.Equal(p.NotChecked, []string{CodePolicyRules}) {
 			t.Errorf("%+v: %+v", r, p)
 		}
 	}
