@@ -423,6 +423,11 @@ func TestPassLateEndIsSharedByTheRunAndTheSettledRun(t *testing.T) {
 	p.env.PassTime = 50 * time.Millisecond
 	p.env.LateTime = 400 * time.Millisecond
 	p.env.RerunMin = time.Hour // the settled run follows the first
+	// Every late end is cut to the hard end (the start plus the pass's time
+	// plus the late time), so an end for each run would still end there. The
+	// late end's first use is dated back, so that the one late end falls
+	// before the hard end and an end for each run would not.
+	p.env.lateStart = func() time.Time { return time.Now().Add(-300 * time.Millisecond) }
 	p.round = func(ctx context.Context) *PkgRound {
 		<-ctx.Done()
 		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
@@ -438,7 +443,8 @@ func TestPassLateEndIsSharedByTheRunAndTheSettledRun(t *testing.T) {
 	}
 	// the deadline of each wait under the late end (one that ends after the
 	// pass's own end), by run: the late end itself, not the time the pass
-	// took, so that a slow machine can't fail this and two ends always do
+	// took, so that a slow machine can't fail this and an end for each run
+	// always does (the settled run would then wait late, until a later end)
 	var mu sync.Mutex
 	run := 0
 	late := map[int][]time.Time{}
@@ -460,19 +466,19 @@ func TestPassLateEndIsSharedByTheRunAndTheSettledRun(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if run != 2 || len(late[1]) == 0 || len(late[2]) == 0 {
-		t.Fatalf("%d runs, late waits by run %v: want the first run and the settled run each to wait late", run, late)
+	// the first run waits late until the end; the settled run, finding that
+	// end passed, doesn't wait (with an end of its own it would, until later)
+	if run != 2 || len(late[1]) == 0 {
+		t.Fatalf("%d runs, %d late waits in the first: want two runs, the first waiting late", run, len(late[1]))
 	}
 	one := late[1][0]
 	for r, ds := range late {
-		for _, d := range ds {
-			if !d.Equal(one) {
-				t.Errorf("run %d waited late until %v, the first late wait until %v: not one late end", r, d.Sub(one), one)
-			}
+		if i := slices.IndexFunc(ds, func(d time.Time) bool { return !d.Equal(one) }); i >= 0 {
+			t.Errorf("run %d waited late until %v after the first late wait's end: not one late end", r, ds[i].Sub(one))
 		}
 	}
-	if one.After(p.env.hardEnd) {
-		t.Errorf("the late end is %v past the hard end", one.Sub(p.env.hardEnd))
+	if !one.Before(p.env.hardEnd) {
+		t.Errorf("the late end is %v past the hard end: it hides an end for each run", one.Sub(p.env.hardEnd))
 	}
 	// a hang guard only, far from any real time
 	if d := time.Since(started); d > 30*time.Second {

@@ -474,15 +474,34 @@ func TestPassLateEndIsAbsolute(t *testing.T) {
 		<-ctx.Done()
 		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
 	}
+	// Every late end is cut to the hard end, so an end for each pairing would
+	// still end there: the late end's first use is dated back, so that the
+	// one end falls before the hard end and an end for each would not.
+	p.env.lateStart = func() time.Time { return time.Now().Add(-200 * time.Millisecond) }
+	var mu sync.Mutex
+	var late []time.Time // the deadline of each wait under the late end
+	p.onWaitCtx = func(ctx context.Context) {
+		if d, ok := ctx.Deadline(); ok && d.After(p.env.hardEnd.Add(-p.env.LateTime)) {
+			mu.Lock()
+			late = append(late, d)
+			mu.Unlock()
+		}
+	}
 	for _, n := range []string{"alpha", "bravo", "charlie", "delta"} {
 		p.hold(n)
 	}
-	start := time.Now()
 	sum := p.run()
-	// one end for all four: not LateTime for each
-	if d := time.Since(start); d > 700*time.Millisecond {
-		t.Errorf("took %v, more than one end of %v", d, p.env.LateTime)
+	// one end for all four, not LateTime for each: the end itself is
+	// compared, not the time the pass took, so a slow machine can't fail this
+	mu.Lock()
+	if len(late) == 0 {
+		t.Error("no wait under the late end")
+	} else if i := slices.IndexFunc(late, func(d time.Time) bool { return !d.Equal(late[0]) }); i >= 0 {
+		t.Errorf("a late wait until %v after the first's end: not one end", late[i].Sub(late[0]))
+	} else if !late[0].Before(p.env.hardEnd) {
+		t.Errorf("the late end is %v past the hard end: it hides an end for each", late[0].Sub(p.env.hardEnd))
 	}
+	mu.Unlock()
 	eq(t, "failed", sum.Failed, []string{"bravo", "charlie", "delta", "alpha"}) // the others have no part: oldest, by name
 	eq(t, "markers", p.markers(), []string{"alpha", "bravo", "charlie", "delta"})
 	got, _ := p.admin("alpha")
