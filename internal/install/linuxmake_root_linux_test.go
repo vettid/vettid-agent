@@ -489,7 +489,7 @@ func TestRootLockInAnExistingFolder(t *testing.T) {
 	if err := os.Chown(dir, 0, 65534); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o2755); err != nil {
+	if err := unix.Chmod(dir, 0o2755); err != nil {
 		t.Fatal(err)
 	}
 	old := unix.Umask(0o277)
