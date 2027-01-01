@@ -62,26 +62,30 @@ func TestCollectWaitsTheRelaysRetryAfter(t *testing.T) {
 	eventually(t, "the collect asked again after the wait", func() bool { return collects(e.v) > refused })
 }
 
-// TestRefusedDrainNotHeldByRetryAfter: once the relay refused this agent,
-// a collect refused 429 with a long retry_after does not hold the drain
-// past drainMaxTime: Run still ends with the refused text within it,
-// rather than after the wait.
-func TestRefusedDrainNotHeldByRetryAfter(t *testing.T) {
-	oldMax := drainMaxTime
-	drainMaxTime = 300 * time.Millisecond
-	t.Cleanup(func() { drainMaxTime = oldMax })
+// TestStartedRefusedDrainNotHeldByRetryAfter: started with a refusal kept
+// from an earlier run, a collect refused 429 with a long retry_after
+// doesn't hold the drain past client.DrainAfter from the start: a wait
+// that would reach its end ends it at once.
+func TestStartedRefusedDrainNotHeldByRetryAfter(t *testing.T) {
+	oldAfter := drainAfter
+	drainAfter = 300 * time.Millisecond
+	t.Cleanup(func() { drainAfter = oldAfter })
 	old := deviceRefused
 	deviceRefused = func(*client.Device) error { return fmt.Errorf("%w: test", client.ErrRefused) }
 	t.Cleanup(func() { deviceRefused = old })
 	e := newPaired(t)
 	e.v.CollectError = &pairtest.RelayError{Status: 429, Code: "rate_limited", RetryAfter: 3600}
 	o := e.open(nil)
+	c0 := collects(e.v)
 	start := time.Now()
 	if err := o.runUntilEnd(t); !errors.Is(err, ErrRefused) {
 		t.Fatalf("Run: %v", err)
 	}
-	if took := time.Since(start); took > drainMaxTime+500*time.Millisecond {
-		t.Fatalf("the drain took %v with drainMaxTime %v (the scaled retry_after is 3.6 s)", took, drainMaxTime)
+	if took := time.Since(start); took > drainAfter+500*time.Millisecond {
+		t.Fatalf("the drain took %v with drainAfter %v (the scaled retry_after is 3.6 s)", took, drainAfter)
+	}
+	if n := collects(e.v) - c0; n > 1 {
+		t.Errorf("%d collects: the drain went on without the relay's wait", n)
 	}
 	if !strings.Contains(e.out.String(), TextRefused) {
 		t.Error("no refused text")
@@ -145,29 +149,6 @@ func TestPollBackoffCounts(t *testing.T) {
 	}
 	if c[before] != 1 {
 		t.Fatalf("counts %v: after a collect that worked, %d, want 1", c, c[before])
-	}
-}
-
-// TestRefusedDrainCountsItsElapsedTime: during the refused drain, a wait
-// that would reach the end of drainMaxTime, counted from the refusal,
-// ends the drain at once. Here the second wait (1 s, the scaled 1,000 s)
-// would: the drain ends at about 1 s, not after it.
-func TestRefusedDrainCountsItsElapsedTime(t *testing.T) {
-	oldMax := drainMaxTime
-	drainMaxTime = 1800 * time.Millisecond
-	t.Cleanup(func() { drainMaxTime = oldMax })
-	old := deviceRefused
-	deviceRefused = func(*client.Device) error { return fmt.Errorf("%w: test", client.ErrRefused) }
-	t.Cleanup(func() { deviceRefused = old })
-	e := newPaired(t)
-	e.v.CollectError = &pairtest.RelayError{Status: 503, Code: "unavailable", RetryAfter: 1000}
-	o := e.open(nil)
-	start := time.Now()
-	if err := o.runUntilEnd(t); !errors.Is(err, ErrRefused) {
-		t.Fatalf("Run: %v", err)
-	}
-	if took := time.Since(start); took > 1500*time.Millisecond {
-		t.Fatalf("the drain took %v: a wait reaching the end of drainMaxTime (%v) did not end it", took, drainMaxTime)
 	}
 }
 

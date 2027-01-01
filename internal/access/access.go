@@ -844,6 +844,11 @@ func (m *Manager) request(ctx context.Context, sentAt time.Time) error {
 			}
 			return quiet(m.unreachable(), m.relayUntil, "the relay asked this computer to wait")
 		}
+		if errors.Is(err, vaultconn.ErrRoundOpen) {
+			// Not sent either (VAULT-MESSAGING §8.6: a refused token,
+			// and a newer one may still come): it doesn't count.
+			m.unsend(sentAt)
+		}
 		return m.unreachable()
 	}
 	now := m.now()

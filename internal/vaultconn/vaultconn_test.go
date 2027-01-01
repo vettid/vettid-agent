@@ -71,6 +71,12 @@ func (s *syncBuf) Write(p []byte) (int, error) {
 	return s.b.Write(p)
 }
 
+func (s *syncBuf) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.b.Reset()
+}
+
 func (s *syncBuf) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -91,6 +97,24 @@ type env struct {
 	dir  string
 	prot *testProtector
 	out  *syncBuf
+	// skew moves the connector's clock (Options.Now) ahead of the real
+	// one; jump adds to it.
+	skew atomic.Int64
+}
+
+// jump moves the connector's clock ahead by client.DrainAfter: to the
+// vault client, opened before it, as much time has passed since its
+// start (VAULT-MESSAGING §8.6 step 4). The relay and vault of pairtest
+// don't check the clock.
+func (e *env) jump() { e.skew.Add(int64(client.DrainAfter + time.Second)) }
+
+// openOld is open for a connector that has been running for
+// client.DrainAfter already: a short batch proves its mailbox read to its
+// end at once.
+func (e *env) openOld(wrap func(Store) Store) *opened {
+	o := e.open(wrap)
+	e.jump()
+	return o
 }
 
 // newPaired pairs a connector with a pairtest vault through
@@ -162,6 +186,7 @@ func (e *env) open(wrap func(Store) Store) *opened {
 	}
 	o := &opened{store: s, rec: rec, evs: make(chan Event, 100)}
 	o.conn, err = New(Options{Store: st, Resolve: e.resolve, Record: rec, Out: e.out, HTTP: e.v.HTTPClient(),
+		Now:      func() time.Time { return time.Now().Add(time.Duration(e.skew.Load())) },
 		Log:      slog.New(slog.NewTextHandler(e.log, nil)),
 		PollWait: 10 * time.Millisecond, OnEvent: func(ev Event) { o.evs <- ev }})
 	if err != nil {
@@ -580,25 +605,37 @@ func TestUnlinkedWipeFails(t *testing.T) {
 	}
 }
 
-// TestRefusedDrainBounded: refused, and the saves keep failing, so the
-// same batch comes back on every collect: the drain still ends after a
-// bounded number of collects with the refused text.
-func TestRefusedDrainBounded(t *testing.T) {
+// TestRoundOpenWhileSavesFail: refused token_revoked, and the saves keep
+// failing, so the batch is never stored: as after a collect with no
+// answer, a short batch proves nothing (§8.6), the round stays open and
+// Run goes on, sending nothing; once a save works and DrainAfter has
+// passed, it stops refused.
+func TestRoundOpenWhileSavesFail(t *testing.T) {
 	e := newPaired(t)
-	e.v.DepositError = &pairtest.RelayError{Status: 403, Code: "token_revoked"}
+	e.v.RevokeTokens()
 	if _, err := e.v.SendEvent("test.ping", []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
 	fs := &failingStore{fail: true}
-	o := e.open(func(s Store) Store { fs.Store = s; return fs })
-	if err := o.runUntilEnd(t); !errors.Is(err, ErrRefused) {
+	o := e.openOld(func(s Store) Store { fs.Store = s; return fs })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- o.conn.Run(ctx) }()
+	eventually(t, "three failed saves", func() bool { return fs.failures() >= 3 })
+	select {
+	case err := <-done:
+		t.Fatalf("Run ended while the batch couldn't be stored: %v", err)
+	default:
+	}
+	fs.mu.Lock()
+	fs.fail = false
+	fs.mu.Unlock()
+	e.jump()
+	err := <-done
+	o.store.Close()
+	if !errors.Is(err, ErrRefused) || !strings.Contains(e.out.String(), TextRefused) {
 		t.Fatalf("Run: %v", err)
-	}
-	if n := fs.failures(); n < 1 || n > drainMaxCollect {
-		t.Errorf("%d collects with a failed save", n)
-	}
-	if !strings.Contains(e.out.String(), TextRefused) {
-		t.Error("no refused text")
 	}
 }
 
@@ -633,9 +670,14 @@ func TestUnlinkedWipes(t *testing.T) {
 func TestTokenRevokedStops(t *testing.T) {
 	e := newPaired(t)
 	e.v.DepositError = &pairtest.RelayError{Status: 403, Code: "token_revoked"}
-	o := e.open(nil)
+	o := e.openOld(nil)
+	start := time.Now()
 	if err := o.runUntilEnd(t); !errors.Is(err, ErrRefused) {
 		t.Fatalf("Run: %v", err)
+	}
+	// The round settled, so the mailbox is proven read: no drain after it.
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("Run took %v to stop", took)
 	}
 	if !strings.Contains(e.out.String(), TextRefused) {
 		t.Errorf("output:\n%s", e.out)
@@ -655,7 +697,7 @@ func TestTokenRevokedStops(t *testing.T) {
 // text and nothing is wiped.
 func TestTokenRevokedOnOutboxDeposit(t *testing.T) {
 	e := newPaired(t)
-	o := e.open(nil)
+	o := e.openOld(nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
@@ -682,7 +724,7 @@ func TestTokenRevokedOnOutboxDeposit(t *testing.T) {
 
 // TestRefusedWithFailedSave: the client is refused in a Poll whose save
 // fails (Poll returns the refusal joined to the save error, once): Run
-// still stops with ErrRefused after its drain. The refusal is the
+// still stops with ErrRefused. The refusal is the
 // client's own state, read after every Poll; here it is set directly.
 func TestRefusedWithFailedSave(t *testing.T) {
 	e := newPaired(t)
@@ -766,7 +808,7 @@ func TestTokenRevokedThenUnlinked(t *testing.T) {
 	if _, err := e.v.SendEvent("device.unlinked", []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
-	o := e.open(nil)
+	o := e.open(nil) // also in the first DrainAfter: device.unlinked ends the round
 	if err := o.runUntilEnd(t); !errors.Is(err, ErrUnlinked) {
 		t.Fatalf("Run: %v", err)
 	}
@@ -775,11 +817,11 @@ func TestTokenRevokedThenUnlinked(t *testing.T) {
 	}
 }
 
-// TestRequestRefused: a Request whose deposit is refused token_revoked
-// gets ErrRefused.
+// TestRequestRefused: a Request whose deposit is refused token_revoked,
+// with no newer token waiting, gets ErrRefused once the round settles.
 func TestRequestRefused(t *testing.T) {
 	e := newPaired(t)
-	o := e.open(nil)
+	o := e.openOld(nil)
 	stop := o.run()
 	defer stop()
 	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
@@ -1492,5 +1534,264 @@ func TestCollectLogEpisodes(t *testing.T) {
 	}
 	if strings.Contains(out, "reason=") {
 		t.Errorf("a transport error carries a reason:\n%s", out)
+	}
+}
+
+// TestRoundInTheFirstDrainAfter: refused token_revoked right after a start,
+// with no newer token: the round stays open (§8.6 step 4), Run goes on
+// without the refused text, and a request fails at once as not
+// reachable, not refused, with nothing deposited; after DrainAfter Run
+// stops refused.
+func TestRoundInTheFirstDrainAfter(t *testing.T) {
+	e := newPaired(t)
+	o := e.open(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- o.conn.Run(ctx) }()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	e.v.RevokeTokens()
+	rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer rcancel()
+	if _, err := o.conn.Request(rctx, "vault.status", json.RawMessage(`{}`)); !errors.Is(err, ErrRoundOpen) || errors.Is(err, ErrRefused) {
+		t.Fatalf("Request: %v, want ErrRoundOpen", err)
+	}
+	refused := e.v.DepositsRefused()
+	t0 := time.Now()
+	if _, err := o.conn.Request(rctx, "vault.status", json.RawMessage(`{}`)); !errors.Is(err, ErrRoundOpen) {
+		t.Fatalf("second Request: %v, want ErrRoundOpen", err)
+	}
+	// It arrived while the round was open: failed at once, not after the
+	// next Poll (which pauses about a second in a round).
+	if took := time.Since(t0); took > 700*time.Millisecond {
+		t.Errorf("the second Request took %v", took)
+	}
+	if n := e.v.DepositsRefused(); n != refused {
+		t.Errorf("%d deposits tried while the round was open", n-refused)
+	}
+	time.Sleep(500 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("Run ended in the first DrainAfter: %v", err)
+	default:
+	}
+	if strings.Contains(e.out.String(), TextRefused) {
+		t.Error("refused text in the first DrainAfter")
+	}
+	e.jump()
+	err := <-done
+	o.store.Close()
+	if !errors.Is(err, ErrRefused) || !strings.Contains(e.out.String(), TextRefused) {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+// TestRoundNewerTokenRequestGoesOnceMore: the vault's cap revoked the held
+// token and a newer one waits in the mailbox: a request's refused deposit
+// goes once more after the next Poll, under the newer token, and is
+// answered; Run goes on, not refused.
+func TestRoundNewerTokenRequestGoesOnceMore(t *testing.T) {
+	e := newPaired(t)
+	o := e.openOld(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	// The newer token reaches the mailbox as the request's deposit is
+	// refused, so the request meets the refusal first.
+	var issued sync.Once
+	e.v.OnRevoked = func() {
+		issued.Do(func() {
+			if err := e.v.IssueToken(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	e.v.RevokeTokens()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	before := count(e.v.Received(), "vault.status")
+	if _, err := o.conn.Request(ctx, "vault.status", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("Request: %v", err)
+	}
+	if e.v.DepositsRefused() < 1 || count(e.v.Received(), "vault.status") != before+1 {
+		t.Fatalf("refused %d, received %d status requests (before %d)", e.v.DepositsRefused(), count(e.v.Received(), "vault.status"), before)
+	}
+	if strings.Contains(e.out.String(), TextRefused) {
+		t.Error("refused text")
+	}
+}
+
+// refusedRecord runs a connector until it is refused (the round settles),
+// so that the refusal is in its saved state.
+func refusedRecord(t *testing.T, e *env) {
+	t.Helper()
+	e.v.RevokeTokens()
+	o := e.openOld(nil)
+	if err := o.runUntilEnd(t); !errors.Is(err, ErrRefused) {
+		t.Fatalf("first run: %v", err)
+	}
+	e.out.Reset()
+}
+
+// TestStartedRefusedDrainsThenStops: started with a refusal kept from an
+// earlier run, the connector sends nothing (a request is refused at
+// once) and collects for DrainAfter from its start, then stops with the
+// refused text.
+func TestStartedRefusedDrainsThenStops(t *testing.T) {
+	e := newPaired(t)
+	refusedRecord(t, e)
+	o := e.open(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- o.conn.Run(ctx) }()
+	refused := e.v.DepositsRefused()
+	rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer rcancel()
+	if _, err := o.conn.Request(rctx, "vault.status", json.RawMessage(`{}`)); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Request: %v, want ErrRefused", err)
+	}
+	c0 := collects(e.v)
+	eventually(t, "collects in the drain", func() bool { return collects(e.v) > c0+2 })
+	select {
+	case err := <-done:
+		t.Fatalf("Run ended before DrainAfter: %v", err)
+	default:
+	}
+	if n := e.v.DepositsRefused(); n != refused {
+		t.Errorf("%d deposits tried by a refused connector", n-refused)
+	}
+	e.jump()
+	err := <-done
+	o.store.Close()
+	if !errors.Is(err, ErrRefused) || !strings.Contains(e.out.String(), TextRefused) {
+		t.Fatalf("Run: %v", err)
+	}
+}
+
+// TestStartedRefusedClearedByALaterToken: started refused, a later token
+// from the vault clears the refusal: Run goes on and reads the vault's
+// state again (vault.status), without the refused text.
+func TestStartedRefusedClearedByALaterToken(t *testing.T) {
+	e := newPaired(t)
+	refusedRecord(t, e)
+	if err := e.v.IssueToken(); err != nil {
+		t.Fatal(err)
+	}
+	before := count(e.v.Received(), "vault.status")
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "vault.status after the refusal cleared", func() bool { return count(e.v.Received(), "vault.status") > before })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := o.conn.Request(ctx, "vault.status", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("Request: %v", err)
+	}
+	if strings.Contains(e.out.String(), TextRefused) {
+		t.Error("refused text")
+	}
+}
+
+// TestStartedRefusedThenUnlinked: started refused, device.unlinked in the
+// mailbox ends the pairing: wiped, ErrUnlinked.
+func TestStartedRefusedThenUnlinked(t *testing.T) {
+	e := newPaired(t)
+	refusedRecord(t, e)
+	if _, err := e.v.SendEvent("device.unlinked", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	o := e.open(nil)
+	if err := o.runUntilEnd(t); !errors.Is(err, ErrUnlinked) {
+		t.Fatalf("Run: %v", err)
+	}
+	if rec, _ := e.saved(); rec != nil {
+		t.Fatal("not wiped")
+	}
+}
+
+// TestRoundOneMoreTryRefused: the newer token waiting in the mailbox is
+// refused too: the request's once more is refused at once (§8.6), the
+// request gets ErrRefused, and Run stops refused at once, though still in
+// its first DrainAfter.
+func TestRoundOneMoreTryRefused(t *testing.T) {
+	e := newPaired(t)
+	o := e.open(nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- o.conn.Run(ctx) }()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	var issued sync.Once
+	e.v.OnRevoked = func() {
+		issued.Do(func() {
+			if err := e.v.IssueToken(); err != nil {
+				t.Error(err)
+			}
+			e.v.RevokeTokens()
+		})
+	}
+	e.v.RevokeTokens()
+	rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer rcancel()
+	if _, err := o.conn.Request(rctx, "vault.status", json.RawMessage(`{}`)); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Request: %v, want ErrRefused", err)
+	}
+	if n := e.v.DepositsRefused(); n != 2 {
+		t.Errorf("%d deposits refused, want 2 (the request and its once more)", n)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrRefused) || !strings.Contains(e.out.String(), TextRefused) {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run went on after the once more was refused")
+	}
+	o.store.Close()
+}
+
+// TestRefusedWhileWaiting: a request the relay took and that waits for
+// the vault's answer when the round settles ends at once as
+// ErrRefusedAfterSend (it may have been carried out); one whose deposit
+// was refused gets the plain ErrRefused.
+func TestRefusedWhileWaiting(t *testing.T) {
+	e := newPaired(t)
+	o := e.openOld(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	e.v.SetLocked(true) // deposits are taken, not answered
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() {
+		_, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+		first <- err
+	}()
+	eventually(t, "the first request deposited", func() bool { return strings.Contains(e.log.String(), "msg=sent type=test.req") })
+	e.v.RevokeTokens()
+	_, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+	if !errors.Is(err, ErrRefused) || errors.Is(err, ErrRefusedAfterSend) {
+		t.Fatalf("the refused request: %v, want the plain ErrRefused", err)
+	}
+	if err := <-first; !errors.Is(err, ErrRefusedAfterSend) {
+		t.Fatalf("the waiting request: %v, want ErrRefusedAfterSend", err)
+	}
+}
+
+// TestDepositUnanswered: a deposit whose connection breaks without an
+// answer fails as ErrUnanswered (the relay may have taken it).
+func TestDepositUnanswered(t *testing.T) {
+	e := newPaired(t)
+	o := e.openOld(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	e.v.DropDeposits = true
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`)); !errors.Is(err, ErrUnanswered) {
+		t.Fatalf("Request: %v, want ErrUnanswered", err)
 	}
 }

@@ -45,6 +45,14 @@ const (
 	TextRefused = "Your vault's relay refused this agent. If you removed it on your phone, run `vettid-agent forget`."
 )
 
+// ErrRefusedAfterSend is ErrRefused for a call whose request the relay
+// had already taken: it may have reached the vault and been carried out.
+var ErrRefusedAfterSend = fmt.Errorf("%w (the request had been sent)", ErrRefused)
+
+// ErrUnanswered marks a failed send whose deposit got no answer from the
+// relay (a timeout, a connection that broke): it may have been taken.
+var ErrUnanswered = errors.New("vaultconn: the relay did not answer the deposit")
+
 var (
 	// ErrUnlinked: device.unlinked arrived; the state was wiped (unless
 	// the error also says the wipe failed).
@@ -59,6 +67,12 @@ var (
 	// ErrSuperseded: a RequestWithID with the same inner id was sent
 	// while this one still waited; that one takes the response.
 	ErrSuperseded = errors.New("a retransmission of this request replaced it")
+	// ErrRoundOpen: the request was not sent. The relay refused the token
+	// this agent held for its vault's mailbox, and the agent is still
+	// reading its own for a newer one (VAULT-MESSAGING §8.6): to the
+	// caller the vault could not be reached. Nothing was deposited, so
+	// sending the same request again later is safe.
+	ErrRoundOpen = errors.New("the vault could not be reached: its relay refused this agent's token, and a newer one may still come")
 )
 
 // RelayWait: a request was not sent because the relay asked this
@@ -190,6 +204,10 @@ type call struct {
 
 	mu   sync.Mutex
 	gone bool // the caller stopped waiting: a response for it is dropped
+
+	// retried: Run's goroutine only. Its send met an open round (§8.6)
+	// and it goes once more after the next Poll (sendCall).
+	retried bool
 }
 
 // deliver hands resp to the waiting caller and reports true, or reports
@@ -236,11 +254,9 @@ type Conn struct {
 	wipeErr    error
 	persistErr error
 	refused    bool
-	refusedAt  time.Time
-	drains     int // collects since the refusal
-	// collected: the last Poll collected at least one message (persist
-	// ran), whether or not anything was handed over.
-	collected bool
+	// retry: calls whose send met an open round (§8.6), sent once more
+	// after the next Poll (they join held then).
+	retry []*call
 	// saveFails counts consecutive failed saves (an episode); retry is
 	// the pause after the next failure.
 	saveFails     int
@@ -439,7 +455,6 @@ func ParseGranted(body json.RawMessage) (pairing.Access, bool) {
 // and its messages held; the next Poll calls persist with them again
 // before it collects.
 func (c *Conn) persist(st []byte, evs []*envelope.Inner) error {
-	c.collected = true
 	for _, ev := range evs {
 		if ev.Re == "" && ev.Type == "device.unlinked" {
 			c.unlinked = true
@@ -505,11 +520,12 @@ var pollBackoff = client.PollBackoff
 
 // Pauses after failures; tests shorten them.
 var (
-	retryBase       = time.Second
-	retryMax        = 30 * time.Second
-	statusRetryMax  = 5 * time.Minute
-	drainMaxCollect = 5
-	drainMaxTime    = time.Minute
+	retryBase      = time.Second
+	retryMax       = 30 * time.Second
+	statusRetryMax = 5 * time.Minute
+	// drainAfter bounds the drain of a refusal kept from an earlier run
+	// (VAULT-MESSAGING §8.6, client.DrainAfter).
+	drainAfter = client.DrainAfter
 	// collectLogEvery: while collects keep failing, a reminder is logged
 	// at most this often.
 	collectLogEvery = time.Minute
@@ -517,7 +533,13 @@ var (
 
 // Run owns the device until ctx ends, device.unlinked arrives
 // (ErrUnlinked, after the wipe) or the relay refuses this agent
-// (ErrRefused, nothing wiped). It sends vault.status at start (retried
+// (ErrRefused, nothing wiped; AGENT-PLAN AG12). The refusal is the vault
+// client's (VAULT-MESSAGING §8.6): a token_revoked opens a round in which
+// the client reads this agent's mailbox for a newer token, and it is
+// refused only once none can be waiting; Run then stops at once. Started
+// with a refusal kept from an earlier run, it sends nothing and collects
+// for client.DrainAfter: a later token clears the refusal and Run goes
+// on, device.unlinked ends the pairing, and otherwise it stops. It sends vault.status at start (retried
 // with a growing pause until it is sent) and every StatusEvery, so that
 // what the vault holds is read again at start rather than inferred from
 // events a crash may have lost (an event is acknowledged once saved, and
@@ -531,13 +553,18 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			cl.done <- result{err: ErrStopped}
 			delete(c.pending, id)
 		}
-		for _, cl := range c.held {
+		for _, cl := range append(c.held, c.retry...) {
 			cl.done <- result{err: ErrStopped}
 		}
-		c.held = nil
+		c.held, c.retry = nil, nil
 		close(c.stopped)
 	}()
 	c.refreshAt = c.o.Now()
+	start := c.o.Now()
+	// startedRefused: refused in an earlier run; the drain is bounded
+	// from this run's start.
+	startedRefused := deviceRefused(c.dev) != nil
+	c.refused = startedRefused
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -546,17 +573,15 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			c.sendStatus(ctx)
 		}
 		c.takeCalls(ctx)
-		c.collected = false
 		perr := c.dev.Poll(ctx)
 		c.noteRelay(perr)
 		c.dispatch()
-		// A deposit from the outbox inside Poll (a rekey's hs.resp, a
-		// token's) that the relay refused token_revoked makes the client
-		// refused. Poll reports it once, possibly joined to a failed
-		// save, so the device is asked after every Poll.
-		if rerr := deviceRefused(c.dev); rerr != nil {
-			c.noteRefused(rerr)
-		}
+		// The client's own state, asked after every Poll: a round that
+		// settled in it (Poll reports that once, possibly joined to a
+		// failed save), or a later token that cleared the refusal.
+		rerr := deviceRefused(c.dev)
+		// The calls a round held go once more at the next takeCalls.
+		c.held, c.retry = append(c.held, c.retry...), nil
 		if c.unlinked {
 			if c.wipeErr != nil {
 				// The batch stays unacknowledged, so device.unlinked is
@@ -574,6 +599,7 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			return ctx.Err()
 		}
 		drainOver := false
+		left := drainAfter - c.o.Now().Sub(start)
 		switch {
 		case c.persistErr != nil:
 			// No vault.status here: it would add a response to the
@@ -590,13 +616,13 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			// or the relay's retry_after (at most an hour) when the
 			// collect was refused with one, whichever is longer. The
 			// relay client waits out only a short retry_after itself.
-			// Once refused, a wait that would reach the end of the
-			// drain's drainMaxTime ends the drain now instead.
+			// Refused from the start, a wait that would reach the end of
+			// the drain ends it now instead.
 			c.collectFailed(perr)
 			d := pollBackoff(c.collectFails, perr)
 			c.noteLongWait(d)
-			if c.refused {
-				if drainOver = drainEnds(d, drainMaxTime-c.o.Now().Sub(c.refusedAt)); drainOver {
+			if rerr != nil && startedRefused {
+				if drainOver = drainEnds(d, left); drainOver {
 					break
 				}
 			}
@@ -605,17 +631,22 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 		if perr == nil {
 			c.collectOK()
 		}
-		if c.refused {
-			// Keep collecting while device.unlinked may still be
-			// waiting (VAULT-MESSAGING §8.6): until a collect brings
-			// nothing, but at most drainMaxCollect collects or
-			// drainMaxTime, even if collects or saves keep failing.
-			c.drains++
-			empty := perr == nil && !c.collected
-			if empty || drainOver || c.drains >= drainMaxCollect || c.o.Now().Sub(c.refusedAt) >= drainMaxTime {
-				fmt.Fprintln(c.o.Out, TextRefused)
-				return ErrRefused
-			}
+		switch {
+		case rerr == nil && c.refused:
+			// A later token from the vault cleared the refusal (§8.6):
+			// go on, and read what the vault holds again.
+			c.log.Info("the refusal was cleared by a later token")
+			c.refused, startedRefused = false, false
+			c.refreshAt = c.o.Now()
+		case rerr != nil && (!startedRefused || drainOver || left <= 0):
+			// Settled in this run: the client proved this agent's
+			// mailbox read to its end, so nothing more can come. Or
+			// refused from the start, and the drain is over.
+			c.noteRefused(rerr)
+			fmt.Fprintln(c.o.Out, TextRefused)
+			return ErrRefused
+		case rerr != nil:
+			c.noteRefused(rerr)
 		}
 	}
 }
@@ -676,8 +707,9 @@ func (c *Conn) noteLongWait(d time.Duration) {
 }
 
 // drainEnds reports whether a wait d after a failed collect, during the
-// refused drain with left of its drainMaxTime to go, ends the drain at
-// once: the wait would reach the drain's end anyway.
+// drain of a refusal kept from an earlier run, with left of its
+// client.DrainAfter to go, ends the drain at once: the wait would reach
+// the drain's end anyway.
 func drainEnds(d, left time.Duration) bool { return d >= left }
 
 // maxRelayWait caps a relay's retry_after (VAULT-MESSAGING: an hour), as
@@ -858,12 +890,20 @@ func (c *Conn) sendFailed(ctx context.Context, err error) {
 	c.noteRefused(err)
 }
 
-// noteRefused: a token_revoked from the vault's mailbox (on a send, or
-// on an outbox deposit inside Poll) makes this agent refused.
+// noteRefused: the vault client is refused (client.ErrRefused: a
+// token_revoked, and no newer token, §8.6), on a send or inside Poll:
+// this agent is refused, and the requests waiting for an answer end.
 func (c *Conn) noteRefused(err error) {
-	if (relayclient.IsCode(err, "token_revoked") || errors.Is(err, client.ErrRefused)) && !c.refused {
-		c.refused, c.refusedAt = true, c.o.Now()
-		c.failPending(ErrRefused)
+	if errors.Is(err, client.ErrRefused) && !c.refused {
+		c.refused = true
+		// Sent and waiting: the vault may have it.
+		c.failPending(ErrRefusedAfterSend)
+		// And the calls held for their once more (§8.6), or for a relay's
+		// wait: nothing of them was deposited.
+		for _, cl := range append(c.held, c.retry...) {
+			cl.done <- result{err: ErrRefused}
+		}
+		c.held, c.retry = nil, nil
 	}
 }
 
@@ -925,6 +965,29 @@ func (c *Conn) sendCall(ctx context.Context, cl *call) {
 		cl.done <- result{err: cl.ctx.Err()}
 		return
 	}
+	if errors.Is(err, client.ErrRoundOpen) {
+		// This deposit opened a round, or met one (§8.6): nothing was
+		// deposited. It goes once more, with the same inner id, after
+		// Run's next Poll (wait=0), which mostly finds the newer token;
+		// if the round is still open then, it fails as if the vault
+		// could not be reached. Either way it carries no id to check.
+		if !cl.retried {
+			cl.retried = true
+			if cl.id == "" {
+				// Its copy goes with the same inner id (§8.2).
+				if cl.id, err = envelope.NewULID(c.o.Now()); err != nil {
+					cl.done <- result{err: err}
+					return
+				}
+			}
+			c.retry = append(c.retry, cl)
+			c.log.Info("not sent: a refused token, reading for a newer one", "type", cl.typ)
+			return
+		}
+		c.log.Info("not sent: the round is still open", "type", cl.typ)
+		cl.done <- result{err: ErrRoundOpen}
+		return
+	}
 	if err != nil {
 		c.sendFailed(ctx, err)
 		switch w := relayRetryAfter(err); {
@@ -932,6 +995,8 @@ func (c *Conn) sendCall(ctx context.Context, cl *call) {
 			cl.done <- result{err: ErrRefused}
 		case w > 0:
 			cl.done <- result{err: &RelayWait{Type: cl.typ, Until: c.o.Now().Add(w), Wait: w, Code: errCode(err)}}
+		case !relayAnswered(err):
+			cl.done <- result{err: fmt.Errorf("could not send %s to the vault: %s: %w", cl.typ, errCode(err), ErrUnanswered)}
 		default:
 			cl.done <- result{err: fmt.Errorf("could not send %s to the vault: %s", cl.typ, errCode(err))}
 		}
@@ -1048,6 +1113,11 @@ func (c *Conn) RequestWithID(ctx context.Context, id, typ string, body json.RawM
 func (c *Conn) NewID() (string, error) { return envelope.NewULID(c.o.Now()) }
 
 func (c *Conn) request(ctx context.Context, id, typ string, body json.RawMessage) (*Response, error) {
+	if c.dev != nil && c.dev.RoundOpen() {
+		// Reading for a newer token after a refused one (§8.6): a call
+		// arriving now fails at once, not after the Poll Run may be in.
+		return nil, ErrRoundOpen
+	}
 	cl := &call{id: id, typ: typ, body: body, done: make(chan result, 1), ctx: ctx}
 	select {
 	case c.calls <- cl:
@@ -1070,6 +1140,14 @@ func (c *Conn) request(ctx context.Context, id, typ string, body json.RawMessage
 			return nil, ErrStopped
 		}
 	}
+}
+
+// relayAnswered reports whether err carries the relay's answer (a status
+// and code), so that the deposit was not taken; any other failure (a
+// timeout, a broken connection) may have come after the relay took it.
+func relayAnswered(err error) bool {
+	var re *relayclient.Error
+	return errors.As(err, &re)
 }
 
 // errCode returns a relay error's status and code, or a fixed text:

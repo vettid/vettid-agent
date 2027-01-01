@@ -638,6 +638,62 @@ func TestRefusedOrStopped(t *testing.T) {
 	}
 }
 
+// TestRefusedAfterSendMayBeDone: refused after the request was sent (the
+// relay took it, or its deposit got no answer): still "refused" with no
+// request_id, but the text says it may already have been carried out. One
+// never deposited gets the plain refusal.
+func TestRefusedAfterSendMayBeDone(t *testing.T) {
+	unanswered := fmt.Errorf("could not send agent.request to the vault: timeout: %w", vaultconn.ErrUnanswered)
+	for _, tc := range []struct {
+		name  string
+		copy  func(int, string) (*vaultconn.Response, error)
+		maybe bool
+	}{
+		{"sent, then refused", func(int, string) (*vaultconn.Response, error) { return nil, vaultconn.ErrRefusedAfterSend }, true},
+		{"no answer, then refused", func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				return nil, unanswered
+			}
+			return nil, vaultconn.ErrRefused
+		}, true},
+		{"given, unanswered in its attempt, then refused", func(n int, _ string) (*vaultconn.Response, error) {
+			if n == 1 {
+				return nil, nil // the fake waits until the attempt ends
+			}
+			return nil, vaultconn.ErrRefused
+		}, true},
+		{"never deposited", func(int, string) (*vaultconn.Response, error) { return nil, vaultconn.ErrRefused }, false},
+	} {
+		e := newEnv(t, tc.copy, func(o *Options) { o.Attempt = 50 * time.Millisecond })
+		_, err := e.c.Get(context.Background(), itemID, nil)
+		var re *Error
+		if !errors.As(err, &re) || re.Code != "refused" || re.RequestID != "" {
+			t.Fatalf("%s: %#v", tc.name, err)
+		}
+		want := vaultconn.TextRefused
+		if tc.maybe {
+			want += " " + TextMaybeDone
+		}
+		if re.Text != want {
+			t.Errorf("%s: text %q, want %q", tc.name, re.Text, want)
+		}
+	}
+}
+
+// TestRoundOpenIsUnreachableWithoutID: while the vault client reads for a
+// newer token after a refused one (VAULT-MESSAGING §8.6), the connection
+// answers ErrRoundOpen and nothing is deposited: the agent gets
+// vault_unreachable without a request_id, since nothing is in flight to
+// check later, and not refused.
+func TestRoundOpenIsUnreachableWithoutID(t *testing.T) {
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return nil, vaultconn.ErrRoundOpen }, nil)
+	_, err := e.c.Get(context.Background(), itemID, nil)
+	var re *Error
+	if !errors.As(err, &re) || re.Code != ErrUnreachable.Code || re.RequestID != "" || errors.Is(err, ErrRefused) {
+		t.Fatalf("Get: %#v", err)
+	}
+}
+
 // TestSessionRequired: the session ended before the vault ran the
 // request: the access manager is told (with the session the request
 // was sent with) and asked for access in this tool call; its answer is

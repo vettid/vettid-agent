@@ -56,3 +56,19 @@ func TestARelayWaitSpendsNoRequestSlot(t *testing.T) {
 		t.Fatalf("%d requests, want 8", n)
 	}
 }
+
+// TestAnOpenRoundSpendsNoRequestSlot: a device.session.request not sent
+// because the vault client is reading for a newer token after a refused
+// one (vaultconn.ErrRoundOpen, VAULT-MESSAGING §8.6) isn't counted against
+// the six an hour; the answer is vault_unreachable.
+func TestAnOpenRoundSpendsNoRequestSlot(t *testing.T) {
+	f, _, m := setup(none)
+	f.answer("device.session.request", func() (*vaultconn.Response, error) { return nil, vaultconn.ErrRoundOpen })
+	var e *Error
+	if err := ensure(t, m); !errors.As(err, &e) || e.Code != ErrUnreachable.Code {
+		t.Fatalf("Ensure in an open round: %#v", err)
+	}
+	if len(m.sent) != 0 {
+		t.Fatalf("the request not sent still counts: %v", m.sent)
+	}
+}

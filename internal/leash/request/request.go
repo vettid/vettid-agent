@@ -127,6 +127,10 @@ const (
 	TextSuperseded     = "Another copy of this request took its place, so its answer cannot be returned here. Make the request again if you still need it."
 	TextApprovalPassed = "The time to approve this request on your phone has passed; waiting for your vault's final answer. Check again with leash.check_status."
 	TextWithheld       = "Your vault handled this request, but its answer with the value was lost on the way, and asking again went the same way. Make the request again."
+
+	// TextMaybeDone follows vaultconn.TextRefused for a request that had
+	// been sent before the refusal.
+	TextMaybeDone = "This request may already have been carried out before the refusal: check before you make it again."
 )
 
 // Error is a request's outcome other than a result, with a stable code
@@ -191,6 +195,11 @@ var (
 	ErrRefused     = &Error{Code: "refused", Text: vaultconn.TextRefused}
 	ErrSuperseded  = &Error{Code: "superseded", Text: TextSuperseded}
 	ErrWithheld    = &Error{Code: "withheld", Text: TextWithheld}
+
+	// ErrRefusedMaybeDone is ErrRefused (same code) for a request that had
+	// been sent, or whose deposit got no answer, before the refusal.
+	ErrRefusedMaybeDone = &Error{Code: "refused", Text: vaultconn.TextRefused + " " + TextMaybeDone}
+
 	// ErrRunNotStarted is a run approved on the phone after its tool call
 	// returned: this build cannot start it then (A3.8b part 4 will), so
 	// its value is zeroed on arrival and nothing is run. ErrRunLate is the
@@ -1204,6 +1213,7 @@ func (c *Client) askAgain(e *entry) bool {
 func (c *Client) send(e *entry) *vaultconn.Response {
 	var last time.Time      // when the last copy was sent
 	var deposited time.Time // when the last copy the vault was given was sent (zero: none)
+	maybeGiven := false     // a copy's deposit got no answer: the relay may have taken it
 	for n := 0; n <= Retransmissions; n++ {
 		if n > 0 {
 			// A tool call that ended without the id: nobody can collect
@@ -1235,7 +1245,13 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 			c.finish(e, nil, c.unreachableEnd())
 			return nil
 		case errors.Is(err, vaultconn.ErrRefused):
-			c.finish(e, nil, ErrRefused)
+			// A copy the vault may have: say so, so that the request
+			// isn't simply made again.
+			if errors.Is(err, vaultconn.ErrRefusedAfterSend) || !deposited.IsZero() || maybeGiven {
+				c.finish(e, nil, ErrRefusedMaybeDone)
+			} else {
+				c.finish(e, nil, ErrRefused)
+			}
 			return nil
 		case errors.Is(err, vaultconn.ErrStopped):
 			c.finish(e, nil, ErrStopped)
@@ -1261,6 +1277,9 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 			// follow the pause. The vault's silence since a copy it never
 			// got says nothing about it; since the last copy it was given,
 			// it does (OnUnanswered).
+			if errors.Is(err, vaultconn.ErrUnanswered) {
+				maybeGiven = true
+			}
 			d := c.o.RetryPause
 			var rw *vaultconn.RelayWait
 			if errors.As(err, &rw) {
