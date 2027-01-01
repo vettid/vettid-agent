@@ -233,7 +233,13 @@ func Run(c Config) {
 			break
 		}
 		if left <= 0 {
-			ans = notChecked(CodeLate) // no budget left to ask in
+			// No budget left to ask in. If what the scan read changed while it
+			// read, that is said, as when the budget ends during the
+			// questions: a rules file that never settles is "changed".
+			ans = notChecked(CodeLate)
+			if again, serr := p.snapshot(); p.clockErr == nil && serr == nil && again != snap {
+				ans = notChecked(CodeChanged)
+			}
 			break
 		}
 		actx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
