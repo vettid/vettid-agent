@@ -111,7 +111,7 @@ func newAskSchedule(state, policy checker.Chain, pass *checker.PassState) *askSc
 // (which no reading of this boot can give), is none.
 func (s *askSchedule) current(boot string, now int64) checker.PolicyAsk {
 	a, ok := s.load()
-	if s.memWins || !ok || a.Boot != boot {
+	if s.memWins || !ok {
 		a = s.mem
 	}
 	if a.Boot != boot || a.First > now || a.Last > now {

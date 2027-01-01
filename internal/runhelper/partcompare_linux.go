@@ -257,7 +257,7 @@ func (e *partEnv) attempt(ctx context.Context) (code string, kept partKept, sett
 		return "", partKept{}, false
 	}
 	if code == "" && ctx.Err() != nil {
-		code, kept.note = checker.CodeBudget, noteNone
+		code = checker.CodeBudget // noteOf: nothing asks, nothing settles
 	}
 	return code, kept, true
 }

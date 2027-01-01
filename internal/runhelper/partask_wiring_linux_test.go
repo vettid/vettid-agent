@@ -127,7 +127,10 @@ func TestPartCompareSettledPartRestartsTheWindow(t *testing.T) {
 // the window.
 func TestPartCompareBudgetNeitherAsksNorSettles(t *testing.T) {
 	pw, aw := newPartWorld(t), newAskWorld()
-	aw.file, aw.fileOK = checker.PolicyAsk{Boot: pcBoot, First: aw.now - 10*sec, Last: aw.now - 10*sec}, true
+	// A window opened long ago: a request would be due, and so would be the
+	// second reason.
+	old := aw.now - 20*minNs
+	aw.file, aw.fileOK = checker.PolicyAsk{Boot: pcBoot, First: old, Last: old}, true
 	e := askEnv(pw, aw)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -148,8 +151,24 @@ func TestPartCompareBudgetNeitherAsksNorSettles(t *testing.T) {
 	ctx3, cancel3 := context.WithCancel(context.Background())
 	cancel3()
 	e.Compare(ctx3)
-	if aw.sent != 0 || aw.stores != 0 || aw.file.First == 0 {
+	if aw.sent != 0 || aw.stores != 0 || aw.file.First != old {
 		t.Errorf("%d requests, %d writes, %+v", aw.sent, aw.stores, aw.file)
+	}
+}
+
+// A result that turns to checker:budget on the stage's own check never carries
+// the second reason, whatever the comparison said on the way.
+func TestPartStillNotOnBudget(t *testing.T) {
+	ctx, cancel := context.WithCancel(fullScan())
+	ctx, _ = withStageEnd(ctx)
+	cmp := func(c context.Context) string {
+		stageEndOf(c).still = true
+		cancel() // the time is up as the comparison says "no difference"
+		return ""
+	}
+	r := withPartCompare(extOf(admincheck.ExternalResult{}), cmp)(ctx)
+	if !slices.Equal(r.NotChecked, []string{checker.CodeBudget}) {
+		t.Errorf("%v", r.NotChecked)
 	}
 }
 
