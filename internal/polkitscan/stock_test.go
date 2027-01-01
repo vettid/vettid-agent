@@ -12,6 +12,8 @@ import (
 var stockStrict = map[string]Reason{
 	"debian-13/gdm3/20-gdm.rules":                                               ReasonParse,
 	"fedora-44/gnome-initial-setup/20-gnome-initial-setup.rules":                ReasonParse,
+	"fedora-44/gdm/20-gdm.rules":                                                ReasonRegex,
+	"fedora-44/polkit-pkla-compat/49-polkit-pkla-compat.rules":                  ReasonRegex,
 	"fedora-45/gdm/20-gdm.rules":                                                ReasonRegex,
 	"fedora-45/gnome-initial-setup/20-gnome-initial-setup.rules":                ReasonParse,
 	"fedora-45/plasma-setup/plasma-setup-polkit.rules":                          ReasonAlias,
@@ -21,7 +23,16 @@ var stockStrict = map[string]Reason{
 	"ubuntu-24.04/gnome-initial-setup/20-gnome-initial-setup.rules":             ReasonParse,
 	"ubuntu-24.04/polkitd-pkla/49-polkit-pkla-compat.rules":                     ReasonRegex,
 	"ubuntu-24.04/unity-greeter/01-unity-greeter.rules":                         ReasonParse,
+	"ubuntu-26.04/gdm3/20-gdm.rules":                                            ReasonRegex,
 	"ubuntu-26.04/gnome-initial-setup/20-gnome-initial-setup.rules":             ReasonParse,
+}
+
+// A file whose bytes are those of another fixture's listed entry (the same
+// package text on another release) is accepted under that entry's name.
+var stockListedAs = map[string]string{
+	"fedora-44/gdm/20-gdm.rules":                               "fedora-45/gdm",
+	"fedora-44/polkit-pkla-compat/49-polkit-pkla-compat.rules": "fedora-45/polkit-pkla-compat",
+	"ubuntu-26.04/gdm3/20-gdm.rules":                           "fedora-45/gdm",
 }
 
 // The files listed for reaching the process only: the group scan reads them
@@ -85,7 +96,11 @@ func TestStockFiles(t *testing.T) {
 				t.Errorf("%s: %s", rel, Describe(lv, lr))
 			}
 		case hard:
-			if lv != None || !strings.HasPrefix(string(lr), listedPrefix+filepath.ToSlash(filepath.Dir(rel))) {
+			name := filepath.ToSlash(filepath.Dir(rel))
+			if as, ok := stockListedAs[rel]; ok {
+				name = as
+			}
+			if lv != None || !strings.HasPrefix(string(lr), listedPrefix+name) {
 				t.Errorf("%s with the list: %s", rel, Describe(lv, lr))
 			}
 		default:

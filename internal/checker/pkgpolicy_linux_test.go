@@ -4,6 +4,7 @@ package checker
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -69,11 +70,15 @@ func TestPackagePolicy(t *testing.T) {
 		t.Errorf("reported %q", got)
 	}
 	var paths []string
-	for _, r := range p.Files {
+	for _, r := range presentRecords(p.Files) {
 		paths = append(paths, r.Path)
 	}
 	if got := strings.Join(paths, " "); got != "/usr/libexec/gsd-backlight-helper "+actionsDir+"/ok.policy" {
 		t.Errorf("files %q", got)
+	}
+	// the helpers that are not there are recorded absent, and only they
+	if got, want := absentPaths(p.Files), missingHelpers(t, f); !slices.Equal(got, want) {
+		t.Errorf("absent %q, want %q", got, want)
 	}
 	// What the part holds is in the format.
 	af := AdminFile{V: 1, Result: ResultAdmin, Policy: p}
@@ -88,7 +93,7 @@ func TestPackagePolicyClean(t *testing.T) {
 	f.install("polkit", actionsDir+"/ok.policy", policyXML("ok.act", "no", "no", "yes"))
 	p := f.checker().PackagePolicy(stubBase, InputsUnder(""), HelperPrograms())(context.Background())
 	// Everything is found as it should be: the part is clear (decideClear).
-	if p.Result != ResultClear || len(p.Admin) != 0 || len(p.Reported) != 0 || len(p.Files) != 1 || len(p.NotChecked) != 0 {
+	if p.Result != ResultClear || len(p.Admin) != 0 || len(p.Reported) != 0 || len(presentRecords(p.Files)) != 1 || len(p.NotChecked) != 0 {
 		t.Fatalf("%+v", p)
 	}
 }
