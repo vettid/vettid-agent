@@ -828,6 +828,12 @@ func (c *countAsker) Ask(ctx context.Context, uid uint32) checker.Answer {
 	return c.BusAsker.Ask(ctx, uid)
 }
 
+// AskKinds is what the pass calls on a KindAsker, so it is counted too.
+func (c *countAsker) AskKinds(ctx context.Context, uid uint32, byKind bool) checker.Answer {
+	c.n++
+	return c.BusAsker.AskKinds(ctx, uid, byKind)
+}
+
 // polkitd restarted during a pass (from the hook between the questions and
 // the second read): the pass's identity read at its end differs, the answers
 // are discarded and asked again.
