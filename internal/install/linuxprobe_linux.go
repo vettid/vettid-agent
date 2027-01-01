@@ -54,6 +54,8 @@ type RealLinux struct {
 	sealer *protect.CredSealer
 	// program is the program CopyProgram copies; empty is this one.
 	program string
+	// installLock is the file LockInstall locks; empty is installLockPath.
+	installLock string
 }
 
 // Euid is the effective uid.

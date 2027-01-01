@@ -18,8 +18,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/signal"
 	"path"
 	"strings"
+	"syscall"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/runhelper"
@@ -35,6 +38,9 @@ const (
 
 // The texts of the making (chosen; not in the spec).
 const (
+	// stepLock is the step of the lock that keeps installs apart (chosen;
+	// not in the spec).
+	stepLock       = "take the lock that keeps two installs apart"
 	textMakeFailed = "The connector could not %s (%s). What it had made was taken away again, and nothing was installed."
 	textMakeLeft   = "The connector could not %s (%s), and could not take away all it had made: %s. Take these away by hand, as an administrator, before running this again."
 )
@@ -58,6 +64,10 @@ type FolderSpec struct {
 // takes away what it made if it fails half way; each Remove method undoes
 // its Make method. LinuxSystem's own methods are the reads.
 type Maker interface {
+	// LockInstall takes the one lock every install and every undo of an
+	// install holds, for all pairings, without waiting: it is an error if
+	// another install holds it. The returned function releases it.
+	LockInstall() (release func() error, err error)
 	// CheckTools says whether the programs that make accounts are there.
 	CheckTools() error
 	// AddGroup makes the system group name and returns its gid.
@@ -82,7 +92,14 @@ type Maker interface {
 	// is wrong, repairs the one that is there (made is false then). The folder
 	// may be new or already there.
 	MakeLock(dir string) (made bool, err error)
-	// MakeFile makes a new file: it is an error if it is there.
+	// RemoveLock removes the pairing's lock file in dir, if it is not held:
+	// the lock is taken without waiting before the file is unlinked, and a
+	// lock that another process holds is left, and named in a LeftError.
+	// A lock that is not there is done.
+	RemoveLock(dir string) error
+	// MakeFile makes a new file: it is an error if it is there. The file is
+	// written under another name beside it and put in place without
+	// replacing anything.
 	MakeFile(p string, data []byte, owner, group, mode uint32) error
 	// CopyProgram copies this program to dst (root, 0755), unless the same
 	// program is there already (made is false); a different one is an error.
@@ -92,6 +109,17 @@ type Maker interface {
 	// accounts kept apart") against the computer's account files.
 	CheckApart(n string, cfg channel.ServiceConfig, own uint32) error
 }
+
+// LeftError is an error of a Make or Remove method that, besides failing, could
+// not take away all it had made itself: Left names what is left, as
+// MakeError.Left does.
+type LeftError struct {
+	Err  error
+	Left []string
+}
+
+func (e *LeftError) Error() string { return e.Err.Error() }
+func (e *LeftError) Unwrap() error { return e.Err }
 
 // LinuxMade is what a finished make left, for the parts that come after it.
 type LinuxMade struct {
@@ -133,20 +161,47 @@ func MakeRefusal(err error) string {
 // folder, the run root's mount point and the program (the order is chosen; not
 // in the spec). If a step fails, every step before it is undone in the
 // reverse order, and the error says what could not be.
+//
+// The whole run, its undo included, holds the lock that keeps two installs
+// apart (chosen; not in the spec), and holds SIGINT, SIGTERM and SIGHUP back
+// (chosen; not in the spec): a run that is ended half way would leave the
+// accounts and folders it had made, which nothing yet takes away.
 func MakeLinux(plan *LinuxPlan, mk Maker) (*LinuxMade, error) {
 	if plan == nil || plan.Options.Upgrade || plan.MemberName == "" || plan.MemberUID == 0 {
 		return nil, errors.New("not a plan of a confirmed install")
 	}
+	held := make(chan os.Signal, 1)
+	signal.Notify(held, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(held)
+	release, err := mk.LockInstall()
+	if err != nil {
+		return nil, &MakeError{Step: stepLock, Err: err}
+	}
+	defer release()
 	o := plan.Options
 	n := o.Name
 	var undo []struct {
 		what string
 		f    func() error
 	}
+	// connectorOwns is set when something that belongs to the connector's
+	// account or its group (its state folder, service.json) could not be
+	// taken away: the account and its group are then kept, so that the
+	// next account is not given their numbers and with them the files.
+	connectorOwns := false
 	rollback := func(step string, cause error) error {
 		me := &MakeError{Step: step, Err: cause}
+		var le *LeftError
+		if errors.As(cause, &le) {
+			me.Left = append(me.Left, le.Left...)
+		}
 		for i := len(undo) - 1; i >= 0; i-- {
-			if err := undo[i].f(); err != nil {
+			err := undo[i].f()
+			switch {
+			case err == nil:
+			case errors.As(err, &le):
+				me.Left = append(me.Left, le.Left...)
+			default:
 				me.Left = append(me.Left, undo[i].what)
 			}
 		}
@@ -168,7 +223,12 @@ func MakeLinux(plan *LinuxPlan, mk Maker) (*LinuxMade, error) {
 	if err != nil {
 		return nil, rollback("make the account "+cName, err)
 	}
-	onUndo(cName, func() error { return mk.RemoveUser(cName) })
+	onUndo(cName, func() error {
+		if connectorOwns {
+			return &LeftError{Err: errors.New("files of the account are left"), Left: []string{"the account " + cName, "its group " + cName}}
+		}
+		return mk.RemoveUser(cName)
+	})
 	var runners [2]uint32
 	for slot := 1; slot <= 2; slot++ {
 		rName := channel.RunnerUser(n, slot)
@@ -212,10 +272,20 @@ func MakeLinux(plan *LinuxPlan, mk Maker) (*LinuxMade, error) {
 	folder := func(f FolderSpec) error {
 		made, err := mk.MakeFolder(f)
 		if err != nil {
+			var le *LeftError
+			if errors.As(err, &le) && (f.Owner == cuid || f.Group == cgid) {
+				connectorOwns = true
+			}
 			return rollback("make the folder "+f.Path, err)
 		}
 		if made {
-			onUndo(f.Path, func() error { return mk.RemoveFolder(f.Path) })
+			onUndo(f.Path, func() error {
+				err := mk.RemoveFolder(f.Path)
+				if err != nil && (f.Owner == cuid || f.Group == cgid) {
+					connectorOwns = true
+				}
+				return err
+			})
 		}
 		return nil
 	}
@@ -234,13 +304,23 @@ func MakeLinux(plan *LinuxPlan, mk Maker) (*LinuxMade, error) {
 		return nil, rollback("make the lock file "+lock, err)
 	}
 	if made {
-		onUndo(lock, func() error { return mk.RemoveFile(lock) })
+		onUndo(lock, func() error { return mk.RemoveLock(cfgDir) })
 	}
 	cfgFile := path.Join(cfgDir, "service.json")
 	if err := mk.MakeFile(cfgFile, body, 0, cgid, 0o640); err != nil {
+		var le *LeftError
+		if errors.As(err, &le) {
+			connectorOwns = true
+		}
 		return nil, rollback("write "+cfgFile, err)
 	}
-	onUndo(cfgFile, func() error { return mk.RemoveFile(cfgFile) })
+	onUndo(cfgFile, func() error {
+		err := mk.RemoveFile(cfgFile)
+		if err != nil {
+			connectorOwns = true
+		}
+		return err
+	})
 
 	// The state folder and the run root's mount point.
 	stateDir := path.Join(stateRoot, n)

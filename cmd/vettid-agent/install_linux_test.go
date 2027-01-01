@@ -79,7 +79,14 @@ func (m *countMaker) rec(k string) error {
 	}
 	return nil
 }
-func (m *countMaker) CheckTools() error { return m.rec("CheckTools") }
+func (m *countMaker) LockInstall() (func() error, error) {
+	if err := m.rec("LockInstall"); err != nil {
+		return nil, err
+	}
+	return func() error { return m.rec("UnlockInstall") }, nil
+}
+func (m *countMaker) RemoveLock(string) error { return m.rec("RemoveLock") }
+func (m *countMaker) CheckTools() error       { return m.rec("CheckTools") }
 func (m *countMaker) AddGroup(n string) (uint32, error) {
 	m.next++
 	return m.next, m.rec("AddGroup " + n)
@@ -187,7 +194,7 @@ func TestInstallMakesOnlyAfterTheConfirmation(t *testing.T) {
 	}
 	*theMaker = countMaker{}
 	code, _, errOut := runWith(t, good, "y\n", "--name", "work", "--member", "alice")
-	if code != 2 || errOut != stubText || len(theMaker.calls) == 0 || theMaker.calls[0] != "CheckTools" || theMaker.calls[len(theMaker.calls)-1] != "CheckApart" {
+	if code != 2 || errOut != stubText || len(theMaker.calls) == 0 || theMaker.calls[0] != "LockInstall" || theMaker.calls[1] != "CheckTools" || theMaker.calls[len(theMaker.calls)-2] != "CheckApart" || theMaker.calls[len(theMaker.calls)-1] != "UnlockInstall" {
 		t.Errorf("answered y: %d %q %v", code, errOut, theMaker.calls)
 	}
 	// A step that fails: its text, exit 1, and what was made is undone.
@@ -197,7 +204,7 @@ func TestInstallMakesOnlyAfterTheConfirmation(t *testing.T) {
 		strings.Contains(errOut, "not yet available") || !strings.Contains(out, "(uid 1000)") {
 		t.Errorf("a failed step: %d %q %q", code, out, errOut)
 	}
-	if last := theMaker.calls[len(theMaker.calls)-1]; last != "RemoveUser" {
+	if last := theMaker.calls[len(theMaker.calls)-2]; last != "RemoveUser" || theMaker.calls[len(theMaker.calls)-1] != "UnlockInstall" {
 		t.Errorf("not undone: %v", theMaker.calls)
 	}
 }

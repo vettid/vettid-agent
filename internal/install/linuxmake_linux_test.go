@@ -5,9 +5,13 @@ package install
 import (
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/runhelper"
@@ -33,6 +37,10 @@ type fakeMaker struct {
 
 	apartCfg channel.ServiceConfig
 	apartOwn uint32
+
+	locked bool // the install lock is held
+	// onCall, if set, runs at the start of each call with its key.
+	onCall func(k string)
 }
 
 type fileMade struct {
@@ -50,7 +58,25 @@ func newFakeMaker() *fakeMaker {
 
 func (m *fakeMaker) call(k string) error {
 	m.calls = append(m.calls, k)
+	if m.onCall != nil {
+		m.onCall(k)
+	}
 	return m.fail[k]
+}
+
+func (m *fakeMaker) LockInstall() (func() error, error) {
+	if err := m.call("LockInstall"); err != nil {
+		return nil, err
+	}
+	m.locked = true
+	return func() error { m.locked = false; return m.call("UnlockInstall") }, nil
+}
+func (m *fakeMaker) RemoveLock(dir string) error {
+	if err := m.call("RemoveLock " + dir); err != nil {
+		return err
+	}
+	delete(m.files, dir+"/lock")
+	return nil
 }
 
 func (m *fakeMaker) CheckTools() error { return m.call("CheckTools") }
@@ -185,6 +211,7 @@ var h = channel.AccountHash("work")
 
 func wantCalls() []string {
 	return []string{
+		"LockInstall",
 		"CheckTools",
 		"AddUser vettid-c-" + h,
 		"AddUser vettid-r-" + h + "-1",
@@ -216,8 +243,12 @@ func TestMakeOrderAndWhatIsMade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(m.calls, wantCalls()) {
-		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(m.calls, "\n"), strings.Join(wantCalls(), "\n"))
+	// The lock of installs is taken first and let go of last.
+	if want := append(wantCalls(), "UnlockInstall"); !slices.Equal(m.calls, want) {
+		t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(m.calls, "\n"), strings.Join(want, "\n"))
+	}
+	if m.locked {
+		t.Error("the lock of installs is still held")
 	}
 	cuid := m.users["vettid-c-"+h]
 	cfgFile := m.files["/etc/vettid-agent/work/service.json"]
@@ -293,7 +324,7 @@ func TestMakeFailureAtEachStepLeavesNothing(t *testing.T) {
 		// Nothing after the failed call ran except undoing.
 		ran := m.calls[i+1:]
 		for _, c := range ran {
-			if !strings.HasPrefix(c, "Remove") {
+			if !strings.HasPrefix(c, "Remove") && c != "UnlockInstall" {
 				t.Errorf("%s: %q ran after the failure", key, c)
 			}
 		}
@@ -319,7 +350,7 @@ func TestMakeUndoIsInReverseOrder(t *testing.T) {
 		"RemoveFolder /var/lib/vettid-agent/work",
 		"RemoveFolder /var/lib/vettid-agent",
 		"RemoveFile /etc/vettid-agent/work/service.json",
-		"RemoveFile /etc/vettid-agent/work/lock",
+		"RemoveLock /etc/vettid-agent/work",
 		"RemoveFolder /etc/vettid-agent/work",
 		"RemoveFolder /etc/vettid-agent",
 		"RemoveFromGroup alice vettid-m-" + h,
@@ -327,6 +358,7 @@ func TestMakeUndoIsInReverseOrder(t *testing.T) {
 		"RemoveUser vettid-r-" + h + "-2",
 		"RemoveUser vettid-r-" + h + "-1",
 		"RemoveUser vettid-c-" + h,
+		"UnlockInstall",
 	}
 	if got := m.calls[len(wantCalls()):]; !slices.Equal(got, want) {
 		t.Errorf("undo:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -347,7 +379,7 @@ func TestMakeLeavesWhatWasThereBefore(t *testing.T) {
 		switch c {
 		case "RemoveFolder /etc/vettid-agent", "RemoveFolder /etc/vettid-agent/work", "RemoveFolder /var/lib/vettid-agent",
 			"RemoveFolder /usr/local/libexec", "RemoveFolder /usr/local/libexec/vettid-agent",
-			"RemoveFile /etc/vettid-agent/work/lock", "RemoveFile /usr/local/libexec/vettid-agent/vettid-agent":
+			"RemoveLock /etc/vettid-agent/work", "RemoveFile /usr/local/libexec/vettid-agent/vettid-agent":
 			t.Errorf("%s: it was there before", c)
 		}
 	}
@@ -363,7 +395,7 @@ func TestMakeLeavesWhatWasThereBefore(t *testing.T) {
 	if _, err := MakeLinux(goodPlan(), m); err == nil {
 		t.Fatal("no error")
 	}
-	if slices.Contains(m.calls, "RemoveFile /etc/vettid-agent/work/lock") || slices.Contains(m.calls, "RemoveFolder /etc/vettid-agent/work") {
+	if slices.Contains(m.calls, "RemoveLock /etc/vettid-agent/work") || slices.Contains(m.calls, "RemoveFolder /etc/vettid-agent/work") {
 		t.Errorf("an existing pairing folder or lock was removed: %v", m.calls)
 	}
 }
@@ -400,23 +432,180 @@ func TestMakeUndoThatFailsIsNamed(t *testing.T) {
 	m := newFakeMaker()
 	m.fail["CheckApart"] = errors.New("apart")
 	m.fail["RemoveUser vettid-r-"+h+"-1"] = errors.New("busy")
-	m.fail["RemoveFolder /var/lib/vettid-agent/work"] = errors.New("busy")
+	m.fail["RemoveFolder /var/lib/vettid-agent-run/work"] = errors.New("busy")
 	_, err := MakeLinux(goodPlan(), m)
 	var me *MakeError
 	if !errors.As(err, &me) {
 		t.Fatal(err)
 	}
-	if !slices.Equal(me.Left, []string{"/var/lib/vettid-agent/work", "vettid-r-" + h + "-1"}) {
+	if !slices.Equal(me.Left, []string{"/var/lib/vettid-agent-run/work", "vettid-r-" + h + "-1"}) {
 		t.Errorf("left %v", me.Left)
 	}
 	// The other undos still ran, including the ones after the failed ones.
-	if !slices.Contains(m.calls, "RemoveUser vettid-c-"+h) || !slices.Contains(m.calls, "RemoveFile /etc/vettid-agent/work/lock") {
+	if !slices.Contains(m.calls, "RemoveUser vettid-c-"+h) || !slices.Contains(m.calls, "RemoveLock /etc/vettid-agent/work") {
 		t.Errorf("an undo after the failed one did not run: %v", m.calls)
 	}
 	text := MakeRefusal(err)
-	want := "The connector could not check that the accounts are kept apart (apart), and could not take away all it had made: /var/lib/vettid-agent/work, vettid-r-" + h + "-1. Take these away by hand, as an administrator, before running this again."
+	want := "The connector could not check that the accounts are kept apart (apart), and could not take away all it had made: /var/lib/vettid-agent-run/work, vettid-r-" + h + "-1. Take these away by hand, as an administrator, before running this again."
 	if text != want {
 		t.Errorf("text %q", text)
+	}
+}
+
+// Files or folders that belong to the connector's account or its group and
+// could not be taken away keep the account and its group (the next account
+// would be given their numbers), and both are named.
+func TestMakeKeepsTheConnectorWhileItsFilesAreLeft(t *testing.T) {
+	both := []string{"the account vettid-c-" + h, "its group vettid-c-" + h}
+	for name, tc := range map[string]struct {
+		fail map[string]error
+		left []string
+	}{
+		"the state folder": {
+			map[string]error{"RemoveFolder /var/lib/vettid-agent/work": errors.New("busy")},
+			append([]string{"/var/lib/vettid-agent/work"}, both...),
+		},
+		"service.json": {
+			map[string]error{"RemoveFile /etc/vettid-agent/work/service.json": errors.New("busy")},
+			append([]string{"/etc/vettid-agent/work/service.json"}, both...),
+		},
+	} {
+		m := newFakeMaker()
+		m.fail["CheckApart"] = errors.New("apart")
+		for k, v := range tc.fail {
+			m.fail[k] = v
+		}
+		_, err := MakeLinux(goodPlan(), m)
+		var me *MakeError
+		if !errors.As(err, &me) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !slices.Equal(me.Left, tc.left) {
+			t.Errorf("%s: left %v, want %v", name, me.Left, tc.left)
+		}
+		if slices.Contains(m.calls, "RemoveUser vettid-c-"+h) {
+			t.Errorf("%s: the connector's account was removed with its files left", name)
+		}
+		if _, ok := m.users["vettid-c-"+h]; !ok {
+			t.Errorf("%s: the account is gone", name)
+		}
+		// The runners own nothing of it and the member group neither: gone.
+		if !slices.Contains(m.calls, "RemoveUser vettid-r-"+h+"-1") || !slices.Contains(m.calls, "RemoveGroup vettid-m-"+h) {
+			t.Errorf("%s: the others were kept too: %v", name, m.calls)
+		}
+	}
+	// Something that is not the connector's (the run root, the lock) does
+	// not keep it.
+	m := newFakeMaker()
+	m.fail["CheckApart"] = errors.New("apart")
+	m.fail["RemoveFolder /var/lib/vettid-agent-run/work"] = errors.New("busy")
+	if _, err := MakeLinux(goodPlan(), m); err == nil || !slices.Contains(m.calls, "RemoveUser vettid-c-"+h) {
+		t.Errorf("the connector was kept for a folder of root's: %v", m.calls)
+	}
+	// A step that fails with files of the connector's left: the same.
+	m = newFakeMaker()
+	m.fail["MakeFile /etc/vettid-agent/work/service.json"] = &LeftError{Err: errors.New("no space"), Left: []string{"/etc/vettid-agent/work/service.json.new-1"}}
+	_, err := MakeLinux(goodPlan(), m)
+	var me *MakeError
+	if !errors.As(err, &me) || !slices.Equal(me.Left, append([]string{"/etc/vettid-agent/work/service.json.new-1"}, both...)) {
+		t.Errorf("left after a file that could not be written: %v", err)
+	}
+	if slices.Contains(m.calls, "RemoveUser vettid-c-"+h) {
+		t.Error("the connector was removed with a file of its group left")
+	}
+	m = newFakeMaker()
+	m.fail["MakeFolder /var/lib/vettid-agent/work"] = &LeftError{Err: errors.New("no space"), Left: []string{"/var/lib/vettid-agent/work"}}
+	if _, err := MakeLinux(goodPlan(), m); slices.Contains(m.calls, "RemoveUser vettid-c-"+h) {
+		t.Errorf("the connector was removed with its folder left: %v", err)
+	}
+}
+
+// What a Make method could not take away of its own failed step, and a lock
+// that is held, go into Left under the names they give; the first text says
+// nothing was installed only when nothing is left.
+func TestMakeNamesWhatAMethodLeftAndAHeldLock(t *testing.T) {
+	m := newFakeMaker()
+	m.fail["MakeFolder /var/lib/vettid-agent-run/work"] = &LeftError{Err: errors.New("no space"), Left: []string{"/var/lib/vettid-agent-run/work"}}
+	_, err := MakeLinux(goodPlan(), m)
+	if text := MakeRefusal(err); !strings.Contains(text, "no space), and could not take away all it had made: /var/lib/vettid-agent-run/work. ") || strings.Contains(text, "nothing was installed") {
+		t.Errorf("text %q", text)
+	}
+	m = newFakeMaker()
+	m.fail["CheckApart"] = errors.New("apart")
+	m.fail["RemoveLock /etc/vettid-agent/work"] = &LeftError{Err: errLockHeld, Left: []string{"/etc/vettid-agent/work/lock (held by another process)"}}
+	_, err = MakeLinux(goodPlan(), m)
+	var me *MakeError
+	if !errors.As(err, &me) || !slices.Equal(me.Left, []string{"/etc/vettid-agent/work/lock (held by another process)"}) {
+		t.Errorf("left %v", err)
+	}
+	// The whole run fails, with nothing made, when the lock of installs is held.
+	m = newFakeMaker()
+	m.fail["LockInstall"] = errInstallBusy
+	_, err = MakeLinux(goodPlan(), m)
+	want := "The connector could not take the lock that keeps two installs apart (another install is running on this computer). What it had made was taken away again, and nothing was installed."
+	if err == nil || MakeRefusal(err) != want || !slices.Equal(m.calls, []string{"LockInstall"}) {
+		t.Errorf("a busy lock: %v %q %v", err, MakeRefusal(err), m.calls)
+	}
+}
+
+// The lock of installs is held for the whole run, the undo too, and let go
+// of after it, whatever the run did.
+func TestMakeHoldsTheInstallLockThroughTheUndo(t *testing.T) {
+	m := newFakeMaker()
+	m.fail["CheckApart"] = errors.New("apart")
+	held := map[string]bool{}
+	m.onCall = func(k string) { held[k] = m.locked }
+	if _, err := MakeLinux(goodPlan(), m); err == nil {
+		t.Fatal("no error")
+	}
+	for _, k := range m.calls {
+		if k == "LockInstall" || k == "UnlockInstall" {
+			continue
+		}
+		if !held[k] {
+			t.Errorf("%s ran without the lock of installs", k)
+		}
+	}
+	if m.locked || m.calls[len(m.calls)-1] != "UnlockInstall" {
+		t.Errorf("the lock was not let go of last: %v", m.calls)
+	}
+}
+
+// SIGINT, SIGTERM and SIGHUP do not end a run half way, and the handlers
+// are put back afterwards: a child of this test is sent each signal during
+// the make, must go on to the end, and then ends on a signal as it would.
+func TestMakeHoldsSignalsAndPutsThemBack(t *testing.T) {
+	if os.Getenv("VETTID_TEST_SIGNAL_CHILD") == "1" {
+		m := newFakeMaker()
+		m.onCall = func(k string) {
+			if k == "CopyProgram "+ProgramPath {
+				for _, sg := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+					syscall.Kill(os.Getpid(), sg)
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
+		if _, err := MakeLinux(goodPlan(), m); err != nil {
+			fmt.Println("failed", err)
+			os.Exit(3)
+		}
+		fmt.Println("finished")
+		// With the handlers put back, the default action ends this process.
+		syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		time.Sleep(3 * time.Second)
+		fmt.Println("handlers not put back")
+		os.Exit(0)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMakeHoldsSignalsAndPutsThemBack$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "VETTID_TEST_SIGNAL_CHILD=1")
+	out, err := cmd.Output()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		t.Fatalf("the child: %v %q", err, out)
+	}
+	ws, ok := ee.Sys().(syscall.WaitStatus)
+	if !strings.Contains(string(out), "finished") || !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
+		t.Errorf("the child: %q, %v", out, ee)
 	}
 }
 

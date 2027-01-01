@@ -46,6 +46,50 @@ const (
 // errProgramDiffers is a program of another build in the program's place.
 var errProgramDiffers = errors.New("a program of another build is installed there already, and installing would replace it for the pairings that use it")
 
+// errInstallBusy is another install holding the lock of installs.
+var errInstallBusy = errors.New("another install is running on this computer")
+
+// errLockHeld is a pairing's lock that another process holds.
+var errLockHeld = errors.New("the lock is held by another process")
+
+// installLockPath is the lock every install holds (chosen; not in the spec):
+// a file of root's in /run, which is empty after a restart, so it is never a
+// leftover that blocks.
+const installLockPath = "/run/vettid-agent-install.lock"
+
+// The calls that take away what a failed step made, and the ones that make
+// a file's owner, mode and content, are variables so that tests can fail
+// them; production never changes them.
+var (
+	unlinkFn = unix.Unlink
+	rmdirFn  = unix.Rmdir
+	fchownFn = unix.Fchown
+	fchmodFn = unix.Fchmod
+	syncFn   = func(f *os.File) error { return f.Sync() }
+	writeFn  = func(f *os.File, b []byte) error { _, err := f.Write(b); return err }
+	copyFn   = func(dst *os.File, src io.Reader) error { _, err := io.Copy(dst, src); return err }
+	// syncDirFn makes a folder's entries durable.
+	syncDirFn = syncDir
+	// configRoot is the configuration's root folder, whose folders are
+	// judged by the service's own rule.
+	configRoot = channel.ConfigRoot
+	// beforePlace runs just before a file made beside its name is put in
+	// its place; tests make the name there.
+	beforePlace func()
+)
+
+// toolStatus is an account tool that exited with a status other than success.
+type toolStatus struct {
+	prog string
+	code int
+}
+
+func (e *toolStatus) Error() string { return fmt.Sprintf("%s exited with status %d", e.prog, e.code) }
+
+// statusNameThere is the exit status of useradd and groupadd for a name that
+// is in use.
+const statusNameThere = 9
+
 func (r RealLinux) tool(paths []string) (string, error) {
 	for _, p := range paths {
 		st, ok, err := r.Stat(p, true)
@@ -93,7 +137,7 @@ func (r RealLinux) do(paths []string, ok []int, args ...string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("%s exited with status %d", path.Base(prog), code)
+	return &toolStatus{prog: path.Base(prog), code: code}
 }
 
 // passwdLine is the one line of /etc/passwd of name, as fields.
@@ -134,6 +178,12 @@ func (r RealLinux) groupLine(name string) (f []string, exists bool, err error) {
 	return f, exists, nil
 }
 
+const (
+	shadowFile = "/etc/shadow"
+	subuidFile = "/etc/subuid"
+	subgidFile = "/etc/subgid"
+)
+
 func atou(s string) (uint32, error) {
 	var v uint64
 	if s == "" || len(s) > 10 {
@@ -151,10 +201,64 @@ func atou(s string) (uint32, error) {
 	return uint32(v), nil
 }
 
+// There is a name in the files: whether the user, and the group, of that name
+// are in /etc/passwd and /etc/group now.
+func (r RealLinux) namesThere(name string) (user, group bool, err error) {
+	b, err := r.ReadFile(passwdFile)
+	if err != nil {
+		return false, false, err
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if f := strings.SplitN(l, ":", 2); f[0] == name {
+			user = true
+		}
+	}
+	if _, group, err = r.groupLine(name); err != nil {
+		// Two lines of a name: it is there.
+		return user, true, nil
+	}
+	return user, group, nil
+}
+
+// afterFailedAdd reads the files again after a tool that makes an account or a
+// group failed, and takes away what this call made, whatever the tool said:
+// a tool that ended late, or timed out, or failed in a script after it wrote
+// the files, leaves the account behind. A name that was there before the call
+// is not touched. The error is the tool's, with what could not be taken away.
+func (r RealLinux) afterFailedAdd(name string, hadUser, hadGroup bool, cause error) error {
+	var ts *toolStatus
+	if errors.As(cause, &ts) && ts.code == statusNameThere {
+		return cause
+	}
+	user, group, err := r.namesThere(name)
+	if err != nil {
+		return &LeftError{Err: cause, Left: []string{name}}
+	}
+	var left []string
+	if user && !hadUser {
+		// userdel takes the group of the same name with it, if it is there.
+		if r.RemoveUser(name) != nil {
+			left = append(left, name)
+		}
+	} else if group && !hadGroup {
+		if r.RemoveGroup(name) != nil {
+			left = append(left, name)
+		}
+	}
+	if len(left) == 0 {
+		return cause
+	}
+	return &LeftError{Err: cause, Left: left}
+}
+
 // AddGroup makes the system group and reads its gid.
 func (r RealLinux) AddGroup(name string) (uint32, error) {
-	if err := r.do(groupaddPaths, []int{0}, "--system", name); err != nil {
+	hadUser, hadGroup, err := r.namesThere(name)
+	if err != nil {
 		return 0, err
+	}
+	if err := r.do(groupaddPaths, []int{0}, "--system", name); err != nil {
+		return 0, r.afterFailedAdd(name, hadUser, hadGroup, err)
 	}
 	g, _, err := r.groupLine(name)
 	if err == nil && g != nil {
@@ -167,48 +271,131 @@ func (r RealLinux) AddGroup(name string) (uint32, error) {
 		err = errors.New("the group is not in " + groupFile)
 	}
 	// It was made here, so it is taken away here.
-	_ = r.RemoveGroup(name)
+	if r.RemoveGroup(name) != nil {
+		return 0, &LeftError{Err: err, Left: []string{name}}
+	}
 	return 0, err
 }
 
-// AddUser makes the system user with its own group and reads what was made:
-// the shell and home must be the ones asked for, and the group the user's
-// own.
-func (r RealLinux) AddUser(name string) (uid, gid uint32, err error) {
-	if err := r.do(useraddPaths, []int{0}, "--system", "--user-group", "--no-create-home",
-		"--home-dir", noHome, "--shell", nologinShell, name); err != nil {
-		return 0, 0, err
+// listedIn says whether the name starts a line of the subordinate id file
+// (name:start:count).
+func (r RealLinux) listedIn(file, name string) (bool, error) {
+	b, err := r.ReadFile(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	bad := func(err error) (uint32, uint32, error) {
-		_ = r.RemoveUser(name)
-		return 0, 0, err
+	if err != nil {
+		return false, err
 	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(l, name+":") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// checkAccount reads back what AGENT-LINUX-RUNTIME §2 promises of a made
+// account: the shell and home, its own group, a locked password, no range
+// of subordinate ids, and no group besides its own.
+func (r RealLinux) checkAccount(name string) (uid, gid uint32, err error) {
 	f, err := r.passwdLine(name)
 	if err != nil {
-		return bad(err)
+		return 0, 0, err
 	}
 	if uid, err = atou(f[2]); err != nil {
-		return bad(err)
+		return 0, 0, err
 	}
 	if gid, err = atou(f[3]); err != nil {
-		return bad(err)
+		return 0, 0, err
 	}
 	if f[5] != noHome || f[6] != nologinShell {
-		return bad(errors.New("the account was made with another home or shell than asked for"))
+		return 0, 0, errors.New("the account was made with another home or shell than asked for")
 	}
 	g, ok, err := r.groupLine(name)
 	if err != nil {
-		return bad(err)
+		return 0, 0, err
 	}
 	if !ok || g[2] != f[3] {
-		return bad(errors.New("the account's own group was not made"))
+		return 0, 0, errors.New("the account's own group was not made")
+	}
+	sh, err := r.ReadFile(shadowFile)
+	if err != nil {
+		return 0, 0, err
+	}
+	locked := false
+	for _, l := range strings.Split(string(sh), "\n") {
+		if p := strings.Split(l, ":"); len(p) > 1 && p[0] == name {
+			locked = strings.HasPrefix(p[1], "!") || strings.HasPrefix(p[1], "*")
+			break
+		}
+	}
+	if !locked {
+		return 0, 0, errors.New("the account's password was not left locked")
+	}
+	for _, file := range []string{subuidFile, subgidFile} {
+		has, err := r.listedIn(file, name)
+		if err != nil {
+			return 0, 0, err
+		}
+		if has {
+			return 0, 0, errors.New("the account was given a range of subordinate ids")
+		}
+	}
+	gb, err := r.ReadFile(groupFile)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, l := range strings.Split(string(gb), "\n") {
+		if p := strings.Split(l, ":"); len(p) == 4 && containsName(p[3], name) {
+			return 0, 0, errors.New("the account is a member of a group besides its own")
+		}
 	}
 	return uid, gid, nil
 }
 
-// AddToGroup adds the user to the group with gpasswd.
+// AddUser makes the system user with its own group and reads what was made
+// (checkAccount); an account that fails the read is taken away again.
+func (r RealLinux) AddUser(name string) (uid, gid uint32, err error) {
+	hadUser, hadGroup, err := r.namesThere(name)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := r.do(useraddPaths, []int{0}, "--system", "--user-group", "--no-create-home",
+		"--home-dir", noHome, "--shell", nologinShell, name); err != nil {
+		return 0, 0, r.afterFailedAdd(name, hadUser, hadGroup, err)
+	}
+	if uid, gid, err = r.checkAccount(name); err != nil {
+		if r.RemoveUser(name) != nil {
+			return 0, 0, &LeftError{Err: err, Left: []string{name}}
+		}
+		return 0, 0, err
+	}
+	return uid, gid, nil
+}
+
+// AddToGroup adds the user to the group with gpasswd and reads back that
+// the group holds the user and no one else (the group is one this run made).
 func (r RealLinux) AddToGroup(user, group string) error {
-	return r.do(gpasswdPaths, []int{0}, "-a", user, group)
+	err := r.do(gpasswdPaths, []int{0}, "-a", user, group)
+	if err == nil {
+		g, ok, gerr := r.groupLine(group)
+		switch {
+		case gerr != nil:
+			err = gerr
+		case !ok || g[3] != user:
+			err = errors.New("the group does not hold the member alone")
+		default:
+			return nil
+		}
+	}
+	// What a failed or late tool did is read again and taken out.
+	if g, ok, gerr := r.groupLine(group); gerr != nil || (ok && containsName(g[3], user)) {
+		if r.RemoveFromGroup(user, group) != nil {
+			return &LeftError{Err: err, Left: []string{esc(user) + " in " + group}}
+		}
+	}
+	return err
 }
 
 // RemoveFromGroup takes the user out of the group; a user that is not in
@@ -263,7 +450,36 @@ func standOnParent(p string) (string, error) {
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
 		return "", fmt.Errorf("%q is not a clean absolute path", p)
 	}
+	if inConfig(p) {
+		return standOnConfig(path.Dir(p))
+	}
 	return standOn(path.Dir(p))
+}
+
+// inConfig says whether p is the configuration root or below it, whose
+// folders the service reads by its own stricter rule.
+func inConfig(p string) bool {
+	return p == configRoot || strings.HasPrefix(p, configRoot+"/")
+}
+
+// standOnConfig checks the folder dir of the configuration, or above it,
+// by the rule the service reads it with (channel.CheckRootFolders): every
+// level is a folder, not a link, of root's with no group or other write;
+// and none has an access list. A link is refused, also a link of root's.
+func standOnConfig(dir string) (string, error) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return "", fmt.Errorf("%q is not a clean absolute path", dir)
+	}
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("%s can't be looked at: %w", dir, os.ErrNotExist)
+	}
+	if err := channel.CheckRootFolders(dir); err != nil {
+		return "", err
+	}
+	if err := runpkg.AdminOnlyAncestors(dir); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 
 // standOn checks the folder dir as a place to make things in: every level of
@@ -273,8 +489,12 @@ func standOnParent(p string) (string, error) {
 // separate-account rule). It returns that resolved path. A link in a system
 // path (Fedora's image-based systems link /usr/local to /var/usrlocal) is
 // followed by its resolved folders (AGENT-LINUX-RUNTIME §8, "Links in system
-// paths").
+// paths"). The configuration's folders are not judged here but by
+// standOnConfig.
 func standOn(dir string) (string, error) {
+	if inConfig(dir) {
+		return standOnConfig(dir)
+	}
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return "", fmt.Errorf("%q is not a clean absolute path", dir)
 	}
@@ -317,9 +537,77 @@ func standOn(dir string) (string, error) {
 	return real, nil
 }
 
+// noAccessList refuses an open folder that has an access list or a default
+// one (AGENT-PLAN §4.9: an access list can give an account write access
+// whatever the mode says).
+func noAccessList(fd int, p string) error {
+	for _, a := range []string{"system.posix_acl_access", "system.posix_acl_default"} {
+		_, err := unix.Fgetxattr(fd, a, nil)
+		switch {
+		case err == nil:
+			return fmt.Errorf("%s has an access list", p)
+		case errors.Is(err, unix.ENODATA), errors.Is(err, unix.ENOTSUP):
+		default:
+			return fmt.Errorf("%s can't be checked for an access list: %v", p, err)
+		}
+	}
+	return nil
+}
+
+// leftover collects the names of what a failed step could not take away.
+type leftover struct{ names []string }
+
+func (l *leftover) unlink(p string) {
+	if err := unlinkFn(p); err != nil && !errors.Is(err, unix.ENOENT) {
+		l.names = append(l.names, p)
+	}
+}
+
+func (l *leftover) rmdir(p string) {
+	if err := rmdirFn(p); err != nil && !errors.Is(err, unix.ENOENT) {
+		l.names = append(l.names, p)
+	}
+}
+
+// err is cause, with what is left if anything is.
+func (l *leftover) err(cause error) error {
+	if len(l.names) == 0 {
+		return cause
+	}
+	return &LeftError{Err: cause, Left: l.names}
+}
+
+// syncDir makes a folder's entries durable.
+func syncDir(dir string) error {
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return unix.Fsync(fd)
+}
+
+// placeNew puts the file tmp at target, and fails, leaving target as it is,
+// when target is there (renameat2 with RENAME_NOREPLACE: no second link to
+// the file is ever made, so none is left).
+func placeNew(tmp, target string) error {
+	if beforePlace != nil {
+		beforePlace()
+	}
+	return unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, target, unix.RENAME_NOREPLACE)
+}
+
+func randomSuffix() (string, error) {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(rnd[:]), nil
+}
+
 // MakeFolder makes the folder, with the owner and mode set on its
 // descriptor (it is made with mode 0700 and root's until then), or checks the
-// one that is there.
+// one that is there. Neither may have an access list.
 func (RealLinux) MakeFolder(f FolderSpec) (bool, error) {
 	parent, err := standOnParent(f.Path)
 	if err != nil {
@@ -330,22 +618,28 @@ func (RealLinux) MakeFolder(f FolderSpec) (bool, error) {
 	if err != nil && !errors.Is(err, unix.EEXIST) {
 		return false, err
 	}
+	madeHere := err == nil
+	var lf leftover
+	undo := func(err error) (bool, error) {
+		if madeHere {
+			lf.rmdir(target)
+		}
+		return false, lf.err(err)
+	}
 	fd, oerr := unix.Open(target, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if oerr != nil {
-		if err == nil {
-			_ = unix.Rmdir(target)
-		}
-		return false, oerr
+		return undo(oerr)
 	}
 	defer unix.Close(fd)
-	if err == nil { // made here
-		if err := unix.Fchown(fd, int(f.Owner), int(f.Group)); err != nil {
-			_ = unix.Rmdir(target)
-			return false, err
+	if err := noAccessList(fd, f.Path); err != nil {
+		return undo(err)
+	}
+	if madeHere {
+		if err := fchownFn(fd, int(f.Owner), int(f.Group)); err != nil {
+			return undo(err)
 		}
-		if err := unix.Fchmod(fd, f.Mode); err != nil {
-			_ = unix.Rmdir(target)
-			return false, err
+		if err := fchmodFn(fd, f.Mode); err != nil {
+			return undo(err)
 		}
 		return true, nil
 	}
@@ -374,7 +668,7 @@ func (RealLinux) RemoveFolder(p string) error {
 	if err != nil {
 		return err
 	}
-	if err := unix.Rmdir(filepath.Join(parent, path.Base(p))); err != nil && !errors.Is(err, unix.ENOENT) {
+	if err := rmdirFn(filepath.Join(parent, path.Base(p))); err != nil && !errors.Is(err, unix.ENOENT) {
 		return err
 	}
 	return nil
@@ -389,46 +683,63 @@ func (RealLinux) RemoveFile(p string) error {
 	if err != nil {
 		return err
 	}
-	if err := unix.Unlink(filepath.Join(parent, path.Base(p))); err != nil && !errors.Is(err, unix.ENOENT) {
+	if err := unlinkFn(filepath.Join(parent, path.Base(p))); err != nil && !errors.Is(err, unix.ENOENT) {
 		return err
 	}
 	return nil
 }
 
-// MakeFile makes a new file, root-owned and 0600 until its owner and mode are
-// set on the descriptor, and only then writes it: a value in it is never
-// readable by an account that should not read it.
+// MakeFile makes a new file. It is written under a name of its own beside
+// its name, root-owned and 0600 until its owner and mode are set on the
+// descriptor, so that a value in it is never readable by an account that
+// should not read it; synced; and then put in place without replacing (if
+// the name is there already, the file is refused and the other is left
+// alone), and the folder synced.
 func (RealLinux) MakeFile(p string, data []byte, owner, group, mode uint32) error {
 	parent, err := standOnParent(p)
 	if err != nil {
 		return err
 	}
 	target := filepath.Join(parent, path.Base(p))
-	fd, err := unix.Open(target, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	sfx, err := randomSuffix()
 	if err != nil {
 		return err
 	}
-	f := os.NewFile(uintptr(fd), target)
-	fail := func(err error) error {
-		f.Close()
-		_ = unix.Unlink(target)
+	tmp := target + ".new-" + sfx
+	fd, err := unix.Open(tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
 		return err
 	}
-	if err := unix.Fchown(fd, int(owner), int(group)); err != nil {
+	f := os.NewFile(uintptr(fd), tmp)
+	var lf leftover
+	fail := func(err error) error {
+		f.Close()
+		lf.unlink(tmp)
+		return lf.err(err)
+	}
+	if err := fchownFn(fd, int(owner), int(group)); err != nil {
 		return fail(err)
 	}
-	if err := unix.Fchmod(fd, mode); err != nil {
+	if err := fchmodFn(fd, mode); err != nil {
 		return fail(err)
 	}
-	if _, err := f.Write(data); err != nil {
+	if err := writeFn(f, data); err != nil {
 		return fail(err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := syncFn(f); err != nil {
 		return fail(err)
 	}
 	if err := f.Close(); err != nil {
-		_ = unix.Unlink(target)
-		return err
+		lf.unlink(tmp)
+		return lf.err(err)
+	}
+	if err := placeNew(tmp, target); err != nil {
+		lf.unlink(tmp)
+		return lf.err(err)
+	}
+	if err := syncDirFn(parent); err != nil {
+		lf.unlink(target)
+		return lf.err(err)
 	}
 	return nil
 }
@@ -446,13 +757,14 @@ func (RealLinux) MakeLock(dir string) (bool, error) {
 	fd, err := unix.Open(target, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err == nil {
 		defer unix.Close(fd)
-		if err := unix.Fchown(fd, 0, 0); err != nil {
-			_ = unix.Unlink(target)
-			return false, err
+		var lf leftover
+		if err := fchownFn(fd, 0, 0); err != nil {
+			lf.unlink(target)
+			return false, lf.err(err)
 		}
-		if err := unix.Fchmod(fd, 0o600); err != nil {
-			_ = unix.Unlink(target)
-			return false, err
+		if err := fchmodFn(fd, 0o600); err != nil {
+			lf.unlink(target)
+			return false, lf.err(err)
 		}
 		return true, nil
 	}
@@ -473,34 +785,130 @@ func (RealLinux) MakeLock(dir string) (bool, error) {
 		return false, errors.New("the lock file is there and is not a file of root's with one link")
 	}
 	if st.Mode&0o7777 != 0o600 {
-		if err := unix.Fchmod(fd, 0o600); err != nil {
+		if err := fchmodFn(fd, 0o600); err != nil {
 			return false, err
 		}
 	}
 	return false, nil
 }
 
-// CopyProgram copies the running program to dst, root's, 0755, through a
-// temporary file of the same folder that is linked into place (a link fails
-// where dst is there, so nothing is replaced). A program of the same content
-// that is there already is left as it is.
+// RemoveLock removes the pairing's lock file. It takes the lock first,
+// without waiting, as every command that holds it takes it, and leaves the
+// file if another process holds it. A file that is not there is done.
+func (RealLinux) RemoveLock(dir string) error {
+	real, err := standOn(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(real, "lock")
+	fd, err := unix.Open(target, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != 0 || st.Nlink != 1 {
+		return errors.New("the lock file is not a file of root's with one link")
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return &LeftError{Err: errLockHeld, Left: []string{target + " (held by another process)"}}
+		}
+		return err
+	}
+	// The name must still be the file that is locked.
+	var now unix.Stat_t
+	if err := unix.Lstat(target, &now); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return err
+	}
+	if now.Dev != st.Dev || now.Ino != st.Ino {
+		return errors.New("the lock file was replaced while it was being taken away")
+	}
+	if err := unlinkFn(target); err != nil && !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	return nil
+}
+
+// LockInstall takes the lock of installs (chosen; not in the spec): an flock
+// on a file of root's, taken without waiting, held until the function that is
+// returned runs or the process ends.
+func (r RealLinux) LockInstall() (func() error, error) {
+	p := r.installLock
+	if p == "" {
+		p = installLockPath
+	}
+	parent, err := standOnParent(p)
+	if err != nil {
+		return nil, err
+	}
+	target := filepath.Join(parent, path.Base(p))
+	fd, err := unix.Open(target, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("the install lock can't be opened: %v", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != 0 || st.Nlink != 1 {
+		unix.Close(fd)
+		return nil, errors.New("the install lock is not a file of root's with one link")
+	}
+	if st.Mode&0o7777 != 0o600 {
+		if err := fchmodFn(fd, 0o600); err != nil {
+			unix.Close(fd)
+			return nil, err
+		}
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		unix.Close(fd)
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, errInstallBusy
+		}
+		return nil, err
+	}
+	return func() error { return unix.Close(fd) }, nil
+}
+
+// openProgram opens the program to copy, once: this running program itself,
+// through /proc/self/exe, which names the file that was started and not the
+// path it was started by (a file renamed over that path while install waits
+// for its answer is not the program that runs). Tests name another.
+func (r RealLinux) openProgram() (*os.File, error) {
+	p := r.program
+	if p == "" {
+		p = "/proc/self/exe"
+	}
+	return os.Open(p)
+}
+
+// CopyProgram copies the running program to dst, root's, 0755: one open of
+// it serves the comparison with a program that is there already and the copy.
+// The copy is written under a name of its own in the same folder, synced, and
+// put in place with renameat2 and RENAME_NOREPLACE, so nothing is replaced
+// and no file with two links is left; the folder is synced. A program of the
+// same content that is there already is left as it is.
 func (r RealLinux) CopyProgram(dst string) (bool, error) {
 	parent, err := standOnParent(dst)
 	if err != nil {
 		return false, err
 	}
 	target := filepath.Join(parent, path.Base(dst))
-	src := r.program
-	if src == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return false, err
-		}
-		if src, err = filepath.EvalSymlinks(exe); err != nil {
-			return false, err
-		}
-	}
-	in, err := os.Open(src)
+	in, err := r.openProgram()
 	if err != nil {
 		return false, err
 	}
@@ -508,64 +916,74 @@ func (r RealLinux) CopyProgram(dst string) (bool, error) {
 	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() {
 		return false, errors.New("this program is not a regular file")
 	}
-	var st unix.Stat_t
-	switch err := unix.Lstat(target, &st); {
+	// O_NONBLOCK: a FIFO in the place does not hold the open. Everything is
+	// judged on the descriptor that is opened and hashed.
+	ex, err := unix.Open(target, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	switch {
 	case err == nil:
-		return false, sameProgram(target, &st, in)
+		exf := os.NewFile(uintptr(ex), target)
+		defer exf.Close()
+		return false, sameProgram(target, exf, in)
+	case errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENXIO):
+		return false, fmt.Errorf("%s is there already, and is not a program of root's with mode 0755 and one link", target)
 	case !errors.Is(err, unix.ENOENT):
 		return false, err
 	}
-	var rnd [8]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
+	sfx, err := randomSuffix()
+	if err != nil {
 		return false, err
 	}
-	tmp := target + ".new-" + hex.EncodeToString(rnd[:])
+	tmp := target + ".new-" + sfx
 	fd, err := unix.Open(tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return false, err
 	}
 	f := os.NewFile(uintptr(fd), tmp)
+	var lf leftover
 	fail := func(err error) (bool, error) {
 		f.Close()
-		_ = unix.Unlink(tmp)
-		return false, err
+		lf.unlink(tmp)
+		return false, lf.err(err)
 	}
-	if err := unix.Fchown(fd, 0, 0); err != nil {
+	if err := fchownFn(fd, 0, 0); err != nil {
 		return fail(err)
 	}
-	if _, err := io.Copy(f, in); err != nil {
+	if err := copyFn(f, in); err != nil {
 		return fail(err)
 	}
-	if err := unix.Fchmod(fd, 0o755); err != nil {
+	if err := fchmodFn(fd, 0o755); err != nil {
 		return fail(err)
 	}
-	if err := f.Sync(); err != nil {
+	if err := syncFn(f); err != nil {
 		return fail(err)
 	}
 	if err := f.Close(); err != nil {
-		_ = unix.Unlink(tmp)
-		return false, err
+		lf.unlink(tmp)
+		return false, lf.err(err)
 	}
-	err = os.Link(tmp, target)
-	_ = unix.Unlink(tmp)
-	if err != nil {
-		return false, err
+	if err := placeNew(tmp, target); err != nil {
+		lf.unlink(tmp)
+		return false, lf.err(err)
+	}
+	if err := syncDirFn(parent); err != nil {
+		lf.unlink(target)
+		return false, lf.err(err)
 	}
 	return true, nil
 }
 
-// sameProgram is nil when the file at target, described by st, is a program
-// of root's, 0755, with one link and the content of in (read from its
-// start); any other is an error.
-func sameProgram(target string, st *unix.Stat_t, in *os.File) error {
+// sameProgram is nil when the file ex (open at target) is a program of
+// root's, 0755, with one link and the content of in (read from its start); any
+// other is an error. The kind, owner, mode and links are read from the
+// descriptor that is hashed.
+func sameProgram(target string, ex, in *os.File) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(ex.Fd()), &st); err != nil {
+		return err
+	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != 0 || st.Nlink != 1 || st.Mode&0o7777 != 0o755 {
 		return fmt.Errorf("%s is there already, and is not a program of root's with mode 0755 and one link", target)
 	}
-	ex, err := os.OpenFile(target, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer ex.Close()
 	h1, h2 := sha256.New(), sha256.New()
 	if _, err := io.Copy(h1, ex); err != nil {
 		return err
