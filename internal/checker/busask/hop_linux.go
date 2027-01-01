@@ -481,7 +481,11 @@ func (h *Hop) procsPath(uid uint32, id string) string {
 // sooner), covers every step: the reads of the file and the lookup of the
 // unit's state. It is looked at before each read and again when the read
 // has returned, before a pid is taken: a read that comes back after the
-// bound is a time error, whatever it found.
+// bound with a pid, or with an error, is a time error. One that comes back
+// after the poll's own bound with nothing in it, with Start's deadline not
+// reached, is "no pid" (CodeHopPidCount), as at the top of the loop: nothing
+// showed within the bound, and a busy machine's slow read must not change
+// which code that is.
 func (h *Hop) findWaiting(ctx context.Context, sd Systemd, unit string, uid uint32, id string, until time.Time) (int, error) {
 	read := h.ReadProcs
 	if read == nil {
@@ -490,21 +494,31 @@ func (h *Hop) findWaiting(ctx context.Context, sd Systemd, unit string, uid uint
 	pctx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
 	path := h.procsPath(uid, id)
+	// pastStart: Start's own deadline is reached, whichever of the context's
+	// timer and the clock read comes first.
+	pastStart := func(now time.Time) bool {
+		d, ok := ctx.Deadline()
+		return ctx.Err() != nil || (ok && !now.Before(d))
+	}
 	nextLook := time.Now().Add(hopLook)
 	for {
 		now := time.Now()
 		if pctx.Err() != nil || !now.Before(until) {
-			// At the Start's own deadline it is a time error, whichever of
-			// the context's timer and this clock read comes first; only the
+			// At the Start's own deadline it is a time error; only the
 			// poll's own bound, ended with time left, is "no pid".
-			if d, ok := ctx.Deadline(); ctx.Err() != nil || (ok && !now.Before(d)) {
+			if pastStart(now) {
 				return 0, hopErr(checker.CodeHopTime)
 			}
 			return 0, hopErr(checker.CodeHopPidCount)
 		}
 		b, err := read(path)
-		if pctx.Err() != nil || !time.Now().Before(until) {
-			return 0, hopErr(checker.CodeHopTime) // the read came back after the bound
+		if now := time.Now(); pctx.Err() != nil || !now.Before(until) {
+			// The read came back after the bound: empty, with Start's time
+			// left, nothing showed within the bound; anything else is late.
+			if err == nil && len(b) == 0 && !pastStart(now) {
+				return 0, hopErr(checker.CodeHopPidCount)
+			}
+			return 0, hopErr(checker.CodeHopTime)
 		}
 		if err != nil {
 			dbg("procs", err)

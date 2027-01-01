@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -89,7 +90,8 @@ func (e *execRec) run(_ context.Context, tool string, args, env []string, stdin 
 
 func newSealer(log *[]string, f fakeFS, e *execRec) *CredSealer {
 	f.log, e.log = log, log
-	return &CredSealer{Exec: e.run, FS: f, Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil }}
+	return &CredSealer{Exec: e.run, FS: f, Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil },
+		Systemctl: func() (string, error) { return "", errors.New("no systemctl in tests") }}
 }
 
 func TestSealSequence(t *testing.T) {
@@ -246,6 +248,7 @@ func TestHasTPM2RunsTheVerb(t *testing.T) {
 	var log []string
 	e := &execRec{}
 	s := newSealer(&log, fakeFS{}, e)
+	s.Systemd = func() int { return 255 }
 	k, err := s.HasTPM2()
 	if err != nil || k != syscred.TPMUnreadable || !reflect.DeepEqual(e.args, []string{"has-tpm2"}) || e.stdin != nil && len(e.stdin) != 0 {
 		t.Errorf("%v %v %q", k, err, e.args)
@@ -317,7 +320,7 @@ func TestSealNewMakesAndZeroesTheKey(t *testing.T) {
 			var err error
 			if strings.HasPrefix(name, "trial") {
 				err = s.Trial("work")
-				if !reflect.DeepEqual(e.args, CredSealArgs("work", syscred.ModeTPM, "-")) {
+				if !reflect.DeepEqual(e.args, CredTrialTPMArgs("work")) {
 					t.Errorf("args %q", e.args)
 				}
 			} else {
@@ -452,5 +455,75 @@ func TestCredRealExecWaitDelay(t *testing.T) {
 	_, _, _, _ = credRealExec(ctx, sh, []string{"-c", "sleep 30 & sleep 30"}, []string{"PATH=/usr/bin:/bin"}, nil)
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("it waited %v", d)
+	}
+}
+
+// The trial (install and pair) seals to the TPM alone, so that a seal that fails
+// is the TPM's failure and no host key is made.
+func TestTrialTPMSealsToTheTPMAlone(t *testing.T) {
+	want := []string{"encrypt", "--name=vettid-work-data-key", "--with-key=tpm2", "--tpm2-pcrs=", "--tpm2-public-key=", "-", "-"}
+	if got := CredTrialTPMArgs("work"); !reflect.DeepEqual(got, want) {
+		t.Errorf("%q", got)
+	}
+	var log []string
+	e := &execRec{}
+	s := newSealer(&log, fakeFS{}, e)
+	s.Rand = func(b []byte) error { copy(b, sealTestKey()); return nil }
+	if err := s.Trial("work"); err != nil || !reflect.DeepEqual(e.args, want) || !bytes.Equal(e.stdin, sealTestKey()) {
+		t.Errorf("%v %q", err, e.args)
+	}
+}
+
+// A report of systemd 252 has no libraries line; the sealer reads the
+// version and classifies by it.
+func TestHasTPM2ReadsTheSystemdVersion(t *testing.T) {
+	report := "partial\n-firmware\n-driver\n+system\n+subsystem\n"
+	for _, c := range []struct {
+		version int
+		want    syscred.Kind
+	}{{252, syscred.TPMNone}, {253, syscred.TPMNone}, {254, syscred.TPMUnreadable}, {0, syscred.TPMUnreadable}} {
+		exec := func(_ context.Context, _ string, args, _ []string, _ []byte) ([]byte, []byte, int, error) {
+			return []byte(report), nil, 3, nil
+		}
+		s := &CredSealer{Exec: exec, Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil }, Systemd: func() int { return c.version }}
+		if k, err := s.HasTPM2(); err != nil || k != c.want {
+			t.Errorf("systemd %d: %v %v", c.version, k, err)
+		}
+	}
+}
+
+// With no Systemd hook the version is read with `systemctl --version`; a
+// non-zero exit, or output that isn't a version, is "not known" (0).
+func TestSystemdVersionFromSystemctl(t *testing.T) {
+	for _, c := range []struct {
+		out  string
+		exit int
+		want int
+	}{
+		{"systemd 252 (252.39-1~deb12u2)\n+PAM +AUDIT\n", 0, 252},
+		{"systemd 252 (252.39-1~deb12u2)\n", 1, 0},
+		{"systemd 252~rc1 (x)\n", 0, 0},
+		{"", 0, 0},
+	} {
+		var asked []string
+		s := &CredSealer{
+			Systemctl: func() (string, error) { return "/usr/bin/systemctl", nil },
+			Exec: func(_ context.Context, tool string, args, _ []string, _ []byte) ([]byte, []byte, int, error) {
+				asked = append(asked, tool+" "+strings.Join(args, " "))
+				return []byte(c.out), nil, c.exit, nil
+			},
+		}
+		if got := s.systemdVersion(); got != c.want || !slices.Equal(asked, []string{"/usr/bin/systemctl --version"}) {
+			t.Errorf("%q exit %d: %d %q", c.out, c.exit, got, asked)
+		}
+	}
+	// no systemctl: not known, and nothing is run
+	s := &CredSealer{Systemctl: func() (string, error) { return "", errors.New("none") },
+		Exec: func(context.Context, string, []string, []string, []byte) ([]byte, []byte, int, error) {
+			t.Error("ran")
+			return nil, nil, 0, nil
+		}}
+	if got := s.systemdVersion(); got != 0 {
+		t.Errorf("%d", got)
 	}
 }
