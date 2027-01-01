@@ -246,6 +246,7 @@ func TestHasTPM2RunsTheVerb(t *testing.T) {
 	var log []string
 	e := &execRec{}
 	s := newSealer(&log, fakeFS{}, e)
+	s.Systemd = func() int { return 255 }
 	k, err := s.HasTPM2()
 	if err != nil || k != syscred.TPMUnreadable || !reflect.DeepEqual(e.args, []string{"has-tpm2"}) || e.stdin != nil && len(e.stdin) != 0 {
 		t.Errorf("%v %v %q", k, err, e.args)
@@ -452,5 +453,39 @@ func TestCredRealExecWaitDelay(t *testing.T) {
 	_, _, _, _ = credRealExec(ctx, sh, []string{"-c", "sleep 30 & sleep 30"}, []string{"PATH=/usr/bin:/bin"}, nil)
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("it waited %v", d)
+	}
+}
+
+// The trial for install seals to the TPM alone, so that a seal that fails
+// is the TPM's failure and no host key is made.
+func TestTrialTPMSealsToTheTPMAlone(t *testing.T) {
+	want := []string{"encrypt", "--name=vettid-work-data-key", "--with-key=tpm2", "--tpm2-pcrs=", "--tpm2-public-key=", "-", "-"}
+	if got := CredTrialTPMArgs("work"); !reflect.DeepEqual(got, want) {
+		t.Errorf("%q", got)
+	}
+	var log []string
+	e := &execRec{}
+	s := newSealer(&log, fakeFS{}, e)
+	s.Rand = func(b []byte) error { copy(b, sealTestKey()); return nil }
+	if err := s.TrialTPM("work"); err != nil || !reflect.DeepEqual(e.args, want) || !bytes.Equal(e.stdin, sealTestKey()) {
+		t.Errorf("%v %q", err, e.args)
+	}
+}
+
+// A report of systemd 252 has no libraries line; the sealer reads the
+// version and classifies by it.
+func TestHasTPM2ReadsTheSystemdVersion(t *testing.T) {
+	report := "partial\n-firmware\n-driver\n+system\n+subsystem\n"
+	for _, c := range []struct {
+		version int
+		want    syscred.Kind
+	}{{252, syscred.TPMNone}, {253, syscred.TPMNone}, {254, syscred.TPMUnreadable}, {0, syscred.TPMUnreadable}} {
+		exec := func(_ context.Context, _ string, args, _ []string, _ []byte) ([]byte, []byte, int, error) {
+			return []byte(report), nil, 3, nil
+		}
+		s := &CredSealer{Exec: exec, Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil }, Systemd: func() int { return c.version }}
+		if k, err := s.HasTPM2(); err != nil || k != c.want {
+			t.Errorf("systemd %d: %v %v", c.version, k, err)
+		}
 	}
 }

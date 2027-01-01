@@ -39,20 +39,38 @@ const (
 	// TPMUnreadable: the output is not one this reads, or its first line
 	// and its other lines disagree.
 	TPMUnreadable
+	// TPMLibrariesUnknown: systemd 252 or 253, whose report has no
+	// "libraries" line, shows a sign of a TPM (yes, +firmware or +driver).
+	// Whether its libraries are there is not known, so only a trial seal
+	// tells; a failed seal stops, and never lets the host key or --no-tpm
+	// through.
+	TPMLibrariesUnknown
 )
 
 func (k Kind) String() string {
-	return [...]string{"usable", "none", "trial", "no-libraries", "no-system", "unusable", "incomplete", "unreadable"}[k]
+	return [...]string{"usable", "none", "trial", "no-libraries", "no-system", "unusable", "incomplete", "unreadable", "libraries-unknown"}[k]
 }
 
 // maxHasTPM2Output bounds the output that is read: the real one is a few
 // hundred bytes (chosen; not in the spec).
 const maxHasTPM2Output = 4096
 
-// ClassifyHasTPM2 reads `systemd-creds has-tpm2`'s standard output and
-// exit code. It fails closed: anything it can not read is TPMUnreadable,
-// never TPMNone.
-func ClassifyHasTPM2(stdout string, exit int) Kind {
+// ClassifyHasTPM2 is ClassifyHasTPM2Systemd for a systemd whose version is
+// not known: every line of the report, libraries included, is required.
+func ClassifyHasTPM2(stdout string, exit int) Kind { return ClassifyHasTPM2Systemd(stdout, exit, 0) }
+
+// librariesLineOptional says whether a report of this systemd may lack the
+// "libraries" line: the source of systemd 252 and 253 has none, and 254 and
+// later have it (AGENT-LINUX-RUNTIME §5).
+func librariesLineOptional(systemd int) bool { return systemd == 252 || systemd == 253 }
+
+// ClassifyHasTPM2Systemd reads `systemd-creds has-tpm2`'s standard output
+// and exit code, of a systemd of the version given (0: not known). It fails
+// closed: anything it can not read is TPMUnreadable, never TPMNone. The
+// "libraries" line may be missing only on systemd 252 and 253, where it
+// means unknown, not absent: with a sign of a TPM the answer is
+// TPMLibrariesUnknown.
+func ClassifyHasTPM2Systemd(stdout string, exit int, systemd int) Kind {
 	if len(stdout) > maxHasTPM2Output {
 		return TPMUnreadable
 	}
@@ -93,8 +111,13 @@ func ClassifyHasTPM2(stdout string, exit int) Kind {
 	// Every report has all of these lines: one that lacks any is cut short,
 	// whatever its first line says (chosen; not in the spec). The device
 	// line is newer than the others and is not required.
+	libMissing := false
 	for _, name := range []string{"firmware", "driver", "system", "subsystem", "libraries"} {
 		if found[name] == 0 {
+			if name == "libraries" && librariesLineOptional(systemd) {
+				libMissing = true
+				continue
+			}
 			return TPMUnreadable
 		}
 	}
@@ -112,6 +135,9 @@ func ClassifyHasTPM2(stdout string, exit int) Kind {
 			if found[name] == '-' {
 				return TPMUnreadable
 			}
+		}
+		if libMissing {
+			return TPMLibrariesUnknown
 		}
 		return TPMUsable
 	case "no":
@@ -143,10 +169,16 @@ func ClassifyHasTPM2(stdout string, exit int) Kind {
 		return TPMNoLibraries
 	case sys == '-':
 		return TPMNoSystem
+	case fw == '-' && libMissing:
+		return TPMLibrariesUnknown
 	case fw == '-':
 		return TPMTrial
 	case fw == '+' && (found["subsystem"] == '-' || found["device"] == '-'):
 		return TPMIncomplete
+	case libMissing:
+		// Every line found is a plus and the report is partial: the missing
+		// line is the only thing left that can be the cause.
+		return TPMLibrariesUnknown
 	}
 	return TPMUnreadable
 }
@@ -170,6 +202,10 @@ const (
 	TextUnusable    = "This computer has a TPM 2.0 that systemd can't use (it is reported by the firmware or the driver, but not both). Check the TPM in the firmware settings and that the kernel has its driver, and run this again. --no-tpm is not allowed while this computer has a TPM 2.0."
 	TextIncomplete  = "This computer has a TPM 2.0, but systemd reports it as incomplete (its firmware, driver, system and libraries are found, and its subsystem or its device is not), so it can't use it. Check the TPM device and the kernel's TPM support, and run this again. --no-tpm is not allowed while this computer has a TPM 2.0."
 	TextUnreadable  = "Could not tell whether this computer has a TPM 2.0: `systemd-creds has-tpm2` did not give an answer this program can read (an older systemd, or none). Nothing was changed."
+	// TextLibrariesUnknown stops install, pair and forget on a systemd whose
+	// report has no libraries line (252 and 253), when there are signs of a
+	// TPM and the trial seal with it fails. It doesn't advise clearing the TPM.
+	TextLibrariesUnknown = "This computer shows signs of a TPM 2.0, but a key could not be sealed with it. This systemd doesn't say whether the TPM 2.0 libraries are installed, and missing libraries are a possible cause: install them (the tpm2-tss libraries, in packages named like libtss2) and run this again. --no-tpm is not allowed while this computer has a TPM 2.0."
 	// TextTPMGone stops pair and forget when the pairing was installed with
 	// a TPM 2.0 and there is none that works now; the key is not sealed
 	// to the host key instead.
@@ -208,6 +244,11 @@ type Verdict struct {
 	Stop string
 }
 
+// NeedsTrial says whether the decision for k has to try a seal with the TPM
+// (DecideInstall and DecidePair call their trial func only for these), so a
+// caller can leave it until after the person agreed.
+func NeedsTrial(k Kind) bool { return k == TPMTrial || k == TPMLibrariesUnknown }
+
 // DecideInstall is install's decision. trial seals a throwaway key with
 // the TPM; it is called only for TPMTrial, and its error says the TPM does
 // not work.
@@ -238,6 +279,18 @@ func DecideInstall(k Kind, noTPM bool, trial func() error) Verdict {
 			return Verdict{Mode: ModeHost}
 		}
 		return stop(TextNoTPM)
+	case TPMLibrariesUnknown:
+		// Never the host key and never --no-tpm: there are signs of a TPM.
+		switch err := trial(); {
+		case err == nil:
+			if noTPM {
+				return stop(TextNoTPMWithTPM)
+			}
+			return Verdict{Mode: ModeTPM}
+		case !errors.Is(err, ErrTrialSealFailed):
+			return stop(TextUnreadable)
+		}
+		return stop(TextLibrariesUnknown)
 	case TPMNoLibraries:
 		return stop(TextNoLibraries)
 	case TPMNoSystem:
@@ -273,6 +326,14 @@ func DecidePair(installedNoTPM bool, k Kind, trial func() error) Verdict {
 		return Verdict{Stop: TextTPMGone}
 	case TPMNone:
 		return Verdict{Stop: TextTPMGone}
+	case TPMLibrariesUnknown:
+		switch err := trial(); {
+		case err == nil:
+			return Verdict{Mode: ModeTPM}
+		case !errors.Is(err, ErrTrialSealFailed):
+			return Verdict{Stop: TextUnreadable}
+		}
+		return Verdict{Stop: TextLibrariesUnknown}
 	case TPMNoLibraries:
 		return Verdict{Stop: TextNoLibraries}
 	case TPMNoSystem:

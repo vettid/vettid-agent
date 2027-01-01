@@ -104,6 +104,11 @@ func TestDecideInstall(t *testing.T) {
 		{"trial fails stops", TPMTrial, false, fail, 0, TextNoTPM},
 		{"trial fails, --no-tpm", TPMTrial, true, fail, ModeHost, ""},
 		{"trial can't tell stops", TPMTrial, false, cantTell, 0, TextUnreadable},
+		{"libraries unknown, seal works", TPMLibrariesUnknown, false, ok, ModeTPM, ""},
+		{"libraries unknown, seal works, --no-tpm refused", TPMLibrariesUnknown, true, ok, 0, TextNoTPMWithTPM},
+		{"libraries unknown, seal fails: stops, not the host key", TPMLibrariesUnknown, false, fail, 0, TextLibrariesUnknown},
+		{"libraries unknown, seal fails, --no-tpm: still stops", TPMLibrariesUnknown, true, fail, 0, TextLibrariesUnknown},
+		{"libraries unknown, seal can't tell", TPMLibrariesUnknown, true, cantTell, 0, TextUnreadable},
 		{"trial can't tell, --no-tpm still stops", TPMTrial, true, cantTell, 0, TextUnreadable},
 		{"libraries", TPMNoLibraries, false, nil, 0, TextNoLibraries},
 		{"libraries, --no-tpm refused", TPMNoLibraries, true, nil, 0, TextNoLibraries},
@@ -123,7 +128,7 @@ func TestDecideInstall(t *testing.T) {
 			}
 		})
 	}
-	// The trial runs only for TPMTrial.
+	// The trial runs only for TPMTrial and TPMLibrariesUnknown (NeedsTrial).
 	for _, k := range []Kind{TPMUsable, TPMNone, TPMNoLibraries, TPMNoSystem, TPMUnusable, TPMIncomplete, TPMUnreadable} {
 		DecideInstall(k, false, func() error { t.Errorf("trial for %v", k); return nil })
 	}
@@ -143,6 +148,9 @@ func TestDecidePair(t *testing.T) {
 		{"installed with a TPM, gone", false, TPMNone, nil, 0, TextTPMGone, false},
 		{"installed with a TPM, trial ok", false, TPMTrial, ok, ModeTPM, "", false},
 		{"installed with a TPM, trial fails", false, TPMTrial, fail, 0, TextTPMGone, false},
+		{"installed with a TPM, libraries unknown, seal works", false, TPMLibrariesUnknown, ok, ModeTPM, "", false},
+		{"installed with a TPM, libraries unknown, seal fails", false, TPMLibrariesUnknown, fail, 0, TextLibrariesUnknown, false},
+		{"installed with a TPM, libraries unknown, can't tell", false, TPMLibrariesUnknown, cantTell, 0, TextUnreadable, false},
 		{"installed with a TPM, trial can't tell", false, TPMTrial, cantTell, 0, TextUnreadable, false},
 		{"installed with a TPM, libraries gone", false, TPMNoLibraries, nil, 0, TextNoLibraries, false},
 		{"installed with a TPM, unreadable", false, TPMUnreadable, nil, 0, TextUnreadable, false},

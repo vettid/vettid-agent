@@ -110,6 +110,10 @@ type CredSealer struct {
 	FS   CredFS
 	// Tool gives the tool's path.
 	Tool func() (string, error)
+	// Systemd gives the systemd version's number (0: not known); nil reads
+	// it with `systemctl --version`. A report of `has-tpm2` is read by it
+	// (systemd 252 and 253 print no libraries line).
+	Systemd func() int
 	// Rand fills a key with random bytes; nil is the system's source
 	// (getrandom). Tests replace it.
 	Rand func([]byte) error
@@ -146,6 +150,50 @@ func (s *CredSealer) Trial(n string) error {
 	}
 	_, err := s.run(CredSealArgs(n, syscred.ModeTPM, "-"), key)
 	return err
+}
+
+// TrialTPM is Trial with the TPM alone (--with-key=tpm2): no host key is
+// read or made, so a seal that fails says something about the TPM and only
+// about it, and the trial creates nothing on the computer (chosen; not in
+// the spec).
+func (s *CredSealer) TrialTPM(n string) error {
+	key := make([]byte, state.DataKeyLen)
+	defer clear(key)
+	if err := s.fill(key); err != nil {
+		return errors.New("a new key could not be made")
+	}
+	_, err := s.run(CredTrialTPMArgs(n), key)
+	return err
+}
+
+// CredTrialTPMArgs is the argument list of TrialTPM: the key on standard
+// input, the sealed result to standard output, sealed to the TPM alone.
+func CredTrialTPMArgs(n string) []string {
+	a := CredSealArgs(n, syscred.ModeTPM, "-")
+	a[2] = "--with-key=tpm2"
+	return a
+}
+
+// credSystemctlPaths are where systemctl is, tried in order.
+var credSystemctlPaths = []string{"/usr/bin/systemctl", "/bin/systemctl"}
+
+// systemdVersion is the systemd version's number, or 0 when it can't be read.
+func (s *CredSealer) systemdVersion() int {
+	if s.Systemd != nil {
+		return s.Systemd()
+	}
+	tool, err := findCredTool(credSystemctlPaths)
+	if err != nil {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), credRunTimeout)
+	defer cancel()
+	out, _, exit, err := s.exec()(ctx, tool, []string{"--version"}, credFixedEnv, nil)
+	if err != nil || exit != 0 {
+		return 0
+	}
+	n, _ := syscred.ParseSystemdVersion(string(out))
+	return n
 }
 
 func (s *CredSealer) exec() CredExecFunc {
@@ -237,7 +285,7 @@ func (s *CredSealer) HasTPM2() (syscred.Kind, error) {
 	if err != nil {
 		return syscred.TPMUnreadable, fmt.Errorf("systemd-creds could not be run: %w", err)
 	}
-	return syscred.ClassifyHasTPM2(string(out), exit), nil
+	return syscred.ClassifyHasTPM2Systemd(string(out), exit, s.systemdVersion()), nil
 }
 
 // seal seals key as pairing n's credential in dir, in this order:
