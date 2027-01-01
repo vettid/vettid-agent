@@ -260,8 +260,13 @@ func TestDecodeServiceConfigIsTheServicesOwnParse(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if _, err := DecodeServiceConfig(make([]byte, maxConfig+1)); err == nil {
+	// A file that is valid but past the bound (white space after the object).
+	big := []byte(goodConfig + strings.Repeat(" ", maxConfig))
+	if _, err := DecodeServiceConfig(big); err == nil {
 		t.Error("a file past the bound was accepted")
+	}
+	if _, err := DecodeServiceConfig(big[:maxConfig]); err != nil {
+		t.Errorf("a file at the bound: %v", err)
 	}
 	// A refusal names no value.
 	_, err = DecodeServiceConfig([]byte(`{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_env":{"A":"secret-value\u0000"}}`))
