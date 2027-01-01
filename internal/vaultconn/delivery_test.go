@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +29,7 @@ func TestRoundLostAnswerMarked(t *testing.T) {
 	stop := o.run()
 	defer stop()
 	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
-	e.v.SetLoseAnswers(1, e.v.RevokeTokens)
+	e.v.SetLoseAnswers(1, "test.req", e.v.RevokeTokens)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
@@ -52,7 +53,7 @@ func TestRoundLostAnswerThenSettled(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- o.conn.Run(ctx) }()
 	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
-	e.v.SetLoseAnswers(1, e.v.RevokeTokens)
+	e.v.SetLoseAnswers(1, "test.req", e.v.RevokeTokens)
 	rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer rcancel()
 	_, err := o.conn.Request(rctx, "test.req", json.RawMessage(`{}`))
@@ -86,7 +87,7 @@ func TestHeldCallAnsweredByTheFirstCopy(t *testing.T) {
 			stop := o.run()
 			defer stop()
 			eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
-			e.v.SetLoseAnswers(1, func() {
+			e.v.SetLoseAnswers(1, "test.req", func() {
 				e.v.RevokeTokens()
 				if newer {
 					if err := e.v.IssueToken(); err != nil {
@@ -139,7 +140,7 @@ func TestHeldCallAnsweredAfterItsOnceMore(t *testing.T) {
 	stop := o.run()
 	defer stop()
 	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
-	e.v.SetLoseAnswers(1, func() {
+	e.v.SetLoseAnswers(1, "test.req", func() {
 		e.v.RevokeTokens()
 		if err := e.v.IssueToken(); err != nil {
 			t.Error(err)
@@ -169,7 +170,7 @@ func TestRoundOnceMoreSameInnerID(t *testing.T) {
 	stop := o.run()
 	defer stop()
 	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
-	e.v.SetLoseAnswers(1, func() {
+	e.v.SetLoseAnswers(1, "test.req", func() {
 		e.v.RevokeTokens()
 		if err := e.v.IssueToken(); err != nil {
 			t.Error(err)
@@ -699,7 +700,7 @@ func TestMarkKeptThroughTheOnceMore(t *testing.T) {
 	stop := o.run()
 	defer stop()
 	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
-	e.v.SetLoseAnswers(1, func() {
+	e.v.SetLoseAnswers(1, "test.req", func() {
 		e.v.RevokeTokens()
 		if err := e.v.IssueToken(); err != nil {
 			t.Error(err)
@@ -835,6 +836,30 @@ func TestHungDialNotDeposited(t *testing.T) {
 	_, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
 	if !errors.Is(err, context.DeadlineExceeded) || VaultMayHave(err) {
 		t.Fatalf("Request: %v, want the deadline, not marked ErrDeposited", err)
+	}
+}
+
+// TestTallyHeadersWritten: an attempt whose headers were written but not
+// yet its whole request (HTTP/2 reports WroteRequest only after the body)
+// and that then ends cancelled may have been taken; one with nothing
+// written wasn't. The base transport here only calls the trace hooks.
+func TestTallyHeadersWritten(t *testing.T) {
+	for _, headers := range []bool{true, false} {
+		cl := &call{}
+		tt := &tallyTransport{base: rtFunc(func(r *http.Request) (*http.Response, error) {
+			if tr := httptrace.ContextClientTrace(r.Context()); headers && tr != nil && tr.WroteHeaders != nil {
+				tr.WroteHeaders()
+			}
+			return nil, context.Canceled
+		})}
+		req, err := http.NewRequestWithContext(context.WithValue(context.Background(), tallyKey{}, cl), http.MethodPost, "https://relay.invalid/v1/mailbox/x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = tt.RoundTrip(req)
+		if cl.vaultMayHave() != headers {
+			t.Errorf("headers written %v: may have %v", headers, cl.vaultMayHave())
+		}
 	}
 }
 

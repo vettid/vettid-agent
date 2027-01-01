@@ -60,10 +60,10 @@ var ErrRefusedAfterSend = fmt.Errorf("%w (the request had been sent)", ErrRefuse
 var ErrUnanswered = errors.New("vaultconn: the relay did not answer the deposit")
 
 // ErrDeposited marks the error of a call the vault may have a copy of:
-// the relay took a deposit of it, or a deposit was under way or went
-// unanswered (the relay client and net/http may send one deposit more
-// than once), before the call ended another way (its caller's context,
-// Run's end, an open round).
+// an attempt of a deposit of it was written and not refused with a 4xx
+// (the relay client and net/http may send one deposit more than once;
+// tallyTransport), before the call ended another way (its caller's
+// context, Run's end, an open round).
 var ErrDeposited = errors.New("vaultconn: the request may have been deposited")
 
 // VaultMayHave reports whether err, a Request's error, says that the
@@ -335,8 +335,9 @@ type tallyKey struct{}
 // call rides in its context, tallyKey). The relay client tries one
 // deposit up to three times, and net/http may write one again, but only
 // the last answer reaches the connector. An attempt whose POST was
-// written and that got no 4xx answer (none, a broken connection, a
-// timeout, a 5xx, a 2xx) may have been taken, and leaves the call unsure.
+// written (its headers at least) and that got no 4xx answer (none, a
+// broken connection, a timeout, a 5xx, a 2xx) may have been taken, and
+// leaves the call unsure.
 // A 4xx is the relay's refusal of that attempt: not taken. An attempt
 // with nothing written (a dial that failed or hung) was not taken.
 type tallyTransport struct{ base http.RoundTripper }
@@ -348,6 +349,10 @@ func (t *tallyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	var wrote atomic.Bool
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		// Over HTTP/2, WroteRequest comes only after the body is sent, and
+		// a cancel in between would hide a written request; the headers
+		// written already count.
+		WroteHeaders: func() { wrote.Store(true) },
 		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) },
 	}))
 	resp, err := t.base.RoundTrip(req)

@@ -275,8 +275,6 @@ type flight struct {
 	live bool
 }
 
-// unreachable is the answer when the vault did not answer: ErrClockWrong
-// while the relay refuses this computer's timestamps, else ErrUnreachable.
 // notReached is the error for a session check that err ended: ErrRenewing
 // when a round kept it back (§8.6) and the vault can't have it, else
 // unreachable.
@@ -287,6 +285,8 @@ func (m *Manager) notReached(err error) *Error {
 	return m.unreachable()
 }
 
+// unreachable is the answer when the vault did not answer: ErrClockWrong
+// while the relay refuses this computer's timestamps, else ErrUnreachable.
 func (m *Manager) unreachable() *Error {
 	if m.conn.ClockSuspect() {
 		return ErrClockWrong

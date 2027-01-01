@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -151,8 +152,11 @@ type Vault struct {
 	// session that the relay takes reach the vault, and their connection
 	// is then closed without an answer, as when the answer is lost on
 	// the way. OnLostAnswer, if set, runs (without the lock) after each
-	// is taken, before the connection is closed.
+	// is taken, before the connection is closed. LoseType, if set, limits
+	// them to deposits of that inner type (the device's own, such as
+	// device.features, are then answered).
 	LoseAnswers  int
+	LoseType     string
 	OnLostAnswer func()
 	// sessionJSON is the device's current access session as vault.status
 	// names it to an agent (VAULT-MESSAGING 0.41.0 §10.2): the first
@@ -831,11 +835,12 @@ func (v *Vault) SetOnRevoked(f func()) {
 	v.OnRevoked = f
 }
 
-// SetLoseAnswers sets LoseAnswers and OnLostAnswer while the vault runs.
-func (v *Vault) SetLoseAnswers(n int, onLost func()) {
+// SetLoseAnswers sets LoseAnswers, LoseType and OnLostAnswer while the
+// vault runs.
+func (v *Vault) SetLoseAnswers(n int, typ string, onLost func()) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.LoseAnswers, v.OnLostAnswer = n, onLost
+	v.LoseAnswers, v.LoseType, v.OnLostAnswer = n, typ, onLost
 }
 
 // Pending returns how many messages wait unacknowledged in the device's
@@ -968,12 +973,14 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 			if locked {
 				v.held = append(v.held, append([]byte(nil), in.Payload...))
 			}
+			n0 := len(v.received)
 			v.mu.Unlock()
 			if !locked {
 				v.toVault(in.Payload)
 			}
 			v.mu.Lock()
-			lose := v.LoseAnswers > 0 && v.session != nil
+			lose := v.LoseAnswers > 0 && v.session != nil &&
+				(v.LoseType == "" || slices.Contains(v.received[min(n0, len(v.received)):], v.LoseType))
 			var onLost func()
 			if lose {
 				v.LoseAnswers--
