@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/syscred"
 )
 
 // fakeSys is a computer the checks look at: a good Ubuntu-like one until a
@@ -28,6 +29,7 @@ type fakeSys struct {
 	outCode   map[string]int
 	seal      error
 	sealed    int
+	sealName  string
 	mq        bool
 	mqErr     error
 	noswap    bool
@@ -51,6 +53,7 @@ func goodSys() *fakeSys {
 			"/usr/bin/dpkg": true, "/var/lib/dpkg/status": true,
 		},
 		kernel: "6.8.0-41-generic", cgroup: true, mq: true, noswap: true,
+		outCode: map[string]int{}, outErr: map[string]error{},
 		out: map[string]string{
 			"/usr/bin/systemctl --version":    "systemd 255 (255.4-1ubuntu8)\n+PAM +AUDIT\n",
 			"/usr/bin/pkaction --version":     "pkaction version 124\n",
@@ -83,7 +86,7 @@ func (f *fakeSys) Output(prog string, args ...string) (string, int, error) {
 	}
 	return f.out[k], f.outCode[k], nil
 }
-func (f *fakeSys) TrialSeal() error             { f.sealed++; return f.seal }
+func (f *fakeSys) TrialSeal(n string) error     { f.sealed++; f.sealName = n; return f.seal }
 func (f *fakeSys) PrivateMqueue() (bool, error) { return f.mq, f.mqErr }
 func (f *fakeSys) NoSwap() (bool, error)        { return f.noswap, f.noswapErr }
 
@@ -107,6 +110,8 @@ const apportText = "vettid-agent install: Ubuntu's crash reporter (apport) is on
 func handlerText(name string) string {
 	return "vettid-agent install: This computer hands the memory of crashed programs to " + name + ", which the connector doesn't know, so a program run with a secret could leave the secret where the connector can't protect it. Nothing was installed.\n"
 }
+
+const hasTPM = "/usr/bin/systemd-creds has-tpm2"
 
 const mqueueWhat = "a systemd that gives each service its own message queues (/dev/mqueue); this one (%s) doesn't, so a program run with a secret could leave a message other programs read"
 
@@ -135,9 +140,9 @@ func TestRefusals(t *testing.T) {
 	cases := []tc{
 		{"not root", func(f *fakeSys) { f.euid = 1000 }, base, 1, "vettid-agent install: Run this as an administrator (with sudo).\n"},
 		{"bad name", nil, []string{"--name", "Work", "--member", "alice", "--yes"}, 2,
-			`vettid-agent install: "Work" is not a pairing's name: use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit, and not a Windows device name.` + "\n"},
+			`vettid-agent install: "Work" is not a pairing's name: use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit, and not one of the names con, prn, aux, nul, com0 to com9 and lpt0 to lpt9.` + "\n"},
 		{"device name", nil, []string{"--name", "con", "--member", "alice", "--yes"}, 2,
-			`vettid-agent install: "con" is not a pairing's name: use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit, and not a Windows device name.` + "\n"},
+			`vettid-agent install: "con" is not a pairing's name: use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit, and not one of the names con, prn, aux, nul, com0 to com9 and lpt0 to lpt9.` + "\n"},
 		{"installed", func(f *fakeSys) { f.exist["/etc/vettid-agent/work"] = true }, base, 1,
 			"vettid-agent install: A connector of this name is already installed on this computer (/etc/vettid-agent/work). Choose another name, or remove that one first. Nothing was installed.\n"},
 		{"connector user taken", func(f *fakeSys) {
@@ -193,42 +198,52 @@ func TestRefusals(t *testing.T) {
 		// The message queues.
 		{"mqueue not private", func(f *fakeSys) { f.mq = false }, base, 1, platformText(fmt.Sprintf(mqueueWhat, "255"))},
 		{"mqueue probe fails", func(f *fakeSys) { f.mq, f.mqErr = true, errors.New("boom") }, base, 1, platformText(fmt.Sprintf(mqueueWhat, "255"))},
-		// The TPM.
-		{"no tpm", func(f *fakeSys) {
-			f.out["/usr/bin/systemd-creds has-tpm2"] = "no\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n-tcti\n"
-		}, base, 1,
-			"vettid-agent install: This computer has no TPM 2.0, so the connector's keys cannot be tied to its hardware. To install anyway, run `vettid-agent install --no-tpm`: the keys are then protected by this computer's host key, which an administrator can read.\n"},
+		// The TPM: AGENT-PLAN §11's texts, and syscred's for the rest.
+		{"no tpm (as a VM without one prints it)", func(f *fakeSys) {
+			f.out[hasTPM] = "partial\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n"
+			f.outCode[hasTPM] = 3
+		}, base, 1, "vettid-agent install: This computer has no TPM 2.0, so the connector's keys cannot be tied to its hardware. To install anyway, run `vettid-agent install --no-tpm`: the keys are then protected by this computer's host key, which an administrator can read.\n"},
+		{"no tpm, word no", func(f *fakeSys) {
+			f.out[hasTPM] = "no\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n"
+			f.outCode[hasTPM] = 1
+		}, base, 1, "vettid-agent install: " + syscred.TextNoTPM + "\n"},
 		{"tpm with --no-tpm", nil, append([]string{"--no-tpm"}, base...), 1,
 			"vettid-agent install: This computer has a TPM 2.0, so --no-tpm is not allowed. Run `vettid-agent install` without it.\n"},
 		{"tpm libraries missing", func(f *fakeSys) {
-			f.out["/usr/bin/systemd-creds has-tpm2"] = "partial\n+firmware\n+driver\n+system\n+subsystem\n-libraries\n-tcti\n"
-		}, base, 1, "vettid-agent install: This computer has a TPM 2.0, but systemd can't use it yet because the TPM 2.0 libraries are not installed. Install them and run this again. Nothing was installed.\n"},
+			f.out[hasTPM] = "partial\n+firmware\n+driver\n+system\n+subsystem\n-libraries\n"
+			f.outCode[hasTPM] = 4
+		}, base, 1, "vettid-agent install: " + syscred.TextNoLibraries + "\n"},
 		{"tpm libraries missing and --no-tpm", func(f *fakeSys) {
-			f.out["/usr/bin/systemd-creds has-tpm2"] = "partial\n+firmware\n+driver\n+system\n+subsystem\n-libraries\n-tcti\n"
-		}, append([]string{"--no-tpm"}, base...), 1, "vettid-agent install: This computer has a TPM 2.0, but systemd can't use it yet because the TPM 2.0 libraries are not installed. Install them and run this again. Nothing was installed.\n"},
+			f.out[hasTPM] = "partial\n+firmware\n+driver\n+system\n+subsystem\n-libraries\n"
+			f.outCode[hasTPM] = 4
+		}, append([]string{"--no-tpm"}, base...), 1, "vettid-agent install: " + syscred.TextNoLibraries + "\n"},
 		{"tpm not built in", func(f *fakeSys) {
-			f.out["/usr/bin/systemd-creds has-tpm2"] = "partial\n+firmware\n+driver\n-system\n+subsystem\n+libraries\n-tcti\n"
-		}, base, 1, "vettid-agent install: This computer has a TPM 2.0, but its systemd was built without support for it, so the connector can't use it. Nothing was installed.\n"},
+			f.out[hasTPM] = "partial\n+firmware\n+driver\n-system\n+subsystem\n+libraries\n"
+			f.outCode[hasTPM] = 4
+		}, base, 1, "vettid-agent install: " + syscred.TextNoSystem + "\n"},
 		{"tpm driver only, seal works, --no-tpm", func(f *fakeSys) {
-			f.out["/usr/bin/systemd-creds has-tpm2"] = "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n+tcti\n"
-		}, append([]string{"--no-tpm"}, base...), 1, "vettid-agent install: This computer has a TPM 2.0, so --no-tpm is not allowed. Run `vettid-agent install` without it.\n"},
+			f.out[hasTPM] = "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n"
+			f.outCode[hasTPM] = 1
+		}, append([]string{"--no-tpm"}, base...), 1, "vettid-agent install: " + syscred.TextNoTPMWithTPM + "\n"},
 		{"tpm driver only, seal fails", func(f *fakeSys) {
-			f.out["/usr/bin/systemd-creds has-tpm2"] = "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n+tcti\n"
-			f.seal = errors.New("no")
-		}, base, 1, "vettid-agent install: This computer has no TPM 2.0, so the connector's keys cannot be tied to its hardware. To install anyway, run `vettid-agent install --no-tpm`: the keys are then protected by this computer's host key, which an administrator can read.\n"},
-		{"tpm output old", func(f *fakeSys) { f.out["/usr/bin/systemd-creds has-tpm2"] = "no\n" }, base, 1,
-			"vettid-agent install: The connector could not tell whether this computer has a TPM 2.0 (systemd-creds has-tpm2 answered something it does not know). Nothing was installed.\n"},
-		{"tpm output empty", func(f *fakeSys) { f.out["/usr/bin/systemd-creds has-tpm2"] = "" }, base, 1,
-			"vettid-agent install: The connector could not tell whether this computer has a TPM 2.0 (systemd-creds has-tpm2 answered something it does not know). Nothing was installed.\n"},
-		{"systemd-creds absent", func(f *fakeSys) { delete(f.exist, "/usr/bin/systemd-creds") }, base, 1,
-			"vettid-agent install: The connector could not tell whether this computer has a TPM 2.0 (systemd-creds is not there). Nothing was installed.\n"},
-		{"systemd-creds fails to run", func(f *fakeSys) { f.outErr = map[string]error{"/usr/bin/systemd-creds has-tpm2": errors.New("x")} }, base, 1,
-			"vettid-agent install: The connector could not tell whether this computer has a TPM 2.0 (systemd-creds has-tpm2 could not be run). Nothing was installed.\n"},
+			f.out[hasTPM] = "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n"
+			f.outCode[hasTPM] = 1
+			f.seal = fmt.Errorf("%w: boom", syscred.ErrTrialSealFailed)
+		}, base, 1, "vettid-agent install: " + syscred.TextNoTPM + "\n"},
+		{"tpm driver only, seal tool broken", func(f *fakeSys) {
+			f.out[hasTPM] = "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n"
+			f.outCode[hasTPM] = 1
+			f.seal = errors.New("systemd-creds was not found")
+		}, base, 1, "vettid-agent install: " + syscred.TextUnreadable + "\n"},
+		{"tpm output old", func(f *fakeSys) { f.out[hasTPM] = "no\n"; f.outCode[hasTPM] = 1 }, base, 1, "vettid-agent install: " + syscred.TextUnreadable + "\n"},
+		{"tpm output empty", func(f *fakeSys) { f.out[hasTPM] = "" }, base, 1, "vettid-agent install: " + syscred.TextUnreadable + "\n"},
+		{"tpm says yes with a failing exit code", func(f *fakeSys) { f.outCode[hasTPM] = 1 }, base, 1, "vettid-agent install: " + syscred.TextUnreadable + "\n"},
+		{"systemd-creds absent", func(f *fakeSys) { delete(f.exist, "/usr/bin/systemd-creds") }, base, 1, "vettid-agent install: " + syscred.TextUnreadable + "\n"},
+		{"systemd-creds fails to run", func(f *fakeSys) { f.outErr[hasTPM] = errors.New("x") }, base, 1, "vettid-agent install: " + syscred.TextUnreadable + "\n"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := goodSys()
-			f.outCode, f.outErr = map[string]int{}, map[string]error{}
 			if c.edit != nil {
 				c.edit(f)
 			}
@@ -316,19 +331,27 @@ func TestNoSwapNoticeGoesOn(t *testing.T) {
 
 func TestNoTPMHostKey(t *testing.T) {
 	f := goodSys()
-	f.out["/usr/bin/systemd-creds has-tpm2"] = "no\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n-tcti\n"
+	f.out[hasTPM] = "partial\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n"
+	f.outCode[hasTPM] = 3
 	plan, code, _, errs := check(f, "", append([]string{"--no-tpm"}, base...)...)
 	if plan == nil || code != 0 || errs != "" || !plan.HostKey || !plan.Options.NoTPM {
 		t.Fatalf("plan %+v code %d stderr %q", plan, code, errs)
 	}
-	// A TPM found only by a seal: the host key is used only if it fails.
+	// A TPM found only by a seal, for this pairing: the host key is used
+	// only if the seal fails.
 	f = goodSys()
-	f.out["/usr/bin/systemd-creds has-tpm2"] = "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n+tcti\n"
+	f.out[hasTPM] = "partial\n-firmware\n+driver\n+system\n+subsystem\n+libraries\n"
+	f.outCode[hasTPM] = 1
 	plan, _, _, _ = check(f, "", base...)
-	if plan == nil || plan.HostKey || f.sealed != 1 {
-		t.Errorf("seal: plan %+v, %d trials", plan, f.sealed)
+	if plan == nil || plan.HostKey || f.sealed != 1 || f.sealName != "work" {
+		t.Errorf("seal: plan %+v, %d trials for %q", plan, f.sealed, f.sealName)
 	}
-	// The trial seal is not tried when has-tpm2 says yes or no.
+	f.seal = fmt.Errorf("%w: no", syscred.ErrTrialSealFailed)
+	plan, _, _, _ = check(f, "", append([]string{"--no-tpm"}, base...)...)
+	if plan == nil || !plan.HostKey {
+		t.Errorf("seal failed with --no-tpm: plan %+v", plan)
+	}
+	// The trial seal is not tried when has-tpm2 says yes or none.
 	f = goodSys()
 	check(f, "", base...)
 	if f.sealed != 0 {
@@ -395,7 +418,8 @@ func TestOrder(t *testing.T) {
 		t.Errorf("core: %q", errs)
 	}
 	f.files["/proc/sys/kernel/core_pattern"] = "core\n"
-	f.out["/usr/bin/systemd-creds has-tpm2"] = "no\n-firmware\n-driver\n"
+	f.out[hasTPM] = "no\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n"
+	f.outCode[hasTPM] = 1
 	if _, _, _, errs := check(f, "", "--name", "fresh", "--member", "alice"); !strings.Contains(errs, "/dev/mqueue") {
 		t.Errorf("mqueue: %q", errs)
 	}
@@ -480,47 +504,24 @@ func TestMqueuePrivate(t *testing.T) {
 	}
 }
 
-func TestParseTPM(t *testing.T) {
-	cases := []struct {
-		out  string
-		want tpmState
-	}{
-		{"yes\n+firmware\n+driver\n+system\n+subsystem\n+libraries\n+tcti\n", tpmYes},
-		{"yes\n", tpmYes},
-		{"no\n-firmware\n-driver\n+system\n", tpmNone},
-		{"no\n", tpmUnread},
-		{"partial\n-firmware\n-driver\n+system\n+subsystem\n+libraries\n", tpmNone},
-		{"no\n+firmware\n+driver\n+system\n+libraries\n", tpmUnread},
-		{"partial\n+firmware\n+driver\n+system\n-libraries\n", tpmLibraries},
-		{"partial\n+firmware\n+driver\n-system\n+libraries\n", tpmSystem},
-		{"partial\n-firmware\n+driver\n+system\n+libraries\n", tpmDriver},
-		{"partial\n+firmware\n-driver\n+system\n+libraries\n", tpmUnread},
-		{"partial\n", tpmUnread},
-		{"maybe\n", tpmUnread},
-		{"", tpmUnread},
-	}
-	for _, c := range cases {
-		if got := parseTPM(c.out); got != c.want {
-			t.Errorf("%q: %v, want %v", c.out, got, c.want)
-		}
-	}
-}
-
+// The core pattern is judged by the run helper's own check: the forms the
+// brief lists, and the name the text gives.
 func TestCoreHandlerText(t *testing.T) {
-	for _, p := range []string{"core", "core.%e.%p", "/var/crash/core.%e", "", "|", "| /usr/lib/systemd/systemd-coredump %P"} {
-		if p == "|" {
-			continue
-		}
+	for _, p := range []string{"core", "core.%p", "/var/crash/core.%e.%p.%t", "|/lib/systemd/systemd-coredump %P", "| /usr/lib/systemd/systemd-coredump %P\n"} {
 		if got := coreHandlerText(p); got != "" {
 			t.Errorf("%q refused: %q", p, got)
 		}
 	}
-	// A pipe to nothing names nothing the connector knows.
-	if got := coreHandlerText("|"); !strings.Contains(got, "to , which") {
-		t.Errorf("empty pipe: %q", got)
-	}
-	// Only the known program at a known path is systemd-coredump.
-	if got := coreHandlerText("|/tmp/systemd-coredump %P"); !strings.Contains(got, "/tmp/systemd-coredump") {
-		t.Errorf("look-alike accepted: %q", got)
+	for p, want := range map[string]string{
+		"|/usr/share/apport/apport -p%p -- %E": textApport,
+		"|/opt/x/handler %p":                   handlerText("/opt/x/handler")[len("vettid-agent install: "):],
+		"@/run/x.sock":                         handlerText("@/run/x.sock")[len("vettid-agent install: "):],
+		"@@/run/x.sock":                        handlerText("@@/run/x.sock")[len("vettid-agent install: "):],
+		"|/tmp/systemd-coredump %P":            handlerText("/tmp/systemd-coredump")[len("vettid-agent install: "):],
+		"":                                     handlerText("an empty core pattern")[len("vettid-agent install: "):],
+	} {
+		if got := coreHandlerText(p); got != strings.TrimSuffix(want, "\n") {
+			t.Errorf("%q: %q", p, got)
+		}
 	}
 }

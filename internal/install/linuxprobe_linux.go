@@ -18,6 +18,9 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/protect"
+	"github.com/vettid/vettid-agent/internal/syscred"
 )
 
 // probeTimeout bounds each program a probe runs.
@@ -115,21 +118,17 @@ func (RealLinux) Output(prog string, args ...string) (string, int, error) {
 	return run(prog, "", args...)
 }
 
-// TrialSeal seals a short value with the TPM 2.0 to standard output and
-// drops it: no file is written.
-func (RealLinux) TrialSeal() error {
-	prog := firstExisting(RealLinux{}, credsPaths)
-	if prog == "" {
-		return errors.New("systemd-creds is not there")
+// TrialSeal is the sealer's own trial (protect.CredSealer.Trial): a
+// throwaway key sealed to the TPM 2.0 to standard output and dropped. Only
+// a run of systemd-creds that failed the seal is ErrTrialSealFailed, as
+// the elevated pair's check counts it.
+func (RealLinux) TrialSeal(n string) error {
+	err := (&protect.CredSealer{}).Trial(n)
+	var se *protect.CredSealError
+	if errors.As(err, &se) {
+		return fmt.Errorf("%w: %v", syscred.ErrTrialSealFailed, err)
 	}
-	_, code, err := run(prog, "probe", "encrypt", "--name=vettid-trial", "--with-key=tpm2", "--tpm2-pcrs=", "-", "-")
-	if err != nil {
-		return err
-	}
-	if code != 0 {
-		return fmt.Errorf("systemd-creds encrypt exited %d", code)
-	}
-	return nil
+	return err
 }
 
 // The program the transient unit runs: fixed paths.

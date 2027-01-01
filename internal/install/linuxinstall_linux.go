@@ -11,6 +11,7 @@ package install
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -21,6 +22,8 @@ import (
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/checker"
+	"github.com/vettid/vettid-agent/internal/runhelper"
+	"github.com/vettid/vettid-agent/internal/syscred"
 )
 
 // LinuxSystem is everything the checks read or try on the computer; tests
@@ -40,8 +43,11 @@ type LinuxSystem interface {
 	// returns its standard output and its exit code; the error is for a
 	// program that could not be run or read.
 	Output(prog string, args ...string) (out string, code int, err error)
-	// TrialSeal tries to seal a value with the TPM 2.0, writing no file.
-	TrialSeal() error
+	// TrialSeal tries to seal a throwaway key with the TPM 2.0 for pairing
+	// n, writing no file. An error wrapping syscred.ErrTrialSealFailed says
+	// systemd-creds ran and the seal failed; any other says nothing about
+	// the TPM.
+	TrialSeal(n string) error
 	// PrivateMqueue says whether a unit with PrivateIPC=yes has its own
 	// /dev/mqueue (AGENT-LINUX-RUNTIME §8). An error means it could not
 	// be told, and counts as not private.
@@ -82,9 +88,11 @@ type repeatFlag []string
 func (r *repeatFlag) String() string     { return strings.Join(*r, ",") }
 func (r *repeatFlag) Set(v string) error { *r = append(*r, v); return nil }
 
-// The text of a name that is not a pairing's, as the Windows install gives
-// it (AGENT-PLAN §11, "The install, Windows").
-const textBadName = "%q is not a pairing's name: use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit, and not a Windows device name."
+// The text of a name that is not a pairing's: AGENT-PLAN §11's, as the
+// Windows install gives it, without its "Windows device name" (chosen; not
+// in the spec). The rule is channel.ValidName's, which refuses the names
+// con, prn, aux, nul, com0-9 and lpt0-9 on every platform.
+const textBadName = "%q is not a pairing's name: use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit, and not one of the names con, prn, aux, nul, com0 to com9 and lpt0 to lpt9."
 
 // The texts of the checks.
 const (
@@ -96,14 +104,7 @@ const (
 	textApport   = "Ubuntu's crash reporter (apport) is on. It saves a crashed program's memory as an administrator, outside the connector's protection, so a program run with a secret could leave the secret there. Turn it off by running, in a terminal: sudo systemctl disable --now apport (Ubuntu then no longer reports crashes to you or sends crash reports), and run this again. Nothing was installed."
 	textHandler  = "This computer hands the memory of crashed programs to %s, which the connector doesn't know, so a program run with a secret could leave the secret where the connector can't protect it. Nothing was installed."
 	textNoSwap   = "This Linux can't keep the connector's run folder out of swap, so a secret given to a program can reach the swap device, as any program's memory can."
-	// The TPM texts, AGENT-PLAN §11 ("No TPM 2.0, install stops" and "--no-tpm with a TPM 2.0").
-	textNoTPM       = "This computer has no TPM 2.0, so the connector's keys cannot be tied to its hardware. To install anyway, run `vettid-agent install --no-tpm`: the keys are then protected by this computer's host key, which an administrator can read."
-	textTPMNoTPMOpt = "This computer has a TPM 2.0, so --no-tpm is not allowed. Run `vettid-agent install` without it."
-	// The texts below are not in a specification (chosen; not in the
-	// spec): the AGENT-LINUX-RUNTIME §5 cases that need their own words.
-	textTPMLibraries = "This computer has a TPM 2.0, but systemd can't use it yet because the TPM 2.0 libraries are not installed. Install them and run this again. Nothing was installed."
-	textTPMSystem    = "This computer has a TPM 2.0, but its systemd was built without support for it, so the connector can't use it. Nothing was installed."
-	textTPMUnread    = "The connector could not tell whether this computer has a TPM 2.0 (%s). Nothing was installed."
+	// The texts of the TPM check are internal/syscred's.
 	textInstalled    = "A connector of this name is already installed on this computer (%s). Choose another name, or remove that one first. Nothing was installed."
 	textNameTaken    = "The user or group %s already exists on this computer, and the connector would make an account of that name for the pairing %s. Choose another name. Nothing was installed."
 	textAccountsRead = "The connector could not read the accounts of this computer (%v), so it can't check the member. Nothing was installed."
@@ -222,7 +223,7 @@ func CheckLinux(args []string, sys LinuxSystem, stdin io.Reader, stdout, stderr 
 	if !noswap {
 		fmt.Fprintln(stdout, textNoSwap)
 	}
-	hostKey, text := tpmRefusal(sys, o.NoTPM)
+	hostKey, text := tpmRefusal(sys, o.Name, o.NoTPM)
 	if text != "" {
 		return fail(text)
 	}
@@ -291,16 +292,16 @@ func nameTaken(sys LinuxSystem, db *admincheck.Accounts, n string) string {
 const (
 	minKernelMajor, minKernelMinor = 5, 14
 	minSystemd                     = 252
-	// minPolkit is busask.MinPolkit, which this package can't import (its
+	// MinPolkit is the polkit floor, busask.MinPolkit, which this package can't import (its
 	// tests import this one).
-	minPolkit = 122
+	MinPolkit = 122
 )
 
 func platformRefusal(sys LinuxSystem) string {
 	need := func(what string) string { return fmt.Sprintf(textPlatform, what) }
 	// Linux 5.14 or later.
 	rel, err := sys.KernelRelease()
-	if maj, min, ok := kernelVersion(rel); err != nil || !ok || maj < minKernelMajor || (maj == minKernelMajor && min < minKernelMinor) {
+	if err != nil || !runhelper.KernelAtLeast(rel, minKernelMajor, minKernelMinor) {
 		if err != nil {
 			rel = "unknown"
 		}
@@ -317,7 +318,7 @@ func platformRefusal(sys LinuxSystem) string {
 	}
 	// polkit 122 or later, or no polkit.
 	if pk, present := polkitVersion(sys); present {
-		if n, ok := polkitNumber(pk); !ok || n < minPolkit {
+		if n, ok := polkitNumber(pk); !ok || n < MinPolkit {
 			return need(fmt.Sprintf("polkit 122 or later (this is %s)", pk))
 		}
 	}
@@ -333,17 +334,6 @@ func platformRefusal(sys LinuxSystem) string {
 		return need("vm.memfd_noexec below 2 (it could not be read)")
 	}
 	return ""
-}
-
-// kernelVersion reads "5.14.0-xyz" as 5, 14.
-func kernelVersion(rel string) (maj, min int, ok bool) {
-	f := strings.SplitN(rel, ".", 3)
-	if len(f) < 2 {
-		return 0, 0, false
-	}
-	maj, err1 := strconv.Atoi(f[0])
-	min, err2 := strconv.Atoi(leadingDigits(f[1]))
-	return maj, min, err1 == nil && err2 == nil
 }
 
 func leadingDigits(s string) string {
@@ -453,42 +443,30 @@ func memfdNoexec(sys LinuxSystem) (v int, ok bool) {
 	return n, err == nil
 }
 
-// The handler of core dumps (AGENT-LINUX-RUNTIME §8, "The handler").
-const apportProgram = "/usr/share/apport/apport"
-
-var coredumpPrograms = []string{
-	"/usr/lib/systemd/systemd-coredump",
-	"/lib/systemd/systemd-coredump",
-	"/usr/libexec/systemd/systemd-coredump",
-}
-
+// coreRefusal judges the core pattern by the run helper's own check
+// (runhelper.CheckCorePattern; AGENT-LINUX-RUNTIME §8, "The handler"), which
+// the helper makes again at each start.
 func coreRefusal(sys LinuxSystem) string {
 	b, err := sys.ReadFile(corePatternFile)
 	if err != nil {
 		return fmt.Sprintf(textCoreRead, err)
 	}
-	return coreHandlerText(strings.TrimRight(string(b), "\n"))
+	return coreHandlerText(string(b))
 }
 
 // coreHandlerText judges a core_pattern: "" is accepted.
 func coreHandlerText(pat string) string {
+	err := runhelper.CheckCorePattern(pat)
+	var he *runhelper.CoreHandlerError
 	switch {
-	case strings.HasPrefix(pat, "|"):
-		prog, _, _ := strings.Cut(strings.TrimLeft(pat[1:], " \t"), " ")
-		if prog == apportProgram {
-			return textApport
-		}
-		for _, p := range coredumpPrograms {
-			if prog == p {
-				return ""
-			}
-		}
-		return fmt.Sprintf(textHandler, prog)
-	case strings.HasPrefix(pat, "@"):
-		// The socket forms of Linux 6.16 and later, until measured.
-		return fmt.Sprintf(textHandler, pat)
+	case err == nil:
+		return ""
+	case errors.As(err, &he) && he.Apport:
+		return textApport
+	case errors.As(err, &he):
+		return fmt.Sprintf(textHandler, he.Handler)
 	}
-	return ""
+	return fmt.Sprintf(textHandler, "a handler it could not read")
 }
 
 func mqueueRefusal(sys LinuxSystem) string {
@@ -498,93 +476,19 @@ func mqueueRefusal(sys LinuxSystem) string {
 	return fmt.Sprintf(textPlatform, fmt.Sprintf("a systemd that gives each service its own message queues (/dev/mqueue); this one (%s) doesn't, so a program run with a secret could leave a message other programs read", systemdVersion(sys)))
 }
 
-// hasTPM2 is what `systemd-creds has-tpm2` says (AGENT-LINUX-RUNTIME §5).
-type tpmState int
-
-const (
-	tpmNone      tpmState = iota // -firmware and -driver
-	tpmYes                       // "yes"
-	tpmLibraries                 // +firmware +driver -libraries
-	tpmSystem                    // +firmware +driver -system
-	tpmDriver                    // +driver -firmware: there, but not reported
-	tpmUnread                    // anything else
-)
-
-func parseTPM(out string) tpmState {
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	feat := map[string]bool{}
-	for _, l := range lines[1:] {
-		l = strings.TrimSpace(l)
-		if len(l) > 1 && (l[0] == '+' || l[0] == '-') {
-			feat[l[1:]] = l[0] == '+'
-		}
-	}
-	_, hasFW := feat["firmware"]
-	_, hasDrv := feat["driver"]
-	first := strings.TrimSpace(lines[0])
-	if first == "yes" {
-		return tpmYes
-	}
-	// "no" and "partial" are told apart by the lines, not by the word: a
-	// computer with no TPM 2.0 at all answers "partial" when it has the
-	// libraries (measured on Ubuntu 24.04). An older systemd prints no
-	// feature lines: unreadable, not none (§5).
-	if first != "no" && first != "partial" {
-		return tpmUnread
-	}
-	switch {
-	case hasFW && hasDrv && !feat["firmware"] && !feat["driver"]:
-		return tpmNone
-	case feat["firmware"] && feat["driver"]:
-		if v, ok := feat["libraries"]; ok && !v {
-			return tpmLibraries
-		}
-		if v, ok := feat["system"]; ok && !v {
-			return tpmSystem
-		}
-	case feat["driver"] && hasFW && !feat["firmware"]:
-		return tpmDriver
-	}
-	return tpmUnread
-}
-
 // tpmRefusal is the TPM 2.0 check (AGENT-LINUX-RUNTIME §5, "The TPM
-// check"): "" passes, and hostKey says the key is to be sealed to the host
-// key only (--no-tpm, with no TPM 2.0).
-func tpmRefusal(sys LinuxSystem, noTPM bool) (hostKey bool, text string) {
+// check"), decided by syscred.DecideInstall on what `systemd-creds has-tpm2`
+// said: "" passes, and hostKey says the key is to be sealed to the host key
+// only (--no-tpm, with no TPM 2.0). The texts are syscred's.
+func tpmRefusal(sys LinuxSystem, name string, noTPM bool) (hostKey bool, text string) {
 	prog := firstExisting(sys, credsPaths)
 	if prog == "" {
-		return false, fmt.Sprintf(textTPMUnread, "systemd-creds is not there")
+		return false, syscred.TextUnreadable
 	}
-	out, _, err := sys.Output(prog, "has-tpm2")
+	out, code, err := sys.Output(prog, "has-tpm2")
 	if err != nil {
-		return false, fmt.Sprintf(textTPMUnread, "systemd-creds has-tpm2 could not be run")
+		return false, syscred.TextUnreadable
 	}
-	st := parseTPM(out)
-	if st == tpmDriver {
-		// A TPM that works but that the firmware doesn't report: a seal
-		// with the TPM decides (the lead's call, §5).
-		if serr := sys.TrialSeal(); serr != nil {
-			st = tpmNone
-		} else {
-			st = tpmYes
-		}
-	}
-	switch st {
-	case tpmYes:
-		if noTPM {
-			return false, textTPMNoTPMOpt
-		}
-		return false, ""
-	case tpmNone:
-		if noTPM {
-			return true, ""
-		}
-		return false, textNoTPM
-	case tpmLibraries:
-		return false, textTPMLibraries
-	case tpmSystem:
-		return false, textTPMSystem
-	}
-	return false, fmt.Sprintf(textTPMUnread, "systemd-creds has-tpm2 answered something it does not know")
+	v := syscred.DecideInstall(syscred.ClassifyHasTPM2(out, code), noTPM, func() error { return sys.TrialSeal(name) })
+	return v.Stop == "" && v.Mode == syscred.ModeHost, v.Stop
 }

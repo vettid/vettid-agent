@@ -48,9 +48,9 @@ func (f fakeInstallSystem) Output(prog string, _ ...string) (string, int, error)
 	case "/usr/bin/pkaction":
 		return "pkaction version 124\n", 0, nil
 	}
-	return "yes\n+firmware\n+driver\n", 0, nil
+	return "yes\n+firmware\n+driver\n+system\n+subsystem\n+libraries\n", 0, nil
 }
-func (f fakeInstallSystem) TrialSeal() error             { return nil }
+func (f fakeInstallSystem) TrialSeal(string) error       { return nil }
 func (f fakeInstallSystem) PrivateMqueue() (bool, error) { return true, nil }
 func (f fakeInstallSystem) NoSwap() (bool, error)        { return true, nil }
 

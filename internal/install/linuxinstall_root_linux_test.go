@@ -13,6 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/vettid/vettid-agent/internal/runhelper"
+	"github.com/vettid/vettid-agent/internal/syscred"
 )
 
 func TestRootRealProbes(t *testing.T) {
@@ -22,11 +25,7 @@ func TestRootRealProbes(t *testing.T) {
 	sys := RealLinux{}
 	rel, err := sys.KernelRelease()
 	t.Logf("kernel: %q (err %v)", rel, err)
-	if maj, min, ok := kernelVersion(rel); !ok {
-		t.Errorf("kernel release not read: %q", rel)
-	} else {
-		t.Logf("kernel version: %d.%d", maj, min)
-	}
+	t.Logf("kernel at least 5.14: %v", runhelper.KernelAtLeast(rel, 5, 14))
 	v2, err := sys.CgroupV2()
 	t.Logf("cgroup v2: %v (err %v)", v2, err)
 	t.Logf("systemd: %s", systemdVersion(sys))
@@ -51,11 +50,11 @@ func TestRootRealProbes(t *testing.T) {
 	}
 	for _, p := range creds() {
 		out, code, err := sys.Output(p, "has-tpm2")
-		t.Logf("systemd-creds has-tpm2: %q code %d err %v, state %v", out, code, err, parseTPM(out))
+		t.Logf("systemd-creds has-tpm2: %q code %d err %v, kind %v", out, code, err, syscred.ClassifyHasTPM2(out, code))
 	}
-	hostKey, text := tpmRefusal(sys, false)
+	hostKey, text := tpmRefusal(sys, "probe-check", false)
 	t.Logf("tpm check without --no-tpm: host key %v, refusal %q", hostKey, text)
-	hostKey, text = tpmRefusal(sys, true)
+	hostKey, text = tpmRefusal(sys, "probe-check", true)
 	t.Logf("tpm check with --no-tpm: host key %v, refusal %q", hostKey, text)
 	// The whole check, with --yes, for root as the member: whatever it
 	// answers is logged.
