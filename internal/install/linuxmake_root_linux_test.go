@@ -100,7 +100,7 @@ func rootMakeTest(t *testing.T, names ...string) *rootMake {
 		}
 	}
 	// The member: an ordinary account.
-	if out, err := exec.Command("/usr/sbin/useradd", "--no-create-home", "--shell", "/usr/sbin/nologin", rootMemberName).CombinedOutput(); err != nil {
+	if out, err := exec.Command("/usr/sbin/useradd", "-K", "SUB_UID_COUNT=0", "-K", "SUB_GID_COUNT=0", "--no-create-home", "--shell", "/usr/sbin/nologin", rootMemberName).CombinedOutput(); err != nil {
 		t.Fatalf("useradd: %v %s", err, out)
 	}
 	t.Cleanup(func() {
