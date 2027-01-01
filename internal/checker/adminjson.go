@@ -187,16 +187,17 @@ var (
 	clearFoundReasons = []string{
 		string(polkitscan.ReasonAbsence), string(polkitscan.ReasonEarlyReturn),
 	}
-	clearUndecidedReasons = []string{
-		string(polkitscan.ReasonParse), string(polkitscan.ReasonUnterminated), string(polkitscan.ReasonTemplate),
-		string(polkitscan.ReasonRegex), string(polkitscan.ReasonEscape), string(polkitscan.ReasonHTMLComment),
-		string(polkitscan.ReasonUnicode), string(polkitscan.ReasonUnknownToken), string(polkitscan.ReasonUnknownCall),
-		string(polkitscan.ReasonEval), string(polkitscan.ReasonAlias), string(polkitscan.ReasonLoop),
-		string(polkitscan.ReasonHelper), string(polkitscan.ReasonComputed), string(polkitscan.ReasonGroupName),
-		string(polkitscan.ReasonNegGroup), string(polkitscan.ReasonNonYesGroup), string(polkitscan.ReasonAdminGroup),
-		string(polkitscan.ReasonReturnLine), string(polkitscan.ReasonDeep),
-	}
+	clearUndecidedReasons = contentReasonCodes()
 )
+
+// contentReasonCodes is polkitscan.ContentReasons as the field's strings.
+func contentReasonCodes() []string {
+	out := make([]string, 0, len(polkitscan.ContentReasons))
+	for _, r := range polkitscan.ContentReasons {
+		out = append(out, string(r))
+	}
+	return out
+}
 
 // StandsInClear says whether the verdict and reason are a pair of the closed
 // list above, the only ones a clear part may hold: checked by Validate and by
