@@ -97,8 +97,13 @@ func (c *checkerClient) External(ctx context.Context) admincheck.ExternalResult 
 const CodePolicyCheck = admincheck.NExternal + ":" + admincheck.NPolicyCheck
 
 // holdPolicyCheck holds the checker's answer (AGENT-LINUX-CHECKER §3.2,
-// §3.6): the helper's own build hold, in place until the list in AGENT-LINUX-RUNTIME §11.4, "Before `external:policycheck`
-// is lifted", is done, whatever admin.json says. No result of the checker is
+// §3.6): the helper's own build hold, in place until the list in
+// AGENT-LINUX-RUNTIME §11.4, "Before `external:policycheck` is lifted", is
+// done, whatever admin.json says. Before it goes, these must exist: the
+// comparison of D and M and of the allowed helper programs' files (see
+// partComparesDAndM), the helper's request for a new pass when the
+// comparison finds a difference, the reasons of an admin part, and the
+// member's text for each code of the comparison. No result of the checker is
 // clear: one that is becomes not checked with external:policycheck (chosen;
 // not in the spec). An admin result stays admin, and another not-checked
 // result keeps its own codes. The test stand-in (external_runtest_linux.go)

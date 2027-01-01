@@ -22,5 +22,5 @@ var (
 // a request to the checker oneshot, per call (AGENT-LINUX-CHECKER §3), with
 // the helper's own scan and its own hold (productionExternal).
 func startExternal(name string, memberUID uint32, log *slog.Logger) admincheck.External {
-	return productionExternal(checkerExternalFor(name, memberUID, log), memberUID, loggedScan(groupScanFor(name), log))
+	return productionExternal(checkerExternalFor(name, memberUID, log), memberUID, loggedScan(groupScanFor(name), log), partCompareFor(name, memberUID))
 }

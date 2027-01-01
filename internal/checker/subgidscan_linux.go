@@ -255,7 +255,7 @@ func LoadSubgid(subgid, passwd string, uid uint32) (SubgidState, error) {
 	var acc *admincheck.Accounts
 	if hasLine {
 		readlog.Accounts(passwd) // name, uid and gid of each line: the accounts the ranges are matched to
-		pw, err := readBounded(passwd, MaxSubgid)
+		pw, err := ReadRegularBounded(passwd, MaxSubgid)
 		if err != nil {
 			return SubgidState{}, subgidErr(ScanReasonUnread, "the account file can't be read")
 		}
