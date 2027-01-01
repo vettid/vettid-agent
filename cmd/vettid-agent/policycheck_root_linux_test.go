@@ -11,6 +11,8 @@ package main
 
 import (
 	"crypto/sha256"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,10 +23,24 @@ import (
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/checker"
 	"github.com/vettid/vettid-agent/internal/install"
+	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
 func TestRootServicePolicyCheckRealPass(t *testing.T) {
 	e := setupSvc(t)
+	// A pass ends (its record gets an end, and no marker is left) only when
+	// every pairing on the machine is written, so another pairing's folder,
+	// such as one an earlier run left, would fail the checks below for a
+	// reason that is not this pass's.
+	others, err := os.ReadDir(channel.ConfigRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range others {
+		if o.Name() != e.name {
+			t.Fatalf("another pairing is installed (%s in %s): run this test on a machine with none", o.Name(), channel.ConfigRoot)
+		}
+	}
 	// the pairing's lock, as install makes it (the pass opens it, never makes it)
 	lock := filepath.Join(e.cfgDir, "lock")
 	if err := os.WriteFile(lock, nil, 0o600); err != nil {
@@ -114,7 +130,7 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 		t.Errorf("the policy part: result %q, admin %v, not checked %v, detail %q, rules %+v, build %q", f.Policy.Result, f.Policy.Admin, f.Policy.NotChecked, f.Policy.Detail, f.Policy.Rules, f.Policy.Build)
 	}
 	img := osImage(t)
-	want := expectedRules()
+	want := expectedRules(t)
 	if f.Policy.Rules != want {
 		t.Errorf("%s: the rules verdict is %+v, want %+v", img, f.Policy.Rules, want)
 	}
@@ -136,18 +152,34 @@ func TestRootServicePolicyCheckRealPass(t *testing.T) {
 }
 
 // expectedRules is the verdict of the scan of the stock rules on this machine.
-// It depends on one file, measured with the scan on its own: on every image
-// where /usr/share/polkit-1/rules.d/20-gnome-initial-setup.rules is there
-// (Ubuntu 26.04 desktop and Fedora 44 on the lab's images) the scan completes
-// with "undecided", polkitscan:parse, and every other stock file is "none";
-// where it is not (Fedora 45, AlmaLinux 10, Debian 13, Ubuntu 24.04 on the
-// lab's images), the verdict is "none". A runner's image is not the lab's, so
-// the file's presence, not the image's name, decides.
-func expectedRules() checker.AdminRules {
-	if _, err := os.Lstat("/usr/share/polkit-1/rules.d/20-gnome-initial-setup.rules"); err == nil {
-		return checker.AdminRules{Verdict: checker.RulesUndecided, Reason: "polkitscan:parse"}
+// It depends on one file, measured with the scan on its own: every other stock
+// rules file of the measured images is "none" (internal/polkitscan's stock
+// desktops test). /usr/share/polkit-1/rules.d/20-gnome-initial-setup.rules is
+// not there on Fedora 45, AlmaLinux 10 and Debian 13, and the verdict is
+// "none". Where it is there, its text decides: GNOME 50's and 51's (Ubuntu
+// 26.04 desktop, Fedora 44) are listed for reach only and give "undecided",
+// polkitscan:parse; GNOME 46's (Ubuntu 24.04 desktop) is listed for both and
+// gives "none". A runner's image is not the lab's, so the file, not the
+// image's name, decides; a text that gives anything else stops the test.
+func expectedRules(t *testing.T) checker.AdminRules {
+	t.Helper()
+	const name = "20-gnome-initial-setup.rules"
+	b, err := os.ReadFile("/usr/share/polkit-1/rules.d/" + name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return checker.AdminRules{Verdict: checker.RulesNone}
 	}
-	return checker.AdminRules{Verdict: checker.RulesNone}
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch v, r := polkitscan.ScanFile(name, b); {
+	case v == polkitscan.None:
+		return checker.AdminRules{Verdict: checker.RulesNone}
+	case v == polkitscan.Undecided && r == polkitscan.ReasonParse:
+		return checker.AdminRules{Verdict: checker.RulesUndecided, Reason: string(polkitscan.ReasonParse)}
+	default:
+		t.Fatalf("%s: a text not measured: %s", name, polkitscan.Describe(v, r))
+	}
+	return checker.AdminRules{}
 }
 
 // osImage is the ID and the major VERSION_ID of /etc/os-release, as
