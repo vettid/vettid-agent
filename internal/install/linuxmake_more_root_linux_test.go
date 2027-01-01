@@ -538,6 +538,28 @@ func TestRootMakerRemoveLock(t *testing.T) {
 	if err := sys.RemoveLock(filepath.Join(base, "nothing")); err != nil {
 		t.Errorf("no folder: %v", err)
 	}
+	// A lock that is replaced after it was taken is not the one to remove:
+	// what is at the name now stays.
+	if _, err := sys.MakeLock(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { afterLocked = nil })
+	afterLocked = func() {
+		if err := os.WriteFile(lock+".other", []byte("theirs"), 0o600); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(lock+".other", lock); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := sys.RemoveLock(dir); err == nil {
+		t.Error("a lock that was replaced was taken away")
+	}
+	afterLocked = nil
+	if b, _ := os.ReadFile(lock); string(b) != "theirs" {
+		t.Errorf("the file that replaced the lock: %q", b)
+	}
+	os.Remove(lock)
 	// A file that is not root's with one link stays.
 	if _, err := sys.MakeLock(dir); err != nil {
 		t.Fatal(err)

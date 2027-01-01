@@ -76,6 +76,9 @@ var (
 	// beforePlace runs just before a file made beside its name is put in
 	// its place; tests make the name there.
 	beforePlace func()
+	// afterLocked runs in RemoveLock once the lock is taken; tests put
+	// another file at its name.
+	afterLocked func()
 )
 
 // toolStatus is an account tool that exited with a status other than success.
@@ -824,6 +827,9 @@ func (RealLinux) RemoveLock(dir string) error {
 			return &LeftError{Err: errLockHeld, Left: []string{target + " (held by another process)"}}
 		}
 		return err
+	}
+	if afterLocked != nil {
+		afterLocked()
 	}
 	// The name must still be the file that is locked.
 	var now unix.Stat_t
