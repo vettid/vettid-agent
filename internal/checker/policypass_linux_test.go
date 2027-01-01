@@ -47,6 +47,8 @@ type passT struct {
 	failDel  func(name string) error
 	failAdm  func() error
 	onWait   func() // runs in each wait of the pass
+	// onWaitCtx runs in each wait of the pass, with the wait's context
+	onWaitCtx func(ctx context.Context)
 }
 
 func newPassT(t *testing.T, names ...string) *passT {
@@ -116,10 +118,13 @@ func newPassT(t *testing.T, names ...string) *passT {
 			p.mu.Lock()
 			p.waits = append(p.waits, d)
 			p.now += int64(d)
-			hook := p.onWait
+			hook, hookCtx := p.onWait, p.onWaitCtx
 			p.mu.Unlock()
 			if hook != nil {
 				hook()
+			}
+			if hookCtx != nil {
+				hookCtx(ctx)
 			}
 			time.Sleep(time.Millisecond)
 			return ctx.Err()
@@ -457,65 +462,127 @@ func TestPassMarkerSetAgainAfterTheLock(t *testing.T) {
 	eq(t, "markers after", p.markers(), nil)
 }
 
+// The pauses of the late-end tests: none, one of 400 ms before the late end's
+// first use, and one between that use and the first wait under it.
+const (
+	pauseNone    = "no pause"
+	pauseBefore  = "a pause before the late end's first use"
+	pauseBetween = "a pause between that use and the first wait"
+)
+
+var latePauses = []string{pauseNone, pauseBefore, pauseBetween}
+
 // The late end is one absolute end: a lock that stays held is given up at it
 // (admin.json as it was, the marker stays, the record has no end), however
 // many pairings are waiting.
 func TestPassLateEndIsAbsolute(t *testing.T) {
-	p := newPassT(t, "alpha", "bravo", "charlie", "delta")
-	p.seed("alpha", bootA, 100, 100)
-	p.env.PassTime = 20 * time.Millisecond
-	p.env.LateTime = 300 * time.Millisecond
-	p.round = func(ctx context.Context) *PkgRound {
-		<-ctx.Done()
-		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
-	}
-	for _, n := range []string{"alpha", "bravo", "charlie", "delta"} {
-		p.hold(n)
-	}
-	start := time.Now()
-	sum := p.run()
-	// one end for all four: not LateTime for each
-	if d := time.Since(start); d > 700*time.Millisecond {
-		t.Errorf("took %v, more than one end of %v", d, p.env.LateTime)
-	}
-	eq(t, "failed", sum.Failed, []string{"bravo", "charlie", "delta", "alpha"}) // the others have no part: oldest, by name
-	eq(t, "markers", p.markers(), []string{"alpha", "bravo", "charlie", "delta"})
-	got, _ := p.admin("alpha")
-	if got.Result != ResultClear {
-		t.Errorf("admin.json changed: %+v", got)
-	}
-	if rec, _ := p.record(); rec.Ended() {
-		t.Errorf("%+v", rec)
+	for _, pause := range latePauses {
+		t.Run(pause, func(t *testing.T) {
+			p := newPassT(t, "alpha", "bravo", "charlie", "delta")
+			p.seed("alpha", bootA, 100, 100)
+			p.env.PassTime = 20 * time.Millisecond
+			p.env.LateTime = 20 * time.Second
+			p.round = func(ctx context.Context) *PkgRound {
+				<-ctx.Done()
+				return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+			}
+			// Every late end is cut to the hard end (the start plus the pass's time
+			// plus the late time), so an end for each would still end there. The late
+			// end's first use is dated back 19 s of the 20: the one end comes 1 s
+			// after that use, with 19 s of room before the hard end, so a pause on
+			// a slow machine fails neither. The pauses show it.
+			p.env.lateStart = func() time.Time {
+				if pause == pauseBefore {
+					time.Sleep(400 * time.Millisecond)
+				}
+				at := time.Now().Add(-19 * time.Second)
+				if pause == pauseBetween {
+					time.Sleep(400 * time.Millisecond)
+				}
+				return at
+			}
+			var mu sync.Mutex
+			var late []time.Time // the deadline of each wait under the late end
+			p.onWaitCtx = func(ctx context.Context) {
+				if d, ok := ctx.Deadline(); ok && d.After(p.env.hardEnd.Add(-p.env.LateTime)) {
+					mu.Lock()
+					late = append(late, d)
+					mu.Unlock()
+				}
+			}
+			for _, n := range []string{"alpha", "bravo", "charlie", "delta"} {
+				p.hold(n)
+			}
+			started := time.Now()
+			sum := p.run()
+			// a hang guard only, far from any real time
+			if d := time.Since(started); d > 30*time.Second {
+				t.Errorf("took %v", d)
+			}
+			// one end for all four, not LateTime for each: the end itself is
+			// compared, not the time the pass took, so a slow machine can't fail this
+			mu.Lock()
+			if len(late) == 0 {
+				t.Error("no wait under the late end")
+			} else if i := slices.IndexFunc(late, func(d time.Time) bool { return !d.Equal(late[0]) }); i >= 0 {
+				t.Errorf("a late wait until %v after the first's end: not one end", late[i].Sub(late[0]))
+			} else if !late[0].Before(p.env.hardEnd) {
+				t.Errorf("the late end is %v past the hard end: it hides an end for each", late[0].Sub(p.env.hardEnd))
+			}
+			mu.Unlock()
+			eq(t, "failed", sum.Failed, []string{"bravo", "charlie", "delta", "alpha"}) // the others have no part: oldest, by name
+			eq(t, "markers", p.markers(), []string{"alpha", "bravo", "charlie", "delta"})
+			got, _ := p.admin("alpha")
+			if got.Result != ResultClear {
+				t.Errorf("admin.json changed: %+v", got)
+			}
+			if rec, _ := p.record(); rec.Ended() {
+				t.Errorf("%+v", rec)
+			}
+		})
 	}
 }
 
 // order_boottime across a reboot: a part from another boot counts as the
 // oldest; a deadline part carries the order forward only within the boot it
 // was written in, and after a reboot writes 0.
+//
+// Every part of the first pass is written under the late end, since the round
+// lasts until the pass's deadline: the late time is long, so that slow writes
+// (a loaded machine's fsync) still end before it; the late end itself is not
+// what this tests. With the harness's 300 ms, writes that took 60 ms each left
+// the last pairings unwritten.
 func TestPassOrderAcrossAReboot(t *testing.T) {
-	p := newPassT(t, "alpha", "bravo", "charlie")
-	p.seed("alpha", bootA, 100, 100) // from before the reboot
-	p.seed("bravo", bootB, 900, 900) // this boot's
-	p.seed("charlie", bootB, 800, 800)
-	p.boot = bootB
-	p.env.PassTime = 20 * time.Millisecond
-	p.round = func(ctx context.Context) *PkgRound {
-		<-ctx.Done()
-		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+	for _, slow := range []time.Duration{0, 60 * time.Millisecond} {
+		t.Run(fmt.Sprintf("writes taking %v", slow), func(t *testing.T) {
+			p := newPassT(t, "alpha", "bravo", "charlie")
+			p.seed("alpha", bootA, 100, 100) // from before the reboot
+			p.seed("bravo", bootB, 900, 900) // this boot's
+			p.seed("charlie", bootB, 800, 800)
+			p.boot = bootB
+			p.env.PassTime = 20 * time.Millisecond
+			p.env.LateTime = 30 * time.Second
+			p.failPut = func(string) error { time.Sleep(slow); return nil }
+			p.round = func(ctx context.Context) *PkgRound {
+				<-ctx.Done()
+				return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+			}
+			p.run()
+			eq(t, "alpha, from another boot, is first, then the oldest by order", p.order, []string{"alpha", "charlie", "bravo"})
+			for n, order := range map[string]int64{"alpha": 0, "bravo": 900, "charlie": 800} {
+				got, _ := p.admin(n)
+				if got.Order != order || got.BootID != bootB || !slices.Equal(got.NotChecked, []string{CodePolicyDeadline}) {
+					t.Errorf("%s: order %d boot %s %v, want order %d", n, got.Order, got.BootID, got.NotChecked, order)
+				}
+			}
+			// the next pass: alpha (0, written this boot) is oldest, then charlie, bravo
+			p.env.PassTime = 0
+			p.round = nil
+			p.failPut = nil
+			p.run()
+			eq(t, "order", p.order, []string{"alpha", "charlie", "bravo"})
+		})
 	}
-	p.run()
-	eq(t, "alpha, from another boot, is first, then the oldest by order", p.order, []string{"alpha", "charlie", "bravo"})
-	for n, order := range map[string]int64{"alpha": 0, "bravo": 900, "charlie": 800} {
-		got, _ := p.admin(n)
-		if got.Order != order || got.BootID != bootB || !slices.Equal(got.NotChecked, []string{CodePolicyDeadline}) {
-			t.Errorf("%s: order %d boot %s %v, want order %d", n, got.Order, got.BootID, got.NotChecked, order)
-		}
-	}
-	// the next pass: alpha (0, written this boot) is oldest, then charlie, bravo
-	p.env.PassTime = 0
-	p.round = nil
-	p.run()
-	eq(t, "order", p.order, []string{"alpha", "charlie", "bravo"})
 
 	// a part from another boot counts as older than any of this boot's
 	q := newPassT(t, "x1", "x2")

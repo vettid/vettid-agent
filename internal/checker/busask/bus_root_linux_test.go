@@ -217,12 +217,14 @@ func sh(t *testing.T, name string, args ...string) string {
 
 // openSession starts a service as the member with PAMName=login, which
 // opens a logind session of the member's (class background, no seat); its
-// process sits in session-<id>.scope. The returned stop ends it.
+// process sits in session-<id>.scope. The returned stop ends it. Its sleep
+// outlives the longest run of these tests (CI's 900 s timeout included), so
+// that a long run doesn't lose its sessions partway; the stop ends it sooner.
 func openSession(t *testing.T, u *user.User) (pid int, stop func()) {
 	t.Helper()
 	unit := fmt.Sprintf("vettid-c2-test-%d", time.Now().UnixNano())
 	sh(t, "systemd-run", "--collect", "--quiet", "--unit", unit, "-p", "User="+u.Username, "-p", "PAMName=login",
-		"-p", "StandardInput=null", "/bin/sleep", "600")
+		"-p", "StandardInput=null", "/bin/sleep", "7200")
 	stop = func() { _ = exec.Command("systemctl", "stop", unit+".service").Run() }
 	t.Cleanup(stop)
 	for i := 0; i < 50; i++ {
