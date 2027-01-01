@@ -543,11 +543,21 @@ func TestRootLockInAnExistingFolder(t *testing.T) {
 			t.Errorf("%s: the file was changed", what)
 		}
 	}
+	// The link leads to a file of the test's own, which must stay as it is
+	// (a lock that followed the link would set its mode).
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	refuse("a link", func() {
-		if err := os.Symlink("/etc/passwd", lock); err != nil {
+		if err := os.Symlink(target, lock); err != nil {
 			t.Fatal(err)
 		}
 	})
+	if st := statOf(t, target); st.Mode&0o7777 != 0o644 || st.Uid != 0 {
+		t.Errorf("the file behind the link was changed: %04o", st.Mode&0o7777)
+	}
+	os.Remove(target)
 	refuse("another owner", func() {
 		if err := os.WriteFile(lock, nil, 0o600); err != nil {
 			t.Fatal(err)
