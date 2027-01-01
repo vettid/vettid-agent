@@ -196,8 +196,13 @@ var polkitResult = regexp.MustCompile(`polkit\.Result\.([A-Z_]+)`)
 
 // oneTokenNone are the changes of one polkit.Result.<X> (X not YES) to
 // polkit.Result.YES, counted from 0 in the file, that the scan still says
-// none to: "<fixture>#<index>". Each was read in its rule's text; a new entry
-// is a change of what the scan proves.
+// none to: "<fixture>#<index>". Each was read in its rule's text, and each
+// makes a YES for every subject, or for one action or one user, under no
+// group test. polkitd gives such a YES to the subject the check asks about as
+// well, so the check's own questions see it; the scan's "none" speaks only of
+// grants that depend on a group, which those questions can't see (a YES on a
+// group's absence, a non-YES return under a group and then a YES). A new
+// entry is a change of what the scan proves.
 var oneTokenNone = map[string]bool{
 	"debian-13/flatpak/org.freedesktop.Flatpak.rules#0":                       true, // NOT_HANDLED, line 12
 	"debian-13/flatpak/org.freedesktop.Flatpak.rules#1":                       true, // AUTH_ADMIN, line 17
