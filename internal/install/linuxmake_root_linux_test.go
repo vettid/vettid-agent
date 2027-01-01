@@ -692,6 +692,21 @@ func TestRootMakerRefusesUnsafeFolders(t *testing.T) {
 	if ents, _ := os.ReadDir(good); len(ents) != 0 {
 		t.Errorf("a folder was made through the link: %v", ents)
 	}
+	// A link of root's in a folder others can change, or of another owner's,
+	// that leads to a good folder: the folder holding the link is not safe,
+	// though the folders the link leads through are.
+	for what, d := range map[string]string{"a group-writable folder": gw, "another owner's folder": nobody} {
+		l := filepath.Join(d, "lnk")
+		if err := os.Symlink(good, l); err != nil {
+			t.Fatal(err)
+		}
+		if made, err := r.sys.MakeFolder(FolderSpec{Path: filepath.Join(l, "x"), Mode: 0o755}); err == nil || made {
+			t.Errorf("a link in %s: %v %v", what, made, err)
+		}
+		if ents, _ := os.ReadDir(good); len(ents) != 0 {
+			t.Errorf("a link in %s: a folder was made through it: %v", what, ents)
+		}
+	}
 	// A path that is not clean.
 	if _, err := r.sys.MakeFolder(FolderSpec{Path: good + "/../good/x", Mode: 0o755}); err == nil {
 		t.Error("an unclean path")
