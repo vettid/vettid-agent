@@ -9,6 +9,8 @@
 package admincheck
 
 import (
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -163,6 +165,7 @@ func Judge(actions map[string]Action, answers []Answer, c Conditions) []Verdict 
 		}
 		out = append(out, judge(actions, ans, c))
 	}
+	unkeep(actions, out, c)
 	lift(actions, out)
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Result != out[j].Result {
@@ -231,6 +234,79 @@ func judge(actions map[string]Action, ans Answer, c Conditions) Verdict {
 	v.Result, v.Reason = Nothing, "its default for "+ans.Kind.String()+" is "+string(def)
 	v.accepted = def == Yes
 	return v
+}
+
+// unkeep judges again a kept authorization (polkit.temporary_authorization_id)
+// on an action whose plain yes would refuse the member and that no implied
+// grant lifts: judged as a yes, it gives Refuse and is not adminDefault (an
+// action that refuses whatever its defaults, the ExecPathIf helpers among
+// them, or an allowlisted one whose condition isn't met). An action whose
+// plain yes is reported, or refused only as an administrator's default that
+// lift may lift, is left as it is. polkitd looks in its store of kept
+// authorizations before it follows `org.freedesktop.policykit.imply`, so a
+// kept one hides the yes that another action granted to the same subject
+// implies for it (AGENT-LINUX-RUNTIME §11.1, "Reported, not counted", the
+// exception). For each action that implies it, one level as polkitd follows
+// an implication:
+//   - granted to the same subject, of the same kind, with no temporary id: the
+//     kept one is judged as that yes, as if it had no temporary id;
+//   - not asked for that subject and kind, or answered with an error: it can't
+//     be told, and the kept one is not checked;
+//   - refused, or itself only kept: nothing, and the kept one stays reported.
+//
+// It runs before lift, on the first verdicts only, so that a refusal it makes
+// goes through lift's rules as any refusal does.
+//
+// A limit, on the side of refusing: where A implies B and B implies C, A is
+// granted, B is granted only through A and C is kept, C is refused as implied
+// by B, though polkitd follows one level only and C's yes comes from the kept
+// authorization. The result is an administrator, never a clear, and it ends
+// with the kept authorization.
+func unkeep(actions map[string]Action, vs []Verdict, c Conditions) {
+	type key struct {
+		subject, action string
+		kind            Kind
+	}
+	at := map[key]int{}
+	for i, v := range vs {
+		at[key{v.Subject, v.Action, v.Kind}] = i
+	}
+	first := append([]Verdict(nil), vs...)
+	for i, v := range first {
+		if _, known := actions[v.Action]; !known || v.Err != "" || !v.Authorized || !v.Temporary {
+			continue
+		}
+		plain := v.Answer
+		plain.Temporary = false
+		w := judge(actions, plain, c)
+		if w.Result != Refuse || w.adminDefault {
+			continue
+		}
+		var by, doubt string
+		for _, id := range slices.Sorted(maps.Keys(actions)) {
+			if !implies(actions[id], v.Action) {
+				continue
+			}
+			j, asked := at[key{v.Subject, id, v.Kind}]
+			switch {
+			case !asked || first[j].Err != "":
+				if doubt == "" {
+					doubt = id
+				}
+			case first[j].Authorized && !first[j].Temporary:
+				if by == "" {
+					by = id
+				}
+			}
+		}
+		switch {
+		case by != "":
+			w.Reason = "a kept authorization, and implied by " + by + " granted without one: " + w.Reason
+			vs[i] = w
+		case doubt != "":
+			vs[i].Result, vs[i].Reason = NotChecked, "a kept authorization, and whether "+doubt+" (which implies it) is granted is not known"
+		}
+	}
 }
 
 // lift reports two kinds of refusal that follow from other answers
