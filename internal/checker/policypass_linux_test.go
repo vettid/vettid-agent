@@ -462,54 +462,84 @@ func TestPassMarkerSetAgainAfterTheLock(t *testing.T) {
 	eq(t, "markers after", p.markers(), nil)
 }
 
+// The pauses of the late-end tests: none, one of 400 ms before the late end's
+// first use, and one between that use and the first wait under it.
+const (
+	pauseNone    = "no pause"
+	pauseBefore  = "a pause before the late end's first use"
+	pauseBetween = "a pause between that use and the first wait"
+)
+
+var latePauses = []string{pauseNone, pauseBefore, pauseBetween}
+
 // The late end is one absolute end: a lock that stays held is given up at it
 // (admin.json as it was, the marker stays, the record has no end), however
 // many pairings are waiting.
 func TestPassLateEndIsAbsolute(t *testing.T) {
-	p := newPassT(t, "alpha", "bravo", "charlie", "delta")
-	p.seed("alpha", bootA, 100, 100)
-	p.env.PassTime = 20 * time.Millisecond
-	p.env.LateTime = 300 * time.Millisecond
-	p.round = func(ctx context.Context) *PkgRound {
-		<-ctx.Done()
-		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
-	}
-	// Every late end is cut to the hard end, so an end for each pairing would
-	// still end there: the late end's first use is dated back, so that the
-	// one end falls before the hard end and an end for each would not.
-	p.env.lateStart = func() time.Time { return time.Now().Add(-200 * time.Millisecond) }
-	var mu sync.Mutex
-	var late []time.Time // the deadline of each wait under the late end
-	p.onWaitCtx = func(ctx context.Context) {
-		if d, ok := ctx.Deadline(); ok && d.After(p.env.hardEnd.Add(-p.env.LateTime)) {
+	for _, pause := range latePauses {
+		t.Run(pause, func(t *testing.T) {
+			p := newPassT(t, "alpha", "bravo", "charlie", "delta")
+			p.seed("alpha", bootA, 100, 100)
+			p.env.PassTime = 20 * time.Millisecond
+			p.env.LateTime = 20 * time.Second
+			p.round = func(ctx context.Context) *PkgRound {
+				<-ctx.Done()
+				return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
+			}
+			// Every late end is cut to the hard end (the start plus the pass's time
+			// plus the late time), so an end for each would still end there. The late
+			// end's first use is dated back 19 s of the 20: the one end comes 1 s
+			// after that use, with 19 s of room before the hard end, so a pause on
+			// a slow machine fails neither. The pauses show it.
+			p.env.lateStart = func() time.Time {
+				if pause == pauseBefore {
+					time.Sleep(400 * time.Millisecond)
+				}
+				at := time.Now().Add(-19 * time.Second)
+				if pause == pauseBetween {
+					time.Sleep(400 * time.Millisecond)
+				}
+				return at
+			}
+			var mu sync.Mutex
+			var late []time.Time // the deadline of each wait under the late end
+			p.onWaitCtx = func(ctx context.Context) {
+				if d, ok := ctx.Deadline(); ok && d.After(p.env.hardEnd.Add(-p.env.LateTime)) {
+					mu.Lock()
+					late = append(late, d)
+					mu.Unlock()
+				}
+			}
+			for _, n := range []string{"alpha", "bravo", "charlie", "delta"} {
+				p.hold(n)
+			}
+			started := time.Now()
+			sum := p.run()
+			// a hang guard only, far from any real time
+			if d := time.Since(started); d > 30*time.Second {
+				t.Errorf("took %v", d)
+			}
+			// one end for all four, not LateTime for each: the end itself is
+			// compared, not the time the pass took, so a slow machine can't fail this
 			mu.Lock()
-			late = append(late, d)
+			if len(late) == 0 {
+				t.Error("no wait under the late end")
+			} else if i := slices.IndexFunc(late, func(d time.Time) bool { return !d.Equal(late[0]) }); i >= 0 {
+				t.Errorf("a late wait until %v after the first's end: not one end", late[i].Sub(late[0]))
+			} else if !late[0].Before(p.env.hardEnd) {
+				t.Errorf("the late end is %v past the hard end: it hides an end for each", late[0].Sub(p.env.hardEnd))
+			}
 			mu.Unlock()
-		}
-	}
-	for _, n := range []string{"alpha", "bravo", "charlie", "delta"} {
-		p.hold(n)
-	}
-	sum := p.run()
-	// one end for all four, not LateTime for each: the end itself is
-	// compared, not the time the pass took, so a slow machine can't fail this
-	mu.Lock()
-	if len(late) == 0 {
-		t.Error("no wait under the late end")
-	} else if i := slices.IndexFunc(late, func(d time.Time) bool { return !d.Equal(late[0]) }); i >= 0 {
-		t.Errorf("a late wait until %v after the first's end: not one end", late[i].Sub(late[0]))
-	} else if !late[0].Before(p.env.hardEnd) {
-		t.Errorf("the late end is %v past the hard end: it hides an end for each", late[0].Sub(p.env.hardEnd))
-	}
-	mu.Unlock()
-	eq(t, "failed", sum.Failed, []string{"bravo", "charlie", "delta", "alpha"}) // the others have no part: oldest, by name
-	eq(t, "markers", p.markers(), []string{"alpha", "bravo", "charlie", "delta"})
-	got, _ := p.admin("alpha")
-	if got.Result != ResultClear {
-		t.Errorf("admin.json changed: %+v", got)
-	}
-	if rec, _ := p.record(); rec.Ended() {
-		t.Errorf("%+v", rec)
+			eq(t, "failed", sum.Failed, []string{"bravo", "charlie", "delta", "alpha"}) // the others have no part: oldest, by name
+			eq(t, "markers", p.markers(), []string{"alpha", "bravo", "charlie", "delta"})
+			got, _ := p.admin("alpha")
+			if got.Result != ResultClear {
+				t.Errorf("admin.json changed: %+v", got)
+			}
+			if rec, _ := p.record(); rec.Ended() {
+				t.Errorf("%+v", rec)
+			}
+		})
 	}
 }
 

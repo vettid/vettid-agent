@@ -83,8 +83,9 @@ type AdminPart struct {
 // is not there, with the digest FileAbsent and no link (§11.4 "A helper that
 // isn't there"; the word in the digest's place is chosen, not in the spec).
 // That record stands under the missing component: the helper's own path only
-// when its last component is the one missing, otherwise a folder on the way
-// or a link target's. Several helpers may share it. So a lookup by the
+// when no link is met on the way and its last component is the one missing;
+// otherwise a folder on the way, or a component reached through a link.
+// Several helpers may share it. So a lookup by the
 // helper's path alone isn't enough: a reader that compares a helper walks its
 // path again and compares each link and the component it stops at.
 type FileDigest struct {
