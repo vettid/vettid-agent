@@ -558,28 +558,36 @@ func listNames(dirfd int) []string {
 // quarantine is where this pass's entries that can't be removed go.
 func (p *pass) quarantine() []string { return []string{StateName, QuarantineName} }
 
+// unlinkat and renameat are the calls that remove an entry and move it to the
+// quarantine; tests replace them to make either fail.
+var (
+	unlinkat = unix.Unlinkat
+	renameat = unix.Renameat
+)
+
 // discardIn removes name beneath dirfd (a folder recursively, never
 // following a link), or, if it can't be removed, renames
 // it into the folder quarantine names below ch (the policy-check pass shares
-// it, with its own folder).
-func discardIn(ch Chain, quarantine []string, dirfd int, name string) {
+// it, with its own folder). It says whether the entry is gone from dirfd by
+// either.
+func discardIn(ch Chain, quarantine []string, dirfd int, name string) bool {
 	if removeEntry(dirfd, name, 0) {
-		return
+		return true
 	}
 	q, err := ch.Open(quarantine...)
 	if err != nil {
-		return
+		return false
 	}
 	defer unix.Close(q)
 	id, err := NewID()
 	if err != nil {
-		return
+		return false
 	}
-	_ = unix.Renameat(dirfd, name, q, id)
+	return renameat(dirfd, name, q, id) == nil
 }
 
 func removeEntry(dirfd int, name string, depth int) bool {
-	err := unix.Unlinkat(dirfd, name, 0)
+	err := unlinkat(dirfd, name, 0)
 	switch {
 	case err == nil || errors.Is(err, unix.ENOENT):
 		return true
@@ -604,7 +612,7 @@ func removeTree(dirfd int, name string, depth int) bool {
 		}
 	}
 	unix.Close(fd)
-	return ok && unix.Unlinkat(dirfd, name, unix.AT_REMOVEDIR) == nil
+	return ok && unlinkat(dirfd, name, unix.AT_REMOVEDIR) == nil
 }
 
 // answer is §3.2 step 5: each listed request gets tmp/res-<id>, renamed to
