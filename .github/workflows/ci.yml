@@ -395,8 +395,8 @@ jobs:
           if [ -d /usr/share/polkit-1 ]; then sudo chmod -R go-w /usr/share/polkit-1; fi
           stamp="vettid-agent-release/untagged/$(git rev-parse HEAD)"
           CGO_ENABLED=0 go test -tags runtest -ldflags "-X github.com/vettid/vettid-agent/cmd/vettid-agent.releaseStamp=$stamp" -c -o "$RUNNER_TEMP/service.test" ./cmd/vettid-agent
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootService' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/service-root.txt"
-          for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal TestRootServicePolicyCheckRealPass TestRootServicePolicyCheckStuckRequestDoesNotLoop; do
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootService' -test.count=1 -test.v -test.timeout=600s | tee "$RUNNER_TEMP/service-root.txt"
+          for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal TestRootServicePolicyCheckRealPass TestRootServicePolicyCheckStuckRequestDoesNotLoop TestRootServicePolicyCheckLinkedRequestFolderDoesNotLoop TestRootServicePolicyCheckWrongOwnerRequestFolderDoesNotLoop TestRootServiceCheckerImmutableRequestDoesNotLoop; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/service-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run helper on Linux as root (AGENT-PLAN A5.6, part 3): the real
