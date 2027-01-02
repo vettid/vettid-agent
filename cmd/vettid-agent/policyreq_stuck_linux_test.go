@@ -337,8 +337,8 @@ func TestStatusPolicyReq(t *testing.T) {
 		fmt.Sprintf("the entry %s of /run/vettid-policycheck/req", id),
 		"Remove it as root: `rm -rf '/run/vettid-policycheck/req/" + id + "'`",
 		"if that is refused, run `chattr -R -i -a '/run/vettid-policycheck/req/" + id + "'` first.",
-		"If removal is still refused, look at `lsattr -d '/run/vettid-policycheck/req'` and at the mounts with `findmnt -T '/run/vettid-policycheck/req'`.",
-		"an entry of /run/vettid-policycheck/req",
+		"If removal is still refused, look at `lsattr -d '/run/vettid-policycheck/req'` and at the mounts with `findmnt -T '/run/vettid-policycheck/req/" + id + "'`.",
+		"an entry of /run/vettid-policycheck/req, or move it to /run/vettid-policycheck/quarantine",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in %q", want, out.String())
@@ -353,7 +353,7 @@ func TestStatusPolicyReq(t *testing.T) {
 	for _, name := range []string{"...so", "..", "abc.so"} {
 		out.Reset()
 		write("req_stuck:" + name)
-		if c := statusPolicyReq("alpha", &out); c != 1 || !strings.Contains(out.String(), "remove the entry as root") || strings.Contains(out.String(), "/req/") {
+		if c := statusPolicyReq("alpha", &out); c != 1 || !strings.Contains(out.String(), "remove the entry as root") || !strings.Contains(out.String(), "look at `lsattr -d '/run/vettid-policycheck/req'` and, for the entry you found with `ls -la`, at the mounts with `findmnt -T` on its path.") || strings.Contains(out.String(), "/req/") {
 			t.Errorf("%s: %d %q", name, c, out.String())
 		}
 	}
