@@ -116,6 +116,39 @@ func TestEmptyPolicyRequestsReportsWhatNeitherRemovalNorQuarantineMoves(t *testi
 	})
 }
 
+// A valid request that can't be removed is taken for a pending one: no
+// request is written while it stands (the next pass, within a minute, makes
+// the helper's check), and an entry that is not a valid request is not taken
+// for one.
+func TestRequestPolicyPassWritesNothingWhileAValidRequestIsStuck(t *testing.T) {
+	ch, dir := newPolicyEnv(t)
+	id, bad := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	putRequest(t, dir, id)
+	failing(t, unix.EROFS, unix.EROFS)
+	if stuck := EmptyPolicyRequests(ch, time.Now()); len(stuck) != 1 || stuck[0] != id {
+		t.Fatalf("stuck: %v", stuck)
+	}
+	if err := RequestPolicyPass(ch); err != nil {
+		t.Fatal(err)
+	}
+	if n := entries(t, filepath.Join(dir, "req")); len(n) != 1 || n[0] != id {
+		t.Errorf("req/: %v", n)
+	}
+	// an entry that is not a request, stuck as well, does not count
+	if err := os.Remove(filepath.Join(dir, "req", id)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "req", bad), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RequestPolicyPass(ch); err != nil {
+		t.Fatal(err)
+	}
+	if n := entries(t, filepath.Join(dir, "req")); len(n) != 2 {
+		t.Errorf("req/: %v", n)
+	}
+}
+
 // An entry is named only if its name is a request's id; any other name, as one
 // that the checker's own naming would lowercase or trim to another file's, is
 // "other".
