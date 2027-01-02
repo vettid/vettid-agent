@@ -357,6 +357,14 @@ type rpmFingerprint struct {
 // fingerprint reads the database's files, as the owner's regular files that
 // no group or other can write: the main file or files, and the write-ahead log (looked at only when it holds
 // something: a reader may create it empty). No main file is ErrPkgNone.
+//
+// It can't see a rewrite of the main file at the same size in the same tick
+// of the file system's clock: an rpm transaction copies its pages into
+// rpmdb.sqlite in place at its end and leaves the write-ahead log empty, which
+// counts as absent. That needs two writes in one tick with this look between
+// them. A transaction that overlaps the read is seen by the lock, probed after
+// the read, and what is left can only mix two states of one installed package
+// (AGENT-LINUX-RUNTIME §11.4, "How the package records are read").
 func (r *Rpm) fingerprint(dfd int) ([]rpmFingerprint, error) {
 	var out []rpmFingerprint
 	any := false
