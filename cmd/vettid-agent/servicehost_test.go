@@ -146,8 +146,9 @@ func (th *testHost) running(t *testing.T, d time.Duration) {
 
 // With nothing holding it, the host stops after its idle time.
 func TestHostIdleStop(t *testing.T) {
-	th := startHost(t, 150*time.Millisecond)
+	// Taken before startHost: the host's idle time starts inside it.
 	start := time.Now()
+	th := startHost(t, 150*time.Millisecond)
 	if err := th.waitStopped(t, 5*time.Second); !errors.Is(err, errIdle) {
 		t.Fatalf("Serve = %v, want errIdle", err)
 	}
