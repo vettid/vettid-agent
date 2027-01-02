@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1602,4 +1603,60 @@ func TestPassRecordsTheBuild(t *testing.T) {
 	if !ok || got.Result != ResultNotChecked || !slices.Equal(got.NotChecked, []string{CodePolicyBuild}) || got.Build != "" {
 		t.Fatalf("%v %+v", ok, got)
 	}
+}
+
+// lateEnds gives the late writes of a pass a context that ends when the test
+// says so, and records each end the pass asked for: the late time is then not
+// a race with the speed of the disk or the computer (AGENT-LINUX-CHECKER §3.3).
+type lateEnds struct {
+	mu  sync.Mutex
+	ctx context.Context
+	end context.CancelFunc
+	at  []time.Time
+	// bound, when set, ends the late writes after that time too, so a test
+	// whose late wait never sees its end fails instead of hanging; timedOut
+	// says the bound was what ended them.
+	bound    time.Duration
+	timedOut atomic.Bool
+}
+
+func (p *passT) ownLateEnd() *lateEnds {
+	le := &lateEnds{}
+	p.env.lateDeadline = func(parent context.Context, at time.Time) (context.Context, context.CancelFunc) {
+		le.mu.Lock()
+		defer le.mu.Unlock()
+		le.at = append(le.at, at)
+		if le.ctx == nil {
+			le.ctx, le.end = context.WithCancel(parent)
+			if le.bound > 0 {
+				end := le.end
+				timer := time.AfterFunc(le.bound, func() { le.timedOut.Store(true); end() })
+				le.end = func() { timer.Stop(); end() }
+			}
+		}
+		return le.ctx, func() {}
+	}
+	return le
+}
+
+// reached ends every late write: the late end has come.
+func (le *lateEnds) reached() {
+	le.mu.Lock()
+	defer le.mu.Unlock()
+	if le.end != nil {
+		le.end()
+	}
+}
+
+// is says whether ctx is the context of the late writes.
+func (le *lateEnds) is(ctx context.Context) bool {
+	le.mu.Lock()
+	defer le.mu.Unlock()
+	return le.ctx != nil && ctx.Done() == le.ctx.Done()
+}
+
+func (le *lateEnds) ends() []time.Time {
+	le.mu.Lock()
+	defer le.mu.Unlock()
+	return append([]time.Time(nil), le.at...)
 }

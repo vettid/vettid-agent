@@ -241,6 +241,14 @@ jobs:
       # Users, and while it is in Administrators; each undone at once. The
       # log records this runner's EnableLUA and elevation type. Only in this
       # step, which fails unless each test passed (not skipped).
+      # The domain test kit's verdict rules, in Windows PowerShell 5.1 as
+      # on the lab's machines: no domain and no AWS needed.
+      - name: domain test kit's runner rules
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/domain-test-kit/test/runner-rules.ps1
+          exit $LASTEXITCODE
       - name: installer member checks, verbose, with test users
         if: runner.os == 'Windows'
         shell: bash
@@ -396,7 +404,7 @@ jobs:
           stamp="vettid-agent-release/untagged/$(git rev-parse HEAD)"
           CGO_ENABLED=0 go test -tags runtest -ldflags "-X github.com/vettid/vettid-agent/cmd/vettid-agent.releaseStamp=$stamp" -c -o "$RUNNER_TEMP/service.test" ./cmd/vettid-agent
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootService' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/service-root.txt"
-          for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal TestRootServicePolicyCheckRealPass; do
+          for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal TestRootServicePolicyCheckRealPass TestRootServicePolicyCheckStuckRequestDoesNotLoop; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/service-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run helper on Linux as root (AGENT-PLAN A5.6, part 3): the real
@@ -1265,7 +1273,12 @@ jobs:
           echo "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6  sc.tgz" | sha256sum -c -
           tar -xzf sc.tgz shellcheck-v0.11.0/shellcheck
       - name: shellcheck scripts/
-        run: ./shellcheck-v0.11.0/shellcheck --version && ./shellcheck-v0.11.0/shellcheck scripts/*
+        # The files directly in scripts/, and the domain test kit's shell
+        # scripts (its other files are PowerShell and CloudFormation).
+        run: ./shellcheck-v0.11.0/shellcheck --version && find scripts -maxdepth 1 -type f -exec ./shellcheck-v0.11.0/shellcheck {} + && ./shellcheck-v0.11.0/shellcheck scripts/domain-test-kit/*.sh scripts/domain-test-kit/test/test.sh scripts/domain-test-kit/test/aws scripts/domain-test-kit/test/sleep
+      - name: the domain test kit's scripts against a stand-in AWS CLI
+        # No AWS call: test/aws answers instead.
+        run: scripts/domain-test-kit/test/test.sh
 
   gitleaks:
     # Pinned binary over the full history (the gitleaks action fails on a

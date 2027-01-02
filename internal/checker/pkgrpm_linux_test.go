@@ -1637,13 +1637,39 @@ func TestRpmClockErrorIsNotFree(t *testing.T) {
 	}
 }
 
+// waitClockTick waits until the file system's clock for file times is later
+// than the modification time of p, so a write that follows gets a different
+// time (the kernel's clock is coarse: a rewrite of the same length within one
+// tick keeps the size, inode, modification time and change time). It makes
+// fresh files and compares their time with p's, for at most two seconds.
+func waitClockTick(t *testing.T, p string) {
+	t.Helper()
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(t.TempDir(), "tick")
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if err := os.WriteFile(probe, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if pi, err := os.Stat(probe); err == nil && pi.ModTime().After(st.ModTime()) {
+			return
+		}
+	}
+	t.Fatal("the clock for file times did not move on")
+}
+
 func TestRpmDatabaseChangedDuringTheRead(t *testing.T) {
 	db := "var/lib/rpm/rpmdb.sqlite"
 	wal := "var/lib/rpm/rpmdb.sqlite-wal"
 	for name, mod := range map[string]func(root string){
 		"rewritten": func(r string) { os.WriteFile(filepath.Join(r, db), []byte("database, a transaction later"), 0o644) },
-		"same size": func(r string) { os.WriteFile(filepath.Join(r, db), []byte("DATABASE"), 0o644) },
-		"touched":   func(r string) { os.Chtimes(filepath.Join(r, db), time.Unix(9, 0), time.Unix(9, 0)) },
+		"same size": func(r string) {
+			waitClockTick(t, filepath.Join(r, db))
+			os.WriteFile(filepath.Join(r, db), []byte("DATABASE"), 0o644)
+		},
+		"touched": func(r string) { os.Chtimes(filepath.Join(r, db), time.Unix(9, 0), time.Unix(9, 0)) },
 		"replaced": func(r string) {
 			os.Rename(filepath.Join(r, db), filepath.Join(r, db+".old"))
 			os.WriteFile(filepath.Join(r, db), []byte("database"), 0o644)

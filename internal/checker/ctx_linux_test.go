@@ -614,7 +614,7 @@ func TestScanRulesAroundCanceled(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	got, _ := scanRulesAround(ctx, in, &countSource{cancel: func() {}}, d, m, func() int64 { t, _ := Boottime(); return t })
+	got, _ := scanRulesAround(ctx, in, &countSource{cancel: func() {}}, d, m, Boottime)
 	if got != UndecidedRules(RulesReasonCanceled) {
 		t.Fatalf("%+v", got)
 	}

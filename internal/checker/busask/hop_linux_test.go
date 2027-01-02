@@ -854,9 +854,57 @@ func TestHopPollAtTheDeadlineIsATimeError(t *testing.T) {
 	}
 }
 
+// blockedState is a Systemd whose State waits until its context ends.
+type blockedState struct {
+	*fakeSD
+	looked chan struct{}
+}
+
+func (b *blockedState) State(ctx context.Context, name string) (UnitState, error) {
+	select {
+	case b.looked <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return UnitState{}, ctx.Err()
+}
+
+// A lookup of the waiting unit's state that is cut off by the poll's own
+// bound, with Start's time left, is "no pid"; one cut off by Start's own
+// deadline is a time error. The lookup blocks until its context ends, so
+// which bound ended it does not depend on the computer's speed.
+func TestHopStateLookupCutOffByTheBound(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	for name, c := range map[string]struct {
+		startDeadline time.Duration // Start's own deadline, from now
+		want          string
+	}{
+		"the poll's own bound": {time.Hour, checker.CodeHopPidCount},
+		"Start's own deadline": {600 * time.Millisecond, checker.CodeHopTime},
+	} {
+		r := newRig(t)
+		r.h.ReadProcs = func(string) ([]byte, error) { return nil, nil }
+		sd := &blockedState{fakeSD: r.sd, looked: make(chan struct{}, 1)}
+		ctx, cancel := context.WithTimeout(context.Background(), c.startDeadline)
+		until := time.Now().Add(600 * time.Millisecond)
+		_, err := r.h.findWaiting(ctx, sd, "u.service", uid1, id, until)
+		cancel()
+		select {
+		case <-sd.looked:
+		default:
+			t.Errorf("%s: the state was not looked at", name)
+		}
+		if HopCode(err) != c.want {
+			t.Errorf("%s: %v, want %s", name, err, c.want)
+		}
+	}
+}
+
 // One bound covers every step of the poll. A read of cgroup.procs that comes
-// back after it is a time error even when it found the pid, and so is a
-// lookup of the unit's state that does.
+// back after it is a time error even when it found the pid. A lookup of the
+// unit's state that does is "no pid" while Start's own deadline is not
+// reached (the poll's own bound ended, as for an empty read), and a time
+// error once it is.
 func TestHopLateReadIsATimeError(t *testing.T) {
 	r := newRig(t)
 	r.h.PollBound = 80 * time.Millisecond
@@ -874,7 +922,8 @@ func TestHopLateReadIsATimeError(t *testing.T) {
 	}
 	r.checkEnded(t)
 
-	// a lookup of the state that does not return before the bound
+	// a lookup of the state that does not return before the poll's bound,
+	// with Start's own time left
 	r = newRig(t)
 	r.h.PollBound = 150 * time.Millisecond
 	r.sd.onStart = func(f *fakeSD, name string, props []Prop) error {
@@ -884,7 +933,7 @@ func TestHopLateReadIsATimeError(t *testing.T) {
 	r.sd.onState = func(ctx context.Context) { time.Sleep(400 * time.Millisecond) }
 	start := time.Now()
 	res, err = r.h.Start(context.Background(), uid1)
-	if res != nil || HopCode(err) != checker.CodeHopTime {
+	if res != nil || HopCode(err) != checker.CodeHopPidCount {
 		t.Errorf("a late lookup: %v %v", res, err)
 	}
 	if d := time.Since(start); d > 3*time.Second {

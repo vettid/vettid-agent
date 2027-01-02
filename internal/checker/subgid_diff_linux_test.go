@@ -548,7 +548,7 @@ func TestSubgidGetentDifferential(t *testing.T) {
 		// for (a socket for io.systemd.DynamicUser, when systemd is named) is
 		// a fixture's, and the rule judges the real file's text.
 		sc.GroupsRoot = gsRoot(t, e.read(NsswitchPath))
-		now := bootNow()
+		now := testBootNow()
 		a, err1 := FileSum(diffSubgid, now, int64(time.Second))
 		b, err2 := FileSum(NsswitchPath, now, int64(time.Second))
 		if err1 != nil || err2 != nil {

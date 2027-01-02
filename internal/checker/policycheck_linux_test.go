@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // A policy-check folder like §2's, in a temporary folder owned by the
@@ -170,4 +172,27 @@ func TestEmptyPolicyRequestsWithAWrongChainDoesNothing(t *testing.T) {
 		t.Error("an entry was removed under a wrong chain")
 	}
 	EmptyPolicyRequests(Chain{Start: t.TempDir(), Rel: []string{"missing"}, Owner: ch.Owner}, time.Now())
+}
+
+// An entry of req/ that can't be looked at, or a req/ that can't be opened,
+// counts as still there.
+func TestStuckLeftCountsWhatItCannotSeeAsThere(t *testing.T) {
+	ch, pc := newPolicyEnv(t)
+	names := []string{strings.Repeat("a", 32)}
+	if StuckLeft(ch, names) {
+		t.Error("an entry that is not there counts as there")
+	}
+	old := stuckStat
+	t.Cleanup(func() { stuckStat = old })
+	stuckStat = func(int, string, *unix.Stat_t, int) error { return unix.EACCES }
+	if !StuckLeft(ch, names) {
+		t.Error("an entry that can't be looked at counts as gone")
+	}
+	stuckStat = old
+	if err := os.Remove(filepath.Join(pc, "req")); err != nil {
+		t.Fatal(err)
+	}
+	if !StuckLeft(ch, names) {
+		t.Error("a req/ that can't be opened counts as gone")
+	}
 }

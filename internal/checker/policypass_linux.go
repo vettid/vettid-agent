@@ -99,6 +99,10 @@ type PassEnv struct {
 	hardEnd time.Time
 	// lateStart is the clock of the late end's first use (tests); nil is now.
 	lateStart func() time.Time
+	// lateDeadline makes the context of a late write, which ends at the late
+	// end it is given (tests: the end is then the test's to reach, not the
+	// computer's speed); nil is context.WithDeadline.
+	lateDeadline func(parent context.Context, end time.Time) (context.Context, context.CancelFunc)
 
 	recordGone   bool // last-pass was removed in this run because a marker could not be set
 	markerFailed bool // a marker could not be set in this pass: its record gets no end
@@ -318,6 +322,9 @@ func (e *PassEnv) lateCtx(root context.Context) (context.Context, context.Cancel
 		if !e.hardEnd.IsZero() && e.lateEnd.After(e.hardEnd) {
 			e.lateEnd = e.hardEnd
 		}
+	}
+	if e.lateDeadline != nil {
+		return e.lateDeadline(root, e.lateEnd)
 	}
 	return context.WithDeadline(root, e.lateEnd)
 }
