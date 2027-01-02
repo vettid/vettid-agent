@@ -5,30 +5,41 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 // status names each member-check service there, and says what removes
-// it; none says nothing; a list that can't be read is an error.
+// it; none says nothing; a list that can't be read is an error, except
+// access denied not elevated, which says it wasn't checked.
 func TestStatusMemberCheckLeft(t *testing.T) {
-	old := memberCheckServicesLeft
-	t.Cleanup(func() { memberCheckServicesLeft = old })
+	old, oldElevated := memberCheckServicesLeft, statusElevated
+	t.Cleanup(func() { memberCheckServicesLeft, statusElevated = old, oldElevated })
+	denied := fmt.Errorf("listing the services: %w", windows.ERROR_ACCESS_DENIED)
+	notChecked := "Not checked: whether install's member-check service (vettid-agent-member-check-...) is there. This sign-in may not list this computer's services, as a scheduled task's or a remote session's may not; an administrator's `vettid-agent status --name <n>` checks it.\n"
 	for _, c := range []struct {
 		left           []string
 		err            error
+		elevated       bool
 		code           int
 		stdout, stderr string
 	}{
-		{nil, nil, 0, "", ""},
-		{[]string{"vettid-agent-member-check-0123456789abcdef"}, nil, 1,
+		{nil, nil, false, 0, "", ""},
+		{[]string{"vettid-agent-member-check-0123456789abcdef"}, nil, false, 1,
 			"Install's member-check service vettid-agent-member-check-0123456789abcdef is there: an install is running, or one stopped part way. If none is running, the next install or an uninstall removes it.\n", ""},
-		{nil, errors.New("access denied"), 1, "", "vettid-agent status: whether a member-check service of install's (vettid-agent-member-check-...) is there could not be read: access denied\n"},
+		{nil, errors.New("access denied"), false, 1, "", "vettid-agent status: whether a member-check service of install's (vettid-agent-member-check-...) is there could not be read: access denied\n"},
+		{nil, denied, false, 0, notChecked, ""},
+		{nil, denied, true, 1, "", "vettid-agent status: whether a member-check service of install's (vettid-agent-member-check-...) is there could not be read: " + denied.Error() + "\n"},
+		{nil, fmt.Errorf("the service manager: %w", windows.ERROR_INVALID_PARAMETER), false, 1, "", "vettid-agent status: whether a member-check service of install's (vettid-agent-member-check-...) is there could not be read: the service manager: " + windows.ERROR_INVALID_PARAMETER.Error() + "\n"},
 	} {
 		memberCheckServicesLeft = func() ([]string, error) { return c.left, c.err }
+		statusElevated = func() bool { return c.elevated }
 		var out, errOut bytes.Buffer
 		if code := statusMemberCheckLeft(&out, &errOut); code != c.code || out.String() != c.stdout || errOut.String() != c.stderr {
-			t.Errorf("%v %v: %d, %q, %q", c.left, c.err, code, out.String(), errOut.String())
+			t.Errorf("%v %v elevated %v: %d, %q, %q", c.left, c.err, c.elevated, code, out.String(), errOut.String())
 		}
 	}
 }
