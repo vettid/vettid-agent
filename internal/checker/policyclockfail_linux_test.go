@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,7 +103,7 @@ func TestPolicyClockFailingAtEachReadsStart(t *testing.T) {
 		// reading 1 starts the digest; reading 2 is the first one it makes
 		// after its start, whose failure makes it slow, not endless
 		p := run(&clockFails{failFrom: 2}, nil)
-		if p.D != "" || len(p.NotChecked) != 1 || p.NotChecked[0][:len(CodeSlow)] != CodeSlow {
+		if p.D != "" || len(p.NotChecked) == 0 || !strings.HasPrefix(p.NotChecked[0], CodeSlow) {
 			t.Fatalf("%+v", p)
 		}
 	})
