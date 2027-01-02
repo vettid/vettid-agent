@@ -12,14 +12,25 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// quietMemberCheck makes status's member-check part say nothing, as for
+// an elevated caller with none there, so that a test of another part of
+// status sees only that part, elevated or not.
+func quietMemberCheck(t *testing.T) {
+	old, oldElevated := memberCheckServicesLeft, statusElevated
+	memberCheckServicesLeft = func() ([]string, error) { return nil, nil }
+	statusElevated = func() bool { return true }
+	t.Cleanup(func() { memberCheckServicesLeft, statusElevated = old, oldElevated })
+}
+
 // status names each member-check service there, and says what removes
-// it; none says nothing; a list that can't be read is an error, except
-// access denied not elevated, which says it wasn't checked.
+// it; none says nothing; a list that can't be read is an error. Not
+// elevated, none found and access denied say it wasn't checked: such a
+// caller can't see the service.
 func TestStatusMemberCheckLeft(t *testing.T) {
 	old, oldElevated := memberCheckServicesLeft, statusElevated
 	t.Cleanup(func() { memberCheckServicesLeft, statusElevated = old, oldElevated })
 	denied := fmt.Errorf("listing the services: %w", windows.ERROR_ACCESS_DENIED)
-	notChecked := "Not checked: whether install's member-check service (vettid-agent-member-check-...) is there. This sign-in may not list this computer's services, as a scheduled task's or a remote session's may not; an administrator's `vettid-agent status --name <n>` checks it.\n"
+	notChecked := "Not checked: whether install's member-check service (vettid-agent-member-check-...) is there. Only an administrator can see it: run `vettid-agent status --name <n>` as an administrator.\n"
 	for _, c := range []struct {
 		left           []string
 		err            error
@@ -27,7 +38,10 @@ func TestStatusMemberCheckLeft(t *testing.T) {
 		code           int
 		stdout, stderr string
 	}{
-		{nil, nil, false, 0, "", ""},
+		{nil, nil, true, 0, "", ""},
+		{nil, nil, false, 0, notChecked, ""},
+		{[]string{"vettid-agent-member-check-0123456789abcdef"}, nil, true, 1,
+			"Install's member-check service vettid-agent-member-check-0123456789abcdef is there: an install is running, or one stopped part way. If none is running, the next install or an uninstall removes it.\n", ""},
 		{[]string{"vettid-agent-member-check-0123456789abcdef"}, nil, false, 1,
 			"Install's member-check service vettid-agent-member-check-0123456789abcdef is there: an install is running, or one stopped part way. If none is running, the next install or an uninstall removes it.\n", ""},
 		{nil, errors.New("access denied"), false, 1, "", "vettid-agent status: whether a member-check service of install's (vettid-agent-member-check-...) is there could not be read: access denied\n"},

@@ -807,3 +807,26 @@ func TestLeftoverNotedOnce(t *testing.T) {
 		}
 	}
 }
+
+// MemberCheckServicesLeft keeps Windows' error, wrapped, whether opening
+// the service manager or listing fails: status tells access denied apart
+// by it. It picks the check services out of the list, whatever the case.
+func TestMemberCheckServicesLeftErrors(t *testing.T) {
+	oldOpen, oldList := scmOpenList, scmList
+	t.Cleanup(func() { scmOpenList, scmList = oldOpen, oldList })
+	scmOpenList = func() (windows.Handle, error) { return 0, windows.ERROR_ACCESS_DENIED }
+	if _, err := MemberCheckServicesLeft(); !errors.Is(err, windows.ERROR_ACCESS_DENIED) || !strings.HasPrefix(err.Error(), "the service manager: ") {
+		t.Errorf("open: %v", err)
+	}
+	scmOpenList = func() (windows.Handle, error) { return 0, nil }
+	scmList = func(windows.Handle) ([]string, error) { return nil, windows.ERROR_ACCESS_DENIED }
+	if _, err := MemberCheckServicesLeft(); !errors.Is(err, windows.ERROR_ACCESS_DENIED) || !strings.HasPrefix(err.Error(), "listing the services: ") {
+		t.Errorf("list: %v", err)
+	}
+	scmList = func(windows.Handle) ([]string, error) {
+		return []string{"Spooler", "VETTID-AGENT-MEMBER-CHECK-0123", "vettid-agent-member-check-abcd", "vettid-agent-x"}, nil
+	}
+	if left, err := MemberCheckServicesLeft(); err != nil || strings.Join(left, ",") != "VETTID-AGENT-MEMBER-CHECK-0123,vettid-agent-member-check-abcd" {
+		t.Errorf("list: %v %v", left, err)
+	}
+}
