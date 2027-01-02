@@ -156,6 +156,38 @@ func TestPartCompareBudgetNeitherAsksNorSettles(t *testing.T) {
 	}
 }
 
+// An admin part whose digests all match, and whose time ends during the last
+// live read (the group sources), neither asks nor restarts the window, and
+// its code stays.
+func TestPartCompareAdminEndingDuringTheLastReadNeitherAsksNorSettles(t *testing.T) {
+	pw, aw := newPartWorld(t), newAskWorld()
+	old := aw.now - 20*minNs
+	aw.file, aw.fileOK = checker.PolicyAsk{Boot: pcBoot, First: old, Last: old}, true
+	e := askEnv(pw, aw)
+	p := clearPolicyFor()
+	p.Result, p.Admin = checker.ResultAdmin, []string{"sudo_nopasswd"}
+	pw.file = adminBytes(t, p)
+	ctx, cancel := context.WithCancel(context.Background())
+	pw.onLive["sources"] = map[int]func(){1: cancel}
+	if got := e.Compare(ctx); got != CodePartNotChecked {
+		t.Fatalf("%q", got)
+	}
+	if aw.sent != 0 || aw.stores != 0 || aw.file.First != old {
+		t.Errorf("%d requests, %d writes, %+v", aw.sent, aw.stores, aw.file)
+	}
+	// With the time left, the same part settles.
+	pw2 := newPartWorld(t)
+	pw2.file = adminBytes(t, p)
+	aw2 := newAskWorld()
+	aw2.file, aw2.fileOK = checker.PolicyAsk{Boot: pcBoot, First: old, Last: old}, true
+	if got := askEnv(pw2, aw2).Compare(context.Background()); got != CodePartNotChecked {
+		t.Fatalf("%q", got)
+	}
+	if aw2.file.First != 0 {
+		t.Errorf("not settled: %+v", aw2.file)
+	}
+}
+
 // A result that turns to checker:budget on the stage's own check never carries
 // the second reason, whatever the comparison said on the way.
 func TestPartStillNotOnBudget(t *testing.T) {
