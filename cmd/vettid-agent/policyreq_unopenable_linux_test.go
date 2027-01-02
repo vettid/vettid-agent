@@ -237,6 +237,11 @@ func TestStatusNamesTheLevelThatIsRefused(t *testing.T) {
 				if n := statusPolicyReq("alpha", &out); n != 1 {
 					t.Errorf("%s: exit %d", code, n)
 				}
+				// a refused level is the cause, so no entry of req/ is named
+				// and no removal of one is asked for
+				if strings.Contains(out.String(), "Remove it as root") || strings.Contains(out.String(), "is gone now") || strings.Contains(out.String(), "rm -rf") && !strings.Contains(out.String(), "never `rm -r` or `rm -rf`") {
+					t.Errorf("%s: an entry is named beneath a refused level: %q", code, out.String())
+				}
 				// the pairing's own folder is walked too, and a level above
 				// /run/vettid-checker can refuse it as well: this is the policy
 				// check's line
@@ -344,7 +349,7 @@ func TestStatusRefusedFolderAcceptedAgain(t *testing.T) {
 func TestStatusRefusalFixNamesNoCommandForAnOddPath(t *testing.T) {
 	for _, p := range []string{"/run/it's", "/run/a b", "/run/a\nb", "/run/$x", ""} {
 		got := statusRefusalFix(checker.RefusedLink, p, "alpha", "")
-		if strings.Contains(got, "rm ") || strings.Contains(got, "systemd-tmpfiles") {
+		if strings.Contains(got, "rm ") || strings.Contains(got, "systemd-tmpfiles") || p != "" && strings.Contains(got, p) {
 			t.Errorf("%q: %q", p, got)
 		}
 	}
