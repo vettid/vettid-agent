@@ -356,6 +356,14 @@ func CheckLinux(args []string, sys LinuxSystem, stdin io.Reader, stdout, stderr 
 			fmt.Fprintf(stderr, "vettid-agent install: %s\n", esc(err.Error()))
 			return nil, 2
 		}
+		// The paths with their links resolved are what is stored; a link
+		// may lead to a name that is not UTF-8.
+		for _, p := range runPath {
+			if !utf8.ValidString(p) {
+				fmt.Fprintf(stderr, "vettid-agent install: %s\n", textRunPathUTF8)
+				return nil, 2
+			}
+		}
 	}
 	lk := &looker{sys: sys}
 	// checked runs one check and gives the look that failed, if any, before
