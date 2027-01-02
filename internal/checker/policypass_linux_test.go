@@ -1612,6 +1612,11 @@ type lateEnds struct {
 	ctx context.Context
 	end context.CancelFunc
 	at  []time.Time
+	// bound, when set, ends the late writes after that time too, so a test
+	// whose late wait never sees its end fails instead of hanging; timedOut
+	// says the bound was what ended them.
+	bound    time.Duration
+	timedOut atomic.Bool
 }
 
 func (p *passT) ownLateEnd() *lateEnds {
@@ -1622,6 +1627,11 @@ func (p *passT) ownLateEnd() *lateEnds {
 		le.at = append(le.at, at)
 		if le.ctx == nil {
 			le.ctx, le.end = context.WithCancel(parent)
+			if le.bound > 0 {
+				end := le.end
+				timer := time.AfterFunc(le.bound, func() { le.timedOut.Store(true); end() })
+				le.end = func() { timer.Stop(); end() }
+			}
 		}
 		return le.ctx, func() {}
 	}

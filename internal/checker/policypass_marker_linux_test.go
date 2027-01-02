@@ -243,6 +243,7 @@ func TestPassHardEndIsSetByRun(t *testing.T) {
 	// The late end comes when the held pairing is first waited for under it,
 	// after the free one is written, whatever the speed of the computer.
 	le := p.ownLateEnd()
+	le.bound = 5 * time.Second // the test's own end, should the late wait lose its context
 	p.onWaitCtx = func(ctx context.Context) {
 		if _, ok := p.admin("bravo"); ok && le.is(ctx) {
 			le.reached()
@@ -250,6 +251,9 @@ func TestPassHardEndIsSetByRun(t *testing.T) {
 	}
 	before := time.Now()
 	sum := p.run()
+	if le.timedOut.Load() {
+		t.Fatal("the late wait did not see the late context, so the late end was not reached")
+	}
 	if he := p.env.hardEnd; he.Before(before.Add(350*time.Millisecond)) || he.After(time.Unix(0, inRound.Load()).Add(350*time.Millisecond)) {
 		t.Errorf("hard end %v after the start, want 350ms", he.Sub(before))
 	}
