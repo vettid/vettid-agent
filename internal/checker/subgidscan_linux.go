@@ -220,17 +220,30 @@ func (s *SubgidScanner) VerdictWith(ctx context.Context, sub, nss string, gs Gro
 	return s.res
 }
 
-func bootNow() func() int64 {
-	start, err := Boottime()
+// subgidClock is the clock of the bounds of the subgid and nsswitch.conf reads
+// (tests replace it).
+var subgidClock = Boottime
+
+// bootNow is a clock for FileSum and FileSumRead, whose deadline is made from
+// its first reading. A clock that can't be read at the start gives an error,
+// so the read is not made and the answer is "not checked"; a clock that fails
+// during the read gives the start plus an hour, which ends the bound.
+func bootNow() (func() int64, error) {
+	start, err := subgidClock()
+	if err != nil {
+		return nil, err
+	}
+	first := true
 	return func() int64 {
-		if err != nil {
-			return 1 << 62 // no clock: every bound is over
+		if first { // the deadline is made from the start that was read
+			first = false
+			return start
 		}
-		if t, err := Boottime(); err == nil {
+		if t, err := subgidClock(); err == nil {
 			return t
 		}
-		return start + int64(time.Hour)
-	}
+		return start + int64(time.Hour) // past the deadline: the bound is over
+	}, nil
 }
 
 // LoadSubgid reads /etc/subgid once, digests those bytes as FileSum does and
@@ -242,7 +255,11 @@ func bootNow() func() int64 {
 // accepts or scans are the ones its digest names, with no second read for a
 // change to slip between (chosen; not in the spec).
 func LoadSubgid(subgid, passwd string, uid uint32) (SubgidState, error) {
-	sum, b, _, err := FileSumRead(subgid, bootNow(), int64(time.Second), MaxSubgid)
+	now, err := bootNow()
+	if err != nil {
+		return SubgidState{}, subgidErr(ScanReasonUnread, "the file can't be read")
+	}
+	sum, b, _, err := FileSumRead(subgid, now, int64(time.Second), MaxSubgid)
 	if err != nil {
 		return SubgidState{}, subgidErr(ScanReasonUnread, "the file can't be read")
 	}
@@ -315,7 +332,11 @@ func (s *SubgidScanner) scanFiles(ctx context.Context, sub, nss string) AdminSca
 		// getent reads nsswitch.conf itself, so that digest is made again
 		// after the scan; /etc/subgid needs no second look, as the scan is of
 		// the bytes its digest was made from.
-		nss2, err := FileSum(s.Nsswitch, bootNow(), int64(time.Second))
+		now, err := bootNow()
+		if err != nil {
+			return UndecidedScan(ScanReasonChanged)
+		}
+		nss2, err := FileSum(s.Nsswitch, now, int64(time.Second))
 		if err != nil || nss2 != nss {
 			return UndecidedScan(ScanReasonChanged)
 		}
