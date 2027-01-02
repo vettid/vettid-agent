@@ -1299,7 +1299,8 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 			// connection for the vault's answer when the time ran out: no
 			// copy goes before that wait ends (below).
 			var rw *vaultconn.RelayWait
-			if !errors.As(err, &rw) {
+			if !errors.As(err, &rw) || rw.Wait <= 0 {
+				// No wait, or one already over: the next copy goes now.
 				break
 			}
 			fallthrough

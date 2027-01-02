@@ -243,12 +243,10 @@ type call struct {
 	// failed (under mu: the caller reads it when it stops waiting): its
 	// deposit failed after an attempt that may have been taken, with this
 	// error. The call waits in pending for the vault's answer to that
-	// copy, for at least failedHold and until a Poll went through
-	// (endHeld). Run's goroutine only: failedAt, when it
-	// failed; cleanPolls, the Polls without an error since.
-	failed     error
-	failedAt   time.Time
-	cleanPolls int
+	// copy until a Poll goes through once failedHold has passed (endHeld).
+	// Run's goroutine only: failedAt, when it failed.
+	failed   error
+	failedAt time.Time
 }
 
 // setFailed sets or clears cl.failed.
@@ -888,7 +886,10 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			if rerr != nil && startedRefused {
 				d = min(d, max(drainLeft(), 0))
 			}
-			if d > failedHold {
+			if d > callHold {
+				// Longer than a relay's wait the connector still waits out
+				// with a request held; the client's own back-off stays
+				// shorter.
 				c.endHeld(false, true)
 			}
 			pause(ctx, d)
@@ -907,7 +908,8 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 					break
 				}
 			}
-			if d > failedHold {
+			if d > callHold {
+				// As before a pause.
 				c.endHeld(false, true)
 			}
 			c.waitCollect(ctx, d, perr)
@@ -1339,7 +1341,7 @@ func (c *Conn) sendCall(ctx context.Context, cl *call) {
 		// new one (a second use, perhaps a second approval), and ends with
 		// this error only if none came (endHeld).
 		cl.setFailed(ferr)
-		cl.failedAt, cl.cleanPolls = time.Now(), 0
+		cl.failedAt = time.Now()
 		c.addPending(cl)
 		c.unanswered = append(c.unanswered, cl)
 		return
@@ -1350,21 +1352,18 @@ func (c *Conn) sendCall(ctx context.Context, cl *call) {
 }
 
 // endHeld ends the calls whose failed deposit may have been taken and
-// that no answer ended, once failedHold has passed since the failure and a
-// Poll went through without an error (clean: the Poll just made did), or
-// at once (now: a wait longer than failedHold lies ahead, or the caller
-// left). They end marked, and a relay's wait in their error counts from
-// its end.
+// that no answer ended: after a Poll that went through without an error
+// (clean) once failedHold has passed since the failure, or at once (now:
+// a wait longer than callHold lies ahead, or the caller left). A failed
+// Poll never ends them by time: the answer may come in the next one. They
+// end marked, and a relay's wait in their error counts from its end.
 func (c *Conn) endHeld(clean, now bool) {
 	keep := c.unanswered[:0]
 	for _, cl := range c.unanswered {
 		if cl.ended {
 			continue
 		}
-		if clean {
-			cl.cleanPolls++
-		}
-		if now || cl.ctx.Err() != nil || (time.Since(cl.failedAt) >= failedHold && cl.cleanPolls > 0) {
+		if now || cl.ctx.Err() != nil || (clean && time.Since(cl.failedAt) >= failedHold) {
 			cl.fail(cl.failedNow(c.o.Now()))
 			if c.pending[cl.id] == cl {
 				delete(c.pending, cl.id)

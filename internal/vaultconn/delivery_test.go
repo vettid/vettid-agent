@@ -211,40 +211,112 @@ func answerAfter(t *testing.T, e *env, d time.Duration, approval bool) {
 }
 
 // TestHeldCallWaitsForTheVault: a deposit taken with its answer lost and
-// then failed (503) is held for the vault's answer past failedHold when
-// the vault has shown it has the request (approval.waiting), when no Poll
-// since went through (collects failing, or saves failing), and when the
-// vault answers later than one Poll: the call gets the answer, and the
-// vault got one copy. The collects and saves fail for 3 s.
+// then failed is held for the vault's answer past failedHold (500 ms)
+// when:
+//   - the vault has shown it has the request (approval.waiting), and
+//     answers after 2 s;
+//   - collects fail (a 400 each Poll) or saves fail for 3 s;
+//   - the vault answers later than one Poll (300 ms);
+//   - a Poll after the failure went through, collects then fail past
+//     failedHold, and the answer comes with the first good one: only a
+//     Poll that went through itself ends the hold;
+//   - the client's own back-off after failed collects, or the pause after
+//     failed saves (1 s here), is longer than failedHold but not than
+//     callHold.
+//
+// Each time the call gets the answer, and the vault got one copy. callHold
+// is 5 s here, as in use (30 s), not the tests' 30 ms.
 func TestHeldCallWaitsForTheVault(t *testing.T) {
 	shortFailedHold(t, 500*time.Millisecond)
-	for _, tc := range []string{"approval.waiting", "collects fail", "saves fail", "slow vault"} {
+	oldCallHold := callHold
+	callHold = 5 * time.Second
+	t.Cleanup(func() { callHold = oldCallHold })
+	for _, tc := range []string{"approval.waiting", "collects fail", "saves fail", "slow vault", "clean Poll, then collects fail", "long back-off", "long save pause"} {
 		t.Run(tc, func(t *testing.T) {
+			if tc == "long back-off" {
+				old := pollBackoff
+				pollBackoff = func(int, error) time.Duration { return time.Second }
+				t.Cleanup(func() { pollBackoff = old })
+			}
+			if tc == "long save pause" {
+				oldBase, oldMax := retryBase, retryMax
+				retryBase, retryMax = time.Second, time.Second
+				t.Cleanup(func() { retryBase, retryMax = oldBase, oldMax })
+			}
 			e := newPaired(t)
 			fs := &failingStore{}
+			o := e.open(func(s Store) Store { fs.Store = s; return fs })
+			stop := o.run()
+			defer stop()
+			eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+			var mu sync.Mutex
+			var reqID string
 			switch tc {
 			case "approval.waiting":
 				answerAfter(t, e, 2*time.Second, true)
 			case "slow vault":
 				answerAfter(t, e, 300*time.Millisecond, false)
+			case "clean Poll, then collects fail", "long back-off":
+				// Answered when collects work again, below.
+				e.v.OnRequest = func(id, typ string, _ []byte) {
+					if typ == "test.req" {
+						mu.Lock()
+						reqID = id
+						mu.Unlock()
+					}
+				}
 			default:
 				answerAfter(t, e, 0, false)
 			}
-			o := e.open(func(s Store) Store { fs.Store = s; return fs })
-			stop := o.run()
-			defer stop()
-			eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
 			unavailable := &pairtest.RelayError{Status: http.StatusServiceUnavailable, Code: "unavailable"}
+			badRequest := &pairtest.RelayError{Status: http.StatusBadRequest, Code: "bad_request"}
 			e.v.SetLoseAnswers(1, "test.req", func() {
+				switch tc {
+				case "clean Poll, then collects fail":
+					// Refused at once (not retried), so the failure comes
+					// now and clean Polls follow before the outage.
+					e.v.SetDepositError(&pairtest.RelayError{Status: http.StatusForbidden, Code: "forbidden"})
+					go func() {
+						time.Sleep(300 * time.Millisecond)
+						e.v.SetCollectError(badRequest)
+						time.Sleep(1500 * time.Millisecond)
+						e.v.SetCollectError(nil)
+						mu.Lock()
+						id := reqID
+						mu.Unlock()
+						if _, err := e.v.SendResponse(id, "test.req", []byte(`{"ok":1}`), ""); err != nil {
+							t.Error(err)
+						}
+					}()
+					return
+				case "long back-off":
+					e.v.SetDepositError(&pairtest.RelayError{Status: http.StatusForbidden, Code: "forbidden"})
+					e.v.SetCollectError(badRequest)
+					go func() {
+						time.Sleep(2500 * time.Millisecond)
+						e.v.SetCollectError(nil)
+						mu.Lock()
+						id := reqID
+						mu.Unlock()
+						if _, err := e.v.SendResponse(id, "test.req", []byte(`{"ok":1}`), ""); err != nil {
+							t.Error(err)
+						}
+					}()
+					return
+				}
 				e.v.SetDepositError(unavailable)
 				switch tc {
 				case "collects fail":
 					// Not retried by the relay client, so each Poll fails.
-					e.v.SetCollectError(&pairtest.RelayError{Status: http.StatusBadRequest, Code: "bad_request"})
-				case "saves fail":
+					e.v.SetCollectError(badRequest)
+				case "saves fail", "long save pause":
 					fs.mu.Lock()
 					fs.fail = true
 					fs.mu.Unlock()
+					// A batch to save, so that a save fails.
+					if _, err := e.v.SendEvent("test.ping", []byte(`{}`)); err != nil {
+						t.Error(err)
+					}
 				}
 				go func() {
 					// Well past failedHold after the failure (the relay client's

@@ -75,6 +75,9 @@ func (f *fakeConn) NewID() (string, error) { return envelope.NewULID(time.Now())
 // attempt's end with a relay's wait of an hour, marked deposited.
 var errHeldWait = errors.New("held with a relay wait")
 
+// errHeldWaitOver is errHeldWait with a relay's wait that is already over.
+var errHeldWaitOver = errors.New("held with a relay wait that is over")
+
 // errQueued, from a fakeConn answer, makes the copy wait unsent until
 // its attempt ends, as one still in the connection's queue.
 var errQueued = errors.New("test: queued")
@@ -89,6 +92,12 @@ func (f *fakeConn) RequestWithID(ctx context.Context, id, typ string, body json.
 	ans := f.answer
 	f.mu.Unlock()
 	r, err := ans(n, id)
+	if err == errHeldWaitOver {
+		// As errHeldWait, with the relay's wait already over.
+		<-ctx.Done()
+		rw := &vaultconn.RelayWait{Type: typ, Until: time.Now().Add(-time.Second), Code: "relay HTTP 429 rate_limited"}
+		return nil, fmt.Errorf("%w (%w) (%w)", ctx.Err(), rw, vaultconn.ErrDeposited)
+	}
 	if err == errHeldWait {
 		// Deposited, failed with a relay's long wait, and held for the
 		// vault's answer when the attempt ended: the connection gives the
@@ -1452,5 +1461,19 @@ func TestHeldRelayWaitAtTheAttemptsEnd(t *testing.T) {
 	}
 	if n := len(e.conn.copies()); n != 1 {
 		t.Fatalf("%d copies, want 1: one went before the relay's wait ended", n)
+	}
+}
+
+// A copy held with a relay's wait that is already over when its attempt
+// ends: the next copies go as after any attempt's timeout.
+func TestHeldRelayWaitOverAtTheAttemptsEnd(t *testing.T) {
+	e := newEnv(t, func(int, string) (*vaultconn.Response, error) { return nil, errHeldWaitOver }, func(o *Options) {
+		o.Attempt, o.Wait = 50*time.Millisecond, 5*time.Second
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	_, _ = e.c.Get(ctx, itemID, nil)
+	if n := len(e.conn.copies()); n < 3 {
+		t.Fatalf("%d copies, want at least 3: a wait that is over held the next copy", n)
 	}
 }
