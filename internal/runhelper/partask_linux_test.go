@@ -27,6 +27,7 @@ type askWorld struct {
 	sent    int
 	sendErr error
 	onSend  func()
+	onRec   func() // called when the pass's record is read, between the state and the request
 }
 
 const (
@@ -42,7 +43,12 @@ func (w *askWorld) sched() *askSchedule {
 	return &askSchedule{
 		boot:   func() (string, error) { return w.boot, w.bootErr },
 		now:    func() (int64, error) { return w.now, w.nowErr },
-		record: func() (checker.PassRecord, error) { return w.rec, w.recErr },
+		record: func() (checker.PassRecord, error) {
+			if w.onRec != nil {
+				w.onRec()
+			}
+			return w.rec, w.recErr
+		},
 		load:   func() (checker.PolicyAsk, bool) { return w.file, w.fileOK },
 		store: func(a checker.PolicyAsk) error {
 			w.stores++
@@ -493,7 +499,7 @@ func TestAskPutsTheFormerStateBackWhenTheSendFails(t *testing.T) {
 // kept under the lock.
 func TestAskManyAtOnceGiveOneRequest(t *testing.T) {
 	w := newAskWorld()
-	w.onSend = func() { time.Sleep(20 * time.Millisecond) }
+	w.onRec = func() { time.Sleep(20 * time.Millisecond) }
 	s := w.sched()
 	var wg sync.WaitGroup
 	for i := 0; i < 40; i++ {
