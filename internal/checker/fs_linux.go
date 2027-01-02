@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 
 	"golang.org/x/sys/unix"
 
@@ -38,45 +39,140 @@ func ProdChain(n string) Chain { return Chain{Start: "/", Rel: []string{"run", "
 var ErrChain = errors.New("a folder of the checker's chain is wrong")
 
 func checkLevel(fd int, owner uint32) error {
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != owner || st.Mode&0o022 != 0 {
-		return ErrChain
-	}
-	return nil
+	_, err := levelRefusal(fd, owner)
+	return err
 }
 
 // Open walks the chain and then elems below it, and returns the descriptor
 // of the last folder, close-on-exec.
 func (c Chain) Open(elems ...string) (int, error) {
+	fd, r := c.open(elems)
+	if r != nil {
+		return -1, r.Err
+	}
+	return fd, nil
+}
+
+// RefusalKind is why the walk of a chain stopped at a level.
+type RefusalKind int
+
+// The causes of a refused level (AGENT-LINUX-CHECKER §3.3).
+const (
+	// RefusedMissing: the level is not there.
+	RefusedMissing RefusalKind = iota + 1
+	// RefusedLink: the level is a symbolic link.
+	RefusedLink
+	// RefusedNotDir: the level is something else that is not a folder.
+	RefusedNotDir
+	// RefusedOwner: the folder belongs to another account than the chain's.
+	RefusedOwner
+	// RefusedMode: the folder is open to its group or to others for writing.
+	RefusedMode
+	// RefusedOther: the level could not be opened or looked at for another
+	// reason.
+	RefusedOther
+	// RefusedList: the folder was accepted, but its entries could not be
+	// listed.
+	RefusedList
+)
+
+// Refusal is the level at which a walk stopped, and why. Path is the
+// level's own path, with no slash at its end.
+type Refusal struct {
+	Path string
+	Kind RefusalKind
+	Err  error
+}
+
+// Refused walks the chain to elems and says what stopped it, or nil if the
+// walk is accepted. A missing level is a refusal of kind RefusedMissing.
+func (c Chain) Refused(elems ...string) *Refusal {
+	fd, r := c.open(elems)
+	if r == nil {
+		unix.Close(fd)
+	}
+	return r
+}
+
+// open is Open, with the level that stopped the walk.
+func (c Chain) open(elems []string) (int, *Refusal) {
+	all := append(append([]string(nil), c.Rel...), elems...)
+	at := func(n int) string { return path.Join(append([]string{c.Start}, all[:n]...)...) }
 	cur, err := unix.Open(c.Start, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, fmt.Errorf("%w: %w", ErrChain, err)
+		var st unix.Stat_t
+		kind := openKind(err, func() (uint32, error) {
+			err := unix.Lstat(c.Start, &st)
+			return st.Mode, err
+		})
+		return -1, &Refusal{Path: at(0), Kind: kind, Err: fmt.Errorf("%w: %w", ErrChain, err)}
 	}
-	if err := checkLevel(cur, c.Owner); err != nil {
+	if kind, err := levelRefusal(cur, c.Owner); err != nil {
 		unix.Close(cur)
-		return -1, err
+		return -1, &Refusal{Path: at(0), Kind: kind, Err: err}
 	}
-	all := append(append([]string(nil), c.Rel...), elems...)
-	for _, el := range all {
+	for i, el := range all {
 		if el == "" || el == "." || el == ".." {
 			unix.Close(cur)
-			return -1, ErrChain
+			return -1, &Refusal{Path: at(i + 1), Kind: RefusedOther, Err: ErrChain}
 		}
 		next, err := unix.Openat(cur, el, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
-		unix.Close(cur)
 		if err != nil {
-			return -1, fmt.Errorf("%w: %w", ErrChain, err)
-		}
-		cur = next
-		if err := checkLevel(cur, c.Owner); err != nil {
+			parent := cur
+			kind := openKind(err, func() (uint32, error) {
+				var st unix.Stat_t
+				err := unix.Fstatat(parent, el, &st, unix.AT_SYMLINK_NOFOLLOW)
+				return st.Mode, err
+			})
 			unix.Close(cur)
-			return -1, err
+			return -1, &Refusal{Path: at(i + 1), Kind: kind, Err: fmt.Errorf("%w: %w", ErrChain, err)}
+		}
+		unix.Close(cur)
+		cur = next
+		if kind, err := levelRefusal(cur, c.Owner); err != nil {
+			unix.Close(cur)
+			return -1, &Refusal{Path: at(i + 1), Kind: kind, Err: err}
 		}
 	}
 	return cur, nil
+}
+
+// openKind says why an open of a level failed: a level that is not a folder
+// is a link or something else, told by looking at it without following it.
+func openKind(err error, look func() (mode uint32, err error)) RefusalKind {
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return RefusedMissing
+	case errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR):
+		mode, lerr := look()
+		switch {
+		case errors.Is(lerr, unix.ENOENT):
+			return RefusedMissing
+		case lerr != nil:
+			return RefusedOther
+		case mode&unix.S_IFMT == unix.S_IFLNK:
+			return RefusedLink
+		}
+		return RefusedNotDir
+	}
+	return RefusedOther
+}
+
+// levelRefusal is checkLevel with the cause.
+func levelRefusal(fd int, owner uint32) (RefusalKind, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return RefusedOther, err
+	}
+	switch {
+	case st.Mode&unix.S_IFMT != unix.S_IFDIR:
+		return RefusedNotDir, ErrChain
+	case st.Uid != owner:
+		return RefusedOwner, ErrChain
+	case st.Mode&0o022 != 0:
+		return RefusedMode, ErrChain
+	}
+	return 0, nil
 }
 
 // ErrFile is a file that is not what §3.1 or §3.3 asks of it.
