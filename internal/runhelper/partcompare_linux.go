@@ -256,8 +256,14 @@ func (e *partEnv) attempt(ctx context.Context) (code string, kept partKept, sett
 	if same = h.still(); m3 != m1 || !same {
 		return "", partKept{}, false
 	}
-	if code == "" && ctx.Err() != nil {
-		code = checker.CodeBudget // noteOf: nothing asks, nothing settles
+	if ctx.Err() != nil {
+		// The time ended during the reads: nothing asks and nothing
+		// settles, whatever the code (a clear answer becomes the budget's;
+		// another code stays).
+		if code == "" {
+			code = checker.CodeBudget
+		}
+		kept.note = noteNone
 	}
 	return code, kept, true
 }
@@ -357,7 +363,8 @@ type partCompare func(ctx context.Context) string
 // the schedule's first time. It asks whatever else the run start finds, and
 // never waits: the run is refused by the code either way. If five minutes have
 // passed since the first request it says so in the stage's ctx, and the
-// result then carries CodePartStill.
+// result then carries CodePartStill. Nothing is compared, so nothing asks,
+// unless the checker and the helper's own scan were clear.
 func (e *partEnv) Compare(ctx context.Context) string {
 	code, kept := e.compare(ctx)
 	if e.sched != nil {
