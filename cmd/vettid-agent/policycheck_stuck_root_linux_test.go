@@ -88,6 +88,9 @@ func TestRootServicePolicyCheckStuckRequestDoesNotLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.cmd("chattr", "+i", entry)
+	// the journal's --since takes whole seconds: a second after the last test's
+	// units were stopped, so that their start lines are not counted
+	time.Sleep(time.Second)
 	begin := time.Now()
 	e.cmd("systemctl", "start", path)
 	starts := func() int {
@@ -130,10 +133,17 @@ func TestRootServicePolicyCheckStuckRequestDoesNotLoop(t *testing.T) {
 		t.Errorf("status: %d %q", c, out.String())
 	}
 
-	// root takes the entry away: the pass that is waiting sees it gone, writes
-	// a request and ends, and the path unit starts the next pass by itself,
-	// which writes the part again without the code (with req/ empty and no
-	// request, nothing would start it, and the code would stay)
+	// root takes the entry away once the second pass has found it stuck: that
+	// pass sees it gone, writes a request and ends, and the path unit starts
+	// the next pass by itself, which writes the part again without the code
+	// (with req/ empty and no request, nothing would start it, and the code
+	// would stay). A pass that started after the removal would find nothing
+	// stuck, would not wait, and would itself write the part again, with no
+	// start after it: this step must not race with the second pass's start.
+	waitFor(t, "the second pass to find the entry stuck", 20*time.Second, func() bool {
+		out := e.cmdOut("journalctl", "-u", svc, "--since", "@"+strconv.FormatInt(begin.Unix(), 10), "--no-pager", "-o", "cat")
+		return strings.Count(out, "can be neither removed") >= 2
+	})
 	before := starts()
 	e.cmd("chattr", "-i", entry)
 	if err := os.Remove(entry); err != nil {
