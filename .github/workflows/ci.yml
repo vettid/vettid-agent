@@ -457,13 +457,13 @@ jobs:
           sudo mkdir -p /usr/local/libexec
           sudo chown root /usr/local/libexec
           sudo chmod 0755 /usr/local/libexec
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps|RunDirEndKeeps|^TestRootResultMustBeRoots$|^TestRootDeviceInPlaceOfTheResult$|^TestRootStartCheck$|^TestRootHeldGroups' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps|RunDirEndKeeps|^TestRootResultMustBeRoots$|^TestRootDeviceInPlaceOfTheResult$|^TestRootStartCheck$|^TestRootHeldGroups|^TestRootAskOnFolders$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
           for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort TestRemoveRetriesAFailedOverwrite TestMakeRunDirKeepsAFolderItCouldNotRemove TestRunDirEndKeepsTheFolderAndTheReasons \
                    TestRootResultMustBeRoots TestRootDeviceInPlaceOfTheResult TestRootStartCheck \
-                   TestRootHeldGroupsManagerNamedByTheCheckerIsExempt TestRootHeldGroupsSubsetScanNamesTheManager TestRootHeldGroupsRestartedManagerIsNotAPass TestRootHeldGroupsReusedPidIsNotAPass TestRootHeldGroupsProductionHoldStillSaysPolicyCheck; do
+                   TestRootHeldGroupsManagerNamedByTheCheckerIsExempt TestRootHeldGroupsSubsetScanNamesTheManager TestRootHeldGroupsRestartedManagerIsNotAPass TestRootHeldGroupsReusedPidIsNotAPass TestRootHeldGroupsProductionHoldStillSaysPolicyCheck TestRootAskOnFolders; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-unit-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
-          if grep -E -- '--- SKIP: (TestRootResultMustBeRoots|TestRootDeviceInPlaceOfTheResult|TestRootStartCheck|TestRootHeldGroups[A-Za-z]*) ' "$RUNNER_TEMP/runhelper-unit-root.txt"; then echo "::error::a result-reading root test skipped"; exit 1; fi
+          if grep -E -- '--- SKIP: (TestRootResultMustBeRoots|TestRootDeviceInPlaceOfTheResult|TestRootStartCheck|TestRootHeldGroups[A-Za-z]*|TestRootAskOnFolders) ' "$RUNNER_TEMP/runhelper-unit-root.txt"; then echo "::error::a result-reading root test skipped"; exit 1; fi
           # The checker's own root tests (AGENT-LINUX-CHECKER §3.1, §3.2), and the
           # scan of the groups the member holds (AGENT-LINUX-RUNTIME §11.4, §11.5):
           # throwaway accounts and groups, made and removed by the tests.
