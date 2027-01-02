@@ -215,7 +215,7 @@ the text has the refusal's words, and nothing is left.
 | leftover-check-service | `VTLAB\vt-std` | installed; a leftover check service made with `New-Service` exactly as the connector makes it (its stored command line checked); `status --name`; uninstall; then another leftover and another install | `status` names the leftover; uninstall removes it; the next install removes the other and installs |
 | foreign-check-name | `VTLAB\vt-std` | a foreign service under a check's name | refused, naming it ("left alone"); it is still there |
 | sign-in-rights | 17 accounts | the 17 accounts of the token comparison given "log on as a batch job" and "as a service" on the member (put back at the end) | done; not a check of the connector |
-| member-status | `VTLAB\vt-std` | `status --name` as the member, ordinary token | exit 0, "Not paired." |
+| member-status | `VTLAB\vt-std` | `status --name` as the member, ordinary token, signed in interactively | exit 0, "Not paired." |
 | other-user-status | `VTLAB\vt-rdu` | `status --name` as another domain user | refused by the connector itself (its "vettid-agent status:" text), telling nothing of the pairing |
 | clock-10min-fast | `VTLAB\vt-std` | the member's clock 10 minutes fast; set back by a stopwatch afterwards, and checked to be within a minute | recorded; refused, I expect |
 | token-comparison | 17 accounts | the S4U token against real interactive, batch and service sign-ins, the full half of a split token; the accounts are given "log on as a batch job" and "as a service" for this and the two status cases only | every decision agrees, and every sign-in that should work is shown (see below) |
@@ -239,7 +239,11 @@ S4U token could not be made (the two exceptions aside), or when an
 account's install case did not run (vt-inst is never a member).
 The S4U token here is made by the account's UPN (`WindowsIdentity`'s
 way); the connector's own logon gives the name's two halves, which the
-install cases test.
+install cases test. In a service sign-in, `SeImpersonatePrivilege` is
+not counted as a refused privilege when the token has the group SERVICE
+(S-1-5-6): Windows gives it to every account a service runs under
+(`service_impersonate_by_service` records it). Any other refused
+privilege there counts.
 
 Each check leaves one event 7024 in the member's System log; that is
 expected.
@@ -277,19 +281,29 @@ costing $0.72 a day until `down.sh`.
 
 ## Known unknowns
 
-- **The installer's token.** Install needs an elevated token ("full",
-  as from a consent prompt). The runner gets it through a scheduled task
-  with "run with highest privileges" and a stored password. If Windows
-  gives that logon a token install doesn't accept, every case shows the
-  same "not elevated" text and none matches. The first case shows this
-  at once.
+- **The tokens the runner starts with.** Every start signs the account
+  in interactively, as at the console, so that its token has INTERACTIVE
+  as a person's has. Install needs an elevated token ("full", as from a
+  consent prompt): the runner takes the full half of the token User
+  Account Control splits (elevation type Full, measured in the first
+  run). A scheduled task with "run with highest privileges" gave type
+  Default, which the connector refuses; and a batch sign-in has no
+  INTERACTIVE, without which a member may not list the services, so
+  `status` failed. If Windows stops splitting the administrator's token,
+  every elevated case ends with an error that says so.
 - **Endpoint use by the SSM agent:** recent SSM agents may fetch Run
   Command messages over the ssmmessages control channel. The role allows
   only the control channel, so if a run never starts, check the agent's
   log on the member for refused calls.
 - **Who runs the user data:** EC2Launch runs it as the local
   administrator when it generates a random password, otherwise as
-  SYSTEM. Each machine's log says which.
+  SYSTEM. Each machine's log says which. After the promotion, EC2Launch
+  didn't run it on the controller at all; so stage 1 registers a task
+  (`vtlab-boot`) that runs the copy of `dc.ps1` on disk as SYSTEM at
+  boot, removed after stage 2. Only one run goes at a time (a mutex): if
+  both start, the second ends at once.
+- **Restarts:** the machines restart with `shutdown.exe /r`;
+  `Restart-Computer` failed on the member right after its offline join.
 - **The domain's second boot:** the controller fetches its script again
   before stage 2 adds the DNS forwarder. If the promotion set none, the
   fetch fails without DNS: after 5 minutes the bootstrap uses the copy

@@ -1,7 +1,10 @@
 # The domain controller (vt.lab), run by the user data at every boot (as
 # the local administrator or as SYSTEM, as EC2Launch decides; the logs
-# name which). Stages, each recorded in C:\vtlab\stage so a reboot goes
-# on:
+# name which). After the promotion EC2Launch doesn't run the user data
+# again, so stage 1 also registers a task that runs this script as SYSTEM
+# at boot, removed after stage 2; one run at a time (a mutex), so the two
+# never both run it. Stages, each recorded in C:\vtlab\stage so a reboot
+# goes on:
 #   1. AD DS and DNS installed, the forest made (reboots).
 #   2. DNS forwards to the VPC resolver; the lockout policy set; the test
 #      groups and accounts made, each password generated here, set, and
@@ -18,6 +21,12 @@ $stageFile = 'C:\vtlab\stage'
 function Log($m) { Add-Content C:\vtlab\dc.log "$(Get-Date -Format o) $m" }
 function Stage { if (Test-Path $stageFile) { [int](Get-Content $stageFile) } else { 0 } }
 function Done($n) { Set-Content $stageFile $n }
+# Restarts now. Restart-Computer failed on the member right after its
+# offline join ("One or more errors occurred"); shutdown.exe doesn't.
+function Restart-Now {
+    & shutdown.exe /r /f /t 5 /c 'vtlab: next stage' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "shutdown /r failed: $LASTEXITCODE" }
+}
 # The logs to the bucket; a failure to upload is only logged.
 # -StageDone: a stage finished, so an error an earlier try left is
 # deleted (run.sh stops at one).
@@ -42,6 +51,9 @@ function New-Password {
     $s
 }
 
+$one = New-Object System.Threading.Mutex($false, 'Global\vtlab-dc')
+if (-not $one.WaitOne(0)) { Log "already running; this start ($(whoami)) ends"; exit 0 }
+
 try {
     Log "running as $(whoami), stage $(Stage)"
     if ((Stage) -lt 1) {
@@ -50,10 +62,14 @@ try {
         # The DSRM password is never needed again; it is not kept.
         Install-ADDSForest -DomainName vt.lab -DomainNetbiosName VTLAB -SafeModeAdministratorPassword (New-Password) `
             -InstallDns -Force -NoRebootOnCompletion | Out-Null
+        # The next start, whether or not EC2Launch runs the user data.
+        $arg = "-NoProfile -ExecutionPolicy Bypass -File C:\vtlab\dc.ps1 -Bucket $Bucket -Region $Region -Stack $Stack"
+        Register-ScheduledTask -TaskName vtlab-boot -User SYSTEM -RunLevel Highest -Force -Trigger (New-ScheduledTaskTrigger -AtStartup) `
+            -Action (New-ScheduledTaskAction -Execute powershell.exe -Argument $arg) | Out-Null
         Done 1
         Log 'stage 1 done, rebooting'
         Send-Status -StageDone
-        Restart-Computer -Force
+        Restart-Now
         exit
     }
 
@@ -153,8 +169,10 @@ try {
         Log 'stage 2 done: dc-ready'
         Send-Status -StageDone
     }
+    Unregister-ScheduledTask -TaskName vtlab-boot -Confirm:$false -ErrorAction SilentlyContinue
 } catch {
-    $msg = "stage $(Stage): $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+    # The stage that failed: the one after the last done.
+    $msg = "stage $((Stage) + 1): $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
     Log "FAILED: $msg"
     Send-Status $msg
     exit 1

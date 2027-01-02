@@ -14,6 +14,12 @@ $stageFile = 'C:\vtlab\stage'
 function Log($m) { Add-Content C:\vtlab\member.log "$(Get-Date -Format o) $m" }
 function Stage { if (Test-Path $stageFile) { [int](Get-Content $stageFile) } else { 0 } }
 function Done($n) { Set-Content $stageFile $n }
+# Restarts now. Restart-Computer failed on the member right after its
+# offline join ("One or more errors occurred"); shutdown.exe doesn't.
+function Restart-Now {
+    & shutdown.exe /r /f /t 5 /c 'vtlab: next stage' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "shutdown /r failed: $LASTEXITCODE" }
+}
 # -StageDone: a stage finished, so an error an earlier try left is
 # deleted (run.sh stops at one).
 function Send-Status([string]$err = '', [switch]$StageDone) {
@@ -55,7 +61,7 @@ try {
         Done 1
         Log 'stage 1 done, rebooting'
         Send-Status -StageDone
-        Restart-Computer -Force
+        Restart-Now
         exit
     }
 
@@ -100,7 +106,8 @@ try {
         Send-Status -StageDone
     }
 } catch {
-    $msg = "stage $(Stage): $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+    # The stage that failed: the one after the last done.
+    $msg = "stage $((Stage) + 1): $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
     Log "FAILED: $msg"
     Send-Status $msg
     exit 1

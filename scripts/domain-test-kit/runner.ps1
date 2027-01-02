@@ -58,12 +58,15 @@ foreach ($b in @(@('build', $Prog, 'vettid-agent.exe', $AgentSha256), @('build',
 Log "run $RunId; build: $AgentSha256 / $LauncherSha256; second build: $Agent2Sha256 / $Launcher2Sha256"
 & icacls $Work /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' | Out-Null
 
-# The elevated start: signs the administrator in as at the console
-# (LogonUser, interactive), takes the full half of the token User Account
-# Control splits, and runs the command with it, as the consent prompt
-# would. A scheduled task with "highest privileges" is no stand-in: its
-# batch logon isn't split (elevation type Default, not Full), and the
-# connector refuses it, rightly.
+# Every start signs the account in as at the console (LogonUser,
+# interactive), so that its token has INTERACTIVE as a person's has. The
+# elevated start takes the full half of the token User Account Control
+# splits, as the consent prompt would; the one not elevated takes the
+# token as it is. A scheduled task is no stand-in for either: with
+# "highest privileges" its batch logon isn't split (elevation type
+# Default, not Full), and the connector refuses it, rightly; and a batch
+# logon has no INTERACTIVE, without which a member may not list the
+# services (the service manager's access list), so status fails.
 Add-Type -TypeDefinition @'
 using System; using System.ComponentModel; using System.Runtime.InteropServices;
 public static class VtRun {
@@ -92,14 +95,21 @@ public static class VtRun {
   }
   // The exit code, or -1 after the time limit (the process is left
   // running; the case is recorded as a timeout).
-  public static long Elevated(string user, string dom, string pw, string cmd, string dir, int seconds) {
+  public static long Run(string user, string dom, string pw, string cmd, string dir, int seconds, bool full) {
     IntPtr t, l = IntPtr.Zero, p = IntPtr.Zero, env = IntPtr.Zero;
     if (!LogonUser(user, dom, pw, 2, 0, out t)) throw new Win32Exception();
     try {
-      if ((int)Value(t, 18, 4) != 3) throw new InvalidOperationException("the installer's token is not split by User Account Control");
-      l = Value(t, 19, IntPtr.Size);
-      if (!DuplicateTokenEx(l, 0x02000000, IntPtr.Zero, 2, 1, out p)) throw new Win32Exception();
-      if ((int)Value(p, 18, 4) != 2) throw new InvalidOperationException("the linked token is not a full one");
+      if (full) {
+        if ((int)Value(t, 18, 4) != 3) throw new InvalidOperationException("the installer's token is not split by User Account Control");
+        l = Value(t, 19, IntPtr.Size);
+        if (!DuplicateTokenEx(l, 0x02000000, IntPtr.Zero, 2, 1, out p)) throw new Win32Exception();
+        if ((int)Value(p, 18, 4) != 2) throw new InvalidOperationException("the linked token is not a full one");
+      } else {
+        // The token as it is: Default for an ordinary account, the
+        // limited half for an administrator; never the full one.
+        if ((int)Value(t, 18, 4) == 2) throw new InvalidOperationException("a start not elevated has a full token");
+        if (!DuplicateTokenEx(t, 0x02000000, IntPtr.Zero, 2, 1, out p)) throw new Win32Exception();
+      }
       if (!CreateEnvironmentBlock(out env, p, false)) throw new Win32Exception();
       // desktop "": a window station of its own, since this account has
       // no access to SYSTEM's.
@@ -232,11 +242,11 @@ function Pw-Of([string]$user) {
     if ($user -like 'VTLAB\*') { Get-Pw ($user -replace '^VTLAB\\', '') } else { $local[$user] }
 }
 
-# Run a program (the tested build unless named) as $user: $elevated with
-# the full half of the administrator's split token, as the consent prompt
-# gives it (VtRun); otherwise through a one-off scheduled task with the
-# account's ordinary token. Returns exit code and output. The job's
-# folder is the user's for this job only.
+# Run a program (the tested build unless named) as $user, signed in
+# interactively (VtRun): $elevated with the full half of the
+# administrator's split token, as the consent prompt gives it; otherwise
+# with the account's token as it is. Returns exit code and output. The
+# job's folder is the user's for this job only.
 function Invoke-Agent([string]$user, [string]$agentArgs, [bool]$elevated = $true, [string]$program = $Exe, [int]$timeoutSec = 600) {
     $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
     $dir = Join-Path $Work $id
@@ -245,31 +255,13 @@ function Invoke-Agent([string]$user, [string]$agentArgs, [bool]$elevated = $true
     $out = Join-Path $dir 'out.txt'
     $cmd = Join-Path $dir 'job.cmd'
     Set-Content $cmd "@`"$program`" $agentArgs > `"$out`" 2>&1`r`n@exit /b %errorlevel%" -Encoding ASCII
-    if ($elevated) {
-        $name = $user; $dom = '.'
-        if ($user -like '*\*') { $dom, $name = $user -split '\\', 2 }
-        $code = [VtRun]::Elevated($name, $dom, (Pw-Of $user), "cmd.exe /d /c `"$cmd`"", 'C:\Windows\System32', $timeoutSec)
-        if ($code -eq -1) { $code = 'timeout'; Start-Sleep 1 }
-        $text = if (Test-Path $out) { (Get-Content $out -Raw) } else { '' }
-        Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
-        return [pscustomobject]@{ Code = $code; Text = "$text".Trim() }
-    }
-    $task = "vtlab-job-$id"
-    $pw = Pw-Of $user
-    Register-ScheduledTask -TaskName $task -User $user -Password $pw -RunLevel Limited `
-        -Action (New-ScheduledTaskAction -Execute cmd.exe -Argument "/c `"$cmd`"") | Out-Null
-    Remove-Variable pw
-    try {
-        Start-ScheduledTask -TaskName $task
-        $deadline = (Get-Date).AddSeconds($timeoutSec)
-        do { Start-Sleep 2; $t = Get-ScheduledTask -TaskName $task } while ($t.State -eq 'Running' -and (Get-Date) -lt $deadline)
-        $info = Get-ScheduledTaskInfo -TaskName $task
-        $timedOut = $t.State -eq 'Running'
-        if ($timedOut) { Stop-ScheduledTask -TaskName $task }
-    } finally { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+    $name = $user; $dom = '.'
+    if ($user -like '*\*') { $dom, $name = $user -split '\\', 2 }
+    $code = [VtRun]::Run($name, $dom, (Pw-Of $user), "cmd.exe /d /c `"$cmd`"", 'C:\Windows\System32', $timeoutSec, $elevated)
+    if ($code -eq -1) { $code = 'timeout'; Start-Sleep 1 }
     $text = if (Test-Path $out) { (Get-Content $out -Raw) } else { '' }
-    Remove-Item $dir -Recurse -Force
-    [pscustomobject]@{ Code = if ($timedOut) { 'timeout' } else { $info.LastTaskResult }; Text = "$text".Trim() }
+    Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+    [pscustomobject]@{ Code = $code; Text = "$text".Trim() }
 }
 
 # What a pairing named $n leaves on this computer.
@@ -334,6 +326,15 @@ function Add-Result($case, $member, $installer, $expect, $r, $leftInstalled, $le
 # refused privilege or holds a take-over group must have been refused
 # with the text for one of those it has; one with none of them must have
 # installed.
+# The refused privileges of a sign-in token of kind $k that the decision
+# is judged by. Windows gives every account a service runs under
+# SeImpersonatePrivilege, through the group SERVICE (S-1-5-6): expected
+# in a service sign-in, so left out there, and only that one.
+function Get-RefusedPrivs($privs, $groups, [string]$k, $refusedPrivs) {
+    $byService = $k -eq 'service' -and @($groups | Where-Object { ($_ -replace '\(deny-only\)$', '') -eq 'S-1-5-6' }).Count
+    @($privs | Where-Object { $refusedPrivs -contains $_ -and -not ($byService -and $_ -eq 'SeImpersonatePrivilege') })
+}
+
 function Get-Agrees($row, [string]$k, $first, [string]$account, $exceptions) {
     if (-not $first) { return 'not installed for' }
     if ($exceptions -contains $account) { return 'n/a' }
@@ -707,7 +708,8 @@ try {
     # service), per account, and the check's decision against the full
     # sign-in token: groups (deny-only ones marked) and privileges only in
     # the sign-in token, any of them in Administrators, and whether the
-    # full token is an administrator's or holds a refused privilege. A
+    # full token is an administrator's or holds a refused privilege (in a
+    # service sign-in, not SeImpersonatePrivilege: Get-RefusedPrivs). A
     # split token (User Account Control) is compared by its full half. A
     # sign-in that fails is "not shown", never agreement. ----
     Invoke-Case 'token-comparison' {
@@ -740,7 +742,8 @@ try {
                     $plain = @($groups | ForEach-Object { $_ -replace '\(deny-only\)$', '' })
                     $row["${k}_deny_only"] = (@($groups | Where-Object { $_ -like '*(deny-only)' }) -join ' ')
                     $row["${k}_administrator"] = ($plain -contains 'S-1-5-32-544') -or [bool]@($plain | Where-Object { $adminSids -contains $_ }).Count
-                    $row["${k}_refused_privileges"] = (@($privs | Where-Object { $refusedPrivs -contains $_ }) -join ' ')
+                    $row["${k}_refused_privileges"] = ((Get-RefusedPrivs $privs $groups $k $refusedPrivs) -join ' ')
+                    if ($k -eq 'service') { $row.service_impersonate_by_service = $privs -contains 'SeImpersonatePrivilege' }
                     $row["${k}_takeover"] = (@($plain | Where-Object { $takeOverSids -contains $_ }) -join ' ')
                     if ($s4u) {
                         $s4uPlain = @($s4u[0] | ForEach-Object { $_ -replace '\(deny-only\)$', '' })

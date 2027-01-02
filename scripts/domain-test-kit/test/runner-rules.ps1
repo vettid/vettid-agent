@@ -98,6 +98,16 @@ $adminRow = @{ batch_administrator = $true; batch_refused_privileges = ''; batch
 Check 'administrator, its text' (Get-Agrees $adminRow 'batch' $refusedAdmin 'vt-g1' @()) $true
 Check 'administrator, the take-over text' (Get-Agrees $adminRow 'batch' $refusedTo 'vt-g1' @()) $false
 Check 'no first decision' (Get-Agrees $dockRow 'batch' $null 'vt-dock' @()) 'not installed for'
+# A service sign-in's SeImpersonatePrivilege, given through SERVICE, is
+# expected there and only there; any other refused privilege counts.
+$f = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Get-RefusedPrivs' }, $true)
+foreach ($x in $f) { . ([scriptblock]::Create($x.Extent.Text)) }
+$rp = 'SeDebugPrivilege', 'SeImpersonatePrivilege', 'SeBackupPrivilege'
+$svcGroups = 'S-1-5-6', 'S-1-5-11'
+Check 'service: impersonate through SERVICE left out' ((Get-RefusedPrivs @('SeImpersonatePrivilege', 'SeChangeNotifyPrivilege') $svcGroups 'service' $rp) -join ' ') ''
+Check 'service: another refused privilege counts' ((Get-RefusedPrivs @('SeImpersonatePrivilege', 'SeBackupPrivilege') $svcGroups 'service' $rp) -join ' ') 'SeBackupPrivilege'
+Check 'service without SERVICE: impersonate counts' ((Get-RefusedPrivs @('SeImpersonatePrivilege') @('S-1-5-11') 'service' $rp) -join ' ') 'SeImpersonatePrivilege'
+Check 'batch: impersonate counts' ((Get-RefusedPrivs @('SeImpersonatePrivilege') $svcGroups 'batch' $rp) -join ' ') 'SeImpersonatePrivilege'
 Check 'an exception' (Get-Agrees $dockRow 'batch' $installed 'vt-prot' @('vt-prot')) 'n/a'
 "failed: $bad"
 if ($bad) { exit 1 }
