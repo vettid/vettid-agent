@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -155,6 +156,10 @@ func MakeRefusal(err error) string {
 	return fmt.Sprintf(textMakeLeft, me.Step, esc(me.Err.Error()), esc(strings.Join(me.Left, ", ")))
 }
 
+// membershipName names a user's place in a group, for what could not be taken
+// away.
+func membershipName(user, group string) string { return esc(user) + " in " + group }
+
 // MakeLinux makes what a confirmed plan needs, in this order: the accounts
 // (the connector's, the two runners', the member group and the member in
 // it), the configuration folder, the pairing's lock, service.json, the state
@@ -189,6 +194,10 @@ func MakeLinux(plan *LinuxPlan, mk Maker) (*LinuxMade, error) {
 	// taken away: the account and its group are then kept, so that the
 	// next account is not given their numbers and with them the files.
 	connectorOwns := false
+	// memberWhat names the member's place in the group, and groupGone is set
+	// when the group was taken away: the membership went with it, whatever
+	// the tool that takes a member out said.
+	memberWhat, groupGone := "", false
 	rollback := func(step string, cause error) error {
 		me := &MakeError{Step: step, Err: cause}
 		var le *LeftError
@@ -204,6 +213,9 @@ func MakeLinux(plan *LinuxPlan, mk Maker) (*LinuxMade, error) {
 			default:
 				me.Left = append(me.Left, undo[i].what)
 			}
+		}
+		if groupGone {
+			me.Left = slices.DeleteFunc(me.Left, func(s string) bool { return s == memberWhat })
 		}
 		return me
 	}
@@ -244,11 +256,17 @@ func MakeLinux(plan *LinuxPlan, mk Maker) (*LinuxMade, error) {
 	if err != nil {
 		return nil, rollback("make the group "+mName, err)
 	}
-	onUndo(mName, func() error { return mk.RemoveGroup(mName) })
+	onUndo(mName, func() error {
+		err := mk.RemoveGroup(mName)
+		groupGone = err == nil
+		return err
+	})
 	if err := mk.AddToGroup(plan.MemberName, mName); err != nil {
+		memberWhat = membershipName(plan.MemberName, mName)
 		return nil, rollback("add "+esc(plan.MemberName)+" to the group "+mName, err)
 	}
-	onUndo(esc(plan.MemberName)+" in "+mName, func() error { return mk.RemoveFromGroup(plan.MemberName, mName) })
+	memberWhat = membershipName(plan.MemberName, mName)
+	onUndo(memberWhat, func() error { return mk.RemoveFromGroup(plan.MemberName, mName) })
 
 	// The configuration: the folder, the lock (first, so that the folder
 	// never stands without it), service.json.

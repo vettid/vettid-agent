@@ -19,6 +19,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -119,7 +121,7 @@ func (r RealLinux) do(paths []string, ok []int, args ...string) error {
 	if err != nil {
 		return err
 	}
-	_, code, err := r.Output(prog, args...)
+	_, code, err := r.runTool(prog, args...)
 	if err != nil {
 		return err
 	}
@@ -265,9 +267,10 @@ func (r RealLinux) AddGroup(name string) (uint32, error) {
 	return 0, err
 }
 
-// listedIn says whether the name starts a line of the subordinate id file
-// (name:start:count).
-func (r RealLinux) listedIn(file, name string) (bool, error) {
+// listedIn says whether the subordinate id file has a line (name:start:count)
+// whose first field is any of the names given: the account's name, or its
+// number, which the tools accept in its place.
+func (r RealLinux) listedIn(file string, names ...string) (bool, error) {
 	b, err := r.ReadFile(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -276,7 +279,7 @@ func (r RealLinux) listedIn(file, name string) (bool, error) {
 		return false, err
 	}
 	for _, l := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(l, name+":") {
+		if slices.Contains(names, strings.SplitN(l, ":", 2)[0]) {
 			return true, nil
 		}
 	}
@@ -321,8 +324,13 @@ func (r RealLinux) checkAccount(name string) (uid, gid uint32, err error) {
 	if !locked {
 		return 0, 0, errors.New("the account's password was not left locked")
 	}
-	for _, file := range []string{subuidFile, subgidFile} {
-		has, err := r.listedIn(file, name)
+	// A line of a deleted account's number is the new account's too.
+	uidS, gidS := strconv.FormatUint(uint64(uid), 10), strconv.FormatUint(uint64(gid), 10)
+	for _, c := range []struct {
+		file  string
+		names []string
+	}{{subuidFile, []string{name, uidS}}, {subgidFile, []string{name, uidS, gidS}}} {
+		has, err := r.listedIn(c.file, c.names...)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -380,7 +388,7 @@ func (r RealLinux) AddToGroup(user, group string) error {
 	// What a failed or late tool did is read again and taken out.
 	if g, ok, gerr := r.groupLine(group); gerr != nil || (ok && containsName(g[3], user)) {
 		if r.RemoveFromGroup(user, group) != nil {
-			return &LeftError{Err: err, Left: []string{esc(user) + " in " + group}}
+			return &LeftError{Err: err, Left: []string{membershipName(user, group)}}
 		}
 	}
 	return err

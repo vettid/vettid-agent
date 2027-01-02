@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -169,12 +170,33 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 // that could not be started, ran past the time, was ended by a signal, or
 // wrote more than is read (such output is refused, not cut).
 func run(prog, stdin string, args ...string) (string, int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	return runBounded(nil, probeTimeout, prog, stdin, args...)
+}
+
+// runTool is run for a program that makes or removes an account: it runs in
+// a process group of its own, so that a Ctrl-C to install's group does not
+// end it half way (the install holds that signal back and finishes or undoes
+// its work; a caught signal is the default again in a child). A program
+// that runs past the time is ended with its whole group, its own children
+// included.
+func runTool(prog, stdin string, args ...string) (string, int, error) {
+	return runBounded(&syscall.SysProcAttr{Setpgid: true}, probeTimeout, prog, stdin, args...)
+}
+
+// runBounded is run with the process attributes and the time given.
+func runBounded(attr *syscall.SysProcAttr, limit time.Duration, prog, stdin string, args ...string) (string, int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, prog, args...)
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.Dir = "/"
 	cmd.WaitDelay = probeWaitDelay
+	if attr != nil {
+		cmd.SysProcAttr = attr
+		if attr.Setpgid {
+			cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		}
+	}
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -202,6 +224,14 @@ func (r RealLinux) run(prog, stdin string, args ...string) (string, int, error) 
 		return r.exec(prog, stdin, args...)
 	}
 	return run(prog, stdin, args...)
+}
+
+// runTool runs an account tool (see runTool).
+func (r RealLinux) runTool(prog string, args ...string) (string, int, error) {
+	if r.exec != nil {
+		return r.exec(prog, "", args...)
+	}
+	return runTool(prog, "", args...)
 }
 
 // Output runs prog with args.
