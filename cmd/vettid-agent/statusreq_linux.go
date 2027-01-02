@@ -16,6 +16,10 @@ import (
 	"github.com/vettid/vettid-agent/internal/share"
 )
 
+// statusLstat looks at an entry of the requests folder; a test replaces it to
+// make the look fail.
+var statusLstat = os.Lstat
+
 // statusPolicyReq is the elevated status's look at the last policy check's
 // part of pairing n (AGENT-LINUX-CHECKER §3.5, §3.6): each entry of the
 // requests folder that the pass could neither remove nor move to quarantine
@@ -57,7 +61,7 @@ func statusPolicyReq(n string, stdout io.Writer) int {
 		p := shellQuote(req + "/" + name)
 		// The entry was removed after the pass last ended: the pass that
 		// waited for that has written a request, so a new check is due.
-		if _, err := os.Lstat(statusWatchHost.Root + req + "/" + name); errors.Is(err, fs.ErrNotExist) {
+		if _, err := statusLstat(statusWatchHost.Root + req + "/" + name); errors.Is(err, fs.ErrNotExist) {
 			fmt.Fprintf(stdout, "The entry %s of %s, which the policy check could not remove, is gone now, so a new check is due; the result stays not checked until it has run.\n", name, req)
 			continue
 		}

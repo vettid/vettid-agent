@@ -107,6 +107,10 @@ func HasOtherRequests(ch Chain, names []string) bool {
 	return false
 }
 
+// stuckStat looks at one entry of req/; a test replaces it to make the look
+// fail.
+var stuckStat = unix.Fstatat
+
 // StuckLeft says whether any of names, the entries EmptyPolicyRequests
 // returned, is still in req/ of the folder named by ch. An entry that can't be
 // looked at, or a req/ that can't be opened, counts as still there: nothing
@@ -119,7 +123,7 @@ func StuckLeft(ch Chain, names []string) bool {
 	defer unix.Close(req)
 	for _, n := range names {
 		var st unix.Stat_t
-		if err := unix.Fstatat(req, n, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
+		if err := stuckStat(req, n, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
 			return true
 		}
 	}

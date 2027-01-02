@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -367,6 +368,16 @@ func TestStatusPolicyReq(t *testing.T) {
 	if c := statusPolicyReq("alpha", &out); c != 1 || out.String() != want {
 		t.Errorf("%d %q", c, out.String())
 	}
+	// a look at the entry that fails for another reason than its absence
+	// does not say it is gone
+	out.Reset()
+	oldLstat := statusLstat
+	t.Cleanup(func() { statusLstat = oldLstat })
+	statusLstat = func(string) (os.FileInfo, error) { return nil, syscall.EACCES }
+	if c := statusPolicyReq("alpha", &out); c != 1 || strings.Contains(out.String(), "is gone now") || !strings.Contains(out.String(), "Remove it as root") {
+		t.Errorf("unreadable entry: %d %q", c, out.String())
+	}
+	statusLstat = oldLstat
 	out.Reset()
 	statusWatchElevated = func() bool { return false }
 	if c := statusPolicyReq("alpha", &out); c != 0 || out.Len() != 0 {
