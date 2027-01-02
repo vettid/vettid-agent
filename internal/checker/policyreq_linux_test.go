@@ -47,12 +47,12 @@ func TestRequestPolicyPassMakesAValidRequest(t *testing.T) {
 	if n := entries(t, filepath.Join(dir, "quarantine")); len(n) != 0 {
 		t.Errorf("quarantine: %v", n)
 	}
-	// A second request is another entry: each asks for a pass, and the pass
-	// answers all that wait in one (the path unit's, §3.6).
+	// While a request waits, a second is not written: the pass it starts
+	// answers both.
 	if err := RequestPolicyPass(ch); err != nil {
 		t.Fatal(err)
 	}
-	if n := entries(t, filepath.Join(dir, "req")); len(n) != 2 {
+	if n := entries(t, filepath.Join(dir, "req")); len(n) != 1 || n[0] != names[0] {
 		t.Errorf("req/: %v", n)
 	}
 	// The pass empties req/, as the oneshot does at its start.
@@ -129,5 +129,46 @@ func TestPolicyAskFile(t *testing.T) {
 		if _, err := ParsePolicyAsk([]byte(in)); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+// A request that waits (for this pairing or any) is enough: no second file
+// is written, however often it is asked, and a service that never starts
+// gathers no more. An entry the pass's own reader throws away is not a
+// request, and the ask then writes one.
+func TestRequestPolicyPassWritesNoSecondRequest(t *testing.T) {
+	ch, dir := newPolicyEnv(t)
+	for i := 0; i < 5; i++ {
+		if err := RequestPolicyPass(ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := entries(t, filepath.Join(dir, "req")); len(n) != 1 {
+		t.Fatalf("req/: %v", n)
+	}
+	// A request another pairing wrote is the same: it is any valid id.
+	EmptyPolicyRequests(ch, time.Now())
+	other := "0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(filepath.Join(dir, "req", other), RequestBody(other), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RequestPolicyPass(ch); err != nil {
+		t.Fatal(err)
+	}
+	if n := entries(t, filepath.Join(dir, "req")); len(n) != 1 || n[0] != other {
+		t.Errorf("req/: %v", n)
+	}
+	// An entry that is not a valid request is discarded by the reader, and a
+	// new request is written.
+	EmptyPolicyRequests(ch, time.Now())
+	if err := os.WriteFile(filepath.Join(dir, "req", other), []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RequestPolicyPass(ch); err != nil {
+		t.Fatal(err)
+	}
+	n := entries(t, filepath.Join(dir, "req"))
+	if len(n) != 1 || n[0] == other || !ValidID(n[0]) {
+		t.Errorf("req/: %v", n)
 	}
 }

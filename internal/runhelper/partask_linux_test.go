@@ -4,6 +4,7 @@ package runhelper
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ type askWorld struct {
 	stores  int
 	sent    int
 	sendErr error
+	onSend  func()
 }
 
 const (
@@ -51,6 +53,9 @@ func (w *askWorld) sched() *askSchedule {
 			return nil
 		},
 		send: func() error {
+			if w.onSend != nil {
+				w.onSend()
+			}
 			if w.sendErr != nil {
 				return w.sendErr
 			}
@@ -269,8 +274,9 @@ func TestAskSettleRestartsTheWindowOnly(t *testing.T) {
 	if w.file.First != 0 || w.file.Last == 0 {
 		t.Fatalf("%+v", w.file)
 	}
-	// The next cause asks at once, though the last request was seconds ago,
-	// and it is a new first request: five minutes have not passed.
+	// The last request was at base, so the minute is long over: the next
+	// cause asks at once, and it is a new first request (five minutes have
+	// not passed).
 	w.at(base, 7, 20)
 	sent := w.sent
 	if s.Ask() {
@@ -278,6 +284,45 @@ func TestAskSettleRestartsTheWindowOnly(t *testing.T) {
 	}
 	if w.sent != sent+1 || w.file.First != w.now {
 		t.Errorf("%d -> %d requests, %+v", sent, w.sent, w.file)
+	}
+}
+
+// A cause that comes and goes within a minute gives one request, not one for
+// each change: the restart of the window keeps the minute after the last
+// request. The next one, a minute after, asks at once.
+func TestAskCauseThatComesAndGoesWithinAMinuteGivesOneRequest(t *testing.T) {
+	w := newAskWorld()
+	s := w.sched()
+	base := w.now
+	s.Ask()
+	for i := int64(1); i <= 5; i++ {
+		w.at(base, 0, 10*i) // 10s, 20s, ... 50s
+		s.Settle()
+		w.at(base, 0, 10*i+5)
+		s.Ask()
+	}
+	if w.sent != 1 {
+		t.Fatalf("%d requests for a cause that came and went inside the minute", w.sent)
+	}
+	w.at(base, 0, 59)
+	s.Settle()
+	s.Ask()
+	if w.sent != 1 {
+		t.Fatalf("%d requests at 59s", w.sent)
+	}
+	// Settled again, and a new cause a minute after the last request.
+	w.at(base, 1, 0)
+	s.Settle()
+	s.Ask()
+	if w.sent != 2 || w.file.First != w.now {
+		t.Errorf("%d requests, %+v", w.sent, w.file)
+	}
+	// The same with a helper that started again in between.
+	w.at(base, 1, 5)
+	s.Settle()
+	w.sched().Ask()
+	if w.sent != 2 {
+		t.Errorf("a restarted helper: %d requests", w.sent)
 	}
 }
 
@@ -317,8 +362,8 @@ func TestAskFailuresDoNotLoseTheSchedule(t *testing.T) {
 	s := w.sched()
 	w.sendErr = errors.New("no folder")
 	s.Ask()
-	if w.stores != 0 || w.sent != 0 {
-		t.Fatalf("a failed request was kept: %d", w.stores)
+	if w.sent != 0 || w.file.First != 0 || w.file.Last != 0 {
+		t.Fatalf("a failed request was kept: %d %+v", w.sent, w.file)
 	}
 	w.sendErr = nil
 	w.at(w.now, 0, 1)
@@ -369,5 +414,145 @@ func TestAskNeedsTheClockAndTheBoot(t *testing.T) {
 	w.sched().Ask()
 	if w.sent != 0 || w.stores != 0 {
 		t.Errorf("%d requests", w.sent)
+	}
+}
+
+// The schedule is written before the request is sent: a helper that stops
+// between the two finds the minute already counted.
+func TestAskWritesTheScheduleBeforeSending(t *testing.T) {
+	w := newAskWorld()
+	var inSend checker.PolicyAsk
+	w.onSend = func() { inSend = w.file }
+	w.sched().Ask()
+	if inSend.First != w.now || inSend.Last != w.now || w.sent != 1 {
+		t.Errorf("the file when the request was sent: %+v (%d sent)", inSend, w.sent)
+	}
+	// A helper that stopped in between (the file is there, the request is
+	// not) does not ask again inside the minute.
+	w2 := newAskWorld()
+	w2.file, w2.fileOK = checker.PolicyAsk{Boot: pcBoot, First: w2.now, Last: w2.now}, true
+	w2.at(w2.now, 0, 20)
+	w2.sched().Ask()
+	if w2.sent != 0 {
+		t.Errorf("%d requests inside the minute", w2.sent)
+	}
+	// Where the file can't be written at all, the request is sent all the
+	// same and the memory holds the schedule.
+	w3 := newAskWorld()
+	w3.storeEr = errors.New("read only")
+	s3 := w3.sched()
+	s3.Ask()
+	if w3.sent != 1 || s3.mem.Last != w3.now || !s3.memWins {
+		t.Errorf("%d sent, %+v %v", w3.sent, s3.mem, s3.memWins)
+	}
+}
+
+// A request that could not be sent puts the former state back, in the file
+// and in memory: the next check asks again, and the window is not moved.
+func TestAskPutsTheFormerStateBackWhenTheSendFails(t *testing.T) {
+	w := newAskWorld()
+	base := w.now
+	former := checker.PolicyAsk{Boot: pcBoot, First: base - 7*minNs, Last: base - 7*minNs}
+	w.file, w.fileOK = former, true
+	w.now = base + 4*minNs // ten minutes after the last request: due
+	w.sendErr = errors.New("no folder")
+	s := w.sched()
+	if !s.Ask() {
+		t.Error("five minutes have passed since the first request")
+	}
+	if w.file != former || s.mem != former || s.memWins {
+		t.Errorf("file %+v, memory %+v (%v)", w.file, s.mem, s.memWins)
+	}
+	w.sendErr = nil
+	s.Ask()
+	if w.sent != 1 || w.file.Last != w.now || w.file.First != former.First {
+		t.Errorf("%d sent, %+v", w.sent, w.file)
+	}
+	// With no former state the first request's time is not kept either.
+	w2 := newAskWorld()
+	w2.sendErr = errors.New("no folder")
+	s2 := w2.sched()
+	s2.Ask()
+	if w2.file.First != 0 || w2.file.Last != 0 || s2.mem.First != 0 || s2.mem.Last != 0 {
+		t.Errorf("%+v %+v", w2.file, s2.mem)
+	}
+	// Where the file can't be written, the memory is put back all the same.
+	w3 := newAskWorld()
+	w3.storeEr = errors.New("read only")
+	w3.sendErr = errors.New("no folder")
+	s3 := w3.sched()
+	s3.mem = checker.PolicyAsk{Boot: pcBoot, First: w3.now - 7*minNs, Last: w3.now - 7*minNs}
+	s3.memWins = true
+	s3.Ask()
+	if s3.mem.First != w3.now-7*minNs || s3.mem.Last != w3.now-7*minNs {
+		t.Errorf("%+v", s3.mem)
+	}
+}
+
+// Many checks at once give one request: the schedule is read, decided and
+// kept under the lock.
+func TestAskManyAtOnceGiveOneRequest(t *testing.T) {
+	w := newAskWorld()
+	w.onSend = func() { time.Sleep(20 * time.Millisecond) }
+	s := w.sched()
+	var wg sync.WaitGroup
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); s.Ask(); s.Settle() }()
+	}
+	wg.Wait()
+	if w.sent != 1 {
+		t.Errorf("%d requests", w.sent)
+	}
+}
+
+// What the memory holds wins over the file when the last write of the file
+// failed: a restart of the window that could not be written is not undone by
+// the older file.
+func TestAskMemoryNewerThanTheFileWins(t *testing.T) {
+	w := newAskWorld()
+	// The file: a window opened ten minutes ago, the last request two minutes
+	// ago, so the file alone holds the next request back for eight minutes.
+	old := checker.PolicyAsk{Boot: pcBoot, First: w.now - 10*minNs, Last: w.now - 2*minNs}
+	w.file, w.fileOK = old, true
+	s := w.sched()
+	s.mem, s.memWins = checker.PolicyAsk{Boot: pcBoot, First: 0, Last: old.Last}, true
+	if got := s.current(pcBoot, w.now); got.First != 0 {
+		t.Fatalf("the file won: %+v", got)
+	}
+	s.Ask()
+	if w.sent != 1 {
+		t.Errorf("%d requests: the older file held the request back", w.sent)
+	}
+	// With the last write good, the file is the state.
+	w2 := newAskWorld()
+	w2.file, w2.fileOK = old, true
+	s2 := w2.sched()
+	s2.mem = checker.PolicyAsk{Boot: pcBoot, First: 0, Last: old.Last}
+	if got := s2.current(pcBoot, w2.now); got != old {
+		t.Errorf("%+v", got)
+	}
+}
+
+// A clock, a boot id or a record that can't be read asks for nothing and
+// says nothing of the five minutes, whatever the schedule holds.
+func TestAskSaysNothingWhenItCannotLook(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		mut  func(w *askWorld)
+	}{
+		{"no clock", func(w *askWorld) { w.nowErr = errors.New("no clock") }},
+		{"no boot", func(w *askWorld) { w.bootErr = errors.New("no boot") }},
+		{"empty boot", func(w *askWorld) { w.boot = "" }},
+	} {
+		w := newAskWorld()
+		w.file, w.fileOK = checker.PolicyAsk{Boot: pcBoot, First: w.now - 30*minNs, Last: w.now - 30*minNs}, true
+		c.mut(w)
+		if w.sched().Ask() {
+			t.Errorf("%s: five minutes are said to have passed", c.name)
+		}
+		if w.sent != 0 {
+			t.Errorf("%s: %d requests", c.name, w.sent)
+		}
 	}
 }

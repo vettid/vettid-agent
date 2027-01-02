@@ -125,7 +125,10 @@ func (s *askSchedule) current(boot string, now int64) checker.PolicyAsk {
 func askDue(a checker.PolicyAsk, now, passEnd int64) bool {
 	switch {
 	case a.First == 0:
-		return true // the first request after a cause appears
+		// The first request after a cause appears, but never sooner than a
+		// minute after the last one: a cause that comes and goes gives one
+		// request, not one for each change.
+		return a.Last == 0 || now-a.Last >= int64(askMinGap)
 	case now-a.First < int64(askEarlyWindow):
 		return now-a.Last >= int64(askMinGap)
 	}
@@ -165,22 +168,29 @@ func (s *askSchedule) Ask() (still bool) {
 	if !askDue(a, now, passEnd) {
 		return stillNotChecked(a, now)
 	}
-	if err := s.send(); err != nil {
-		// Nothing was asked: the time is not kept, so the next check tries
-		// again (chosen; not in the spec).
-		return stillNotChecked(a, now)
-	}
+	// The schedule is written before the request is sent, so a helper that
+	// stops between the two costs one minute, not a request at once after
+	// the restart. If the send fails, the former state is put back: nothing
+	// was asked, so the next check tries again (chosen; not in the spec).
+	// Where the file can't be written at all the memory holds the new state
+	// (keep), and the order only matters to this helper.
+	former := a
 	if a.First == 0 {
 		a.First = now
 	}
 	a.Last = now
 	s.keep(a)
+	if err := s.send(); err != nil {
+		s.keep(former)
+		return stillNotChecked(former, now)
+	}
 	return stillNotChecked(a, now)
 }
 
 // Settle is called when the comparison found a clear or admin part whose
 // digests all match, with no pending marker: the first request's time
-// restarts. The last request's time is kept.
+// restarts. The last request's time is kept, so the next request waits for
+// the minute after it.
 func (s *askSchedule) Settle() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

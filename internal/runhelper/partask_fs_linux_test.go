@@ -99,9 +99,32 @@ func askOnRealFolders(t *testing.T, base string, owner uint32) {
 	if err != nil || a2.First != 0 || a2.Last != a.Last {
 		t.Fatalf("%q %+v %v", b, a2, err)
 	}
-	// And the next check asks at once.
+	// The restarted window does not make the next check ask inside the
+	// minute after the last request.
 	newAskSchedule(pairing, policy, state).Ask()
-	if n := dirNames(t, filepath.Join(base, "pc", "req")); len(n) != 2 {
+	if n := dirNames(t, filepath.Join(base, "pc", "req")); len(n) != 1 || n[0] != names[0] {
+		t.Errorf("req/ inside the minute: %v", n)
+	}
+	// A minute after the last request with the window restarted, a request
+	// that waits in req/ is enough: no second is written.
+	now2, _ := checker.Boottime()
+	old := checker.PolicyAsk{Boot: boot, Last: now2 - 2*minNs}
+	if err := newAskSchedule(pairing, policy, state).store(old); err != nil {
+		t.Fatal(err)
+	}
+	newAskSchedule(pairing, policy, state).Ask()
+	if n := dirNames(t, filepath.Join(base, "pc", "req")); len(n) != 1 || n[0] != names[0] {
+		t.Errorf("req/ with a request waiting: %v", n)
+	}
+	// Once the pass has emptied req/, the next check asks at once.
+	if err := newAskSchedule(pairing, policy, state).store(old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(base, "pc", "req", names[0])); err != nil {
+		t.Fatal(err)
+	}
+	newAskSchedule(pairing, policy, state).Ask()
+	if n := dirNames(t, filepath.Join(base, "pc", "req")); len(n) != 1 || n[0] == names[0] || !checker.ValidID(n[0]) {
 		t.Errorf("req/ after the restart: %v", n)
 	}
 }
@@ -134,8 +157,20 @@ func TestRootAskOnFolders(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(base) })
 	askOnRealFolders(t, base, 0)
 	// A request that a pass would remove is the valid one: the oneshot's own
-	// start empties req/ with §3.1's checks, and quarantines nothing.
+	// start empties req/ with §3.1's checks, and quarantines nothing. Its
+	// reader takes the request's id before the folder is emptied, so a
+	// request it threw away as invalid fails here.
 	_, policy, _ := askFolders(t, base, 0)
+	waiting := dirNames(t, filepath.Join(base, "pc", "req"))
+	reqfd, err := policy.Open(checker.ReqName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := checker.PendingPolicyRequests(policy, reqfd)
+	unix.Close(reqfd)
+	if len(waiting) != 1 || len(ids) != 1 || ids[0] != waiting[0] {
+		t.Errorf("the pass's reader takes %v of %v", ids, waiting)
+	}
 	checker.EmptyPolicyRequests(policy, time.Now())
 	if n := dirNames(t, filepath.Join(base, "pc", "req")); len(n) != 0 {
 		t.Errorf("req/: %v", n)
