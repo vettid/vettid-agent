@@ -26,7 +26,13 @@ import "golang.org/x/sys/unix"
 // next pass, which the wait of the pass that could not empty req/ lets start
 // within a minute (chosen; not in the spec). RequestPolicyPass can't tell
 // that request from one the next pass is about to serve, without removing it.
-func RequestPolicyPass(ch Chain) error {
+func RequestPolicyPass(ch Chain) error { return requestPass(ch, PolicyCheckQuarantine) }
+
+// RequestPairingPass is RequestPolicyPass for a pairing's own folder (§3.1):
+// tmp/req-<id> renamed to req/<id>, none if req/ already holds a request.
+func RequestPairingPass(ch Chain) error { return requestPass(ch, []string{StateName, QuarantineName}) }
+
+func requestPass(ch Chain, quarantine []string) error {
 	id, err := NewID()
 	if err != nil {
 		return err
@@ -41,7 +47,7 @@ func RequestPolicyPass(ch Chain) error {
 		return err
 	}
 	defer unix.Close(req)
-	if len(PendingPolicyRequests(ch, req)) > 0 {
+	if len(listRequests(ch, quarantine, req, ch.Owner)) > 0 {
 		return nil
 	}
 	return WriteFileAt(tmp, "req-"+id, req, id, RequestBody(id))
