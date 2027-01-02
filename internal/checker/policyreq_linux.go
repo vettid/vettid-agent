@@ -20,6 +20,12 @@ import "golang.org/x/sys/unix"
 // this or any pairing), none is written: the pass that request starts answers
 // both, and a service that never starts does not gather one more file at each
 // ask. An entry that reader discards is not a request.
+//
+// A valid request that no pass can remove is taken for a pending one too, so
+// while it stands no request is written: the helper's check is made by the
+// next pass, which the wait of the pass that could not empty req/ lets start
+// within a minute (chosen; not in the spec). RequestPolicyPass can't tell
+// that request from one the next pass is about to serve, without removing it.
 func RequestPolicyPass(ch Chain) error {
 	id, err := NewID()
 	if err != nil {

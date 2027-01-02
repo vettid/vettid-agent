@@ -145,7 +145,9 @@ type pass struct {
 }
 
 // now reads the clock; a failure is remembered (the pass answers not
-// checked) and the last good reading is returned.
+// checked) and the last good reading is returned, which is for the pass's own
+// comparisons: a bounded read takes its own clock (passReadClock), since a
+// time that repeats would never end its bound.
 func (p *pass) now() int64 {
 	v, err := p.c.Clock.Now()
 	if err != nil {
@@ -427,7 +429,22 @@ func notChecked(code string) Answer {
 
 // snapshot reads D, M and polkitd's identity now.
 func (p *pass) snapshot() (snapshot, error) {
-	d, m, err := Digest(p.c.Inputs, p.now, p.c.DigestBound)
+	// The digest reads the clock on its own, so that a clock that fails
+	// during the read ends the read's bound at once (p.now would repeat its
+	// last time); the failure is the pass's too, so the answer is no_clock.
+	now, err := passReadClock(func() (int64, error) {
+		v, err := p.c.Clock.Now()
+		if err != nil {
+			p.clockErr = err
+			return 0, err
+		}
+		p.lastNow = v
+		return v, nil
+	})
+	if err != nil {
+		return snapshot{}, err
+	}
+	d, m, err := Digest(p.c.Inputs, now, p.c.DigestBound)
 	if err != nil {
 		return snapshot{}, err
 	}
@@ -558,10 +575,18 @@ func listNames(dirfd int) []string {
 // quarantine is where this pass's entries that can't be removed go.
 func (p *pass) quarantine() []string { return []string{StateName, QuarantineName} }
 
+// unlinkat and renameat are the calls that remove an entry and move it to the
+// quarantine; tests replace them to make either fail.
+var (
+	unlinkat = unix.Unlinkat
+	renameat = unix.Renameat
+)
+
 // discardIn removes name beneath dirfd (a folder recursively, never
 // following a link), or, if it can't be removed, renames
 // it into the folder quarantine names below ch (the policy-check pass shares
-// it, with its own folder).
+// it, with its own folder). It does not say whether the entry is gone: a
+// caller that needs to know looks at dirfd, as EmptyPolicyRequests does.
 func discardIn(ch Chain, quarantine []string, dirfd int, name string) {
 	if removeEntry(dirfd, name, 0) {
 		return
@@ -575,11 +600,11 @@ func discardIn(ch Chain, quarantine []string, dirfd int, name string) {
 	if err != nil {
 		return
 	}
-	_ = unix.Renameat(dirfd, name, q, id)
+	_ = renameat(dirfd, name, q, id)
 }
 
 func removeEntry(dirfd int, name string, depth int) bool {
-	err := unix.Unlinkat(dirfd, name, 0)
+	err := unlinkat(dirfd, name, 0)
 	switch {
 	case err == nil || errors.Is(err, unix.ENOENT):
 		return true
@@ -604,7 +629,7 @@ func removeTree(dirfd int, name string, depth int) bool {
 		}
 	}
 	unix.Close(fd)
-	return ok && unix.Unlinkat(dirfd, name, unix.AT_REMOVEDIR) == nil
+	return ok && unlinkat(dirfd, name, unix.AT_REMOVEDIR) == nil
 }
 
 // answer is §3.2 step 5: each listed request gets tmp/res-<id>, renamed to
