@@ -146,7 +146,7 @@ type pass struct {
 
 // now reads the clock; a failure is remembered (the pass answers not
 // checked) and the last good reading is returned, which is for the pass's own
-// comparisons: a bounded read takes its own clock (passReadClock), since a
+// comparisons: a bounded read takes its own clock (readClock), since a
 // time that repeats would never end its bound.
 func (p *pass) now() int64 {
 	v, err := p.c.Clock.Now()
@@ -432,7 +432,7 @@ func (p *pass) snapshot() (snapshot, error) {
 	// The digest reads the clock on its own, so that a clock that fails
 	// during the read ends the read's bound at once (p.now would repeat its
 	// last time); the failure is the pass's too, so the answer is no_clock.
-	now, err := passReadClock(func() (int64, error) {
+	now, err := readClock(func() (int64, error) {
 		v, err := p.c.Clock.Now()
 		if err != nil {
 			p.clockErr = err
