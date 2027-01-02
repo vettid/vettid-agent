@@ -146,6 +146,10 @@ type Vault struct {
 	// DropDeposits closes the connection of each deposit to the vault's
 	// mailbox in session without an answer (nothing is taken).
 	DropDeposits bool
+	// DepositDelay, if positive, holds each deposit to the vault's mailbox
+	// in session that long before it is handled, as a relay that is slow
+	// to answer (or doesn't, within the client's time) does.
+	DepositDelay time.Duration
 	// receivedIDs are the inner ids of received, in the same order.
 	receivedIDs []string
 	// LoseAnswers: the next this many deposits to the vault's mailbox in
@@ -384,6 +388,14 @@ func (v *Vault) SetOnRedeem(f func()) {
 func (v *Vault) SetOnInit(f func()) {
 	v.mu.Lock()
 	v.OnInit = f
+	v.mu.Unlock()
+}
+
+// SetDepositDelay is DepositDelay, set under the lock, so a test may
+// call it while a device runs.
+func (v *Vault) SetDepositDelay(d time.Duration) {
+	v.mu.Lock()
+	v.DepositDelay = d
 	v.mu.Unlock()
 }
 
@@ -1010,6 +1022,15 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.TrimPrefix(p, "/v1/mailbox/") == v.mailbox() {
 			v.mu.Lock()
+			if d := v.DepositDelay; d > 0 && v.session != nil {
+				v.mu.Unlock()
+				select {
+				case <-time.After(d):
+				case <-r.Context().Done():
+					return
+				}
+				v.mu.Lock()
+			}
 			fail := v.DepositError
 			if v.DropDeposits && v.session != nil {
 				v.mu.Unlock()
