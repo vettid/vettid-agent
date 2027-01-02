@@ -539,7 +539,13 @@ func (h *Hop) findWaiting(ctx context.Context, sd Systemd, unit string, uid uint
 			nextLook = now.Add(hopLook)
 			st, serr := sd.State(pctx, unit)
 			if pctx.Err() != nil {
-				return 0, hopErr(checker.CodeHopTime)
+				// The lookup came back at the bound: Start's own deadline
+				// is a time error, the poll's own bound ended with time
+				// left is "no pid", as at the top of the loop.
+				if pastStart(time.Now()) {
+					return 0, hopErr(checker.CodeHopTime)
+				}
+				return 0, hopErr(checker.CodeHopPidCount)
 			}
 			if serr != nil || st.Ended() || (st.Active != "active" && st.Active != "activating" && !st.Pending()) {
 				// The hop ended (or can't be read): no more waiting.
