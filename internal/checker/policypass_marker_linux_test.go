@@ -240,14 +240,27 @@ func TestPassHardEndIsSetByRun(t *testing.T) {
 		return &PkgRound{c: &PkgChecker{}, err: ctx.Err(), ended: true}
 	}
 	p.hold("alpha")
+	// The late end comes when the held pairing is first waited for under it,
+	// after the free one is written, whatever the speed of the computer.
+	le := p.ownLateEnd()
+	p.onWaitCtx = func(ctx context.Context) {
+		if _, ok := p.admin("bravo"); ok && le.is(ctx) {
+			le.reached()
+		}
+	}
 	before := time.Now()
 	sum := p.run()
-	after := time.Now()
 	if he := p.env.hardEnd; he.Before(before.Add(350*time.Millisecond)) || he.After(time.Unix(0, inRound.Load()).Add(350*time.Millisecond)) {
 		t.Errorf("hard end %v after the start, want 350ms", he.Sub(before))
 	}
-	if d := after.Sub(before); d > 2*time.Second {
-		t.Errorf("took %v", d)
+	ends := le.ends()
+	if len(ends) == 0 {
+		t.Error("no late write was made")
+	}
+	for _, at := range ends {
+		if !at.Equal(p.env.hardEnd) {
+			t.Errorf("a late end %v from the hard end", at.Sub(p.env.hardEnd))
+		}
 	}
 	eq(t, "written", sum.Written, []string{"bravo"})
 	eq(t, "failed", sum.Failed, []string{"alpha"})
