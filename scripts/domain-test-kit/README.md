@@ -190,8 +190,8 @@ the text has the refusal's words, and nothing is left.
 | nested-admin | `VTLAB\vt-nest` | VT-Inner (global) in VT-Outer (universal) in Administrators | refused: administrator. A lookup by name sees only direct members |
 | domlocal-admin | `VTLAB\vt-dl` | domain-local VT-DomLocal in Administrators | refused: administrator |
 | domain-admins | `VTLAB\vt-dadm` | Domain Admins (in Administrators by the join) | refused: administrator |
-| backup-operators | `VTLAB\vt-backup` | VT-Backup in the member's Backup Operators | refused: a right |
-| debug-right | `VTLAB\vt-debug` | VT-Debug given SeDebugPrivilege on the member | refused: a right |
+| backup-operators | `VTLAB\vt-backup` | VT-BackupOps in the member's Backup Operators | refused: a right |
+| debug-right | `VTLAB\vt-debug` | VT-DebugRight given SeDebugPrivilege on the member | refused: a right |
 | docker-users-group | `VTLAB\vt-dock` | global group VT-Docker in the member's own docker-users (made by `member.ps1` where Docker isn't installed) | refused: "is in the group docker-users on this computer", through one of its groups |
 | rdp-users | `VTLAB\vt-rdu` | VT-RDP in Remote Desktop Users | installs |
 | protected-users | `VTLAB\vt-prot` | Protected Users | recorded; installs, I expect |

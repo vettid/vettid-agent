@@ -82,7 +82,7 @@ try {
         # Administrators only for the upgrade and repair cases.
         foreach ($x in @(
                 @('VT-LocalAdmins', 'Global'), @('VT-Inner', 'Global'), @('VT-Outer', 'Universal'),
-                @('VT-DomLocal', 'DomainLocal'), @('VT-Backup', 'Global'), @('VT-Debug', 'Global'),
+                @('VT-DomLocal', 'DomainLocal'), @('VT-BackupOps', 'Global'), @('VT-DebugRight', 'Global'),
                 @('VT-RDP', 'Global'), @('VT-Docker', 'Global'), @('VT-Installers', 'Global'), @('VT-Later', 'Global'))) {
             if (-not (Get-ADGroup -Filter "Name -eq '$($x[0])'")) {
                 New-ADGroup -Name $x[0] -GroupScope $x[1] -GroupCategory Security -Path $ou.DistinguishedName | Out-Null
@@ -106,8 +106,8 @@ try {
             @{ n = 'vt-nest'; g = @('VT-Inner') }                # Inner -> Outer -> Administrators
             @{ n = 'vt-dl'; g = @('VT-DomLocal') }
             @{ n = 'vt-dadm'; g = @('Domain Admins') }
-            @{ n = 'vt-backup'; g = @('VT-Backup') }
-            @{ n = 'vt-debug'; g = @('VT-Debug') }
+            @{ n = 'vt-backup'; g = @('VT-BackupOps') }
+            @{ n = 'vt-debug'; g = @('VT-DebugRight') }
             @{ n = 'vt-rdu'; g = @('VT-RDP') }
             @{ n = 'vt-dock'; g = @('VT-Docker') }               # VT-Docker in the member's own docker-users
             @{ n = 'vt-prot'; g = @('Protected Users') }

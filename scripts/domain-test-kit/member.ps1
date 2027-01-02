@@ -68,7 +68,7 @@ try {
         }
         # Where the domain groups go on this computer (see the case list).
         Add-ToLocal S-1-5-32-544 'VTLAB\vt-ladm', 'VTLAB\VT-LocalAdmins', 'VTLAB\VT-Outer', 'VTLAB\VT-DomLocal', 'VTLAB\VT-Installers'
-        Add-ToLocal S-1-5-32-551 'VTLAB\VT-Backup'       # Backup Operators
+        Add-ToLocal S-1-5-32-551 'VTLAB\VT-BackupOps'       # Backup Operators
         Add-ToLocal S-1-5-32-555 'VTLAB\VT-RDP'          # Remote Desktop Users
         # docker-users as Docker Desktop makes it: this computer's own
         # group, here without Docker; a domain group in it.
@@ -77,12 +77,12 @@ try {
         }
         try { Add-LocalGroupMember -Name 'docker-users' -Member 'VTLAB\VT-Docker' } catch [Microsoft.PowerShell.Commands.MemberExistsException] { }
         # Rights through the LSA, as a policy would: SeDebugPrivilege for
-        # VT-Debug; access from the network denied to vt-denynet (the S4U
+        # VT-DebugRight; access from the network denied to vt-denynet (the S4U
         # logon is a network logon); local sign-in denied to vt-denyloc.
         $inf = 'C:\vtlab\rights.inf'; $db = 'C:\vtlab\rights.sdb'
         secedit /export /cfg $inf /areas USER_RIGHTS | Out-Null
         $lines = [System.Collections.Generic.List[string]](Get-Content $inf)
-        foreach ($x in @(@('SeDebugPrivilege', 'VTLAB\VT-Debug'), @('SeDenyNetworkLogonRight', 'VTLAB\vt-denynet'),
+        foreach ($x in @(@('SeDebugPrivilege', 'VTLAB\VT-DebugRight'), @('SeDenyNetworkLogonRight', 'VTLAB\vt-denynet'),
                 @('SeDenyInteractiveLogonRight', 'VTLAB\vt-denyloc'))) {
             $sid = (New-Object System.Security.Principal.NTAccount($x[1])).Translate([System.Security.Principal.SecurityIdentifier]).Value
             $i = $lines.FindIndex([Predicate[string]] { param($l) $l -like "$($x[0]) *" })

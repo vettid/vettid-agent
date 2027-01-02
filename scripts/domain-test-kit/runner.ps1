@@ -4,7 +4,7 @@
 # uninstall, record what was left. Then the token comparison per account.
 # Results go to the bucket (results/<run id>/) after every case, never a
 # password: passwords are read from the parameters into memory, handed to
-# Task Scheduler for a job's logon, and dropped. A case that fails with
+# Windows for a job's logon, and dropped. A case that fails with
 # an error is recorded as ERROR and the next one runs; whatever the run
 # changed on this computer is put back at the end, also after an error.
 param([string]$Bucket, [string]$Region, [string]$Stack, [string]$RunId,
@@ -57,6 +57,70 @@ foreach ($b in @(@('build', $Prog, 'vettid-agent.exe', $AgentSha256), @('build',
 }
 Log "run $RunId; build: $AgentSha256 / $LauncherSha256; second build: $Agent2Sha256 / $Launcher2Sha256"
 & icacls $Work /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'BUILTIN\Administrators:(OI)(CI)F' | Out-Null
+
+# The elevated start: signs the administrator in as at the console
+# (LogonUser, interactive), takes the full half of the token User Account
+# Control splits, and runs the command with it, as the consent prompt
+# would. A scheduled task with "highest privileges" is no stand-in: its
+# batch logon isn't split (elevation type Default, not Full), and the
+# connector refuses it, rightly.
+Add-Type -TypeDefinition @'
+using System; using System.ComponentModel; using System.Runtime.InteropServices;
+public static class VtRun {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  struct SI { public int cb; public string res, desktop, title; public int x, y, xs, ys, xc, yc, fill, flags; public short show, cb2; public IntPtr res2, i, o, e; }
+  [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr p, t; public int pid, tid; }
+  [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+  static extern bool LogonUser(string u, string d, string p, int type, int prov, out IntPtr tok);
+  [DllImport("advapi32.dll", SetLastError=true)]
+  static extern bool GetTokenInformation(IntPtr t, int cls, IntPtr buf, int len, out int ret);
+  [DllImport("advapi32.dll", SetLastError=true)]
+  static extern bool DuplicateTokenEx(IntPtr t, uint access, IntPtr sa, int level, int type, out IntPtr n);
+  [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+  static extern bool CreateProcessAsUser(IntPtr t, string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref SI si, out PI pi);
+  [DllImport("userenv.dll", SetLastError=true)] static extern bool CreateEnvironmentBlock(out IntPtr env, IntPtr t, bool inherit);
+  [DllImport("userenv.dll")] static extern bool DestroyEnvironmentBlock(IntPtr env);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  static IntPtr Value(IntPtr t, int cls, int size) {
+    IntPtr b = Marshal.AllocHGlobal(size); int n;
+    try {
+      if (!GetTokenInformation(t, cls, b, size, out n)) throw new Win32Exception();
+      return size == 4 ? (IntPtr)Marshal.ReadInt32(b) : Marshal.ReadIntPtr(b);
+    } finally { Marshal.FreeHGlobal(b); }
+  }
+  // The exit code, or -1 after the time limit (the process is left
+  // running; the case is recorded as a timeout).
+  public static long Elevated(string user, string dom, string pw, string cmd, string dir, int seconds) {
+    IntPtr t, l = IntPtr.Zero, p = IntPtr.Zero, env = IntPtr.Zero;
+    if (!LogonUser(user, dom, pw, 2, 0, out t)) throw new Win32Exception();
+    try {
+      if ((int)Value(t, 18, 4) != 3) throw new InvalidOperationException("the installer's token is not split by User Account Control");
+      l = Value(t, 19, IntPtr.Size);
+      if (!DuplicateTokenEx(l, 0x02000000, IntPtr.Zero, 2, 1, out p)) throw new Win32Exception();
+      if ((int)Value(p, 18, 4) != 2) throw new InvalidOperationException("the linked token is not a full one");
+      if (!CreateEnvironmentBlock(out env, p, false)) throw new Win32Exception();
+      // desktop "": a window station of its own, since this account has
+      // no access to SYSTEM's.
+      SI si = new SI(); si.cb = Marshal.SizeOf(typeof(SI)); si.desktop = ""; PI pi;
+      if (!CreateProcessAsUser(p, null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x08000400, env, dir, ref si, out pi)) throw new Win32Exception();
+      CloseHandle(pi.t);
+      try {
+        uint w = WaitForSingleObject(pi.p, (uint)seconds * 1000), code;
+        if (w == 258) return -1;
+        if (w != 0 || !GetExitCodeProcess(pi.p, out code)) throw new Win32Exception();
+        return code;
+      } finally { CloseHandle(pi.p); }
+    } finally {
+      if (env != IntPtr.Zero) DestroyEnvironmentBlock(env);
+      if (p != IntPtr.Zero) CloseHandle(p);
+      if (l != IntPtr.Zero) CloseHandle(l);
+      CloseHandle(t);
+    }
+  }
+}
+'@
 
 # The token helper: sign-ins, an S4U token, and their groups and
 # privileges (the comparison at the end, and the locked-out case).
@@ -168,9 +232,9 @@ function Pw-Of([string]$user) {
     if ($user -like 'VTLAB\*') { Get-Pw ($user -replace '^VTLAB\\', '') } else { $local[$user] }
 }
 
-# Run a program (the tested build unless named) as $user through a one-off
-# scheduled task: $elevated gives "run with highest privileges" (the
-# administrator's full token, as a consent prompt would); otherwise the
+# Run a program (the tested build unless named) as $user: $elevated with
+# the full half of the administrator's split token, as the consent prompt
+# gives it (VtRun); otherwise through a one-off scheduled task with the
 # account's ordinary token. Returns exit code and output. The job's
 # folder is the user's for this job only.
 function Invoke-Agent([string]$user, [string]$agentArgs, [bool]$elevated = $true, [string]$program = $Exe, [int]$timeoutSec = 600) {
@@ -181,10 +245,18 @@ function Invoke-Agent([string]$user, [string]$agentArgs, [bool]$elevated = $true
     $out = Join-Path $dir 'out.txt'
     $cmd = Join-Path $dir 'job.cmd'
     Set-Content $cmd "@`"$program`" $agentArgs > `"$out`" 2>&1`r`n@exit /b %errorlevel%" -Encoding ASCII
-    $level = if ($elevated) { 'Highest' } else { 'Limited' }
+    if ($elevated) {
+        $name = $user; $dom = '.'
+        if ($user -like '*\*') { $dom, $name = $user -split '\\', 2 }
+        $code = [VtRun]::Elevated($name, $dom, (Pw-Of $user), "cmd.exe /d /c `"$cmd`"", 'C:\Windows\System32', $timeoutSec)
+        if ($code -eq -1) { $code = 'timeout'; Start-Sleep 1 }
+        $text = if (Test-Path $out) { (Get-Content $out -Raw) } else { '' }
+        Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+        return [pscustomobject]@{ Code = $code; Text = "$text".Trim() }
+    }
     $task = "vtlab-job-$id"
     $pw = Pw-Of $user
-    Register-ScheduledTask -TaskName $task -User $user -Password $pw -RunLevel $level `
+    Register-ScheduledTask -TaskName $task -User $user -Password $pw -RunLevel Limited `
         -Action (New-ScheduledTaskAction -Execute cmd.exe -Argument "/c `"$cmd`"") | Out-Null
     Remove-Variable pw
     try {

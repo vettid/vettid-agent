@@ -261,7 +261,7 @@ Resources:
           function Log($m) { Add-Content C:\vtlab\bootstrap.log "$(Get-Date -Format o) $m" }
           Log "boot, running as $(whoami)"
           if (-not (Get-ScheduledTask -TaskName vtlab-end -ErrorAction SilentlyContinue)) {
-            $at = [datetime]::ParseExact($EndAt, 'yyyy-MM-ddTHH:mm:ss', $null, 'AssumeUniversal,AdjustToLocal')
+            $at = [datetime]::ParseExact($EndAt, 'yyyy-MM-ddTHH:mm:ss', $null, 'AssumeUniversal')
             Register-ScheduledTask -TaskName vtlab-end -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable) -Action (New-ScheduledTaskAction -Execute shutdown.exe -Argument '/s /f /t 0') | Out-Null
             Log "ends at $at (shutdown terminates the instance)"
           }
@@ -305,7 +305,7 @@ Resources:
           function Log($m) { Add-Content C:\vtlab\bootstrap.log "$(Get-Date -Format o) $m" }
           Log "boot, running as $(whoami)"
           if (-not (Get-ScheduledTask -TaskName vtlab-end -ErrorAction SilentlyContinue)) {
-            $at = [datetime]::ParseExact($EndAt, 'yyyy-MM-ddTHH:mm:ss', $null, 'AssumeUniversal,AdjustToLocal')
+            $at = [datetime]::ParseExact($EndAt, 'yyyy-MM-ddTHH:mm:ss', $null, 'AssumeUniversal')
             Register-ScheduledTask -TaskName vtlab-end -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -Once -At $at) -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable) -Action (New-ScheduledTaskAction -Execute shutdown.exe -Argument '/s /f /t 0') | Out-Null
             Log "ends at $at (shutdown terminates the instance)"
           }
