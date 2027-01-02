@@ -54,35 +54,39 @@ function New-Password {
 $one = New-Object System.Threading.Mutex($false, 'Global\vtlab-dc')
 if (-not $one.WaitOne(0)) { Log "already running; this start ($(whoami)) ends"; exit 0 }
 
+$at = ''   # set only for the restart, so that a failure names it
 try {
     Log "running as $(whoami), stage $(Stage)"
     if ((Stage) -lt 1) {
         Log 'stage 1: AD DS'
+        # The next start, whether or not EC2Launch runs the user data:
+        # before the promotion, so that a promotion that fails part way
+        # still has one.
+        $arg = "-NoProfile -ExecutionPolicy Bypass -File C:\vtlab\dc.ps1 -Bucket $Bucket -Region $Region -Stack $Stack"
+        Register-ScheduledTask -TaskName vtlab-boot -User SYSTEM -RunLevel Highest -Force -Trigger (New-ScheduledTaskTrigger -AtStartup) `
+            -Action (New-ScheduledTaskAction -Execute powershell.exe -Argument $arg) | Out-Null
         Install-WindowsFeature AD-Domain-Services, DNS -IncludeManagementTools | Out-Null
         # The DSRM password is never needed again; it is not kept.
         Install-ADDSForest -DomainName vt.lab -DomainNetbiosName VTLAB -SafeModeAdministratorPassword (New-Password) `
             -InstallDns -Force -NoRebootOnCompletion | Out-Null
-        # The next start, whether or not EC2Launch runs the user data.
-        $arg = "-NoProfile -ExecutionPolicy Bypass -File C:\vtlab\dc.ps1 -Bucket $Bucket -Region $Region -Stack $Stack"
-        Register-ScheduledTask -TaskName vtlab-boot -User SYSTEM -RunLevel Highest -Force -Trigger (New-ScheduledTaskTrigger -AtStartup) `
-            -Action (New-ScheduledTaskAction -Execute powershell.exe -Argument $arg) | Out-Null
         Done 1
         Log 'stage 1 done, rebooting'
         Send-Status -StageDone
+        $at = 'the restart after stage 1'
         Restart-Now
         exit
     }
 
     if ((Stage) -lt 2) {
-        Log 'stage 2: waiting for the directory'
+        Log 'stage 2: waiting for the directory and DNS'
+        # At boot the task may start before either service answers.
         $deadline = (Get-Date).AddMinutes(30)
         while ($true) {
-            try { Get-ADDomain | Out-Null; break } catch {
-                if ((Get-Date) -gt $deadline) { throw "the directory did not answer within 30 minutes: $($_.Exception.Message)" }
+            try { Get-ADDomain | Out-Null; $fwd = @((Get-DnsServerForwarder).IPAddress | ForEach-Object { "$_" }); break } catch {
+                if ((Get-Date) -gt $deadline) { throw "the directory or DNS did not answer within 30 minutes: $($_.Exception.Message)" }
                 Start-Sleep 15
             }
         }
-        $fwd = @((Get-DnsServerForwarder).IPAddress | ForEach-Object { "$_" })
         if ($fwd -notcontains '10.77.0.2') { Add-DnsServerForwarder -IPAddress 10.77.0.2 }
         # Lockout after 5 bad passwords, for the locked-out case; the
         # other accounts never see a bad one.
@@ -171,8 +175,9 @@ try {
     }
     Unregister-ScheduledTask -TaskName vtlab-boot -Confirm:$false -ErrorAction SilentlyContinue
 } catch {
-    # The stage that failed: the one after the last done.
-    $msg = "stage $((Stage) + 1): $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+    # The stage that failed: the one after the last done, or the restart.
+    $where = if ($at) { $at } else { "stage $((Stage) + 1)" }
+    $msg = "${where}: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
     Log "FAILED: $msg"
     Send-Status $msg
     exit 1

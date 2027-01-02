@@ -3,11 +3,12 @@
 One run of the installer's domain-member check (a domain member checked
 against its own token, by a one-shot SYSTEM service) on a real domain:
 one domain controller (`vt.lab`) and one member computer (`VTMEMBER`),
-throwaway, in an AWS **staging** account. Not yet run against AWS:
+throwaway, in an AWS **staging** account. Run once in full (2027-01-01):
+its fixes are in; what that run found is under "Known unknowns". Besides,
 `stack.yaml` passes `cfn-lint`, the shell scripts pass `shellcheck` and
-their tests against a stand-in AWS CLI (`test/test.sh`, below), and the
-PowerShell scripts parse in Windows PowerShell 5.1. Nothing more has been
-tried.
+their tests against a stand-in AWS CLI (`test/test.sh`, below), and
+`test/runner-rules.ps1` checks the PowerShell scripts parse, their C#
+helpers compile and the runner's rules hold, in Windows PowerShell 5.1.
 
 ## What it makes
 
@@ -214,11 +215,11 @@ the text has the refusal's words, and nothing is left.
 | upgrade-uninstall | `VTLAB\vt-upg` | the upgrade cases' pairing uninstalled | nothing left |
 | leftover-check-service | `VTLAB\vt-std` | installed; a leftover check service made with `New-Service` exactly as the connector makes it (its stored command line checked); `status --name`; uninstall; then another leftover and another install | `status` names the leftover; uninstall removes it; the next install removes the other and installs |
 | foreign-check-name | `VTLAB\vt-std` | a foreign service under a check's name | refused, naming it ("left alone"); it is still there |
-| sign-in-rights | 17 accounts | the 17 accounts of the token comparison given "log on as a batch job" and "as a service" on the member (put back at the end) | done; not a check of the connector |
+| sign-in-rights | 17 accounts | the 17 accounts of the token comparison given "log on as a batch job" and "as a service" on the member, for the comparison (put back at the end) | done; not a check of the connector |
 | member-status | `VTLAB\vt-std` | `status --name` as the member, ordinary token, signed in interactively | exit 0, "Not paired." |
 | other-user-status | `VTLAB\vt-rdu` | `status --name` as another domain user | refused by the connector itself (its "vettid-agent status:" text), telling nothing of the pairing |
 | clock-10min-fast | `VTLAB\vt-std` | the member's clock 10 minutes fast; set back by a stopwatch afterwards, and checked to be within a minute | recorded; refused, I expect |
-| token-comparison | 17 accounts | the S4U token against real interactive, batch and service sign-ins, the full half of a split token; the accounts are given "log on as a batch job" and "as a service" for this and the two status cases only | every decision agrees, and every sign-in that should work is shown (see below) |
+| token-comparison | 17 accounts | the S4U token against real interactive, batch and service sign-ins, the full half of a split token; the accounts are given "log on as a batch job" and "as a service" for this only | every decision agrees, and every sign-in that should work is shown (see below) |
 
 **The token comparison** (`tokens.json`), per account: the groups
 (deny-only marked) and privileges only a real sign-in has, any of them in

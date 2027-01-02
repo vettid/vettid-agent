@@ -83,6 +83,10 @@ public static class VtRun {
   static extern bool CreateProcessAsUser(IntPtr t, string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref SI si, out PI pi);
   [DllImport("userenv.dll", SetLastError=true)] static extern bool CreateEnvironmentBlock(out IntPtr env, IntPtr t, bool inherit);
   [DllImport("userenv.dll")] static extern bool DestroyEnvironmentBlock(IntPtr env);
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  struct PROFILEINFO { public int cb, flags; public string user, profilePath, defaultPath, server, policyPath; public IntPtr profile; }
+  [DllImport("userenv.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool LoadUserProfile(IntPtr t, ref PROFILEINFO pi);
+  [DllImport("userenv.dll", SetLastError=true)] static extern bool UnloadUserProfile(IntPtr t, IntPtr profile);
   [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
@@ -93,10 +97,13 @@ public static class VtRun {
       return size == 4 ? (IntPtr)Marshal.ReadInt32(b) : Marshal.ReadIntPtr(b);
     } finally { Marshal.FreeHGlobal(b); }
   }
-  // The exit code, or -1 after the time limit (the process is left
-  // running; the case is recorded as a timeout).
+  // The exit code, or -1 after the time limit: the job's whole process
+  // tree is then ended (taskkill /T), and waited for, so that nothing of
+  // it runs on beside the later cases; the case is recorded as a
+  // timeout. The user's profile is loaded first, as a sign-in loads it.
   public static long Run(string user, string dom, string pw, string cmd, string dir, int seconds, bool full) {
     IntPtr t, l = IntPtr.Zero, p = IntPtr.Zero, env = IntPtr.Zero;
+    PROFILEINFO prof = new PROFILEINFO(); bool loaded = false;
     if (!LogonUser(user, dom, pw, 2, 0, out t)) throw new Win32Exception();
     try {
       if (full) {
@@ -110,6 +117,9 @@ public static class VtRun {
         if ((int)Value(t, 18, 4) == 2) throw new InvalidOperationException("a start not elevated has a full token");
         if (!DuplicateTokenEx(t, 0x02000000, IntPtr.Zero, 2, 1, out p)) throw new Win32Exception();
       }
+      prof.cb = Marshal.SizeOf(typeof(PROFILEINFO)); prof.flags = 1; prof.user = user; // PI_NOUI
+      if (!LoadUserProfile(p, ref prof)) throw new Win32Exception();
+      loaded = true;
       if (!CreateEnvironmentBlock(out env, p, false)) throw new Win32Exception();
       // desktop "": a window station of its own, since this account has
       // no access to SYSTEM's.
@@ -118,12 +128,18 @@ public static class VtRun {
       CloseHandle(pi.t);
       try {
         uint w = WaitForSingleObject(pi.p, (uint)seconds * 1000), code;
-        if (w == 258) return -1;
+        if (w == 258) {
+          var k = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("taskkill.exe", "/T /F /PID " + pi.pid) { UseShellExecute = false, CreateNoWindow = true });
+          k.WaitForExit(60000);
+          if (WaitForSingleObject(pi.p, 60000) != 0) throw new InvalidOperationException("a timed-out job could not be ended (pid " + pi.pid + ")");
+          return -1;
+        }
         if (w != 0 || !GetExitCodeProcess(pi.p, out code)) throw new Win32Exception();
         return code;
       } finally { CloseHandle(pi.p); }
     } finally {
       if (env != IntPtr.Zero) DestroyEnvironmentBlock(env);
+      if (loaded) UnloadUserProfile(p, prof.profile);
       if (p != IntPtr.Zero) CloseHandle(p);
       if (l != IntPtr.Zero) CloseHandle(l);
       CloseHandle(t);
@@ -259,7 +275,7 @@ function Invoke-Agent([string]$user, [string]$agentArgs, [bool]$elevated = $true
     if ($user -like '*\*') { $dom, $name = $user -split '\\', 2 }
     $code = [VtRun]::Run($name, $dom, (Pw-Of $user), "cmd.exe /d /c `"$cmd`"", 'C:\Windows\System32', $timeoutSec, $elevated)
     if ($code -eq -1) { $code = 'timeout'; Start-Sleep 1 }
-    $text = if (Test-Path $out) { (Get-Content $out -Raw) } else { '' }
+    $text = if (Test-Path $out) { (Get-Content $out -Raw -Encoding UTF8) } else { '' }
     Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
     [pscustomobject]@{ Code = $code; Text = "$text".Trim() }
 }
@@ -648,10 +664,10 @@ try {
         } finally { $script:notOurs = @(); & sc.exe delete $fo | Out-Null }
     }
 
-    # ---- 6. The member uses its pairing; another user can't. Then the
-    # token comparison. Both need sign-ins as a batch job (and, for the
-    # comparison, as a service): granted to the accounts here, and taken
-    # back at the end. ----
+    # ---- 6. The member uses its pairing; another user can't (both signed
+    # in interactively, as every start is). Then the token comparison,
+    # which needs sign-ins as a batch job and as a service: granted to the
+    # accounts here, and taken back at the end. ----
     $compared = 'vt-std', 'vt-upn', 'vt-upnsfx', 'vt-a', 'vt-ladm', 'vt-g1', 'vt-nest', 'vt-dl', 'vt-dadm', 'vt-backup', 'vt-debug', 'vt-rdu', 'vt-dock', 'vt-prot', 'vt-inst', 'vt-denynet', 'vt-denyloc'
     Invoke-Case 'sign-in-rights' {
         $db = 'C:\vtlab\rights.sdb'; $inf = 'C:\vtlab\rights.inf'

@@ -38,6 +38,7 @@ function Add-ToLocal([string]$sid, [string[]]$members) {
     }
 }
 
+$at = ''   # set only for the restart, so that a failure names it
 try {
     Log "running as $(whoami), stage $(Stage)"
     if ((Stage) -lt 1) {
@@ -61,6 +62,7 @@ try {
         Done 1
         Log 'stage 1 done, rebooting'
         Send-Status -StageDone
+        $at = 'the restart after stage 1'
         Restart-Now
         exit
     }
@@ -106,8 +108,9 @@ try {
         Send-Status -StageDone
     }
 } catch {
-    # The stage that failed: the one after the last done.
-    $msg = "stage $((Stage) + 1): $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+    # The stage that failed: the one after the last done, or the restart.
+    $where = if ($at) { $at } else { "stage $((Stage) + 1)" }
+    $msg = "${where}: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
     Log "FAILED: $msg"
     Send-Status $msg
     exit 1

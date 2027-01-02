@@ -3,7 +3,12 @@
 # summary are taken from runner.ps1 itself and given made-up outcomes.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File test\runner-rules.ps1
-$Runner = Join-Path (Split-Path $PSScriptRoot) runner.ps1
+#
+# Any error stops it with a non-zero exit (a function gone, a helper that
+# doesn't compile), as a failed check does.
+$ErrorActionPreference = 'Stop'
+$Kit = Split-Path $PSScriptRoot
+$Runner = Join-Path $Kit runner.ps1
 $src = Get-Content $Runner -Raw
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$null, [ref]$null)
 $fns = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -in 'Add-Result', 'Test-Uninstalled' }, $true)
@@ -12,6 +17,35 @@ function Log($m) { }
 $bad = 0
 function Check($name, $got, $want) { if ($got -ne $want) { "FAIL $name`: $got, want $want"; $script:bad++ } else { "ok   $name" } }
 function New-R($code, $text) { [pscustomobject]@{ Code = $code; Text = $text } }
+# R0: the scripts themselves. Each parses with no error; both C# helpers
+# of runner.ps1 compile; stack.yaml's end-time line runs and gives that
+# time in UTC; and the functions tested below are defined in runner.ps1
+# and called there.
+foreach ($name in 'dc.ps1', 'member.ps1', 'runner.ps1') {
+    $errs = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Kit $name), [ref]$null, [ref]$errs)
+    Check "$name parses" @($errs).Count 0
+}
+$blocks = [regex]::Matches($src, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@")
+Check 'two C# helpers' $blocks.Count 2
+foreach ($b in $blocks) {
+    $cls = [regex]::Match($b.Groups[1].Value, 'public static class (\w+)').Groups[1].Value
+    $ok = try { Add-Type -TypeDefinition $b.Groups[1].Value; $true } catch { "$($_.Exception.Message)" }
+    Check "$cls compiles" $ok $true
+}
+$endLines = [regex]::Matches((Get-Content (Join-Path $Kit stack.yaml) -Raw), '(?m)^\s*(\$at = \[datetime\]::ParseExact\(.*)$')
+Check 'two end-time lines' $endLines.Count 2
+$EndAt = '2027-01-02T12:00:00'
+foreach ($l in $endLines) {
+    . ([scriptblock]::Create($l.Groups[1].Value))
+    Check 'end time in UTC' $at.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss') $EndAt
+}
+foreach ($fn in 'Add-Result', 'Test-Uninstalled', 'Get-Agrees', 'Get-RefusedPrivs') {
+    $defs = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true)).Count
+    $calls = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq $fn }, $true)).Count
+    Check "$fn defined once" $defs 1
+    Check "$fn called" ([bool]$calls) $true
+}
 # The verdict of one row.
 $results = New-Object System.Collections.Generic.List[object]
 $admin = 'is an administrator on this computer'
