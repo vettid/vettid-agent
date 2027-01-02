@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# For test.sh: no waiting.
+exit 0
