@@ -5,6 +5,7 @@ package main
 import (
 	"path/filepath"
 	"syscall"
+	"testing"
 )
 
 // platformBundleCases are the paths refused elsewhere: a FIFO, which
@@ -16,3 +17,6 @@ func platformBundleCases(dir string) []struct{ name, path, why string } {
 	}
 	return []struct{ name, path, why string }{{"a FIFO", fifo, "not a regular file"}}
 }
+
+// quietMemberCheck: status has no member-check part here.
+func quietMemberCheck(*testing.T) {}

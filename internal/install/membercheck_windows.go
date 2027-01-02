@@ -100,6 +100,15 @@ const (
 // MemberCheckLimitCode is the check's exit code at its own time limit.
 const MemberCheckLimitCode = codeTimeLimit
 
+// scmOpenList and scmList open the service manager to list the services,
+// and list them (MemberCheckServicesLeft); test seams.
+var (
+	scmOpenList = func() (windows.Handle, error) {
+		return windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT|windows.SC_MANAGER_ENUMERATE_SERVICE)
+	}
+	scmList = func(h windows.Handle) ([]string, error) { return (&mgr.Mgr{Handle: h}).ListServices() }
+)
+
 // memberCheckSDDL is the check service's access list: SYSTEM and
 // administrators only.
 const memberCheckSDDL = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)"
@@ -897,12 +906,12 @@ var leftoverProgramOK = func(program string) bool {
 // by an interrupted install, or one running now), for install, uninstall
 // and status.
 func MemberCheckServicesLeft() ([]string, error) {
-	h, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT|windows.SC_MANAGER_ENUMERATE_SERVICE)
+	h, err := scmOpenList()
 	if err != nil {
 		return nil, fmt.Errorf("the service manager: %w", err)
 	}
 	defer windows.CloseServiceHandle(h)
-	all, err := (&mgr.Mgr{Handle: h}).ListServices()
+	all, err := scmList(h)
 	if err != nil {
 		return nil, fmt.Errorf("listing the services: %w", err)
 	}

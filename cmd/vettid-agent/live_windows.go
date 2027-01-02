@@ -489,12 +489,23 @@ func statusUpgradeHold(n string, stdout, stderr io.Writer) int {
 // seam.
 var memberCheckServicesLeft = installer.MemberCheckServicesLeft
 
+// statusElevated says whether status runs elevated; a test seam.
+var statusElevated = func() bool { return windows.GetCurrentThreadEffectiveToken().IsElevated() }
+
 // statusMemberCheckLeft says whether the member-check service of an
 // install is there: one running now, or one an interrupted install left.
-// The next install or an uninstall removes it.
+// The next install or an uninstall removes it. Only an administrator
+// can see one: its access list is SYSTEM and administrators only, and the
+// list of services leaves out, with no error, a service the caller may
+// not query. So, not elevated, none found says that this wasn't checked,
+// as does access denied to the list itself (a sign-in without
+// INTERACTIVE), and neither changes the answer.
 var statusMemberCheckLeft = func(stdout, stderr io.Writer) int {
 	left, err := memberCheckServicesLeft()
 	switch {
+	case !statusElevated() && (errors.Is(err, windows.ERROR_ACCESS_DENIED) || err == nil && len(left) == 0):
+		fmt.Fprintf(stdout, "Not checked: whether install's member-check service (%s...) is there. Only an administrator can see it: run `vettid-agent status --name <n>` as an administrator.\n", installer.MemberCheckPrefix)
+		return 0
 	case err != nil:
 		fmt.Fprintf(stderr, "vettid-agent status: whether a member-check service of install's (%s...) is there could not be read: %v\n", installer.MemberCheckPrefix, err)
 		return 1

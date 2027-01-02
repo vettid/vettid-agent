@@ -38,6 +38,7 @@ type fakeService struct {
 func withFakeService(t *testing.T) *fakeService {
 	t.Helper()
 	f := &fakeService{ends: make(chan net.Conn, 4)}
+	quietMemberCheck(t)
 	oldRead, oldDial, oldIn, oldStart, oldRefusal := stubReadPipe, stubDial, mcpIn, stubStartService, stubServiceRefusal
 	stubStartService, stubServiceRefusal = nil, nil
 	stubReadPipe = func(n string) (string, error) {
