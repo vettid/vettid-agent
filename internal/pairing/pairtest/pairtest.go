@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -133,6 +134,30 @@ type Vault struct {
 	// CollectError, if set, answers the device's collects with this
 	// error (for example 401 timestamp_stale).
 	CollectError *RelayError
+	// minted are the standing tokens given to the device (device.paired,
+	// IssueToken); revoked those RevokeTokens made the relay refuse with
+	// 403 token_revoked (the vault's cap or denylist, VAULT-MESSAGING
+	// §7.2), counted in depositsRefused.
+	minted  []string
+	revoked map[string]bool
+	// OnRevoked, if set, runs (without the lock) when a deposit under a
+	// revoked token is refused, before the refusal is answered.
+	OnRevoked func()
+	// DropDeposits closes the connection of each deposit to the vault's
+	// mailbox in session without an answer (nothing is taken).
+	DropDeposits bool
+	// receivedIDs are the inner ids of received, in the same order.
+	receivedIDs []string
+	// LoseAnswers: the next this many deposits to the vault's mailbox in
+	// session that the relay takes reach the vault, and their connection
+	// is then closed without an answer, as when the answer is lost on
+	// the way. OnLostAnswer, if set, runs (without the lock) after each
+	// is taken, before the connection is closed. LoseType, if set, limits
+	// them to deposits of that inner type (the device's own, such as
+	// device.features, are then answered).
+	LoseAnswers  int
+	LoseType     string
+	OnLostAnswer func()
 	// sessionJSON is the device's current access session as vault.status
 	// names it to an agent (VAULT-MESSAGING 0.41.0 §10.2): the first
 	// session of the approval, or the last device.session.granted sent.
@@ -554,10 +579,13 @@ func (v *Vault) decide(d Decision) error {
 	switch d {
 	case Approve:
 		v.epoch.MarkActivated(now)
-		tok, err := v.relayClient().MintToken(relayauth.EncodeKey(v.devPK), v.devURL, relayclient.TokenOptions{})
+		// An hour short of the 30 days a standing token may last, so that
+		// one from IssueToken ends later (§7.2).
+		tok, err := v.relayClient().MintToken(relayauth.EncodeKey(v.devPK), v.devURL, relayclient.TokenOptions{TTL: 30*24*time.Hour - time.Hour})
 		if err != nil {
 			return err
 		}
+		v.minted = append(v.minted, tok)
 		typ = "device.paired"
 		m := map[string]string{"device_id": DeviceID, "role": "agent", "vault_id": VaultID, "token": tok}
 		if v.SessionSeconds > 0 {
@@ -614,6 +642,39 @@ func ulidNow() (string, time.Time, error) {
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	id, err := envelope.NewULID(now)
 	return id, now, err
+}
+
+// RevokeTokens makes the relay refuse every standing token given to the
+// device so far (403 token_revoked), as the vault's cap does once it has
+// issued a newer one (VAULT-MESSAGING §7.2).
+func (v *Vault) RevokeTokens() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.revoked == nil {
+		v.revoked = map[string]bool{}
+	}
+	for _, t := range v.minted {
+		v.revoked[t] = true
+	}
+}
+
+// IssueToken sends the device relay.token.issued with a new standing
+// token for the vault's mailbox (§7.2), not revoked. It lasts the
+// longest a standing token may (30 days), longer than the one
+// device.paired gave, so that §7.2's rule (only a later exp) takes it
+// also when it is minted in the same second.
+func (v *Vault) IssueToken() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	tok, err := v.relayClient().MintToken(relayauth.EncodeKey(v.devPK), v.devURL,
+		relayclient.TokenOptions{TTL: 30 * 24 * time.Hour})
+	if err != nil {
+		return err
+	}
+	v.minted = append(v.minted, tok)
+	body, _ := json.Marshal(map[string]string{"token": tok})
+	_, err = v.sealLocked(&envelope.Inner{Type: "relay.token.issued", Body: body})
+	return err
 }
 
 // SendEvent sends the paired device an event in the current session
@@ -759,6 +820,29 @@ func (v *Vault) Received() []string {
 	return append([]string(nil), v.received...)
 }
 
+// ReceivedIDs returns the inner ids of the messages Received lists, in
+// the same order.
+func (v *Vault) ReceivedIDs() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]string(nil), v.receivedIDs...)
+}
+
+// SetOnRevoked sets OnRevoked while the vault runs.
+func (v *Vault) SetOnRevoked(f func()) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.OnRevoked = f
+}
+
+// SetLoseAnswers sets LoseAnswers, LoseType and OnLostAnswer while the
+// vault runs.
+func (v *Vault) SetLoseAnswers(n int, typ string, onLost func()) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.LoseAnswers, v.LoseType, v.OnLostAnswer = n, typ, onLost
+}
+
 // Pending returns how many messages wait unacknowledged in the device's
 // mailbox.
 func (v *Vault) Pending() int {
@@ -855,6 +939,18 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimPrefix(p, "/v1/mailbox/") == v.mailbox() {
 			v.mu.Lock()
 			fail := v.DepositError
+			if v.DropDeposits && v.session != nil {
+				v.mu.Unlock()
+				if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = c.Close()
+				}
+				return
+			}
+			var onRevoked func()
+			if v.revoked[strings.TrimPrefix(r.Header.Get("Authorization"), "VettID-Deposit ")] {
+				fail = &RelayError{Status: http.StatusForbidden, Code: "token_revoked"}
+				onRevoked = v.OnRevoked
+			}
 			var onInit func()
 			if v.session == nil {
 				fail, onInit = v.InitError, v.OnInit
@@ -865,6 +961,9 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 			if onInit != nil {
 				onInit()
 			}
+			if onRevoked != nil {
+				onRevoked()
+			}
 			if fail != nil {
 				writeRelayError(w, fail)
 				return
@@ -874,9 +973,28 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 			if locked {
 				v.held = append(v.held, append([]byte(nil), in.Payload...))
 			}
+			n0 := len(v.received)
 			v.mu.Unlock()
 			if !locked {
 				v.toVault(in.Payload)
+			}
+			v.mu.Lock()
+			lose := v.LoseAnswers > 0 && v.session != nil &&
+				(v.LoseType == "" || slices.Contains(v.received[min(n0, len(v.received)):], v.LoseType))
+			var onLost func()
+			if lose {
+				v.LoseAnswers--
+				onLost = v.OnLostAnswer
+			}
+			v.mu.Unlock()
+			if lose {
+				if onLost != nil {
+					onLost()
+				}
+				if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = c.Close()
+				}
+				return
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"msg_id": "d" + strconv.FormatInt(time.Now().UnixNano(), 10)})
@@ -994,6 +1112,7 @@ func (v *Vault) toVault(payload []byte) {
 		if v.session != nil {
 			if in, _, err := v.session.Open(env, now); err == nil {
 				v.received = append(v.received, in.Type)
+				v.receivedIDs = append(v.receivedIDs, in.ID)
 				if f := v.OnRequest; f != nil && in.Type != "leash.grant.list" && in.Type != "vault.status" {
 					id, typ, body := in.ID, in.Type, append([]byte(nil), in.Body...)
 					hook = func() { f(id, typ, body) }

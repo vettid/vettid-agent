@@ -127,6 +127,10 @@ const (
 	TextSuperseded     = "Another copy of this request took its place, so its answer cannot be returned here. Make the request again if you still need it."
 	TextApprovalPassed = "The time to approve this request on your phone has passed; waiting for your vault's final answer. Check again with leash.check_status."
 	TextWithheld       = "Your vault handled this request, but its answer with the value was lost on the way, and asking again went the same way. Make the request again."
+
+	// TextMaybeDone follows vaultconn.TextRefused for a request that had
+	// been sent before the refusal.
+	TextMaybeDone = "This request may already have been carried out before the refusal: check before you make it again."
 )
 
 // Error is a request's outcome other than a result, with a stable code
@@ -189,8 +193,14 @@ var (
 	ErrProtocol    = &Error{Code: "protocol_error", Text: TextProtocol}
 	ErrStopped     = &Error{Code: "vault_unreachable", Text: TextStopped, local: true}
 	ErrRefused     = &Error{Code: "refused", Text: vaultconn.TextRefused}
+	ErrRenewing    = &Error{Code: access.ErrRenewing.Code, Text: access.ErrRenewing.Text, local: true}
 	ErrSuperseded  = &Error{Code: "superseded", Text: TextSuperseded}
 	ErrWithheld    = &Error{Code: "withheld", Text: TextWithheld}
+
+	// ErrRefusedMaybeDone is ErrRefused (same code) for a request that had
+	// been sent, or whose deposit got no answer, before the refusal.
+	ErrRefusedMaybeDone = &Error{Code: "refused", Text: vaultconn.TextRefused + " " + TextMaybeDone}
+
 	// ErrRunNotStarted is a run approved on the phone after its tool call
 	// returned: this build cannot start it then (A3.8b part 4 will), so
 	// its value is zeroed on arrival and nothing is run. ErrRunLate is the
@@ -507,6 +517,11 @@ type entry struct {
 	// since: when the tool call began, access check included (set once,
 	// before the request runs); silence is judged from it.
 	since time.Time
+
+	// answered: the vault answered an earlier request of e (one asked
+	// again after it withheld the value), so it may have carried it out.
+	// The run goroutine only.
+	answered bool
 
 	// Client.mu:
 	waiting    bool
@@ -1120,6 +1135,7 @@ func (c *Client) run(e *entry) {
 	for asked := 0; ; asked++ {
 		resp := c.send(e)
 		if resp != nil {
+			e.answered = true
 			c.mu.Lock()
 			e.arrived = time.Now()
 			c.mu.Unlock()
@@ -1204,6 +1220,10 @@ func (c *Client) askAgain(e *entry) bool {
 func (c *Client) send(e *entry) *vaultconn.Response {
 	var last time.Time      // when the last copy was sent
 	var deposited time.Time // when the last copy the vault was given was sent (zero: none)
+	// maybeGiven: a copy's deposit may have been taken, its outcome unseen
+	// (vaultconn.VaultMayHave), or the vault answered an earlier request
+	// of e (asked again): either way it may have carried it out.
+	maybeGiven := e.answered
 	for n := 0; n <= Retransmissions; n++ {
 		if n > 0 {
 			// A tool call that ended without the id: nobody can collect
@@ -1235,7 +1255,13 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 			c.finish(e, nil, c.unreachableEnd())
 			return nil
 		case errors.Is(err, vaultconn.ErrRefused):
-			c.finish(e, nil, ErrRefused)
+			// A copy the vault may have: say so, so that the request
+			// isn't simply made again.
+			if vaultconn.VaultMayHave(err) || !deposited.IsZero() || maybeGiven {
+				c.finish(e, nil, ErrRefusedMaybeDone)
+			} else {
+				c.finish(e, nil, ErrRefused)
+			}
 			return nil
 		case errors.Is(err, vaultconn.ErrStopped):
 			c.finish(e, nil, ErrStopped)
@@ -1249,8 +1275,26 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 			c.log.Warn("agent.request superseded", "op", e.op, "id", e.id)
 			c.finish(e, nil, ErrSuperseded)
 			return nil
+		case errors.Is(err, vaultconn.ErrRoundOpen):
+			// Not sent: the relay refused this agent's token and the
+			// connection reads for a newer one (VAULT-MESSAGING §8.6).
+			// Another copy now would meet the same round, and a later one
+			// could go out after the agent was told: the request ends now,
+			// with no id to check. If an earlier copy may have been taken,
+			// the agent is told that it may have been carried out.
+			if vaultconn.VaultMayHave(err) || !deposited.IsZero() || maybeGiven {
+				c.finish(e, nil, ErrRefusedMaybeDone)
+			} else {
+				c.finish(e, nil, ErrRenewing)
+			}
+			return nil
 		case errors.Is(err, errAttemptTimeout):
-			deposited = last
+			// The attempt's time ran out: the vault was given this copy
+			// only if the connection may have deposited it (not while it
+			// waited in the queue).
+			if vaultconn.VaultMayHave(err) {
+				deposited = last
+			}
 		default:
 			// The deposit failed (the relay was unreachable, or asked
 			// this computer to wait): the vault has not seen this copy.
@@ -1261,6 +1305,9 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 			// follow the pause. The vault's silence since a copy it never
 			// got says nothing about it; since the last copy it was given,
 			// it does (OnUnanswered).
+			if vaultconn.VaultMayHave(err) {
+				maybeGiven = true
+			}
 			d := c.o.RetryPause
 			var rw *vaultconn.RelayWait
 			if errors.As(err, &rw) {
@@ -1374,7 +1421,9 @@ func (c *Client) attempt(e *entry) (*vaultconn.Response, error) {
 	if err != nil {
 		select {
 		case <-timedOut:
-			return nil, errAttemptTimeout
+			// err says whether the connection may have deposited it
+			// (vaultconn.VaultMayHave).
+			return nil, fmt.Errorf("%w: %w", errAttemptTimeout, err)
 		default:
 		}
 		return nil, err
