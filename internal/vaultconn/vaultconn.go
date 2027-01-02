@@ -435,6 +435,8 @@ type Conn struct {
 	unlinked   bool
 	wipeErr    error
 	persistErr error
+	// lastPollOK: the last Poll went through without an error (takeCalls).
+	lastPollOK bool
 	refused    bool
 	// retry: calls whose send met an open round (§8.6), sent once more
 	// after the next Poll (they join held then).
@@ -746,6 +748,11 @@ var (
 	// vault's own handling fit in it; it stays short next to a request's
 	// own wait, so that the agent isn't kept long when the copy was lost.
 	failedHold = 10 * time.Second
+	// sendTurn: after a failed Poll, while a call waits for the vault's
+	// answer, no queued send starts once this has passed in the turn
+	// (takeCalls). As long as failedHold: the Poll the held call waits for
+	// is put off by at most that, and by the one send in progress.
+	sendTurn = 10 * time.Second
 	// collectLogEvery: while collects keep failing, a reminder is logged
 	// at most this often.
 	collectLogEvery = time.Minute
@@ -815,6 +822,7 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 		perr := c.dev.Poll(pctx)
 		drainCut := startedRefused && ctx.Err() == nil && pctx.Err() != nil
 		pcancel()
+		c.lastPollOK = perr == nil
 		c.noteRelay(perr)
 		c.noteRound()
 		c.dispatch()
@@ -1223,6 +1231,15 @@ func (c *Conn) failPending(err error) {
 
 // takeCalls sends the requests waiting for Run's goroutine: the ones
 // waitCollect held first, then the queue.
+//
+// While a call held after a failed deposit waits for the vault's answer
+// (unanswered), the queue (not the ones waitCollect held, which go in
+// full once the relay's wait ends) is limited, so that sends don't put off the
+// Poll that may bring it: after a Poll that went through, one queued call
+// goes per turn; after a failed one (the next Poll waits out the client's
+// back-off anyway), the queue goes, but no send starts once sendTurn has
+// passed in the turn, so that sends that hang (a relay that doesn't
+// answer) don't put the Poll off by minutes.
 func (c *Conn) takeCalls(ctx context.Context) {
 	for len(c.held) > 0 {
 		cl := c.held[0]
@@ -1230,10 +1247,8 @@ func (c *Conn) takeCalls(ctx context.Context) {
 		c.sendCall(ctx, cl)
 		c.noteRound()
 	}
+	start := time.Now()
 	for {
-		// While a call held after a failed deposit waits for a Poll, one
-		// call of the queue goes per turn, so that sends don't put the
-		// Poll off.
 		held := len(c.unanswered) > 0
 		select {
 		case cl := <-c.calls:
@@ -1242,7 +1257,8 @@ func (c *Conn) takeCalls(ctx context.Context) {
 		default:
 			return
 		}
-		if held || len(c.unanswered) > 0 {
+		held = held || len(c.unanswered) > 0
+		if held && (c.lastPollOK || time.Since(start) >= sendTurn) {
 			return
 		}
 	}
