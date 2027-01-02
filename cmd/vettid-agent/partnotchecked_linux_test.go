@@ -141,3 +141,21 @@ func TestPartTextsShownWhenTheHoldIsLifted(t *testing.T) {
 	}
 	lr.mu.Unlock()
 }
+
+// An admin result takes the not-checked text away, as a clear does: the
+// newest answer is the member's to read.
+func TestPartTextsGoWithAnAdminResult(t *testing.T) {
+	lr := newAdminRuns()
+	lr.applyAdmin(adminMsgGen(1, runhelper.AdminNotChecked, runhelper.CodePartView, runhelper.CodePartStill))
+	lr.mu.Lock()
+	if lr.partWhat == "" || !lr.partStill {
+		t.Fatalf("not kept: %q %v", lr.partWhat, lr.partStill)
+	}
+	lr.mu.Unlock()
+	lr.applyAdmin(adminMsgGen(2, runhelper.AdminAdmin, "sudo_nopasswd"))
+	lr.mu.Lock()
+	defer lr.mu.Unlock()
+	if lr.partWhat != "" || lr.partStill {
+		t.Errorf("after an admin result: %q %v", lr.partWhat, lr.partStill)
+	}
+}
