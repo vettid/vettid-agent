@@ -6,7 +6,7 @@ package main
 // (AGENT-LINUX-CHECKER §3.1, §3.5, §3.6): a valid request with the immutable
 // attribute stays in req/, and the path unit that watches the folder would
 // start the pass again the moment it ended. The shared policy check's service
-// as install writes it, with the test binary as the program and a wait of 3
+// as install writes it, with the test binary as the program and a wait of 12
 // seconds (the product's is a minute), started by a path unit of the same
 // text under test names. The pass must wait, name the entry in the pairing's
 // part, and leave the units working once the entry is gone. The entry's
@@ -56,7 +56,7 @@ func TestRootServicePolicyCheckStuckRequestDoesNotLoop(t *testing.T) {
 	var lines []string
 	for _, l := range strings.Split(install.PolicyCheckServiceText(), "\n") {
 		if strings.HasPrefix(l, "ExecStart=") {
-			lines = append(lines, "ExecStart="+e.bin+" policycheck", "Environment=VETTID_TEST_STUCK_WAIT=3s")
+			lines = append(lines, "ExecStart="+e.bin+" policycheck", "Environment=VETTID_TEST_STUCK_WAIT=12s")
 			continue
 		}
 		lines = append(lines, l)
@@ -98,14 +98,13 @@ func TestRootServicePolicyCheckStuckRequestDoesNotLoop(t *testing.T) {
 	}
 
 	// 10 seconds with the entry stuck: a pass lasts a few seconds (two looks
-	// at the packages, 3 seconds apart) and then waits 3, so it starts again
-	// now and then, not at once: a loop would be hundreds
+	// at the packages, 3 seconds apart) and then waits 12, so there is one
+	// start; without the wait there would be one every few seconds
 	time.Sleep(10 * time.Second)
-	n := starts()
-	t.Logf("starts in 10 seconds with the entry stuck: %d", n)
-	if n > 6 {
-		t.Errorf("%d starts in 10 seconds with a wait of 3", n)
+	if n := starts(); n != 1 {
+		t.Errorf("%d starts in 10 seconds with the entry stuck, want 1", n)
 	}
+	// the next one comes after the wait, one of about 16 seconds in all
 	waitFor(t, "a second start, after the wait", 30*time.Second, func() bool { return starts() >= 2 })
 	if got := show(path, "ActiveState"); got != "active" {
 		t.Errorf("the path unit is %s (%s)", got, show(path, "Result"))
@@ -136,7 +135,7 @@ func TestRootServicePolicyCheckStuckRequestDoesNotLoop(t *testing.T) {
 	if err := os.Remove(entry); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the pass to end", 15*time.Second, func() bool { return show(svc, "ActiveState") == "inactive" })
+	waitFor(t, "the pass to end", 30*time.Second, func() bool { return show(svc, "ActiveState") == "inactive" })
 	after := starts()
 	time.Sleep(5 * time.Second)
 	if starts() != after {
