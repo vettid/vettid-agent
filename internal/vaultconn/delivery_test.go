@@ -796,15 +796,10 @@ func TestRoundHeldCallEndsBeforeTheRelaysWait(t *testing.T) {
 	o := e.open(nil)
 	stop := o.run()
 	defer stop()
-	// The client's own deposits at start go first: device.features after
-	// the pairing and again after its hs.confirm, once the vault's first
-	// message came. test.req is then the deposit the revoked token
-	// refuses first; otherwise the hook's 429 could come before it, and it
-	// would meet the relay's wait instead of the open round.
-	eventually(t, "vault.status and both device.features at start", func() bool {
-		r := e.v.Received()
-		return count(r, "vault.status") >= 1 && count(r, "device.features") >= 2
-	})
+	// test.req is the deposit the revoked token refuses first; otherwise
+	// the hook's 429 could come before it, and it would meet the relay's
+	// wait instead of the open round.
+	startDeposits(t, e)
 	var once sync.Once
 	e.v.SetOnRevoked(func() {
 		once.Do(func() {

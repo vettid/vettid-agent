@@ -26,6 +26,21 @@ func heldCall(c *Conn, ctx context.Context, id string, failedAt time.Time, err e
 	return cl
 }
 
+// startDeposits waits for the deposits a connector makes at its start,
+// so that the next deposit is the test's own: vault.status, and the
+// pairing's device.features deposited again (the same inner id). The
+// pairing deposits it, but its removal from the client's outbox is saved
+// only with the next save, so the connector's first Poll deposits it
+// again. A test that uses this ends at its 10 s if the client stops
+// sending that copy again.
+func startDeposits(t *testing.T, e *env) {
+	t.Helper()
+	eventually(t, "vault.status and the pairing's device.features again at start", func() bool {
+		r := e.v.Received()
+		return count(r, "vault.status") >= 1 && count(r, "device.features") >= 2
+	})
+}
+
 func bareConn() *Conn {
 	return &Conn{o: Options{Now: time.Now}, log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), pending: map[string]*call{}}
 }
@@ -94,10 +109,7 @@ func TestHeldCallEndsWithTheReasonToStop(t *testing.T) {
 	ctx, stopRun := context.WithCancel(context.Background())
 	defer stopRun()
 	go func() { runErr <- o.conn.Run(ctx) }()
-	eventually(t, "vault.status and both device.features at start", func() bool {
-		r := e.v.Received()
-		return count(r, "vault.status") >= 1 && count(r, "device.features") >= 2
-	})
+	startDeposits(t, e)
 	e.v.SetLoseAnswers(1, "test.req", func() {
 		// Refused at once, so the send fails now; the unlink waits in the
 		// mailbox for the next Poll.
@@ -127,10 +139,7 @@ func TestOneQueuedCallPerTurnWhileHeld(t *testing.T) {
 	o := e.open(nil)
 	stop := o.run()
 	defer stop()
-	eventually(t, "vault.status and both device.features at start", func() bool {
-		r := e.v.Received()
-		return count(r, "vault.status") >= 1 && count(r, "device.features") >= 2
-	})
+	startDeposits(t, e)
 	held := make(chan struct{})
 	e.v.SetLoseAnswers(1, "test.held", func() {
 		e.v.SetDepositError(&pairtest.RelayError{Status: http.StatusForbidden, Code: "forbidden"})
@@ -139,7 +148,11 @@ func TestOneQueuedCallPerTurnWhileHeld(t *testing.T) {
 	hctx, hcancel := context.WithCancel(context.Background())
 	defer hcancel()
 	go func() { _, _ = o.conn.Request(hctx, "test.held", json.RawMessage(`{}`)) }()
-	<-held
+	select {
+	case <-held:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the held call's deposit never came")
+	}
 	// The refusal ends the held call's send; the queued ones then go.
 	eventually(t, "the held send refused", func() bool { return e.v.DepositsRefused() >= 1 })
 	e.v.SetDepositError(nil)
