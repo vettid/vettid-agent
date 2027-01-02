@@ -56,7 +56,7 @@ func TestRootSubgidScanWithRealGetent(t *testing.T) {
 
 	scan := func() (AdminScan, *SubgidScanner) {
 		sc := NewSubgidScanner(uid)
-		now := bootNow()
+		now := testBootNow()
 		a, err1 := FileSum(SubgidPath, now, int64(time.Second))
 		b, err2 := FileSum(NsswitchPath, now, int64(time.Second))
 		if err1 != nil || err2 != nil {
@@ -108,8 +108,8 @@ func TestRootSubgidScanWithRealGetent(t *testing.T) {
 	os.WriteFile(SubgidPath, append(append([]byte{}, strippedOf(orig, "vtgsub")...), line...), 0o644)
 	sc2 := NewSubgidScanner(uid)
 	sc2.Getent = RunGetent("/usr/bin/getent-vettid-missing")
-	a, _ := FileSum(SubgidPath, bootNow(), int64(time.Second))
-	b, _ := FileSum(NsswitchPath, bootNow(), int64(time.Second))
+	a, _ := FileSum(SubgidPath, testBootNow(), int64(time.Second))
+	b, _ := FileSum(NsswitchPath, testBootNow(), int64(time.Second))
 	if got := sc2.Verdict(context.Background(), a, b); got != UndecidedScan(ScanReasonNoGetent) {
 		t.Errorf("no getent: %+v", got)
 	}

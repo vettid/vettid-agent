@@ -6,7 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,27 +14,28 @@ import (
 
 // The policy part with the subgid scan: the verdict is the part's "subgid_scan"
 // under the digests it was made with, and its codes join the not-checked ones.
-func TestUnbuiltPolicyScanVerdicts(t *testing.T) {
+func TestPolicyBaseScanVerdicts(t *testing.T) {
 	setup := func(t *testing.T, subgid string) (*scanFx, func() AdminPolicy) {
 		fx := newScanFx(t, subgid)
 		polk := filepath.Join(fx.dir, "polk")
 		os.MkdirAll(filepath.Join(polk, "etc/polkit-1/rules.d"), 0o755)
 		in := InputsUnder(polk)
+		in.Root = fx.sc.GroupsRoot // the sources the scan reads
 		return fx, func() AdminPolicy {
-			return UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)(context.Background())
+			return PolicyBaseScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)(context.Background())
 		}
 	}
 	t.Run("clean", func(t *testing.T) {
 		fx, run := setup(t, "alice:100:5\n")
 		p := run()
-		if p.Scan != (AdminScan{Verdict: ScanClean, Ranges: "100:5"}) || !reflect.DeepEqual(p.NotChecked, []string{CodePolicyCheck}) || p.Result != ResultNotChecked {
+		if p.Scan != (AdminScan{Verdict: ScanClean, Ranges: "100:5"}) || len(p.NotChecked) != 0 || p.Result != ResultNotChecked { // open: Apply decides
 			t.Fatalf("%+v", p)
 		}
 		a, b := fx.digests()
 		if p.Subgid != a || p.Nsswitch != b {
 			t.Fatal("the digests are not those the scan was made under")
 		}
-		if _, err := (AdminFile{V: 1, Made: 1, Result: ResultNotChecked, Policy: p, Parts: unbuiltParts()}).Marshal(); err != nil {
+		if _, err := (AdminFile{V: 1, Made: 1, Result: ResultNotChecked, Policy: decideClear(p), Parts: unbuiltParts()}).Marshal(); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -42,7 +43,7 @@ func TestUnbuiltPolicyScanVerdicts(t *testing.T) {
 		fx, run := setup(t, "alice:100:5\n")
 		fx.resolved[103] = "Dom-Users"
 		p := run()
-		if p.Scan.Verdict != ScanOverlap || !slicesHas(p.NotChecked, "subgid_overlap:dom-users") || !slicesHas(p.NotChecked, CodePolicyCheck) {
+		if p.Scan.Verdict != ScanOverlap || !slicesHas(p.NotChecked, "subgid_overlap:dom-users") {
 			t.Fatalf("%+v", p)
 		}
 		if _, err := (AdminFile{V: 1, Made: 1, Result: ResultNotChecked, Policy: p, Parts: unbuiltParts()}).Marshal(); err != nil {
@@ -83,8 +84,8 @@ func TestUnbuiltPolicyScanVerdicts(t *testing.T) {
 	t.Run("no scanner", func(t *testing.T) {
 		fx := newScanFx(t, "alice:100:5\n")
 		in := InputsUnder(filepath.Join(fx.dir, "polk"))
-		p := UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, nil)(context.Background())
-		if p.Scan != UndecidedScan(ScanReasonUnset) || !reflect.DeepEqual(p.NotChecked, []string{CodePolicyCheck}) {
+		p := PolicyBaseScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, nil)(context.Background())
+		if p.Scan != UndecidedScan(ScanReasonUnset) || len(p.NotChecked) != 0 {
 			t.Fatalf("%+v", p)
 		}
 	})
@@ -105,7 +106,8 @@ func TestRecordPolicyScansOnce(t *testing.T) {
 	fx := newScanFx(t, "alice:100:5\n")
 	fx.resolved[101] = "grp"
 	in := InputsUnder(filepath.Join(fx.dir, "polk"))
-	check := UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)
+	in.Root = fx.sc.GroupsRoot
+	check := PolicyBaseScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)
 	if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +127,8 @@ func TestRecordPolicyScanFileChangesBetweenChecks(t *testing.T) {
 	e := newAdminEnv(t)
 	fx := newScanFx(t, "alice:100:5\n")
 	in := InputsUnder(filepath.Join(fx.dir, "polk"))
-	check := UnbuiltPolicyScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)
+	in.Root = fx.sc.GroupsRoot
+	check := PolicyBaseScan(in, fx.sc.Subgid, fx.sc.Nsswitch, &fileSource{}, fx.sc)
 	e.w.Wait = func(context.Context, time.Duration) error {
 		fx.write("subgid", "alice:100:5\nalice:900:5\n")
 		return nil
@@ -222,5 +225,58 @@ func TestRecordPolicyReplacesAnOlderFile(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("logged %d times: %v", n, e.events)
+	}
+}
+
+// An admin.json from before "build" is refused once too: logged, replaced.
+func TestRecordPolicyReplacesAFileWithoutABuild(t *testing.T) {
+	e := newAdminEnv(t)
+	e.w.Logf = e.log
+	f := sampleAdmin()
+	b := mustMarshal(t, f)
+	old := strings.Replace(string(b), `"build":"`+f.Policy.Build+`",`, ``, 1)
+	if old == string(b) || strings.Contains(old, `"build"`) {
+		t.Fatalf("no change: %q", f.Policy.Build)
+	}
+	if _, err := ParseAdmin([]byte(old)); err == nil {
+		t.Fatal("a file without the build field is read")
+	}
+	if err := os.WriteFile(e.path(), []byte(old), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(e.path(), AdminMode)
+	check, _ := checks(clearPolicy(hexD), clearPolicy(hexD))
+	if _, err := e.w.RecordPolicy(context.Background(), check); err != nil {
+		t.Fatal(err)
+	}
+	got := e.read()
+	if got.Policy.Build != testBuild || got.Parts.Sudo.Result != ResultNotChecked {
+		t.Fatalf("%+v", got)
+	}
+	n := 0
+	for _, ev := range e.events {
+		if ev == LogFileFormat {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("the refusal was logged %d times", n)
+	}
+}
+
+// The build of the two rounds is compared: a build that changed between them
+// is a change (external:policy_changed), not a clear.
+func TestAgreePolicyComparesTheBuild(t *testing.T) {
+	a, b := clearPolicy(hexD), clearPolicy(hexD)
+	b.Build = "test-build/1"
+	if agree(a, b) {
+		t.Fatal("two builds agreed")
+	}
+	g, ok := AgreePolicy(ran(a), ran(b))
+	if ok || g.Policy().Result != ResultNotChecked || !slices.Equal(g.Policy().NotChecked, []string{CodePolicyChanged}) {
+		t.Fatalf("%v %+v", ok, g.Policy())
+	}
+	if c := clearPolicy(hexD); !agree(a, c) {
+		t.Fatal("the same build did not agree")
 	}
 }

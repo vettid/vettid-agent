@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // The files of dpkg's database.
@@ -65,6 +67,7 @@ type Dpkg struct {
 	Poll     time.Duration
 	Now      func() (int64, error)                            // CLOCK_BOOTTIME ns (tests replace it)
 	Sleep    func(ctx context.Context, d time.Duration) error // sleeps (tests replace it)
+	loopHook func(loop, name string)                          // called in each loop of Lookup after its context check (tests)
 }
 
 // NewDpkg is the production dpkg backend.
@@ -96,35 +99,45 @@ func (d *Dpkg) WaitLock(ctx context.Context) error {
 	if err != nil {
 		return clockErr(err)
 	}
+	limit := lockLimit(ctx, d.LockWait)
+	defer func() { // the pass's one wait for the lock is spent as it is waited
+		if now, err := d.Now(); err == nil {
+			lockCharge(ctx, time.Duration(now-start))
+		}
+	}()
 	for {
 		held, err := d.lockHeld()
 		if err != nil {
-			return err
+			return ctxOr(ctx, err)
 		}
-		if !held {
+		if held == "" {
 			return nil
 		}
 		now, err := d.Now()
 		if err != nil {
 			return clockErr(err)
 		}
-		if now-start >= int64(d.LockWait) {
-			return ErrPkgLocked
+		if now-start >= int64(limit) {
+			return &PkgLockedError{File: held}
 		}
-		if err := d.Sleep(ctx, d.Poll); err != nil {
+		if err := d.Sleep(ctx, min(d.Poll, time.Duration(int64(limit)-(now-start)))); err != nil {
 			return err
 		}
 	}
 }
 
-func (d *Dpkg) lockHeld() (bool, error) {
+// lockHeld is the absolute path of the lock that is held, "" if none is.
+func (d *Dpkg) lockHeld() (string, error) {
 	for _, n := range dpkgLockNames {
 		held, err := d.lockHeldOn(n)
-		if held || err != nil {
-			return held, err
+		if held {
+			return path.Join("/", path.Join(dpkgDirRel...), n), nil
+		}
+		if err != nil {
+			return "", err
 		}
 	}
-	return false, nil
+	return "", nil
 }
 
 // LockFree probes the locks once: nil when neither is held, ErrPkgLocked
@@ -134,8 +147,8 @@ func (d *Dpkg) LockFree() error {
 	if err != nil {
 		return err
 	}
-	if held {
-		return ErrPkgLocked
+	if held != "" {
+		return &PkgLockedError{File: held}
 	}
 	return nil
 }
@@ -173,7 +186,15 @@ func (d *Dpkg) lockHeldOn(name string) (bool, error) {
 
 // Lookup reads every package's .list for the paths asked, and the .md5sums
 // of the packages that list one.
-func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
+func (d *Dpkg) Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
+	m, err := d.lookupDB(ctx, paths)
+	if cerr := ctx.Err(); cerr != nil { // a canceled ctx is the answer
+		return nil, cerr
+	}
+	return m, err
+}
+
+func (d *Dpkg) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
 	info, err := d.chain(dpkgInfoRel).Open()
 	if err != nil {
 		if chainAbsent(err) {
@@ -194,6 +215,7 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 		return nil, errUnread
 	}
 	f := os.NewFile(uintptr(dup), "")
+	readlog.DirAt(info)
 	names, err := f.Readdirnames(maxDpkgInfo + 1)
 	f.Close()
 	if err != nil || len(names) > maxDpkgInfo {
@@ -207,11 +229,17 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 	owners := map[string][]string{}
 	folder := map[string]bool{}
 	for _, n := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if d.loopHook != nil {
+			d.loopHook("list", n)
+		}
 		pkg, ok := strings.CutSuffix(n, ".list")
 		if !ok {
 			continue
 		}
-		b, err := ReadOwnedFileAt(info, n, maxDpkgList, d.Owner, -1, 0o644)
+		b, err := readRecordAt(info, n, maxDpkgList, d.Owner, -1, 0o644)
 		if err != nil {
 			return nil, errUnread
 		}
@@ -267,6 +295,12 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 		return m, nil
 	}
 	for p, pk := range owners {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if d.loopHook != nil {
+			d.loopHook("owner", p)
+		}
 		e := PkgEntry{Owners: pk, Size: -1, Folder: folder[p]}
 		for _, o := range pk {
 			if st := stateOf(status, o); st != "" && e.State == "" {
@@ -276,6 +310,12 @@ func (d *Dpkg) Lookup(paths []string) (map[string]PkgEntry, error) {
 		var first string
 		same := true
 		for i, o := range pk {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if d.loopHook != nil {
+				d.loopHook("sums", o)
+			}
 			m, err := sumsOf(o)
 			if err != nil {
 				if e.State == "" {
@@ -346,6 +386,7 @@ func (d *Dpkg) quiet() error {
 		return errUnread
 	}
 	defer unix.Close(dfd)
+	readlog.DirAtName(dfd, "updates") // noted before it is opened: an absent one that appears is a change
 	ufd, err := unix.Openat(dfd, "updates", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -392,7 +433,7 @@ func (d *Dpkg) readDiversions() (map[string]bool, error) {
 		return nil, errUnread
 	}
 	defer unix.Close(dfd)
-	b, err := ReadOwnedFileAt(dfd, "diversions", maxDpkgSums, d.Owner, -1, 0o644)
+	b, err := readRecordAt(dfd, "diversions", maxDpkgSums, d.Owner, -1, 0o644)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, nil
@@ -430,7 +471,7 @@ const ambiguousSum = "!"
 // with different sums has none for that path (ambiguousSum); a line that is not in the
 // format makes the file unreadable.
 func (d *Dpkg) readSums(info int, pkg string) (map[string]string, error) {
-	b, err := ReadOwnedFileAt(info, pkg+".md5sums", maxDpkgSums, d.Owner, -1, 0o644)
+	b, err := readRecordAt(info, pkg+".md5sums", maxDpkgSums, d.Owner, -1, 0o644)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, nil // no md5sums file at all: nil
@@ -569,7 +610,7 @@ func (d *Dpkg) readStatus() (map[string][]dpkgStatus, error) {
 		return nil, errUnread
 	}
 	defer unix.Close(dfd)
-	b, err := ReadOwnedFileAt(dfd, "status", maxDpkgStatus, d.Owner, -1, 0o644)
+	b, err := readRecordAt(dfd, "status", maxDpkgStatus, d.Owner, -1, 0o644)
 	if err != nil {
 		return nil, errUnread
 	}

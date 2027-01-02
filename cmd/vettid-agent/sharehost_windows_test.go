@@ -283,6 +283,9 @@ func TestHostShareSlowHold(t *testing.T) {
 	th := shareHost(t)
 	th.h.ShareHoldRuns = func() (func(), error) {
 		time.Sleep(3 * requestWait)
+		// Only the deadline set again after the hold is under test: the
+		// steps after it get the normal wait, however slow the runner.
+		requestWait = old
 		return func() {}, nil
 	}
 	c, p, text, _ := startShare(t, th, channel.ShareRequest{Folder: `C:\Projects\app`})
@@ -323,6 +326,9 @@ func TestHostShareSlowHoldRefused(t *testing.T) {
 	th := shareHost(t)
 	th.h.ShareHoldRuns = func() (func(), error) {
 		time.Sleep(3 * requestWait)
+		// Only the deadline set again after the hold is under test: the
+		// steps after it get the normal wait, however slow the runner.
+		requestWait = old
 		return nil, &runBusyError{live: true}
 	}
 	_, p, text, code := startShare(t, th, channel.ShareRequest{Folder: `C:\Projects\app`})

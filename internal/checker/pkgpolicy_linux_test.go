@@ -4,6 +4,7 @@ package checker
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -37,7 +38,7 @@ func TestPolicyHasYes(t *testing.T) {
 }
 
 func stubBase(context.Context) AdminPolicy {
-	return AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}}, D: strings.Repeat("a", 64), M: strings.Repeat("d", 64), Subgid: strings.Repeat("b", 64), Nsswitch: strings.Repeat("c", 64)}
+	return AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked}, Rules: AdminRules{Verdict: RulesNone}, Scan: AdminScan{Verdict: ScanClean}, Build: testBuild, D: strings.Repeat("a", 64), M: strings.Repeat("d", 64), Subgid: strings.Repeat("b", 64), Nsswitch: strings.Repeat("c", 64), GroupSrc: strings.Repeat("e", 64)}
 }
 
 const actionsDir = "/usr/share/polkit-1/actions"
@@ -69,11 +70,15 @@ func TestPackagePolicy(t *testing.T) {
 		t.Errorf("reported %q", got)
 	}
 	var paths []string
-	for _, r := range p.Files {
+	for _, r := range presentRecords(p.Files) {
 		paths = append(paths, r.Path)
 	}
 	if got := strings.Join(paths, " "); got != "/usr/libexec/gsd-backlight-helper "+actionsDir+"/ok.policy" {
 		t.Errorf("files %q", got)
+	}
+	// the helpers that are not there are recorded absent, and only they
+	if got, want := absentPaths(p.Files), missingHelpers(t, f); !slices.Equal(got, want) {
+		t.Errorf("absent %q, want %q", got, want)
 	}
 	// What the part holds is in the format.
 	af := AdminFile{V: 1, Result: ResultAdmin, Policy: p}
@@ -87,8 +92,8 @@ func TestPackagePolicyClean(t *testing.T) {
 	f := newFakeSys(t)
 	f.install("polkit", actionsDir+"/ok.policy", policyXML("ok.act", "no", "no", "yes"))
 	p := f.checker().PackagePolicy(stubBase, InputsUnder(""), HelperPrograms())(context.Background())
-	// Never clear: three parts of the policy check are not built.
-	if p.Result != ResultNotChecked || len(p.Admin) != 0 || len(p.Reported) != 0 || len(p.Files) != 1 || len(p.NotChecked) != 1 || p.NotChecked[0] != CodePolicyCheck {
+	// Everything is found as it should be: the part is clear (decideClear).
+	if p.Result != ResultClear || len(p.Admin) != 0 || len(p.Reported) != 0 || len(presentRecords(p.Files)) != 1 || len(p.NotChecked) != 0 {
 		t.Fatalf("%+v", p)
 	}
 }
@@ -122,7 +127,12 @@ func TestPackagePolicyLinkAndNoDigest(t *testing.T) {
 	f.own("polkit", actionsDir+"/y.policy", "", false)
 	p := f.checker().PackagePolicy(stubBase, InputsUnder(""), nil)(context.Background())
 	got := strings.Join(sortedUnique(p.NotChecked), " ")
-	if !strings.Contains(got, "pkg_no_digest:y.policy") || !strings.Contains(got, "pkg_no_digest:x.policy") || len(p.Admin) != 0 {
+	// x.policy leads out of the folders the path unit watches, so it is a
+	// code of its own, with the place in the detail.
+	if !strings.Contains(got, "pkg_no_digest:y.policy") || strings.Contains(got, "x.policy") || !slicesHas(p.NotChecked, CodePkgLinkOutside) || len(p.Admin) != 0 {
 		t.Fatalf("%v %v", p.NotChecked, p.Admin)
+	}
+	if p.Detail != "/usr/share/other/x.policy" {
+		t.Errorf("detail %q", p.Detail)
 	}
 }

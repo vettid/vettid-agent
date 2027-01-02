@@ -208,8 +208,9 @@ var (
 	// ErrBusy: the service has as many clients as it serves at once.
 	ErrBusy = errors.New("the connector service has too many connections open; try again when one has closed")
 	// ErrAccessDenied: the channel's access list refused this account at
-	// open: another user of the computer, or an administrator whose token
-	// is not elevated (ErrNotAllowed is the service refusing an operation).
+	// open, or on Windows the pairing's configuration file's did: another
+	// user of the computer, or an administrator whose token is not
+	// elevated (ErrNotAllowed is the service refusing an operation).
 	ErrAccessDenied = errors.New("this account can't open the connector's channel")
 	// ErrMemberIsAdmin: the member's token holds Administrators, so the
 	// service gives it no tools.

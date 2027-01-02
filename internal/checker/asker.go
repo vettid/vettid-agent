@@ -11,11 +11,12 @@ type Answer struct {
 	Reasons    []string
 	NotChecked []string
 	Polkit     string
-	// Detail names the process a held-groups code is about (its pid and
-	// program), for the member's text. The scan gives it for groups_differ
-	// and groups_proc (where a process is the cause); it is written and
-	// logged for both, and the helper keeps it only for groups_differ.
-	// Always made by SafeDetail; empty for every other answer.
+	// Detail names what a code is about, for the member's text: the process
+	// of a held-groups code (its pid and program; the scan gives it for
+	// groups_differ and groups_proc, written and logged for both) or the
+	// rules file and line of rule_reaches_process (ReachDetail). The helper
+	// keeps it only for groups_differ and rule_reaches_process. Always made
+	// by SafeDetail; empty for every other answer.
 	Detail string
 	// ManagerPID and ManagerStart are the user manager the scan read, when
 	// it read one (see Result).
@@ -31,6 +32,15 @@ type Answer struct {
 // is answered not checked by the pass whatever it says.
 type Asker interface {
 	Ask(ctx context.Context, uid uint32) Answer
+}
+
+// KindAsker is an Asker that can ask one polkit question for each kind of
+// subject instead of each subject (AGENT-LINUX-RUNTIME §11.4 "One polkit
+// question for each kind of subject"). The pass says whether that is
+// allowed: only when its scan of polkit's rules found no rule that can
+// reach the process (point 3). An asker that is not one is asked by Ask.
+type KindAsker interface {
+	AskKinds(ctx context.Context, uid uint32, byKind bool) Answer
 }
 
 // NoBusAsker answers "not checked" with one fixed code, as part C1 did: no

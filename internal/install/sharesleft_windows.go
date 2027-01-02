@@ -26,7 +26,8 @@ const sharesLeftName = "shares.left"
 
 // sharesLeft is that file's content.
 type sharesLeft struct {
-	// Runners are the run accounts' SIDs, slot 1 then slot 2.
+	// Runners are the run accounts' SIDs, slot 1 then slot 2; one may be
+	// "", a SID not known, whose entries are left as they are.
 	Runners []string `json:"runners"`
 	// Member is the member's SID.
 	Member string `json:"member"`
@@ -118,7 +119,13 @@ func parseSharesLeft(path string, b []byte) (*sharesLeft, error) {
 		return nil, fmt.Errorf("%s is not of its form: %w", path, errBadList)
 	}
 	var seen []*windows.SID
-	for _, s := range append(append([]string{}, l.Runners...), l.Member) {
+	if l.Runners[0] == "" && l.Runners[1] == "" {
+		return nil, fmt.Errorf("%s is not of its form: %w", path, errBadList)
+	}
+	for i, s := range append(append([]string{}, l.Runners...), l.Member) {
+		if s == "" && i < runner.Slots {
+			continue
+		}
 		sid, err := windows.StringToSid(s)
 		if err != nil {
 			return nil, fmt.Errorf("%s is not of its form: %w", path, errBadList)

@@ -474,15 +474,19 @@ func TestJudgeVarlinkRefusesAPartialWalk(t *testing.T) {
 // judged and kept.
 func TestJudgeVarlinkRefusesANameThatIsNotUTF8(t *testing.T) {
 	dir := t.TempDir()
-	fakeVarlink(t, filepath.Join(dir, "café"), infoGood)
+	rd := filepath.Join(dir, "resolve")
+	if err := os.Mkdir(rd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeVarlink(t, filepath.Join(rd, "café"), infoGood)
 	f, err := JudgeVarlink(dir, nil, time.Second)
 	if err != nil {
 		t.Fatalf("a UTF-8 name: %+v %v", f, err)
 	}
-	if len(f.Kept) != 1 || f.Kept[0].Path != filepath.Join(dir, "café") || len(f.Hidden) != 0 {
+	if len(f.Kept) != 1 || f.Kept[0].Path != filepath.Join(rd, "café") || len(f.Hidden) != 0 {
 		t.Fatalf("a UTF-8 name was not judged and kept: %+v", f)
 	}
-	fakeVarlink(t, filepath.Join(dir, "bad\xff"), infoGood)
+	fakeVarlink(t, filepath.Join(rd, "bad\xff"), infoGood)
 	f, err = JudgeVarlink(dir, nil, time.Second)
 	if err == nil {
 		t.Fatalf("a name that is not UTF-8 gave a list: %+v", f)
@@ -499,15 +503,19 @@ func TestJudgeVarlinkRefusesANameThatIsNotUTF8(t *testing.T) {
 // interfaces).
 func TestJudgeVarlinkHidesAnswerWithoutTheServiceInterface(t *testing.T) {
 	dir := t.TempDir()
-	fakeVarlink(t, filepath.Join(dir, "a-none"), `{"parameters":{"interfaces":[]}}`)
-	fakeVarlink(t, filepath.Join(dir, "b-allowed-only"), `{"parameters":{"interfaces":["io.systemd","io.systemd.Resolve"]}}`)
-	fakeVarlink(t, filepath.Join(dir, "c-null"), `{"parameters":{"interfaces":null}}`)
-	fakeVarlink(t, filepath.Join(dir, "d-good"), infoGood)
+	rd := filepath.Join(dir, "resolve")
+	if err := os.Mkdir(rd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeVarlink(t, filepath.Join(rd, "a-none"), `{"parameters":{"interfaces":[]}}`)
+	fakeVarlink(t, filepath.Join(rd, "b-allowed-only"), `{"parameters":{"interfaces":["io.systemd","io.systemd.Resolve"]}}`)
+	fakeVarlink(t, filepath.Join(rd, "c-null"), `{"parameters":{"interfaces":null}}`)
+	fakeVarlink(t, filepath.Join(rd, "d-good"), infoGood)
 	f, err := JudgeVarlink(dir, nil, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(f.Kept) != 1 || f.Kept[0].Path != filepath.Join(dir, "d-good") || len(f.Hidden) != 3 {
+	if len(f.Kept) != 1 || f.Kept[0].Path != filepath.Join(rd, "d-good") || len(f.Hidden) != 3 {
 		t.Fatalf("%+v", f)
 	}
 	for _, h := range f.Hidden {
@@ -520,5 +528,33 @@ func TestJudgeVarlinkHidesAnswerWithoutTheServiceInterface(t *testing.T) {
 		if !slices.Contains(k.Interfaces, "org.varlink.service") {
 			t.Errorf("kept without it: %+v", k)
 		}
+	}
+}
+
+// What the unit's tmpfs over /run/systemd covers is not there for the helper,
+// so a socket outside the folders the unit shows is on no list, whatever it
+// serves (the journal's own Varlink socket among them: only its three plain
+// sockets are bound back); one under the resolver's folder is judged as before.
+func TestJudgeVarlinkLeavesWhatTheTmpfsCovers(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"userdb", "resolve", "journal", "other"} {
+		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakeVarlink(t, filepath.Join(dir, "io.systemd.Manager"), infoBad)
+	fakeVarlink(t, filepath.Join(dir, "userdb", "io.systemd.DynamicUser"), infoBad)
+	fakeVarlink(t, filepath.Join(dir, "other", "x"), infoBad)
+	fakeVarlink(t, filepath.Join(dir, "userdb", "io.systemd.Multiplexer"), infoGood)
+	fakeVarlink(t, filepath.Join(dir, "resolve", "io.systemd.Resolve"), infoGood)
+	fakeVarlink(t, filepath.Join(dir, "resolve", "io.systemd.Resolve.Monitor"), infoBad)
+	fakeVarlink(t, filepath.Join(dir, "journal", "io.systemd.journal"), infoBad)
+	f, err := JudgeVarlink(dir, nil, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Kept) != 1 || f.Kept[0].Path != filepath.Join(dir, "resolve", "io.systemd.Resolve") ||
+		len(f.Hidden) != 1 || f.Hidden[0].Path != filepath.Join(dir, "resolve", "io.systemd.Resolve.Monitor") {
+		t.Errorf("%+v", f)
 	}
 }

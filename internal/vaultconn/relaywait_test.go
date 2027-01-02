@@ -137,8 +137,11 @@ func TestTheClientsOwnBackoffTakesNoCalls(t *testing.T) {
 // TestADepositRefusedWithRetryAfterIsARelayWait: a request whose deposit
 // the relay refuses 429 with a retry_after ends with a *RelayWait of that
 // wait (at most an hour); one refused without a retry_after ends with the
-// plain send error.
+// plain send error. A 503 may have been taken, so its call is held for
+// the vault's answer first (failedHold, shortened here), and its wait is
+// what is left of it then.
 func TestADepositRefusedWithRetryAfterIsARelayWait(t *testing.T) {
+	shortFailedHold(t, 200*time.Millisecond)
 	e := newPaired(t)
 	o := e.open(nil)
 	stop := o.run()
@@ -165,7 +168,7 @@ func TestADepositRefusedWithRetryAfterIsARelayWait(t *testing.T) {
 			t.Errorf("%+v: %v", c.re, err)
 		case c.want > 0 && !errors.As(err, &w):
 			t.Errorf("%+v: %v, want a *RelayWait", c.re, err)
-		case c.want > 0 && (w.Wait != c.want || w.Type != "leash.grant.list" || w.Until.Sub(start) < c.want-time.Second || w.Until.Sub(start) > c.want+time.Second):
+		case c.want > 0 && (w.Wait > c.want || w.Wait < c.want-2*time.Second || w.Type != "leash.grant.list" || w.Until.Sub(start) < c.want-time.Second || w.Until.Sub(start) > c.want+time.Second):
 			t.Errorf("%+v: %+v, want a wait of %v", c.re, w, c.want)
 		}
 	}

@@ -33,6 +33,8 @@ type fakeBus struct {
 	class       func(s Session, n int) (string, error)
 	userActive  bool
 	userErr     error
+	display     func(n int) (string, error) // the nth read (from 0) of the display session; nil: none
+	displayCall int
 	actions     map[string]admincheck.Action
 	actionsErr  error
 	check       func(s Subject, action string) (CheckReply, error)
@@ -44,6 +46,18 @@ type fakeBus struct {
 	closed      bool
 	leader      uint32
 	leaderErr   error
+
+	// by kind: a session's Seat and the user's State, read when keys are
+	// (SessionSeat: seats by id, else the seat the list gave; seatErr by
+	// id); userState(n) is the nth reading (from 0) of UserActive when set.
+	seats   map[string]string
+	seatErr map[string]error
+	// seatHook, when set, is called at each SessionSeat; an error it gives
+	// is the reply.
+	seatHook  func() error
+	seatCalls int
+	userState func(n int) (bool, error)
+	userCalls int
 }
 
 func (b *fakeBus) BackendVersion(context.Context) (string, error) {
@@ -83,7 +97,50 @@ func (b *fakeBus) SessionLeader(context.Context, Session) (uint32, error) {
 	}
 	return b.leader, nil
 }
-func (b *fakeBus) UserActive(context.Context, uint32) (bool, error) { return b.userActive, b.userErr }
+func (b *fakeBus) UserActive(context.Context, uint32) (bool, error) {
+	b.mu.Lock()
+	n := b.userCalls
+	b.userCalls++
+	b.mu.Unlock()
+	if b.userState != nil {
+		return b.userState(n)
+	}
+	return b.userActive, b.userErr
+}
+func (b *fakeBus) SessionSeat(_ context.Context, s Session) (string, error) {
+	b.mu.Lock()
+	b.seatCalls++
+	hook := b.seatHook
+	b.mu.Unlock()
+	if hook != nil {
+		if err := hook(); err != nil {
+			return "", err
+		}
+	}
+	if err := b.seatErr[s.ID]; err != nil {
+		return "", err
+	}
+	if seat, ok := b.seats[s.ID]; ok {
+		return seat, nil
+	}
+	l, _ := b.sessions(0)
+	for _, x := range l {
+		if x.ID == s.ID {
+			return x.Seat, nil
+		}
+	}
+	return "", ErrNoSuchSession
+}
+func (b *fakeBus) UserDisplay(context.Context, uint32) (string, error) {
+	b.mu.Lock()
+	n := b.displayCall
+	b.displayCall++
+	b.mu.Unlock()
+	if b.display == nil {
+		return "", nil
+	}
+	return b.display(n)
+}
 func (b *fakeBus) EnumerateActions(context.Context) (map[string]admincheck.Action, error) {
 	return b.actions, b.actionsErr
 }
@@ -125,6 +182,38 @@ type fakeHost struct {
 	waiterUp   *bool // nil: alive; else the waiter's answer to Alive
 	waiterMove *bool // nil: in the checker's cgroup; else true: moved out of it
 	readyAsked time.Duration
+
+	// the manager subject: the hop's process, its error, and the readings
+	hopProc    Proc
+	hopErr     error
+	hopRead    func(n int) (HopFacts, error) // the nth reading (from 0); nil: as meant
+	hopStarted int
+	hopReads   int
+	hopClosed  int
+	// hopErrLeaves: a start that fails returns what it left, for Close.
+	hopErrLeaves bool
+	hopBound     time.Duration
+	hopFds       []*os.File
+	// onHopClose runs when the hop is closed
+	onHopClose func()
+	// the manager's state: the nth reading (from 0); nil: active, main pid 700
+	mgrRead  func(n int) (ManagerState, error)
+	mgrReads int
+
+	// by kind: where a process's cgroup puts it. places and placeErr by pid
+	// say otherwise; by default a session's process is in that session's
+	// scope, the hop's process in the member's user slice, anything else
+	// nowhere. placeReads counts the readings of each pid.
+	places     map[int]Place
+	placeErr   map[int]error
+	placeReads map[int]int
+}
+
+const hopCgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/vettid-checker-wait-00.service"
+
+// goodHopFacts is a reading of the process as the hop named it.
+func goodHopFacts(p Proc) HopFacts {
+	return HopFacts{Start: p.Start, Cgroup: hopCgroup, Uids: true, Known: true}
 }
 
 func (h *fakeHost) ProcStartTicks(int) (uint64, error) { return h.ticks, h.ticksErr }
@@ -145,6 +234,29 @@ func (h *fakeHost) InSession(p Proc, _ uint32, id string) bool {
 	}
 	return true
 }
+func (h *fakeHost) SubjectPlace(p Proc) (Place, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.placeReads == nil {
+		h.placeReads = map[int]int{}
+	}
+	h.placeReads[p.PID]++
+	if err := h.placeErr[p.PID]; err != nil {
+		return Place{}, err
+	}
+	if pl, ok := h.places[p.PID]; ok {
+		return pl, nil
+	}
+	for id, q := range h.procs {
+		if q.PID == p.PID {
+			return Place{Session: id}, nil
+		}
+	}
+	if p.PID == h.hopProc.PID && p.PID != 0 {
+		return Place{UserSlice: true, UID: member}, nil
+	}
+	return Place{}, nil
+}
 func (h *fakeHost) OpenPidfd(p Proc) (*os.File, error) {
 	h.mu.Lock()
 	h.pidfdFor = append(h.pidfdFor, p.PID)
@@ -161,6 +273,62 @@ func (h *fakeHost) StartWaiter(_ uint32, ready time.Duration) (Waiter, error) {
 		return nil, h.waiterErr
 	}
 	return fakeWaiter{h.waiterProc, h.waiterUp, h.waiterMove}, nil
+}
+func (h *fakeHost) StartManagerHop(uid uint32, bound time.Duration) (*ManagerHop, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hopStarted++
+	h.hopBound = bound
+	if h.hopErr != nil {
+		if h.hopErrLeaves {
+			// the failed start leaves its units: a cleanup, no process
+			return &ManagerHop{Close: func() {
+				h.mu.Lock()
+				h.hopClosed++
+				on := h.onHopClose
+				h.mu.Unlock()
+				if on != nil {
+					on()
+				}
+			}}, h.hopErr
+		}
+		return nil, h.hopErr
+	}
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		return nil, err
+	}
+	h.hopFds = append(h.hopFds, f)
+	return &ManagerHop{Proc: h.hopProc, Pidfd: f, Cgroup: hopCgroup, Close: func() {
+		h.mu.Lock()
+		h.hopClosed++
+		on := h.onHopClose
+		h.mu.Unlock()
+		if on != nil {
+			on()
+		}
+		f.Close()
+	}}, nil
+}
+func (h *fakeHost) ManagerState(context.Context, uint32) (ManagerState, error) {
+	h.mu.Lock()
+	n := h.mgrReads
+	h.mgrReads++
+	h.mu.Unlock()
+	if h.mgrRead != nil {
+		return h.mgrRead(n)
+	}
+	return ManagerState{Loaded: true, Active: "active", MainPID: 700}, nil
+}
+func (h *fakeHost) ReadHop(*ManagerHop, uint32) (HopFacts, error) {
+	h.mu.Lock()
+	n := h.hopReads
+	h.hopReads++
+	h.mu.Unlock()
+	if h.hopRead != nil {
+		return h.hopRead(n)
+	}
+	return goodHopFacts(h.hopProc), nil
 }
 func (h *fakeHost) Conditions() (admincheck.Conditions, error) {
 	return h.conds, h.condsErr

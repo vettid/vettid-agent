@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/vettid/vettid-agent/internal/channel"
@@ -32,6 +33,9 @@ type Host struct {
 	// Run runs a command (systemctl or systemd-tmpfiles) and gives its
 	// error; nil runs the real one, found in a fixed list of folders.
 	Run func(name string, args ...string) error
+	// Out runs a command and gives its output; nil runs the real one where
+	// Run is nil, and gives no output where Run is a test's.
+	Out func(name string, args ...string) ([]byte, error)
 }
 
 func (h Host) path(p string) string { return filepath.Join(h.Root, p) }
@@ -54,6 +58,47 @@ func (h Host) run(name string, args ...string) error {
 		}
 	}
 	return fmt.Errorf("%s not found", name)
+}
+
+// output is the standard output of a command.
+func (h Host) output(name string, args ...string) ([]byte, error) {
+	if h.Out != nil {
+		return h.Out(name, args...)
+	}
+	if h.Run != nil {
+		return nil, nil
+	}
+	for _, d := range []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
+		p := filepath.Join(d, name)
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			c := exec.Command(p, args...)
+			c.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"}
+			out, err := c.Output()
+			if err != nil {
+				return nil, fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+			}
+			return out, nil
+		}
+	}
+	return nil, fmt.Errorf("%s not found", name)
+}
+
+// loadedWatchUnits are the instances of the watch template that systemd has
+// loaded, whether enabled or not, listed or not: an instance started by hand
+// is neither in a .wants folder nor in this build's list, and runs.
+func (h Host) loadedWatchUnits() ([]string, error) {
+	out, err := h.output("systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager", PolicyCheckWatchPrefix+"*")
+	if err != nil {
+		return nil, err
+	}
+	var units []string
+	for _, ln := range strings.Split(string(out), "\n") {
+		f := strings.Fields(ln)
+		if len(f) > 0 && strings.HasPrefix(f[0], PolicyCheckWatchPrefix) && strings.HasSuffix(f[0], ".path") {
+			units = append(units, f[0])
+		}
+	}
+	return units, nil
 }
 
 // writeFile writes a root-readable file through a temporary file and a
@@ -119,11 +164,14 @@ func (h Host) writeFile(dir, name, text string) (wasLink bool, err error) {
 // shared files: the tmpfiles.d files and the policy-check units (the same
 // text each time, so the first install adds them and the others leave them
 // as they are). It makes the /run folders with systemd-tmpfiles, and then
-// enables the request watches and the policy-check service and starts the
-// watches (§2: "install runs systemd-tmpfiles --create on its own file
-// once", and the folders exist before the path units start). The
-// policy-check service is enabled for its boot start, and not started
-// here. A failure leaves what was written; RemoveChecker takes it away.
+// enables the request watches, the instances of the policy-check watch
+// template and the timer, starts the watches (§2: "install runs
+// systemd-tmpfiles --create on its own file once", and the folders exist
+// before the path units start), takes away the single path unit of earlier
+// builds and any instance this build's list does not have, stops a pass of an
+// earlier build that is running, starts one pass of the policy-check service
+// without waiting for it, and then starts the timer. A failure leaves what was written;
+// RemoveChecker takes it away.
 //
 // A destination that is a link (an administrator's mask of a unit, a link
 // to /dev/null) is replaced by the file of the spec's text, and its path is
@@ -134,6 +182,10 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 	if !channel.ValidName(n) {
 		return nil, errors.New("not a valid pairing name")
 	}
+	watches, err := PolicyCheckWatchUnits()
+	if err != nil {
+		return nil, err
+	}
 	for _, f := range []struct{ dir, name, text string }{
 		{TmpfilesDir, CheckerSharedTmpfiles, CheckerSharedTmpfilesText()},
 		{TmpfilesDir, PolicyCheckTmpfiles, PolicyCheckTmpfilesText()},
@@ -141,8 +193,9 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 		{UnitDir, CheckerServiceUnit(n), CheckerServiceText(n)},
 		{UnitDir, CheckerPathUnit(n), CheckerPathText(n)},
 		{UnitDir, PolicyCheckServiceUnit, PolicyCheckServiceText()},
-		{UnitDir, PolicyCheckPathUnit, PolicyCheckWatchText()},
+		{UnitDir, PolicyCheckWatchTemplate, PolicyCheckWatchText()},
 		{UnitDir, PolicyCheckReqPathUnit, PolicyCheckReqPathText()},
+		{UnitDir, PolicyCheckTimerUnit, PolicyCheckTimerText()},
 	} {
 		link, err := h.writeFile(f.dir, f.name, f.text)
 		if link {
@@ -160,16 +213,170 @@ func AddChecker(h Host, n string) (replaced []string, err error) {
 	if err := h.run("systemctl", "daemon-reload"); err != nil {
 		return replaced, err
 	}
+	// A host that ran an earlier build has the service in multi-user.target.wants;
+	// the service is started by the timer and the paths, never enabled.
+	if err := h.disablePath(PolicyCheckServiceUnit, "multi-user.target"); err != nil {
+		return replaced, err
+	}
 	if err := h.run("systemctl", "enable", "--", CheckerPathUnit(n)); err != nil {
 		return replaced, err
 	}
-	if err := h.run("systemctl", "enable", "--", PolicyCheckServiceUnit, PolicyCheckPathUnit, PolicyCheckReqPathUnit); err != nil {
+	// The watches are enabled and started before the single unit of earlier
+	// builds goes (an upgrade), and the pass is started after it, so that no
+	// change falls between them (RUNTIME §2; CHECKER §3.6).
+	if err := h.run("systemctl", append([]string{"enable", "--", PolicyCheckTimerUnit, PolicyCheckReqPathUnit}, watches...)...); err != nil {
 		return replaced, err
 	}
 	if err := h.run("systemctl", "start", "--", CheckerPathUnit(n)); err != nil {
 		return replaced, err
 	}
-	return replaced, h.run("systemctl", "start", "--", PolicyCheckPathUnit, PolicyCheckReqPathUnit)
+	if err := h.run("systemctl", append([]string{"start", "--", PolicyCheckReqPathUnit}, watches...)...); err != nil {
+		return replaced, err
+	}
+	if err := h.removeLegacyWatch(); err != nil {
+		return replaced, err
+	}
+	// The instances of an earlier build's list that this build has not are
+	// taken away now that the new ones run (chosen; not in the spec).
+	if err := h.removeObsoleteWatches(watches); err != nil {
+		return replaced, err
+	}
+	// A pass of an earlier build that is still running is stopped first:
+	// starting a unit that is activating joins the old process, with the old
+	// binary and the old list (chosen; not in the spec). The pass is then
+	// started by install without waiting for it (CHECKER §3.6), and then the
+	// timer, which repeats it after 24 hours of running time.
+	if err := h.stopUnit(PolicyCheckServiceUnit); err != nil {
+		return replaced, err
+	}
+	if err := h.run("systemctl", "start", "--no-block", "--", PolicyCheckServiceUnit); err != nil {
+		return replaced, err
+	}
+	return replaced, h.run("systemctl", "start", "--", PolicyCheckTimerUnit)
+}
+
+// removeLegacyWatch stops and removes vettid-policycheck.path, the one path
+// unit of builds up to 0.1.20 (an upgrade's), whatever its state: stopped and
+// disabled, then its file removed, with a daemon-reload after. Nothing is done
+// where no such unit or link is there.
+func (h Host) removeLegacyWatch() error {
+	_, err := os.Lstat(filepath.Join(h.path(UnitDir), PolicyCheckPathUnit))
+	_, werr := os.Lstat(filepath.Join(h.path(UnitDir), "paths.target.wants", PolicyCheckPathUnit))
+	if errors.Is(err, fs.ErrNotExist) && errors.Is(werr, fs.ErrNotExist) {
+		return nil
+	}
+	if err := h.stopUnit(PolicyCheckPathUnit); err != nil {
+		return err
+	}
+	if err := h.disablePath(PolicyCheckPathUnit, "paths.target"); err != nil {
+		return err
+	}
+	if err := h.remove(UnitDir, PolicyCheckPathUnit); err != nil {
+		return err
+	}
+	return h.run("systemctl", "daemon-reload")
+}
+
+// removeObsoleteWatches stops and disables the enabled instances of the watch
+// template that are not in keep, this build's list.
+func (h Host) removeObsoleteWatches(keep []string) error {
+	on, err := h.watchUnitsOnDisk()
+	if err != nil {
+		return err
+	}
+	for _, u := range on {
+		if slices.Contains(keep, u) {
+			continue
+		}
+		if err := h.stopUnit(u); err != nil {
+			return err
+		}
+		if err := h.disablePath(u, "paths.target"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// watchUnitsOnDisk are the instances of the watch template that are enabled
+// (a link in paths.target.wants), whether or not this build's list has them:
+// an uninstall stops and disables those too.
+func (h Host) watchUnitsOnDisk() ([]string, error) {
+	ents, err := os.ReadDir(filepath.Join(h.path(UnitDir), "paths.target.wants"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range ents {
+		if n := e.Name(); strings.HasPrefix(n, PolicyCheckWatchPrefix) && strings.HasSuffix(n, ".path") {
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+// allWatchUnits is this build's instances and any other enabled ones.
+func (h Host) allWatchUnits() ([]string, error) {
+	units, err := PolicyCheckWatchUnits()
+	if err != nil {
+		return nil, err
+	}
+	more, err := h.watchUnitsOnDisk()
+	if err != nil {
+		return nil, err
+	}
+	loaded, err := h.loadedWatchUnits()
+	if err != nil {
+		return nil, err
+	}
+	for _, u := range append(more, loaded...) {
+		if !slices.Contains(units, u) {
+			units = append(units, u)
+		}
+	}
+	return units, nil
+}
+
+// policyWatchAll is every unit of the policy check's watching: each instance
+// of PolicyCheckWatchTemplate for this build's list, the request watch and the
+// timer. A name that can't be made is an error, and the others are still
+// returned, so that one lookup that fails does not silence the rest.
+func policyWatchAll() ([]string, error) {
+	units, err := PolicyCheckWatchUnits()
+	return append(units, PolicyCheckReqPathUnit, PolicyCheckTimerUnit), err
+}
+
+// PolicyWatchInactive names the watch units that are not active (see
+// policyWatchAll). The elevated status reports them (CHECKER §3.6). Where
+// the list of instances can't be made, the error comes with the units of the
+// others.
+func PolicyWatchInactive(h Host) ([]string, error) {
+	all, err := policyWatchAll()
+	var out []string
+	for _, u := range all {
+		if h.run("systemctl", "is-active", "--quiet", "--", u) != nil {
+			out = append(out, u)
+		}
+	}
+	return out, err
+}
+
+// PolicyWatchNotEnabled names the watch units that are not enabled (so that
+// they would not come up at boot, or with paths.target). A unit may be
+// active and not enabled, or enabled and not active; the elevated status
+// says each (chosen; not in the spec).
+func PolicyWatchNotEnabled(h Host) ([]string, error) {
+	all, err := policyWatchAll()
+	var out []string
+	for _, u := range all {
+		if h.run("systemctl", "is-enabled", "--quiet", "--", u) != nil {
+			out = append(out, u)
+		}
+	}
+	return out, err
 }
 
 // pairingsLeft says whether a pairing other than n has checker files: a
@@ -236,15 +443,39 @@ func (h Host) stopAndDisable(n string) error {
 // stopAndDisablePolicyCheck is the same for the shared policy-check units:
 // both path units, then the service, then the disabling of all three.
 func (h Host) stopAndDisablePolicyCheck() error {
-	for _, u := range []string{PolicyCheckReqPathUnit, PolicyCheckPathUnit, PolicyCheckServiceUnit} {
+	watches, err := h.allWatchUnits()
+	if err != nil {
+		return err
+	}
+	stop := append([]string{PolicyCheckTimerUnit, PolicyCheckReqPathUnit, PolicyCheckPathUnit}, watches...)
+	for _, u := range append(stop, PolicyCheckServiceUnit) {
 		if err := h.stopUnit(u); err != nil {
 			return err
 		}
 	}
+	// A pass that ended failed (systemd's kill at 720 seconds, or a program
+	// that could not start) leaves the unit "failed", which outlives its file;
+	// a unit that is not loaded has nothing to reset.
+	if err := h.run("systemctl", "reset-failed", "--", PolicyCheckServiceUnit); err != nil && !strings.Contains(err.Error(), "not loaded") {
+		return err
+	}
 	for _, u := range []struct{ name, wants string }{
-		{PolicyCheckReqPathUnit, "paths.target"}, {PolicyCheckPathUnit, "paths.target"}, {PolicyCheckServiceUnit, "multi-user.target"},
+		{PolicyCheckTimerUnit, "timers.target"}, {PolicyCheckReqPathUnit, "paths.target"}, {PolicyCheckPathUnit, "paths.target"},
+		{PolicyCheckServiceUnit, "multi-user.target"}, // an earlier build enabled the service
 	} {
 		if err := h.disablePath(u.name, u.wants); err != nil {
+			return err
+		}
+	}
+	// The instances: disabled by name while the template's file is still
+	// there, and any link left in paths.target.wants taken away by hand.
+	if _, err := os.Lstat(filepath.Join(h.path(UnitDir), PolicyCheckWatchTemplate)); err == nil {
+		if err := h.run("systemctl", append([]string{"disable", "--"}, watches...)...); err != nil {
+			return err
+		}
+	}
+	for _, u := range watches {
+		if err := h.remove(UnitDir+"/paths.target.wants", u); err != nil {
 			return err
 		}
 	}
@@ -291,17 +522,24 @@ func RemoveChecker(h Host, n string) error {
 	if err := os.RemoveAll(h.path(checker.Dir(n))); err != nil {
 		return err
 	}
+	// The pass's marker for this pairing goes with it (CHECKER §2): the
+	// shared state folder stays while another pairing is left.
+	if err := h.remove(PolicyCheckStateDir, checker.PendingPrefix+n); err != nil {
+		return err
+	}
 	if !others {
 		for _, f := range []struct{ dir, name string }{
-			{UnitDir, PolicyCheckReqPathUnit}, {UnitDir, PolicyCheckPathUnit}, {UnitDir, PolicyCheckServiceUnit},
+			{UnitDir, PolicyCheckTimerUnit}, {UnitDir, PolicyCheckReqPathUnit}, {UnitDir, PolicyCheckPathUnit}, {UnitDir, PolicyCheckWatchTemplate}, {UnitDir, PolicyCheckServiceUnit},
 			{TmpfilesDir, PolicyCheckTmpfiles}, {TmpfilesDir, CheckerSharedTmpfiles},
 		} {
 			if err := h.remove(f.dir, f.name); err != nil {
 				return err
 			}
 		}
-		if err := os.RemoveAll(h.path(PolicyCheckDir)); err != nil {
-			return err
+		for _, d := range []string{PolicyCheckDir, PolicyCheckStateDir} { // the record and markers go with the last pairing
+			if err := os.RemoveAll(h.path(d)); err != nil {
+				return err
+			}
 		}
 		// Only when empty: a folder of a pairing left with no files stays.
 		if ents, err := os.ReadDir(h.path(checker.BaseDir)); err == nil && len(ents) == 0 {

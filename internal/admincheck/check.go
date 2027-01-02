@@ -104,8 +104,9 @@ type External func(ctx context.Context) ExternalResult
 // ExternalResult is what External gives.
 type ExternalResult struct {
 	Admin, NotChecked, Reported []string
-	// Detail is the process a not-checked code is about (its pid and
-	// program), already made safe; only the held-groups code has one.
+	// Detail is what a not-checked code is about, already made safe: the
+	// process of the held-groups code (its pid and program) or the rules file
+	// and line of rule_reaches_process; no other code has one.
 	Detail string
 	// ManagerPID and ManagerStart are the user manager the checker read
 	// while it scanned the groups the member holds, from a result the helper
@@ -146,7 +147,15 @@ type Config struct {
 // "/dev" is there for PrivateDevices=yes, which gives the unit a minimal
 // /dev of its own (no input lives there; listing it keeps the test that
 // derives the list from the unit honest about every option that hides).
-var UnitHidden = []string{"/home", "/root", "/run/user", "/tmp", "/var/tmp", "/dev", "/dev/shm", "/run/dbus", "/run/systemd/private"}
+//
+// "/run/systemd" is all of it: the unit puts an empty tmpfs over the folder
+// (systemd's private socket and Manager socket, the userdb sockets and every
+// other entry are not there), and binds back only the journal's three
+// sockets, the resolver's copy folder with the kept sockets, and the empty
+// nodes, none of which the check reads; the whole folder counts as unread,
+// which only errs towards "could not check". A path under it that is not there is hidden, so the absence of
+// /run/systemd/private is no sign of anything.
+var UnitHidden = []string{"/home", "/root", "/run/user", "/tmp", "/var/tmp", "/dev", "/dev/shm", "/run/dbus", "/run/systemd"}
 
 // ResolvedHidden gives the link-resolved form of each UnitHidden entry that
 // differs from it (/home -> /var/home on some systems): a path reached by
@@ -619,7 +628,7 @@ func (k *checkRun) sudo(ctx context.Context) {
 			continue
 		}
 		if er.Stderr != "" || er.Code != 0 {
-			k.c.NotChecked(NSudo, "v")
+			k.c.NotChecked(NSudo, sudoFailWhy(er, "v"))
 			continue
 		}
 		v := ParseSudoV(er.Stdout)
@@ -691,7 +700,7 @@ func (k *checkRun) listFor(ctx context.Context, b sudoBin, s Subject) (*LL, bool
 		return nil, false
 	}
 	if er.Stderr != "" {
-		k.c.NotChecked(NSudo, "stderr")
+		k.c.NotChecked(NSudo, sudoFailWhy(er, "stderr"))
 		return nil, false
 	}
 	ll, perr := ParseLL(er.Stdout)
@@ -740,6 +749,9 @@ func (k *checkRun) allHosts(ctx context.Context, b sudoBin, j *sudoJudge) {
 		return
 	}
 	if er.Stderr != "" || er.Code != 0 {
+		// Not the own-name code: cvtsudoers never prints that warning (the
+		// message is in sudo's own plugin; cvtsudoers 1.9.17 does not link it
+		// and ran with an unresolvable name printed nothing).
 		k.c.NotChecked(NSudoersHosts, "")
 		return
 	}
@@ -1137,4 +1149,29 @@ func (k *checkRun) probes(ctx context.Context) {
 			k.c.NotChecked(NProbe, name)
 		}
 	}
+}
+
+// WhyOwnName is the "why" of the sudo not-checked reason for a computer whose
+// own name does not resolve (sudo:own_name; chosen; not in the spec).
+const WhyOwnName = "own_name"
+
+// ownNameRE is sudo's one warning for a name that does not resolve, and
+// nothing else: exactly one line, ending in a line feed or not.
+var ownNameRE = regexp.MustCompile(`^sudo: unable to resolve host [^\s:]+: .+\n?$`)
+
+// OwnNameWarning says whether the program's whole standard error is that one
+// warning and it exited 0: the check is still "could not check", with a code
+// of its own, so the member is told what to ask for (§11.2, "Failures").
+// Another line besides it, a near miss, or a failing exit is the other codes.
+func OwnNameWarning(er ExecResult) bool {
+	return er.Code == 0 && !er.TimedOut && !er.TooLong && ownNameRE.MatchString(er.Stderr)
+}
+
+// sudoFailWhy is the why of a sudo call that gave standard error or a failing
+// exit: the own-name code where it is that warning alone, else other.
+func sudoFailWhy(er ExecResult, other string) string {
+	if OwnNameWarning(er) {
+		return WhyOwnName
+	}
+	return other
 }

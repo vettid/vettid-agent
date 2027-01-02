@@ -8,6 +8,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // A pairing's accounts as install makes them (AGENT-LINUX-RUNTIME §2):
@@ -343,5 +346,88 @@ func TestParseAccountDBLongGroupLine(t *testing.T) {
 	// Past the bound the check fails, not cut.
 	if _, err := parseAccountDB(strings.NewReader(""), strings.NewReader("big:x:1:"+strings.Repeat("a", maxDBLine)+"\n")); err == nil {
 		t.Error("a line past the bound was read")
+	}
+}
+
+// The local databases are read only as regular files: a link at the end, a
+// FIFO (which is not waited on) or a folder in place of either file is an
+// error, never read as the database.
+func TestReadAccountDBRefusesWhatIsNotARegularFile(t *testing.T) {
+	dir := t.TempDir()
+	pw, gr := dir+"/passwd", dir+"/group"
+	if err := os.WriteFile(pw, []byte("a:x:1:1::/h:/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gr, []byte("a:x:1:\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldP, oldG := passwdPath, groupPath
+	defer func() { passwdPath, groupPath = oldP, oldG }()
+	passwdPath, groupPath = pw, gr
+	if _, err := readAccountDB(); err != nil {
+		t.Fatalf("plain files: %v", err)
+	}
+	link, fifo := dir+"/link", dir+"/fifo"
+	if err := os.Symlink(gr, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{link, fifo, dir} {
+		for _, which := range []*string{&passwdPath, &groupPath} {
+			passwdPath, groupPath = pw, gr
+			*which = bad
+			done := make(chan error, 1)
+			go func() { _, err := readAccountDB(); done <- err }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Errorf("%s was read", bad)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: the read waited", bad)
+			}
+		}
+	}
+}
+
+func TestCheckAccountsFilesIgnoresTheCallersGroups(t *testing.T) {
+	n := "work"
+	b := newDB(n)
+	dir := t.TempDir()
+	pw, gr := dir+"/passwd", dir+"/group"
+	if err := os.WriteFile(pw, []byte(strings.Join(b.passwd, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gr, []byte(strings.Join(b.group, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldP, oldG, oldH := passwdPath, groupPath, heldGroups
+	defer func() { passwdPath, groupPath, heldGroups = oldP, oldG, oldH }()
+	passwdPath, groupPath = pw, gr
+	// The caller (root, at install) holds group 0: the service's check of
+	// held groups would refuse, this one does not look at them.
+	heldGroups = func() ([]uint32, error) { return []uint32{0}, nil }
+	if err := CheckAccountsFiles(n, goodCfg(), 990); err != nil {
+		t.Errorf("good databases: %v", err)
+	}
+	if got := reasonOf(CheckAccounts(n, goodCfg(), 990)); got != ReasonServiceGroups {
+		t.Errorf("the service's own check: %q", got)
+	}
+	// It still judges the databases: the member in the connector's group.
+	b.replace(&b.group, ConnectorUser(n)+":", ConnectorUser(n)+":x:990:alice")
+	if err := os.WriteFile(gr, []byte(strings.Join(b.group, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := reasonOf(CheckAccountsFiles(n, goodCfg(), 990)); got != ReasonMemberInConnector {
+		t.Errorf("a member in the connector's group: %q", got)
+	}
+	// Databases that can't be read are an error of another kind than a
+	// refusal of the accounts.
+	passwdPath = dir + "/missing"
+	var ae *AccountsError
+	if err := CheckAccountsFiles(n, goodCfg(), 990); err == nil || errors.As(err, &ae) {
+		t.Errorf("unreadable databases: %v", err)
 	}
 }

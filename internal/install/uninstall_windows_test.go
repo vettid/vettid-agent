@@ -12,12 +12,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/windows"
 
+	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
+	"github.com/vettid/vettid-agent/internal/run"
+	"github.com/vettid/vettid-agent/internal/runner"
 	"github.com/vettid/vettid-agent/internal/share"
 )
 
@@ -31,6 +35,15 @@ type fakeUninstall struct {
 	checkErr, stateErr                            error
 	sids                                          map[int]*windows.SID
 	pf, cfg, programs                             string
+	// removeErr fails slot 1's account removal; touched are the SIDs
+	// the sweep and the deny removal were given; renameOnRemove and
+	// lookupAfterRemove are what a lookup of slot 1's SID finds once its
+	// removal succeeded (renamed meanwhile, or a lookup that fails).
+	removeErr         error
+	touched           []string
+	renameOnRemove    bool
+	lookupAfterRemove error
+	removed           map[string]bool
 	// shares are the recorded shared folders; shareErr fails a folder's
 	// removal (busy[folder] times with a sharing violation first);
 	// sharesErr fails reading the record.
@@ -62,6 +75,30 @@ type fakeUninstall struct {
 	leftCheckAt   []string
 	leftCheckNote string
 	leftCheckErr  error
+	// rec is the record of the run accounts' SIDs (as install writes it:
+	// the run accounts' own, unless a test changes it); recErr fails its
+	// read; nil rec with no recErr is no record.
+	rec    map[int]*windows.SID
+	recErr error
+	// recBusy: reads refused as held open by another program, before
+	// the next; recReads counts the reads.
+	recBusy, recReads int
+	// named maps a SID to the name of the account it names now (an
+	// account renamed); sidAccountErr fails that lookup.
+	named         map[string]string
+	sidAccountErr error
+	// rightsErr fails taking a run account's rights off by its SID.
+	rightsErr error
+	// replaceOnRemove: slot 1's account is deleted and another, with
+	// this SID, takes its name just before the remover opens it.
+	replaceOnRemove *windows.SID
+	// unhidden: the removal took the name off the hidden list before it
+	// met the replacement (RemoveMade's second check).
+	unhidden bool
+	// hiddenErr: the hidden list can't be read.
+	hiddenErr error
+	// replacedThenFree: the replacement is gone again right after.
+	replacedThenFree bool
 }
 
 func (f *fakeUninstall) state() string { return filepath.Join(filepath.Dir(f.cfg), "work") }
@@ -72,6 +109,7 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	for slot, s := range map[int]string{1: "S-1-5-21-1-2-3-2001", 2: "S-1-5-21-1-2-3-2002"} {
 		f.sids[slot], _ = windows.StringToSid(s)
 	}
+	f.rec = map[int]*windows.SID{1: f.sids[1], 2: f.sids[2]}
 	root := t.TempDir()
 	f.pf = filepath.Join(root, "PF")
 	f.programs = filepath.Join(root, "Programs")
@@ -81,7 +119,9 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	if err := os.MkdirAll(filepath.Join(f.pf, "VettID", "work"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{programName, launcherName} {
+	// The record's file stands for f.rec: once an uninstall removes it,
+	// there is no record.
+	for _, n := range []string{programName, launcherName, sidRecordName} {
 		if err := os.WriteFile(filepath.Join(f.pf, "VettID", "work", n), []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -107,6 +147,8 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		save(func() {
 			runnerLocalSID, runnerRemove, taskDenyRemove, serviceDisable, serviceDelete = a, b, c, d, e
 		})
+		h := runnerHidden
+		save(func() { runnerHidden = h })
 	}
 	{
 		a, b, c, d := serviceCheck, serviceEnable, serviceStopConfirm, serviceRightsBack
@@ -129,6 +171,8 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		save(func() {
 			sharesLeftRead, sharesLeftWrite, sharesLeftRemove, sidThere, uninstallShareLock = a, b, c, d, e
 		})
+		g, h, i := recordRead, sidAccount, runnerRights
+		save(func() { recordRead, sidAccount, runnerRights = g, h, i })
 	}
 	t.Cleanup(func() {
 		for _, r := range saved {
@@ -137,9 +181,11 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	})
 	logf := func(format string, a ...any) { f.log = append(f.log, fmt.Sprintf(format, a...)) }
 	slotOf := func(sid *windows.SID) int {
-		for slot, s := range f.sids {
-			if s.Equals(sid) {
-				return slot
+		for _, m := range []map[int]*windows.SID{f.sids, f.rec} {
+			for slot, s := range m {
+				if s.Equals(sid) {
+					return slot
+				}
 			}
 		}
 		return 0
@@ -185,6 +231,9 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	serviceStopConfirm = func(string) error { logf("stop"); return f.stopErr }
 	sweepRunners = func(_ string, sids map[int]*windows.SID) (int, error) {
 		logf("sweep %d", len(sids))
+		for _, sid := range sids {
+			f.touched = append(f.touched, sid.String())
+		}
 		if f.sweepMakesState {
 			_ = os.Mkdir(f.state(), 0o755)
 		}
@@ -192,15 +241,44 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	}
 	taskDenyRemove = func(sid *windows.SID) error {
 		logf("undeny %d", slotOf(sid))
+		f.touched = append(f.touched, sid.String())
 		if slotOf(sid) == 1 {
 			return f.denyErr
 		}
 		return nil
 	}
+	// The name is on the hidden list, unless the removal took it off
+	// before it met the replacement (unhidden).
+	runnerHidden = func(string) (bool, error) { return !f.unhidden, f.hiddenErr }
 	runnerRemove = func(_ string, slot int, sid *windows.SID) error {
 		logf("remove %d", slot)
-		if !sid.Equals(f.sids[slot]) {
+		// By its SID; one gone by its name, by the SID recorded.
+		want := f.sids[slot]
+		if want == nil {
+			want = f.rec[slot]
+		}
+		if want == nil || !sid.Equals(want) {
 			t.Errorf("slot %d removed by %v, not its SID", slot, sid)
+		}
+		if slot == 1 && f.sids[slot] != nil {
+			if f.removeErr != nil {
+				return f.removeErr
+			}
+			if f.replaceOnRemove != nil {
+				if f.removed == nil {
+					f.removed = map[string]bool{}
+				}
+				f.removed[sid.String()] = true
+				f.sids[1] = f.replaceOnRemove
+				if f.replacedThenFree {
+					delete(f.sids, 1)
+				}
+				return fmt.Errorf("%w: another SID", runner.ErrNotMade)
+			}
+			if f.removed == nil {
+				f.removed = map[string]bool{}
+			}
+			f.removed[sid.String()] = true
 		}
 		return nil
 	}
@@ -245,8 +323,18 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 	shareRetries = []time.Duration{0, 0, 0}
 	shareUndo = func(folder string, a share.Accounts, _ []string, _ time.Time) (bool, error) {
 		logf("unshare %s", filepath.Base(folder))
-		if !a.Runners[0].Equals(f.sids[1]) || !a.Runners[1].Equals(f.sids[2]) || !a.Member.Equals(member) {
-			t.Errorf("%s unshared for %v, %v, %v", folder, a.Runners[0], a.Runners[1], a.Member)
+		// Only the recorded SIDs, or none for a slot: never another.
+		for i, r := range a.Runners {
+			if r == nil {
+				continue
+			}
+			f.touched = append(f.touched, r.String())
+			if want := f.rec[i+1]; want == nil || !r.Equals(want) {
+				t.Errorf("%s unshared for slot %d's %v, not the recorded %v", folder, i+1, r, want)
+			}
+		}
+		if !a.Member.Equals(member) {
+			t.Errorf("%s unshared for the member %v", folder, a.Member)
 		}
 		if f.busy[folder] > 0 {
 			f.busy[folder]--
@@ -297,6 +385,55 @@ func newFakeUninstall(t *testing.T) *fakeUninstall {
 		return filepath.Join(dir, asideSharesLeftName), nil
 	}
 	sidThere = func(sid *windows.SID) (bool, error) { return f.sidsThere[sid.String()], f.sidThereErr }
+	oldRetries := recordRetries
+	t.Cleanup(func() { recordRetries = oldRetries })
+	recordRetries = []time.Duration{0, 0, 0}
+	recordRead = func(dir string) (map[int]*windows.SID, error) {
+		f.recReads++
+		if f.recBusy > 0 {
+			f.recBusy--
+			return nil, fmt.Errorf("%s: %w", filepath.Join(dir, sidRecordName), windows.ERROR_SHARING_VIOLATION)
+		}
+		if f.recErr != nil {
+			return nil, f.recErr
+		}
+		if _, err := os.Lstat(filepath.Join(dir, sidRecordName)); f.rec == nil || err != nil {
+			return nil, errNoRecord
+		}
+		return f.rec, nil
+	}
+	// The same lookup as sidThere's, with the name an account has now.
+	// A failing lookup fails for the SIDs that no account has by its
+	// name, as the fixture's lookups by name do not fail.
+	sidAccount = func(sid *windows.SID) (string, bool, error) {
+		if f.removed[sid.String()] {
+			switch {
+			case f.lookupAfterRemove != nil:
+				return "", false, f.lookupAfterRemove
+			case f.renameOnRemove:
+				return `PC\moved`, true, nil
+			}
+			return "", false, nil
+		}
+		byName := false
+		for _, l := range f.sids {
+			byName = byName || l.Equals(sid)
+		}
+		if f.sidAccountErr != nil && !byName {
+			return "", false, f.sidAccountErr
+		}
+		if f.sidThereErr != nil && !byName {
+			return "", false, f.sidThereErr
+		}
+		if now, ok := f.named[sid.String()]; ok {
+			return now, true, nil
+		}
+		if f.sidsThere[sid.String()] {
+			return `PC\renamed`, true, nil
+		}
+		return "", false, nil
+	}
+	runnerRights = func(sid *windows.SID) error { logf("unright %s", sid); return f.rightsErr }
 	sharesAsideThere = func(string) []string { return f.asideThere }
 	uninstallShareLock = func(string) (func() error, error) {
 		if f.shareLocked {
@@ -327,7 +464,7 @@ func TestUninstallRemovesLeftCheck(t *testing.T) {
 	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
 		t.Fatalf("Uninstall: %v (left %v)", err, u.Left)
 	}
-	if want := "lock check forget disable stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete event revoke profile"; len(f.leftCheckAt) != 1 || f.leftCheckAt[0] != want {
+	if want := "lock check forget disable stop sweep 2 remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 remove 2 undeny 2 unright S-1-5-21-1-2-3-2002 rights delete event revoke profile"; len(f.leftCheckAt) != 1 || f.leftCheckAt[0] != want {
 		t.Errorf("removed after %q, want after %q, before the unlock", f.leftCheckAt, want)
 	}
 	f = newFakeUninstall(t)
@@ -351,7 +488,7 @@ func TestUninstallOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Uninstall: %v (left %v)", err, u.Left)
 	}
-	want := "lock check forget disable stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete event revoke profile unlock"
+	want := "lock check forget disable stop sweep 2 remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 remove 2 undeny 2 unright S-1-5-21-1-2-3-2002 rights delete event revoke profile unlock"
 	if got := strings.Join(f.log, " "); got != want {
 		t.Errorf("steps\n got %s\nwant %s", got, want)
 	}
@@ -377,7 +514,7 @@ func TestUninstallState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(f.log, " "); !strings.Contains(got, "forget disable stop sweep 2 state undeny 1") {
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "forget disable stop sweep 2 state remove 1 undeny 1 unright S-1-5-21-1-2-3-2001") {
 		t.Errorf("steps: %s", got)
 	}
 	// The state folder is gone, and its runs folder with it: no note.
@@ -433,27 +570,48 @@ func TestUninstallStops(t *testing.T) {
 	}
 }
 
-// Past the sweep, a failure is named and the rest goes on; an account
-// whose deny entries are left is kept.
+// Past the sweep, a failure is named and the rest goes on. An account
+// that can't be deleted keeps its deny entries; one deleted whose deny
+// entries can't be taken off keeps the record, and a rerun takes them off
+// by its SID.
 func TestUninstallLeft(t *testing.T) {
 	f := newFakeUninstall(t)
-	f.denyErr = errors.New("a task file refused")
+	f.removeErr = errors.New("access denied")
 	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
 	if !errors.Is(err, ErrUninstallLeft) {
 		t.Fatalf("Uninstall: %v", err)
 	}
-	want := "lock check forget disable stop sweep 2 undeny 1 undeny 2 remove 2 rights delete event revoke profile unlock"
+	want := "lock check forget disable stop sweep 2 remove 1 remove 2 undeny 2 unright S-1-5-21-1-2-3-2002 rights delete event revoke profile unlock"
 	if got := strings.Join(f.log, " "); got != want {
 		t.Errorf("steps\n got %s\nwant %s", got, want)
 	}
 	left := strings.Join(u.Left, "\n")
-	for _, s := range []string{"and so the account (a task file refused)"} {
+	for _, s := range []string{"S-1-5-21-1-2-3-2001), with its rights and scheduled-task deny entries (access denied)", sidRecordName + " (kept while a run account is left)"} {
 		if !strings.Contains(left, s) {
 			t.Errorf("left does not say %q:\n%s", s, left)
 		}
 	}
-	if f.programThere() {
-		t.Error("the program folder is still there")
+	if strings.Contains(left, "the program folder") {
+		t.Errorf("the program folder said left as well as the record:\n%s", left)
+	}
+	// The record stays with the account left, for a later uninstall.
+	if !f.programThere() {
+		t.Error("the program folder, with the record, is gone")
+	}
+
+	f = newFakeUninstall(t)
+	f.denyErr = errors.New("a task file refused")
+	u, err = Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) || !strings.Contains(strings.Join(u.Left, "\n"), "S-1-5-21-1-2-3-2001), which is deleted; the record of the run accounts' SIDs is kept, so that uninstall run again removes them (a task file refused)") || !f.programThere() {
+		t.Fatalf("deny entries refused: %v, %q", err, u.Left)
+	}
+	delete(f.sids, 1)
+	f.log, f.denyErr = nil, nil
+	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || f.programThere() {
+		t.Fatalf("rerun: %v, %q", err, u.Left)
+	}
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "undeny 1 unright S-1-5-21-1-2-3-2001 remove 1") {
+		t.Errorf("rerun steps: %s", got)
 	}
 }
 
@@ -560,9 +718,9 @@ func TestUninstallKeysOverwrite(t *testing.T) {
 		reason string
 	}{
 		{"forget fails", func(f *fakeUninstall) { f.forgetErr = errors.New("no answer") },
-			"lock check forget disable stop sweep 2 state-overwrite undeny 1 remove 1 undeny 2 remove 2 rights delete event revoke profile unlock", "no answer"},
+			"lock check forget disable stop sweep 2 state-overwrite remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 remove 2 undeny 2 unright S-1-5-21-1-2-3-2002 rights delete event revoke profile unlock", "no answer"},
 		{"no service", func(f *fakeUninstall) { f.exists = false },
-			"lock sweep 2 state-overwrite undeny 1 remove 1 undeny 2 remove 2 rights event revoke profile unlock", "its service is not there"},
+			"lock sweep 2 state-overwrite remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 remove 2 undeny 2 unright S-1-5-21-1-2-3-2002 rights event revoke profile unlock", "its service is not there"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeUninstall(t)
@@ -588,7 +746,7 @@ func TestUninstallKeysOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget, KeysOverwrite: true})
-	if err != nil || u.Overwritten || u.NotForgotten != "" || !strings.Contains(strings.Join(f.log, " "), " sweep 2 state undeny") {
+	if err != nil || u.Overwritten || u.NotForgotten != "" || !strings.Contains(strings.Join(f.log, " "), " sweep 2 state remove 1 undeny") {
 		t.Errorf("forgotten: %v, Overwritten %v, %q, steps %v", err, u.Overwritten, u.NotForgotten, f.log)
 	}
 	// The stop and the sweep still stop it.
@@ -704,7 +862,7 @@ func TestUninstallRerun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rerun: %v (left %v)", err, u.Left)
 	}
-	want := "lock check enable forget disable stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete event revoke profile unlock"
+	want := "lock check enable forget disable stop sweep 2 remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 remove 2 undeny 2 unright S-1-5-21-1-2-3-2002 rights delete event revoke profile unlock"
 	if got := strings.Join(f.log, " "); got != want {
 		t.Errorf("rerun steps\n got %s\nwant %s", got, want)
 	}
@@ -735,7 +893,7 @@ func TestUninstallStateKept(t *testing.T) {
 	if !errors.Is(err, ErrUninstallLeft) {
 		t.Fatalf("Uninstall: %v", err)
 	}
-	want := "lock check forget disable stop sweep 2 state undeny 1 remove 1 undeny 2 remove 2 unlock"
+	want := "lock check forget disable stop sweep 2 state remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 remove 2 undeny 2 unright S-1-5-21-1-2-3-2002 unlock"
 	if got := strings.Join(f.log, " "); got != want {
 		t.Errorf("steps\n got %s\nwant %s", got, want)
 	}
@@ -751,12 +909,14 @@ func TestUninstallStateKept(t *testing.T) {
 	if notes := strings.Join(u.Notes, "\n"); !strings.Contains(notes, runsEntriesNote(false)) {
 		t.Errorf("the note on the runs folder's entries, the run accounts deleted:\n%s", notes)
 	}
+	// Run again, the accounts gone by their names: what is left of them
+	// is removed again by the SIDs recorded, changing nothing.
 	f.log, f.stateErr = nil, nil
 	f.sids = map[int]*windows.SID{}
 	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
 		t.Fatalf("rerun: %v (left %v)", err, u.Left)
 	}
-	want = "lock check enable forget disable stop state rights delete event revoke profile unlock"
+	want = "lock check enable forget disable stop sweep 2 state undeny 1 unright S-1-5-21-1-2-3-2001 remove 1 undeny 2 unright S-1-5-21-1-2-3-2002 remove 2 rights delete event revoke profile unlock"
 	if got := strings.Join(f.log, " "); got != want {
 		t.Errorf("rerun steps\n got %s\nwant %s", got, want)
 	}
@@ -770,7 +930,7 @@ func TestUninstallStateKeptAccountLeft(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.stateErr = errors.New("a file refused")
-	f.denyErr = errors.New("a deny entry refused")
+	f.removeErr = errors.New("a deny entry refused")
 	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
 	if !errors.Is(err, ErrUninstallLeft) {
 		t.Fatalf("Uninstall: %v", err)
@@ -789,7 +949,7 @@ func TestUninstallStateFromForget(t *testing.T) {
 	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 2 state undeny 1") {
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "sweep 2 state remove 1 undeny 1 unright S-1-5-21-1-2-3-2001") {
 		t.Errorf("steps: %s", got)
 	}
 	if _, err := os.Lstat(f.state()); !errors.Is(err, os.ErrNotExist) {
@@ -811,7 +971,8 @@ func TestUninstallServiceNotOurs(t *testing.T) {
 }
 
 // A link in place of the program folder is not followed: the record of
-// the run accounts' SIDs in it can't be inspected, so nothing is touched.
+// the run accounts' SIDs in it can't be inspected, so no run account and
+// nothing in the folder is touched; the rest is removed.
 func TestUninstallProgramFolderLink(t *testing.T) {
 	f := newFakeUninstall(t)
 	dir := filepath.Join(f.pf, "VettID", "work")
@@ -826,11 +987,13 @@ func TestUninstallProgramFolderLink(t *testing.T) {
 	if out, err := exec.Command("cmd", "/c", "mklink", "/J", dir, target).CombinedOutput(); err != nil {
 		t.Fatalf("mklink: %v: %s", err, out)
 	}
-	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
-	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "can't be inspected") || !strings.Contains(err.Error(), "is a link") {
-		t.Errorf("Uninstall: %v", err)
+	// The record in it can't be trusted: no run account is touched, and
+	// nothing in the folder either.
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) || !strings.Contains(u.RecordUnread, "can't be inspected") || !strings.Contains(u.RecordUnread, "is a link") || len(u.Untouched) != 2 {
+		t.Errorf("Uninstall: %v, %q, %+v", err, u.RecordUnread, u.Untouched)
 	}
-	if got := strings.Join(f.log, " "); got != "lock check unlock" {
+	if got := strings.Join(f.log, " "); got != "lock check forget disable stop rights delete event revoke profile unlock" {
 		t.Errorf("steps: %s", got)
 	}
 	if _, err := os.Stat(keep); err != nil {
@@ -860,7 +1023,7 @@ func TestUninstallStateAppears(t *testing.T) {
 	if err != nil || !u.Overwritten {
 		t.Fatalf("with the flag: %v, Overwritten %v (left %v)", err, u.Overwritten, u.Left)
 	}
-	if got := strings.Join(f.log, " "); !strings.HasPrefix(got, "lock sweep 2 state-overwrite undeny 1") {
+	if got := strings.Join(f.log, " "); !strings.HasPrefix(got, "lock sweep 2 state-overwrite remove 1 undeny 1 unright S-1-5-21-1-2-3-2001") {
 		t.Errorf("with the flag: steps %s", got)
 	}
 }
@@ -875,7 +1038,7 @@ func TestUninstallDeleteFails(t *testing.T) {
 	if !errors.Is(err, ErrUninstallLeft) {
 		t.Fatalf("Uninstall: %v", err)
 	}
-	want := "lock check forget disable stop sweep 2 undeny 1 remove 1 undeny 2 remove 2 rights delete rights-back unlock"
+	want := "lock check forget disable stop sweep 2 remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 remove 2 undeny 2 unright S-1-5-21-1-2-3-2002 rights delete rights-back unlock"
 	if got := strings.Join(f.log, " "); got != want {
 		t.Errorf("steps\n got %s\nwant %s", got, want)
 	}
@@ -894,7 +1057,7 @@ func TestUninstallDeleteFails(t *testing.T) {
 	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
 		t.Fatalf("rerun: %v (left %v)", err, u.Left)
 	}
-	want = "lock check enable forget disable stop rights delete event revoke profile unlock"
+	want = "lock check enable forget disable stop sweep 2 undeny 1 unright S-1-5-21-1-2-3-2001 remove 1 undeny 2 unright S-1-5-21-1-2-3-2002 remove 2 rights delete event revoke profile unlock"
 	if got := strings.Join(f.log, " "); got != want {
 		t.Errorf("rerun steps\n got %s\nwant %s", got, want)
 	}
@@ -913,7 +1076,7 @@ func TestUninstallNoServiceStateRefused(t *testing.T) {
 	if !errors.Is(err, ErrUninstallLeft) {
 		t.Fatalf("Uninstall: %v", err)
 	}
-	want := "lock sweep 2 state-overwrite undeny 1 remove 1 undeny 2 remove 2 rights event revoke profile unlock"
+	want := "lock sweep 2 state-overwrite remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 remove 2 undeny 2 unright S-1-5-21-1-2-3-2002 rights event revoke profile unlock"
 	if got := strings.Join(f.log, " "); got != want {
 		t.Errorf("steps\n got %s\nwant %s", got, want)
 	}
@@ -925,20 +1088,47 @@ func TestUninstallNoServiceStateRefused(t *testing.T) {
 	}
 }
 
-// A record of the run accounts' SIDs that can't be read stops the
-// uninstall before anything is touched; one there is kept while a run
-// account is left.
+// A record of the run accounts' SIDs that can't be read vouches for no
+// account: both are left as they are, named, and the rest goes, the
+// record too (the lead's decision 1, GC #36369); the outcome is its own,
+// also with no account under either name, so it is never a plain
+// success. One held open by another program is read again for a few
+// seconds first. One there is kept while a run account is left.
 func TestUninstallRecord(t *testing.T) {
+	for _, accounts := range []bool{true, false} {
+		f := newFakeUninstall(t)
+		if !accounts {
+			f.sids = map[int]*windows.SID{}
+		}
+		path := filepath.Join(f.pf, "VettID", "work", sidRecordName)
+		// As the reader words it: the path first.
+		f.recErr = errors.New(path + ": it is owned by S-1-5-21-9")
+		u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+		if !errors.Is(err, ErrAccountsUntouched) || len(u.Left) > 0 || u.RecordUnread != path+" can't be read (it is owned by S-1-5-21-9)" || len(u.Untouched) != len(f.sids) {
+			t.Errorf("an unreadable record (accounts %v): %v, %q, %q, %+v", accounts, err, u.Left, u.RecordUnread, u.Untouched)
+		}
+		if got := strings.Join(f.log, " "); got != "lock check forget disable stop rights delete event revoke profile unlock" {
+			t.Errorf("steps: %s", got)
+		}
+		if f.programThere() {
+			t.Error("the record is still there")
+		}
+	}
+	// Held open briefly: read again, and trusted.
 	f := newFakeUninstall(t)
+	f.recBusy = 2
+	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || f.recReads != 3 {
+		t.Errorf("held open briefly: %v (%d reads, left %q)", err, f.recReads, u.Left)
+	}
+	// Held open throughout: not trusted, after the retries.
+	f = newFakeUninstall(t)
+	f.recBusy = 100
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrAccountsUntouched) || f.recReads != 1+len(recordRetries) || !strings.Contains(u.RecordUnread, "can't be read (") || len(u.Untouched) != 2 {
+		t.Errorf("held open throughout: %v (%d reads), %q, %+v", err, f.recReads, u.RecordUnread, u.Untouched)
+	}
 	saved := recordRead
 	t.Cleanup(func() { recordRead = saved })
-	recordRead = func(string) (map[int]*windows.SID, error) { return nil, errors.New("it is owned by S-1-5-21-9") }
-	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "owned by S-1-5-21-9") {
-		t.Errorf("an unreadable record: %v", err)
-	}
-	if got := strings.Join(f.log, " "); got != "lock check unlock" {
-		t.Errorf("steps: %s", got)
-	}
 
 	f = newFakeUninstall(t)
 	recordRead = func(string) (map[int]*windows.SID, error) { return f.sids, nil }
@@ -946,8 +1136,8 @@ func TestUninstallRecord(t *testing.T) {
 	if err := os.WriteFile(rec, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f.denyErr = errors.New("a task file refused")
-	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	f.removeErr = errors.New("a task file refused")
+	u, err = Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
 	if !errors.Is(err, ErrUninstallLeft) || !strings.Contains(strings.Join(u.Left, "\n"), sidRecordName+" (kept while a run account is left)") {
 		t.Errorf("a run account left: %v, %v", err, u.Left)
 	}
@@ -996,7 +1186,8 @@ func TestUninstallUpgradeHold(t *testing.T) {
 }
 
 // A link in place of VettID above a missing pairing folder is not "no
-// record": the uninstall stops.
+// record": the record can't be trusted, so no run account is touched,
+// and that is said.
 func TestUninstallRecordAncestor(t *testing.T) {
 	f := newFakeUninstall(t)
 	vettid := filepath.Join(f.pf, "VettID")
@@ -1007,9 +1198,12 @@ func TestUninstallRecordAncestor(t *testing.T) {
 		t.Fatalf("mklink: %v: %s", err, out)
 	}
 	t.Cleanup(func() { os.Remove(vettid) })
-	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
-	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "can't be inspected") {
-		t.Errorf("Uninstall: %v", err)
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrAccountsUntouched) || !strings.Contains(u.RecordUnread, "can't be inspected") || len(u.Untouched) != 2 {
+		t.Errorf("Uninstall: %v, %q, %+v, %q", err, u.RecordUnread, u.Untouched, u.Left)
+	}
+	if got := strings.Join(f.log, " "); strings.Contains(got, "sweep") || strings.Contains(got, "undeny") || strings.Contains(got, "remove") {
+		t.Errorf("steps: %s", got)
 	}
 }
 
@@ -1159,12 +1353,12 @@ func TestShortcutChecksRefuse(t *testing.T) {
 	if r := Refusal(err, "agent"); !strings.Contains(r, "don't remove the Start menu folder") || !strings.Contains(r, "compare the permissions of the folder named") || !strings.Contains(r, dir) {
 		t.Errorf("its text: %s", r)
 	}
-	if r := Refusal(fmt.Errorf("%w: C:\\x is a link or junction", ErrProgramsLink), "agent"); !strings.Contains(r, "is a link or junction, or not a folder (C:\\x is a link or junction)") || !strings.Contains(r, "find out why the folder named is one") {
+	if r := Refusal(fmt.Errorf("%w: C:\\x is a link or junction", ErrProgramsLink), "agent"); !strings.Contains(r, "is a link or junction (C:\\x is a link or junction)") || !strings.Contains(r, "find out why the folder named is one") {
 		t.Errorf("a link's text: %s", r)
 	}
-	// One that can't be read: a failure to retry, neither text.
+	// One not there: its own refusal, not a failure to run again.
 	missing := filepath.Join(dir, "missing")
-	if err := checkShortcutsParent(missing); !errors.Is(err, errFolderUnchecked) || errors.Is(err, ErrProgramsFolder) || errors.Is(err, ErrProgramsLink) || !strings.Contains(err.Error(), missing) {
+	if err := checkShortcutsParent(missing); !errors.Is(err, ErrProgramsMissing) || errors.Is(err, errFolderUnchecked) || !strings.Contains(err.Error(), missing+" is not there") {
 		t.Errorf("a folder not there: %v", err)
 	}
 	if r := Refusal(fmt.Errorf("%w: x", ErrSharedFolder), "agent"); !strings.Contains(r, "remove it") {
@@ -1174,8 +1368,10 @@ func TestShortcutChecksRefuse(t *testing.T) {
 	if err := os.WriteFile(f, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkShortcutsParent(f); !errors.Is(err, ErrProgramsLink) || !strings.Contains(err.Error(), f+" is not a folder") {
+	if err := checkShortcutsParent(f); !errors.Is(err, ErrProgramsLink) || !errors.Is(err, errProgramsNotFolder) || !strings.Contains(err.Error(), f+" is not a folder") {
 		t.Errorf("the folder above, a file: %v", err)
+	} else if r := Refusal(err, "agent"); !strings.HasPrefix(r, "Windows' Start menu folder shared by every user, or a folder above it, is a file, not a folder ("+f+" is not a folder).") {
+		t.Errorf("a file's text: %s", r)
 	}
 
 	// The VettID folder, the folders above it taken as checked.
@@ -1431,4 +1627,636 @@ func TestRefreshShortcutsCheckFails(t *testing.T) {
 	if _, err := os.Lstat(ps[1]); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the second was written: %v", err)
 	}
+}
+
+// The run accounts' SIDs are looked up once at the start, and once more
+// after the service is stopped; any difference then (an account
+// replaced, made or gone by its name meanwhile) stops the uninstall,
+// removing nothing more. The snapshot is what every later step uses. Run
+// again, it checks the accounts against install's record afresh: one
+// replaced, or made with another SID than the record's, is left as it is
+// and named, and what is left of the one recorded is removed by its SID;
+// one gone, or made with the recorded SID, lets it finish.
+func TestUninstallSIDSnapshot(t *testing.T) {
+	other := mustSID(t, "S-1-5-21-1-2-3-1999")
+	for _, c := range []struct {
+		name   string
+		before func(f *fakeUninstall, rec map[int]*windows.SID) // before the first run
+		change func(f *fakeUninstall, rec map[int]*windows.SID) // after its stop
+		want   string
+		again  error // the second run's outcome
+	}{
+		{"replaced", nil, func(f *fakeUninstall, _ map[int]*windows.SID) { f.sids[2] = other },
+			"-2 now has the SID S-1-5-21-1-2-3-1999, not", ErrAccountsUntouched},
+		{"made with another SID", func(f *fakeUninstall, _ map[int]*windows.SID) { delete(f.sids, 2) },
+			func(f *fakeUninstall, _ map[int]*windows.SID) { f.sids[2] = other },
+			"-2 is there now (S-1-5-21-1-2-3-1999), and was not when it began", ErrAccountsUntouched},
+		{"made with the recorded SID", func(f *fakeUninstall, _ map[int]*windows.SID) { delete(f.sids, 2) },
+			func(f *fakeUninstall, rec map[int]*windows.SID) { f.sids[2] = rec[2] },
+			"was not when it began", nil},
+		{"gone by its name", nil, func(f *fakeUninstall, _ map[int]*windows.SID) { delete(f.sids, 1) },
+			"is gone by its name", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeUninstall(t)
+			rec := map[int]*windows.SID{}
+			for k, v := range f.sids {
+				rec[k] = v
+			}
+			f.rec = rec
+			if c.before != nil {
+				c.before(f, rec)
+			}
+			stopped := serviceStopConfirm
+			changed := false
+			serviceStopConfirm = func(name string) error {
+				err := stopped(name)
+				if !changed {
+					changed = true
+					c.change(f, rec)
+				}
+				return err
+			}
+			_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+			if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "the run accounts changed while this uninstall ran") || !strings.Contains(err.Error(), c.want) || !strings.HasSuffix(err.Error(), ". Nothing more was removed. Run uninstall again: it leaves as it is any account that the record of this install doesn't vouch for, and names it") {
+				t.Fatalf("Uninstall: %v", err)
+			}
+			if got := strings.Join(f.log, " "); got != "lock check forget disable stop unlock" {
+				t.Errorf("steps: %s", got)
+			}
+			if !f.programThere() {
+				t.Error("the program folder went")
+			}
+			if _, err := os.Lstat(f.cfg); err != nil {
+				t.Errorf("the configuration file: %v", err)
+			}
+			// Run again: it finishes, leaving an account the record does
+			// not vouch for as it is, by the SIDs it has now and recorded.
+			f.log = nil
+			u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+			if err != c.again {
+				t.Errorf("run again: %v, want %v", err, c.again)
+			}
+			if c.again != nil {
+				if len(u.Untouched) != 1 || u.Untouched[0].SID != other.String() || u.Untouched[0].Now != "" {
+					t.Errorf("run again, untouched: %+v", u.Untouched)
+				}
+				want := "lock check enable forget disable stop sweep 2 remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 undeny 2 unright " + rec[2].String() + " rights delete event revoke profile unlock"
+				if got := strings.Join(f.log, " "); got != want {
+					t.Errorf("run again, steps\n got %s\nwant %s", got, want)
+				}
+			}
+			if f.programThere() {
+				t.Error("run again: the program folder is there")
+			}
+		})
+	}
+
+	// Two lookups in all: later steps use the snapshot.
+	f := newFakeUninstall(t)
+	lookup := runnerLocalSID
+	calls := 0
+	runnerLocalSID = func(n string, slot int) (*windows.SID, bool, error) {
+		calls++
+		return lookup(n, slot)
+	}
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2*runner.Slots {
+		t.Errorf("%d lookups, want %d", calls, 2*runner.Slots)
+	}
+
+	// The second lookup failing stops it too.
+	f = newFakeUninstall(t)
+	lookup = runnerLocalSID // this fixture's
+	calls = 0
+	runnerLocalSID = func(n string, slot int) (*windows.SID, bool, error) {
+		calls++
+		if calls > runner.Slots {
+			return nil, false, errors.New("access denied")
+		}
+		s := f.sids[slot]
+		return s, s != nil, nil
+	}
+	_, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallStopped) || !strings.Contains(err.Error(), "access denied") {
+		t.Fatalf("a second lookup that fails: %v", err)
+	}
+	if got := strings.Join(f.log, " "); got != "lock check forget disable stop unlock" {
+		t.Errorf("steps: %s", got)
+	}
+	// Run again, with the lookups answering: it finishes.
+	runnerLocalSID = lookup
+	f.log = nil
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || f.programThere() {
+		t.Errorf("run again: %v", err)
+	}
+}
+
+// A live run account whose SID differs from the record's is left as it
+// is and named; what is left of the one recorded, whose SID names no
+// account, is removed by that SID, and its name, held by the account
+// left, is not touched.
+func TestUninstallRecordDiffers(t *testing.T) {
+	f := newFakeUninstall(t)
+	other := mustSID(t, "S-1-5-21-1-2-3-1999")
+	f.rec = map[int]*windows.SID{1: f.sids[1], 2: other}
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrAccountsUntouched) {
+		t.Fatalf("Uninstall: %v (left %v)", err, u.Left)
+	}
+	name, _ := runner.Name("work", 2)
+	if len(u.Untouched) != 1 || u.Untouched[0] != (UntouchedAccount{Name: name, SID: f.sids[2].String()}) {
+		t.Errorf("untouched: %+v", u.Untouched)
+	}
+	want := "lock check forget disable stop sweep 2 remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 undeny 2 unright S-1-5-21-1-2-3-1999 rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	notTouched(t, f, f.sids[2])
+	if !slices.Contains(u.Notes, "The name "+name+" stays on the sign-in screen's list of hidden accounts: an account has that name now, and was left as it is.") {
+		t.Errorf("notes: %q", u.Notes)
+	}
+}
+
+// notTouched fails if sid reached the sweep, the deny entries' removal
+// or the rights' removal.
+func notTouched(t *testing.T, f *fakeUninstall, sid *windows.SID) {
+	t.Helper()
+	if slices.Contains(f.touched, sid.String()) || strings.Contains(strings.Join(f.log, " "), "unright "+sid.String()) {
+		t.Errorf("%s was touched: %v, steps %s", sid, f.touched, strings.Join(f.log, " "))
+	}
+}
+
+// The refusals of the Start menu's shared programs folder, word for word:
+// each says which folder, what is wrong, what an administrator does, and
+// never to remove the Start menu folder; none says only to run it again.
+func TestProgramsRefusalTexts(t *testing.T) {
+	const keep = "don't remove the Start menu folder, which holds every program's shortcuts."
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("%w: C:\\x %w", ErrProgramsLink, errProgramsNotFolder),
+			"Windows' Start menu folder shared by every user, or a folder above it, is a file, not a folder (C:\\x is not a folder). On Windows as installed, none of them is. An administrator should find out what the file is and why it is there; " + keep},
+		{fmt.Errorf("%w: C:\\x is a link or junction", ErrProgramsLink),
+			"Windows' Start menu folder shared by every user, or a folder above it, is a link or junction (C:\\x is a link or junction), so the connector's shortcuts could end up somewhere else. On Windows as installed, none of them is. An administrator should find out why the folder named is one; " + keep},
+		{fmt.Errorf("%w: C:\\x is not there", ErrProgramsMissing),
+			"Windows' Start menu folder shared by every user, or a folder above it, is missing (C:\\x is not there). Windows makes it, and the connector doesn't make one in its place. An administrator should find out why it is missing, and restore it (from a backup, or by repairing Windows)."},
+		{fmt.Errorf("%w: above C:\\x, its folder D:\\ is not on a fixed local drive; use a folder on a local disk", ErrProgramsPlace),
+			"Windows' Start menu folder shared by every user is in a place the connector can't trust (above C:\\x, its folder D:\\ is not on a fixed local drive; use a folder on a local disk), so it can't be sure that only an administrator can change its shortcuts. On Windows as installed, it isn't. An administrator should find out why Windows has this folder there, and set its place back to Windows' own (%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs, on this computer's own disk); " + keep},
+		{fmt.Errorf("%w: C:\\x lets someone other than an administrator replace it (y)", ErrProgramsFolder),
+			"Windows' Start menu folder shared by every user, or a folder above it, can be changed by an account that is not an administrator (C:\\x lets someone other than an administrator replace it (y)). An administrator should compare the permissions of the folder named with Windows' own, and set them back if they were changed; " + keep},
+	} {
+		if got := Refusal(c.err, "agent"); got != c.want+" Then run this again." {
+			t.Errorf("%v:\n got %s\nwant %s Then run this again.", c.err, got, c.want)
+		}
+		if !programsRefusal(c.err) || programsGuidance(c.err) != c.want {
+			t.Errorf("%v: guidance %q", c.err, programsGuidance(c.err))
+		}
+	}
+}
+
+// Above the Start menu folder, the program folder's rule: a refusal is
+// ErrProgramsPlace, which says what to change; a folder it could not read
+// stays a failure to run again.
+func TestShortcutsParentPlace(t *testing.T) {
+	parent, err := windows.KnownFolderPath(windows.FOLDERID_CommonPrograms, 0)
+	if err != nil {
+		t.Skipf("no shared programs folder here: %v", err)
+	}
+	if err := checkShortcutsParent(parent); err != nil {
+		t.Skipf("this computer's own Start menu folder is refused: %v", err)
+	}
+	old := adminOnlyAncestors
+	t.Cleanup(func() { adminOnlyAncestors = old })
+	adminOnlyAncestors = func(string) error {
+		return errors.New(`its folder D:\ is not on a fixed local drive; use a folder on a local disk`)
+	}
+	err = checkShortcutsParent(parent)
+	if !errors.Is(err, ErrProgramsPlace) || errors.Is(err, errFolderUnchecked) || !strings.Contains(err.Error(), "above "+parent+", its folder D:\\ is not on a fixed local drive") {
+		t.Errorf("refused: %v", err)
+	}
+	// Its text with the real reason, to its end.
+	want := "Windows' Start menu folder shared by every user is in a place the connector can't trust (above " + parent + ", its folder D:\\ is not on a fixed local drive; use a folder on a local disk), so it can't be sure that only an administrator can change its shortcuts. On Windows as installed, it isn't. An administrator should find out why Windows has this folder there, and set its place back to Windows' own (%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs, on this computer's own disk); don't remove the Start menu folder, which holds every program's shortcuts. Then run this again."
+	if got := Refusal(err, "agent"); got != want {
+		t.Errorf("its text:\n got %s\nwant %s", got, want)
+	}
+	for _, unread := range []error{run.ErrUnchecked, admincheck.ErrUnreadable} {
+		adminOnlyAncestors = func(string) error { return fmt.Errorf("its folder C:\\ can't be checked: %w", unread) }
+		if err := checkShortcutsParent(parent); !errors.Is(err, errFolderUnchecked) || programsRefusal(err) {
+			t.Errorf("not read (%v): %v", unread, err)
+		}
+	}
+}
+
+// Windows can't find the shared programs folder: ErrProgramsMissing.
+func TestShortcutsFolderMissing(t *testing.T) {
+	old := knownFolder
+	t.Cleanup(func() { knownFolder = old })
+	for _, e := range []error{syscall.Errno(0x80070002), syscall.Errno(0x80070003), windows.ERROR_FILE_NOT_FOUND} {
+		knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return "", e }
+		if _, err := shortcutsFolder(); !errors.Is(err, ErrProgramsMissing) {
+			t.Errorf("%v: %v", e, err)
+		}
+	}
+	knownFolder = func(*windows.KNOWNFOLDERID) (string, error) { return "", windows.ERROR_ACCESS_DENIED }
+	if _, err := shortcutsFolder(); errors.Is(err, ErrProgramsMissing) || err == nil {
+		t.Errorf("access denied: %v", err)
+	}
+}
+
+// Something not there, or not a folder, above the shared programs folder
+// is named as itself: the highest that is missing, a file or a link, not
+// the programs folder.
+func TestShortcutsParentNamesHighest(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	menu := filepath.Join(dir, "Start Menu")
+	parent := filepath.Join(menu, "Programs")
+
+	// Start Menu missing: named, not Programs.
+	err = checkShortcutsParent(parent)
+	if !errors.Is(err, ErrProgramsMissing) || !strings.HasSuffix(err.Error(), ": "+menu+" is not there") {
+		t.Errorf("Start Menu missing: %v", err)
+	}
+	// A file at Start Menu: a file, not a missing folder.
+	if err := os.WriteFile(menu, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = checkShortcutsParent(parent)
+	if !errors.Is(err, errProgramsNotFolder) || errors.Is(err, ErrProgramsMissing) || !strings.Contains(err.Error(), menu+" is not a folder") {
+		t.Errorf("a file at Start Menu: %v", err)
+	}
+	if err := os.Remove(menu); err != nil {
+		t.Fatal(err)
+	}
+	// A junction to nothing: a link.
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", menu, filepath.Join(dir, "gone")).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v: %s", err, out)
+	}
+	t.Cleanup(func() { os.Remove(menu) })
+	err = checkShortcutsParent(parent)
+	if !errors.Is(err, ErrProgramsLink) || errors.Is(err, errProgramsNotFolder) || errors.Is(err, ErrProgramsMissing) || !strings.Contains(err.Error(), menu+" is a link or junction") {
+		t.Errorf("a dangling junction: %v", err)
+	}
+}
+
+// An HRESULT is compared in its low 32 bits, whatever is above them.
+func TestMissingFolderHRESULT(t *testing.T) {
+	for _, e := range []uint64{0x80070002, 0x80070003, 0xFFFFFFFF80070002} {
+		if !missingFolder(syscall.Errno(uintptr(e))) {
+			t.Errorf("%#x: not missing", e)
+		}
+	}
+	if missingFolder(syscall.Errno(0x80070005)) {
+		t.Error("access denied taken as missing")
+	}
+}
+
+// No record of the run accounts' SIDs (an install cut off before it, or
+// accounts someone else made): both accounts are left as they are, and
+// named; the keys, the service and the files go, and the uninstall says
+// so with its own outcome (option b, GC #36358).
+func TestUninstallNoRecordLeavesAccounts(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.rec = nil
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrAccountsUntouched) || len(u.Left) > 0 {
+		t.Fatalf("Uninstall: %v, left %q", err, u.Left)
+	}
+	want := "lock check forget disable stop rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	r1, _ := runner.Name("work", 1)
+	r2, _ := runner.Name("work", 2)
+	if len(u.Untouched) != 2 || u.Untouched[0] != (UntouchedAccount{Name: r1, SID: f.sids[1].String()}) || u.Untouched[1] != (UntouchedAccount{Name: r2, SID: f.sids[2].String()}) || u.RecordUnread != "" {
+		t.Errorf("untouched %+v, record %q", u.Untouched, u.RecordUnread)
+	}
+	if f.programThere() {
+		t.Error("the program folder is still there")
+	}
+	notTouched(t, f, f.sids[1])
+	notTouched(t, f, f.sids[2])
+	// The same again: an account the record never vouched for stays so.
+	f.log = nil
+	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); !errors.Is(err, ErrAccountsUntouched) || len(u.Untouched) != 2 {
+		t.Errorf("rerun: %v, %+v", err, u.Untouched)
+	}
+}
+
+// A record with one slot (an install cut off after its first account):
+// that account is removed by its SID, the other left as it is and named.
+func TestUninstallRecordOneSlot(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.rec = map[int]*windows.SID{1: f.sids[1]}
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrAccountsUntouched) || len(u.Left) > 0 {
+		t.Fatalf("Uninstall: %v, left %q", err, u.Left)
+	}
+	want := "lock check forget disable stop sweep 1 remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	r2, _ := runner.Name("work", 2)
+	if len(u.Untouched) != 1 || u.Untouched[0] != (UntouchedAccount{Name: r2, SID: f.sids[2].String()}) {
+		t.Errorf("untouched %+v", u.Untouched)
+	}
+	notTouched(t, f, f.sids[2])
+}
+
+// A run account renamed after the second lookup: its remover finds no
+// account by the name and succeeds, but its SID still names one, so it
+// is not deleted: left as it is, its deny entries kept, and named;
+// nothing is kept for it. One whose lookup then fails is left too, with
+// the record, for a rerun.
+func TestUninstallRenamedAtRemoval(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.renameOnRemove = true
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	name, _ := runner.Name("work", 1)
+	if !errors.Is(err, ErrAccountsUntouched) || len(u.Untouched) != 1 || u.Untouched[0] != (UntouchedAccount{Name: name, SID: f.sids[1].String(), Now: `PC\moved`, During: true}) {
+		t.Fatalf("Uninstall: %v, left %q, untouched %+v", err, u.Left, u.Untouched)
+	}
+	if got := strings.Join(f.log, " "); strings.Contains(got, "undeny 1") || slices.Contains(u.Removed, "the run account "+name) {
+		t.Errorf("steps %s, removed %q", got, u.Removed)
+	}
+	if f.programThere() {
+		t.Error("the program folder is still there")
+	}
+
+	f = newFakeUninstall(t)
+	f.lookupAfterRemove = errors.New("RPC server unavailable")
+	u, err = Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	want := "the run account " + name + " (" + f.sids[1].String() + "), with its rights and scheduled-task deny entries: whether it is deleted could not be looked up, so the record of the run accounts' SIDs is kept, and uninstall run again finds out (RPC server unavailable)"
+	if !errors.Is(err, ErrUninstallLeft) || !slices.Contains(u.Left, want) || strings.Contains(strings.Join(f.log, " "), "undeny 1") || !f.programThere() {
+		t.Errorf("lookup fails: %v, left %q, steps %s", err, u.Left, strings.Join(f.log, " "))
+	}
+}
+
+// A run account deleted whose rights could not all be taken off its SID:
+// its deny entries still go, the record is kept, and a rerun takes the
+// rights off by the SID.
+func TestUninstallRightsLeft(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.rightsErr = errors.New("x")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	name, _ := runner.Name("work", 1)
+	if !errors.Is(err, ErrUninstallLeft) || leftWith(u, "the rights of the run account "+name+" (S-1-5-21-1-2-3-2001), which is deleted; the record of the run accounts' SIDs is kept, so that uninstall run again removes them") == "" || !f.programThere() {
+		t.Fatalf("Uninstall: %v, left %q", err, u.Left)
+	}
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "remove 1 undeny 1 unright S-1-5-21-1-2-3-2001") {
+		t.Errorf("steps: %s", got)
+	}
+	delete(f.sids, 1)
+	f.rightsErr, f.log = nil, nil
+	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || f.programThere() {
+		t.Errorf("rerun: %v, left %q", err, u.Left)
+	}
+	if got := strings.Join(f.log, " "); !strings.Contains(got, "undeny 1 unright S-1-5-21-1-2-3-2001 remove 1") {
+		t.Errorf("rerun steps: %s", got)
+	}
+}
+
+// A record of the run accounts' SIDs that a stop left half written goes
+// with the program folder.
+func TestUninstallRecordNextRemoved(t *testing.T) {
+	f := newFakeUninstall(t)
+	next := filepath.Join(f.pf, "VettID", "work", sidRecordName+".next")
+	if err := os.WriteFile(next, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); err != nil || f.programThere() {
+		t.Errorf("Uninstall: %v, left %q", err, u.Left)
+	}
+}
+
+// A recorded SID whose lookup fails: what may be left of it is not
+// touched, the record is kept, and that is said.
+func TestUninstallRecordedLookupFails(t *testing.T) {
+	f := newFakeUninstall(t)
+	gone := f.sids[2]
+	delete(f.sids, 2)
+	f.sidAccountErr = errors.New("RPC server unavailable")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	name, _ := runner.Name("work", 2)
+	want := "the run account " + name + " (" + gone.String() + "), gone by its name: its SID could not be looked up (RPC server unavailable), so what may be left of it (its processes, rights and scheduled-task deny entries) was not touched, and the record of the run accounts' SIDs is kept; once the SID can be looked up, run uninstall again"
+	if !errors.Is(err, ErrUninstallLeft) || !slices.Contains(u.Left, want) || !f.programThere() {
+		t.Errorf("Uninstall: %v, left %q", err, u.Left)
+	}
+	notTouched(t, f, gone)
+}
+
+// A run account gone by its name whose SID names no account: what is
+// left of it is removed by the SID recorded (its processes, its
+// scheduled-task deny entries, its rights, its name on the hidden list),
+// and said.
+func TestUninstallGoneByNameCleaned(t *testing.T) {
+	f := newFakeUninstall(t)
+	gone := f.sids[2]
+	delete(f.sids, 2)
+	var swept []string
+	sweepRunners = func(_ string, sids map[int]*windows.SID) (int, error) {
+		for slot := 1; slot <= runner.Slots; slot++ {
+			if sids[slot] != nil {
+				swept = append(swept, sids[slot].String())
+			}
+		}
+		f.log = append(f.log, fmt.Sprintf("sweep %d", len(sids)))
+		return 0, nil
+	}
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if err != nil {
+		t.Fatalf("Uninstall: %v, left %q", err, u.Left)
+	}
+	want := "lock check forget disable stop sweep 2 remove 1 undeny 1 unright S-1-5-21-1-2-3-2001 undeny 2 unright " + gone.String() + " remove 2 rights delete event revoke profile unlock"
+	if got := strings.Join(f.log, " "); got != want {
+		t.Errorf("steps\n got %s\nwant %s", got, want)
+	}
+	if strings.Join(swept, " ") != f.sids[1].String()+" "+gone.String() {
+		t.Errorf("swept %v", swept)
+	}
+	r2, _ := runner.Name("work", 2)
+	if !slices.Contains(u.Removed, "what was left of the run account "+r2+" ("+gone.String()+"), already gone: any scheduled-task deny entries and rights of its SID") {
+		t.Errorf("removed %q", u.Removed)
+	}
+	// One whose deny entries can't be taken off keeps the record, for a
+	// later uninstall.
+	f = newFakeUninstall(t)
+	gone = f.sids[1]
+	delete(f.sids, 1)
+	f.denyErr = errors.New("a task file refused")
+	u, err = Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	if !errors.Is(err, ErrUninstallLeft) || leftWith(u, sidRecordName+" (kept while a run account is left)") == "" ||
+		!strings.Contains(leftWith(u, "the scheduled-task deny entries for the run account"), gone.String()+"), already gone (a task file refused)") {
+		t.Errorf("deny entries refused: %v, %q", err, u.Left)
+	}
+}
+
+// Uninstall, an account left as it was, then install: refused while the
+// account has the run account's name, with the same way out; once an
+// administrator deletes it, the install goes on (option b, GC #36358).
+func TestUninstallThenInstall(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.rec = map[int]*windows.SID{1: f.sids[1]}
+	if _, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); !errors.Is(err, ErrAccountsUntouched) {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	delete(f.sids, 1) // removed by the uninstall
+	withInstallSeams(t)
+	runnerLocalSID = func(_ string, slot int) (*windows.SID, bool, error) {
+		s := f.sids[slot]
+		return s, s != nil, nil
+	}
+	ran := false
+	installSteps = func(Options, *Installed) ([]step, error) { ran = true; return nil, nil }
+	m := Member{Name: `PC\bob`, SID: "S-1-5-21-1-2-3-1001"}
+	r2, _ := runner.Name("work", 2)
+	_, err := Install(Options{Name: "work", Member: m})
+	if !errors.Is(err, ErrRunnerThere) || ran || !strings.Contains(Refusal(err, m.Name), "net user "+r2+" /delete") {
+		t.Fatalf("install with the account left: %v (ran %v)", err, ran)
+	}
+	delete(f.sids, 2) // deleted by an administrator
+	if _, err := Install(Options{Name: "work", Member: m}); err != nil || !ran {
+		t.Errorf("install once it is deleted: %v (ran %v)", err, ran)
+	}
+}
+
+// An account left by its name whose name has another SID, or none, at
+// the second look: the stop names it with both, as changed, so that no
+// command is given for a name whose account is not known.
+func TestUninstallStopNamesChanged(t *testing.T) {
+	other := mustSID(t, "S-1-5-21-1-2-3-1999")
+	for _, then := range []*windows.SID{other, nil} {
+		f := newFakeUninstall(t)
+		f.rec = map[int]*windows.SID{1: f.sids[1]}
+		first := f.sids[2].String()
+		stopped := serviceStopConfirm
+		serviceStopConfirm = func(name string) error {
+			if then == nil {
+				delete(f.sids, 2)
+			} else {
+				f.sids[2] = then
+			}
+			return stopped(name)
+		}
+		u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+		want := UntouchedAccount{Name: runnerName(t, 2), SID: first, Changed: true}
+		if then != nil {
+			want.Then = then.String()
+		}
+		if !errors.Is(err, ErrUninstallStopped) || len(u.Untouched) != 1 || u.Untouched[0] != want {
+			t.Errorf("then %v: %v, untouched %+v", then, err, u.Untouched)
+		}
+		serviceStopConfirm = stopped
+	}
+}
+
+// What has a gone account's SID that can't all be taken off is never
+// said as removed, and the record is kept for a rerun.
+func TestUninstallGoneRightsLeft(t *testing.T) {
+	f := newFakeUninstall(t)
+	delete(f.sids, 1)
+	f.rightsErr = errors.New("LSA refused")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	name := runnerName(t, 1)
+	if !errors.Is(err, ErrUninstallLeft) || leftWith(u, "the rights of the run account "+name+" (S-1-5-21-1-2-3-2001), already gone (LSA refused)") == "" || !f.programThere() {
+		t.Fatalf("Uninstall: %v, left %q", err, u.Left)
+	}
+	for _, r := range u.Removed {
+		if strings.Contains(r, "what was left of the run account "+name) {
+			t.Errorf("said as removed: %q", r)
+		}
+	}
+	// For an account this uninstall deleted, deny entries that can't be
+	// taken off are not said as removed.
+	f = newFakeUninstall(t)
+	f.denyErr = errors.New("a task file refused")
+	u, _ = Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	for _, r := range u.Removed {
+		if strings.Contains(r, "the scheduled-task deny entries for the run account "+name) {
+			t.Errorf("deny entries said as removed: %q", r)
+		}
+	}
+}
+
+func runnerName(t *testing.T, slot int) string {
+	t.Helper()
+	name, err := runner.Name("work", slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+// Another account takes a run account's name just before the remover
+// opens it: that account is named as not touched, and the recorded SID,
+// which names no account, is settled; with a list of shares left that
+// can't be written, the keys, the service and the program still go.
+func TestUninstallReplacedAtRemoval(t *testing.T) {
+	f := newFakeUninstall(t)
+	ds := withShares(t, f, "a")
+	f.leftWriteErr = errors.New("disk full")
+	f.replaceOnRemove = mustSID(t, "S-1-5-21-1-2-3-2777")
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	name := runnerName(t, 1)
+	if !slices.Contains(u.Untouched, UntouchedAccount{Name: name, SID: "S-1-5-21-1-2-3-2777"}) || !slices.Equal(u.Unattributed, ds) {
+		t.Fatalf("Uninstall: %v, left %q, untouched %+v, unattributed %v", err, u.Left, u.Untouched, u.Unattributed)
+	}
+	got := strings.Join(f.log, " ")
+	if !strings.Contains(got, "remove 1 undeny 1 unright S-1-5-21-1-2-3-2001") || !strings.Contains(got, " delete event ") {
+		t.Errorf("steps: %s", got)
+	}
+	if _, err := os.Lstat(f.state()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the state folder: %v", err)
+	}
+	if f.programThere() {
+		t.Error("the program folder is still there")
+	}
+	notTouched(t, f, f.replaceOnRemove)
+	// The name stays hidden only if it is still on the list: met at the
+	// first check, it is; at the second, the removal had taken it off.
+	note := "The name " + name + " stays on the sign-in screen's list of hidden accounts: an account has that name now, and was left as it is."
+	if !slices.Contains(u.Notes, note) {
+		t.Errorf("met at the first check: notes %q", u.Notes)
+	}
+	f = newFakeUninstall(t)
+	f.replaceOnRemove, f.unhidden = mustSID(t, "S-1-5-21-1-2-3-2777"), true
+	if u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); slices.Contains(u.Notes, note) {
+		t.Errorf("met at the second check: notes %q", u.Notes)
+	}
+	// The list can't be read: said, with why.
+	f = newFakeUninstall(t)
+	f.replaceOnRemove, f.hiddenErr = mustSID(t, "S-1-5-21-1-2-3-2777"), errors.New("access denied")
+	maybe := "The name " + name + " may still be on the sign-in screen's list of hidden accounts, which could not be read (access denied): an account has that name now, and was left as it is."
+	if u, _ := Uninstall(UninstallOptions{Name: "work", Forget: f.forget}); !slices.Contains(u.Notes, maybe) || slices.Contains(u.Notes, note) {
+		t.Errorf("the list not read: notes %q", u.Notes)
+	}
+}
+
+// Another account had a run account's name at its removal, and the name
+// is free again right after: nothing is taken off the recorded SID, the
+// record is kept, and the text says so; a rerun settles it.
+func TestUninstallReplacedThenFree(t *testing.T) {
+	f := newFakeUninstall(t)
+	f.replaceOnRemove, f.replacedThenFree = mustSID(t, "S-1-5-21-1-2-3-2777"), true
+	ours := f.sids[1]
+	u, err := Uninstall(UninstallOptions{Name: "work", Forget: f.forget})
+	name := runnerName(t, 1)
+	want := "the rights and scheduled-task deny entries of the run account " + name + " (" + ours.String() + "): when it was to be deleted, another account had its name, and then the name was free again or the run accounts could not be looked up again, so neither was taken off, and the record of the run accounts' SIDs is kept; run uninstall again"
+	if !errors.Is(err, ErrUninstallLeft) || leftWith(u, want) == "" || len(u.Untouched) != 0 {
+		t.Fatalf("Uninstall: %v, left %q, untouched %+v", err, u.Left, u.Untouched)
+	}
+	if leftWith(u, sidRecordName) == "" {
+		t.Errorf("the record is not kept: left %q", u.Left)
+	}
+	// Its processes were ended by the sweep, before; nothing else of it.
+	if got := strings.Join(f.log, " "); strings.Contains(got, "undeny 1") || strings.Contains(got, "unright "+ours.String()) {
+		t.Errorf("steps: %s", got)
+	}
+	notTouched(t, f, f.replaceOnRemove)
 }

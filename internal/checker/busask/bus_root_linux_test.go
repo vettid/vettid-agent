@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/checker"
+	"github.com/vettid/vettid-agent/internal/install"
 )
 
 // TestMain makes this test binary the checker's waiting program when the
@@ -42,6 +44,21 @@ import (
 func TestMain(m *testing.M) {
 	if len(os.Args) >= 3 && os.Args[1] == WaitArgs[0] && os.Args[2] == WaitArgs[1] {
 		os.Exit(Wait(os.Stdout))
+	}
+	// ... and the hop (as the member, a transient system unit) and the
+	// waiting unit it starts in the member's manager (hop_root_linux_test.go).
+	if len(os.Args) >= 4 && os.Args[1] == "hopcaller" {
+		os.Exit(hopCaller(os.Args[2:]))
+	}
+	if len(os.Args) >= 6 && os.Args[1] == "checker" && os.Args[2] == "--hop-uid" && os.Args[4] == "--hop-id" {
+		n, err := strconv.ParseUint(os.Args[3], 10, 32)
+		if err != nil {
+			os.Exit(2)
+		}
+		os.Exit(HopMain(uint32(n), os.Args[5]))
+	}
+	if len(os.Args) >= 3 && os.Args[1] == "checker" && os.Args[2] == "--hop-wait" {
+		os.Exit(WaitUnit())
 	}
 	os.Exit(m.Run())
 }
@@ -60,26 +77,48 @@ func testMember(t *testing.T) *user.User {
 	return u
 }
 
-// inUnit re-runs the test as a transient service, in no session and with
-// NoNewPrivileges as the checker's own unit has, and reports whether it did
-// (the caller then returns). Already in no session, it runs in place.
+// inUnit re-runs the test as a transient service with the checker oneshot's
+// own sandbox and capability set (inCheckerUnit), in no session, and reports
+// whether it did (the caller then returns). Already in no session, it runs in
+// place. Every root test that makes a claim about a pass runs this way.
 func inUnit(t *testing.T) bool {
 	t.Helper()
-	return inUnitWith(t, "NoNewPrivileges=yes")
+	return inCheckerUnit(t)
 }
 
 // inUnitWith is inUnit with the unit's one property given: a test of what
 // the waiting child sets for itself runs where the checker has not set it.
 func inUnitWith(t *testing.T, prop string) bool {
 	t.Helper()
+	return inUnitProps(t, prop)
+}
+
+// inUnitProps is inUnit with the unit's properties given.
+func inUnitProps(t *testing.T, props ...string) bool {
+	t.Helper()
+	return inUnitPropsEnv(t, nil, props...)
+}
+
+// inUnitPropsEnv is inUnitProps with more environment (NAME=value) for the
+// test inside.
+func inUnitPropsEnv(t *testing.T, env []string, props ...string) bool {
+	t.Helper()
 	if os.Getenv("VETTID_TEST_CHECKER_IN_UNIT") == "1" {
 		return false
 	}
-	args := []string{"--pipe", "--wait", "--collect", "--quiet", "-p", prop,
-		"-E", "VETTID_TEST_CHECKER_IN_UNIT=1", "-E", "VETTID_TEST_LINUX_ROOT=1",
-		"-E", "VETTID_TEST_CHECKER_MEMBER=" + os.Getenv("VETTID_TEST_CHECKER_MEMBER"),
-		"-E", "VETTID_TEST_CHECKER_TIMING=" + os.Getenv("VETTID_TEST_CHECKER_TIMING"),
-		os.Args[0], "-test.run", "^" + t.Name() + "$", "-test.v", "-test.timeout", "180s"}
+	args := []string{"--pipe", "--wait", "--collect", "--quiet"}
+	for _, p := range props {
+		args = append(args, "-p", p)
+	}
+	args = append(args, "-E", "VETTID_TEST_CHECKER_IN_UNIT=1", "-E", "VETTID_TEST_LINUX_ROOT=1")
+	for _, k := range []string{"VETTID_TEST_CHECKER_MEMBER", "VETTID_TEST_CHECKER_TIMING",
+		"VETTID_TEST_CHECKER_SESSIONS", "VETTID_TEST_CHECKER_PASSES"} {
+		args = append(args, "-E", k+"="+os.Getenv(k))
+	}
+	for _, e := range env {
+		args = append(args, "-E", e)
+	}
+	args = append(args, os.Args[0], "-test.run", "^"+t.Name()+"$", "-test.v", "-test.timeout", "55m")
 	if testing.CoverMode() != "" {
 		t.Skip("not under coverage")
 	}
@@ -88,7 +127,72 @@ func inUnitWith(t *testing.T, prop string) bool {
 	if err != nil || bytes.Contains(out, []byte("--- FAIL")) {
 		t.Fatalf("the test in its own unit: %v", err)
 	}
+	// A test that skipped in its unit has not run there, though the outer
+	// test would pass: a skip inside is a failure.
+	if bytes.Contains(out, []byte("--- SKIP")) {
+		t.Fatalf("the test skipped in its own unit")
+	}
 	return true
+}
+
+// installUnitProps are the lines of install.CheckerServiceText(name)'s
+// [Service] section but Type and ExecStart, unchanged: the unit as the checker
+// runs, with its own ReadWritePaths=.
+func installUnitProps(t *testing.T, name string) []string {
+	t.Helper()
+	var props []string
+	in := false
+	for _, ln := range strings.Split(install.CheckerServiceText(name), "\n") {
+		switch {
+		case ln == "[Service]":
+			in = true
+		case strings.HasPrefix(ln, "["):
+			in = false
+		case in && ln != "" && !strings.HasPrefix(ln, "Type=") && !strings.HasPrefix(ln, "ExecStart="):
+			props = append(props, ln)
+		}
+	}
+	return props
+}
+
+// checkerUnitProps are the properties of the checker oneshot's real unit
+// (install.CheckerServiceText), taken from that function so that the two stay
+// in step: every [Service] line but Type and ExecStart. The unit's own
+// ReadWritePaths (the pairing's folder) is replaced by what the tests write
+// to: the folders the rig makes its program and scratch files in
+// (/usr/local/libexec and /run) and, for the tests that add a polkit rule or
+// action, /etc/polkit-1/rules.d and /usr/share/polkit-1/actions. Nothing else
+// is loosened.
+func checkerUnitProps() []string {
+	var props []string
+	in := false
+	for _, ln := range strings.Split(install.CheckerServiceText("test"), "\n") {
+		switch {
+		case ln == "[Service]":
+			in = true
+		case strings.HasPrefix(ln, "["):
+			in = false
+		case in && ln != "" && !strings.HasPrefix(ln, "Type=") && !strings.HasPrefix(ln, "ExecStart=") && !strings.HasPrefix(ln, "ReadWritePaths="):
+			props = append(props, ln)
+		}
+	}
+	return append(props, "ReadWritePaths=/usr/local/libexec /run -/etc/polkit-1/rules.d -/usr/share/polkit-1/actions")
+}
+
+// inCheckerUnit runs the test again in a transient unit with the checker
+// oneshot's own sandbox and capability set, in the default service domain
+// (no SELinuxContext). The test binary must be where a private /tmp does not
+// hide it (/usr/local/sbin). It reports true in the outer run, which has then
+// passed or failed the test.
+func inCheckerUnit(t *testing.T) bool {
+	t.Helper()
+	return inUnitPropsEnv(t, nil, checkerUnitProps()...)
+}
+
+// inUnitEnv is inUnit with more environment (NAME=value) for the test inside.
+func inUnitEnv(t *testing.T, env ...string) bool {
+	t.Helper()
+	return inUnitPropsEnv(t, env, checkerUnitProps()...)
 }
 
 func realAsker(ctx context.Context) *BusAsker {
@@ -114,12 +218,14 @@ func sh(t *testing.T, name string, args ...string) string {
 
 // openSession starts a service as the member with PAMName=login, which
 // opens a logind session of the member's (class background, no seat); its
-// process sits in session-<id>.scope. The returned stop ends it.
+// process sits in session-<id>.scope. The returned stop ends it. Its sleep
+// outlives the longest run of these tests (CI's 900 s timeout included), so
+// that a long run doesn't lose its sessions partway; the stop ends it sooner.
 func openSession(t *testing.T, u *user.User) (pid int, stop func()) {
 	t.Helper()
 	unit := fmt.Sprintf("vettid-c2-test-%d", time.Now().UnixNano())
 	sh(t, "systemd-run", "--collect", "--quiet", "--unit", unit, "-p", "User="+u.Username, "-p", "PAMName=login",
-		"-p", "StandardInput=null", "/bin/sleep", "600")
+		"-p", "StandardInput=null", "/bin/sleep", "7200")
 	stop = func() { _ = exec.Command("systemctl", "stop", unit+".service").Run() }
 	t.Cleanup(stop)
 	for i := 0; i < 50; i++ {
@@ -561,9 +667,12 @@ func TestRootAskWaiterKilledDuringThePass(t *testing.T) {
 
 // The waiting child as /proc shows it: only the standard descriptors, the
 // member's groups, NoNewPrivs, no capabilities, not in a session.
+// This one reads the child's descriptor links, which another uid's need
+// CAP_SYS_PTRACE (the checker's unit has none), so it runs in a unit with
+// NoNewPrivileges only; it claims nothing about a pass.
 func TestRootWaiterProcess(t *testing.T) {
 	u := testMember(t)
-	if inUnit(t) {
+	if inUnitWith(t, "NoNewPrivileges=yes") {
 		return
 	}
 	w, err := NewHost().StartWaiter(uidOf(t, u), 2*time.Second)
@@ -721,6 +830,12 @@ func (c *countAsker) Ask(ctx context.Context, uid uint32) checker.Answer {
 	return c.BusAsker.Ask(ctx, uid)
 }
 
+// AskKinds is what the pass calls on a KindAsker, so it is counted too.
+func (c *countAsker) AskKinds(ctx context.Context, uid uint32, byKind bool) checker.Answer {
+	c.n++
+	return c.BusAsker.AskKinds(ctx, uid, byKind)
+}
+
 // polkitd restarted during a pass (from the hook between the questions and
 // the second read): the pass's identity read at its end differs, the answers
 // are discarded and asked again.
@@ -774,25 +889,33 @@ func TestRootPolkitRestartedDuringThePass(t *testing.T) {
 // process; the member's own way through its service manager is not tried.
 func TestRootAskWaiterMovedDuringThePass(t *testing.T) {
 	u := testMember(t)
-	if inUnit(t) {
-		return
-	}
-	dir := fmt.Sprintf("/sys/fs/cgroup/vtfix-moved-%d", time.Now().UnixNano())
-	if err := os.Mkdir(dir, 0o755); err != nil {
-		t.Skipf("no cgroup to move the child to: %v", err)
+	// The cgroup is made, and removed, outside the unit: the unit's capability
+	// set has no CAP_DAC_OVERRIDE, and /sys/fs/cgroup is not root's to write
+	// without it. Inside, only its cgroup.procs is written, which root owns.
+	dir := os.Getenv("VETTID_TEST_MOVE_CGROUP")
+	if os.Getenv("VETTID_TEST_CHECKER_IN_UNIT") != "1" {
+		dir = fmt.Sprintf("/sys/fs/cgroup/vtfix-moved-%d", time.Now().UnixNano())
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatalf("no cgroup to move the child to: %v", err)
+		}
+		t.Cleanup(func() {
+			for i := 0; i < 50; i++ {
+				if os.Remove(dir) == nil {
+					return
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			t.Errorf("the test's cgroup %s was not removed", dir)
+		})
+		if inUnitEnv(t, "VETTID_TEST_MOVE_CGROUP="+dir) {
+			return
+		}
 	}
 	var moved []int
 	t.Cleanup(func() {
 		for _, pid := range moved {
 			_ = unix.Kill(pid, unix.SIGKILL)
 		}
-		for i := 0; i < 50; i++ {
-			if os.Remove(dir) == nil {
-				return
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		t.Errorf("the test's cgroup %s was not removed", dir)
 	})
 	a := realAsker(context.Background())
 	rb := recorded(a)
@@ -936,5 +1059,140 @@ func TestRootUserManagerPID(t *testing.T) {
 	cancel()
 	if pid, err := UserManagerPID(ctx, uint32(uid)); err == nil {
 		t.Errorf("a pid %d under an ended context", pid)
+	}
+}
+
+// The waiting child of the no-session subject is accepted in the checker
+// oneshot's own unit, and a full pass there is clear: the child's program
+// file is not compared, which needed CAP_SYS_PTRACE (the unit has none).
+func TestRootStartWaiterAndPassInCheckerUnit(t *testing.T) {
+	u := testMember(t)
+	if inCheckerUnit(t) {
+		return
+	}
+	uid := uidOf(t, u)
+	w, err := NewHost().StartWaiter(uid, 3*time.Second)
+	if err != nil {
+		t.Fatalf("the waiting child in the checker's unit: %v", err)
+	}
+	if !w.Alive() || !w.Placed() {
+		t.Error("the child is not alive in the checker's own cgroup")
+	}
+	w.Close()
+	a := realAsker(context.Background())
+	defer a.Close()
+	got := a.Ask(a.Ctx, uid)
+	t.Logf("%+v", got)
+	if got.Result != checker.ResultClear || len(got.NotChecked) != 0 || len(got.Reasons) != 0 {
+		t.Errorf("a pass in the checker's unit: %+v", got)
+	}
+}
+
+// Both ways give the same answers (AGENT-LINUX-RUNTIME §11.4 "One polkit
+// question for each kind of subject", point 7): N sessions of the test
+// member are opened (VETTID_TEST_KIND_SESSIONS, 3 by default) and the same
+// member is asked both ways, today's (every subject, BusAsker.EverySubject)
+// and by kind. Every subject's answer to every action is compared (Authorized,
+// Challenge, Temporary and the error), and the times and the counts of
+// questions of each way are logged, VETTID_TEST_KIND_RUNS times each (3 by
+// default). The sessions have no seat, so the kinds are few; that is what
+// the test can open here.
+//
+//	sudo env VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_CHECKER_MEMBER=<account> \
+//	  ./busask.test -test.run '^TestRootByKindMatchesEverySubject$' -test.v -test.timeout 20m
+func TestRootByKindMatchesEverySubject(t *testing.T) {
+	u := testMember(t)
+	// the sessions opened, beside the member's own (0 for none)
+	sessions := 3
+	if n, err := strconv.Atoi(os.Getenv("VETTID_TEST_KIND_SESSIONS")); err == nil && n >= 0 {
+		sessions = min(n, MaxMemberSessions-1)
+	}
+	runs := envInt("VETTID_TEST_KIND_RUNS", 3)
+	if inUnitEnv(t, fmt.Sprintf("VETTID_TEST_KIND_SESSIONS=%d", sessions), fmt.Sprintf("VETTID_TEST_KIND_RUNS=%d", runs)) {
+		return
+	}
+	for i := 0; i < sessions; i++ {
+		openSession(t, u)
+	}
+	uid := uidOf(t, u)
+	type result struct {
+		ans       checker.Answer
+		got       map[string]admincheck.Answer // "subject | action"
+		questions int64
+		took      time.Duration
+	}
+	do := func(every bool) result {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		a := realAsker(ctx)
+		a.ManagerSubject = true
+		a.EverySubject = every
+		var questions atomic.Int64
+		open := a.Open
+		a.Open = func(ctx context.Context) (Bus, error) {
+			b, err := open(ctx)
+			return countBus{b, &questions}, err
+		}
+		r := result{got: map[string]admincheck.Answer{}}
+		a.Answered = func(answers []admincheck.Answer) {
+			r.got = map[string]admincheck.Answer{}
+			for _, x := range answers {
+				r.got[x.Subject+" | "+x.Action] = x
+			}
+		}
+		defer a.Close()
+		start := time.Now()
+		r.ans = a.AskKinds(ctx, uid, true)
+		r.took, r.questions = time.Since(start), questions.Load()
+		return r
+	}
+	var every, kinds []result
+	for i := 0; i < runs; i++ {
+		every, kinds = append(every, do(true)), append(kinds, do(false))
+	}
+	for i := range every {
+		t.Logf("run %d: every subject %v, %d questions; by kind %v, %d questions", i,
+			every[i].took, every[i].questions, kinds[i].took, kinds[i].questions)
+	}
+	// Every pair is compared: the two ways, asked one after the other in the
+	// same run.
+	compared, differ := 0, 0
+	for i := range every {
+		e, k := every[i], kinds[i]
+		t.Logf("run %d, %d sessions opened: every subject %+v; by kind %+v; %d answers each", i, sessions, e.ans, k.ans, len(e.got))
+		if e.ans.Result != k.ans.Result || !slices.Equal(e.ans.Reasons, k.ans.Reasons) || !slices.Equal(e.ans.NotChecked, k.ans.NotChecked) {
+			t.Errorf("run %d: the results differ: every subject %+v, by kind %+v", i, e.ans, k.ans)
+		}
+		if len(e.got) == 0 {
+			t.Fatalf("run %d: no answers were read", i)
+		}
+		keys := map[string]bool{}
+		for key := range e.got {
+			keys[key] = true
+		}
+		for key := range k.got {
+			keys[key] = true
+		}
+		var l []string
+		for key := range keys {
+			l = append(l, key)
+		}
+		sort.Strings(l)
+		for _, key := range l {
+			x, xok := e.got[key]
+			y, yok := k.got[key]
+			if xok != yok || x.Authorized != y.Authorized || x.Challenge != y.Challenge || x.Temporary != y.Temporary || x.Err != y.Err {
+				differ++
+				t.Logf("run %d DIFFERS %s: every subject %+v (%v), by kind %+v (%v)", i, key, x, xok, y, yok)
+			}
+		}
+		compared += len(l)
+		if sessions >= 2 && k.questions >= e.questions {
+			t.Errorf("run %d: by kind asked %d questions, every subject %d", i, k.questions, e.questions)
+		}
+	}
+	t.Logf("%d answers compared over %d runs, %d differ", compared, len(every), differ)
+	if differ > 0 {
+		t.Errorf("%d answers differ between the two ways", differ)
 	}
 }

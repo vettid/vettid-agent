@@ -166,6 +166,41 @@ func referenceAnswer(set redact.Set, value, raw []byte, complete bool) ([]byte, 
 			ivs = append(ivs, iv{convRune[x.Start], convRune[x.End-1] + 1})
 		}
 	}
+	// As UTF-8 by maximal subparts: units of runes, a subpart's invalid
+	// bytes one U+FFFD.
+	type unit struct {
+		a, b int // runes
+		conv []byte
+	}
+	var units []unit
+	unitOf := make([]int, len(runes)+1) // the unit a rune starts or is in
+	for k := 0; k < len(runes); {
+		r := runes[k]
+		n := 1
+		if c, w := utf8.DecodeRune(raw[r.start:]); c == utf8.RuneError && w == 1 {
+			n = redact.IllFormedSubpart(raw[r.start:])
+		}
+		for j := k; j < k+n; j++ {
+			unitOf[j] = len(units)
+		}
+		units = append(units, unit{k, k + n, r.conv})
+		k += n
+	}
+	unitOf[len(runes)] = len(units)
+	var conv2 []byte
+	var conv2Unit []int
+	for k, u := range units {
+		conv2 = append(conv2, u.conv...)
+		for range u.conv {
+			conv2Unit = append(conv2Unit, k)
+		}
+	}
+	sp, _ = set.Spans(conv2, len(conv2))
+	for _, x := range sp {
+		if x.Mark {
+			ivs = append(ivs, iv{units[conv2Unit[x.Start]].a, units[conv2Unit[x.End-1]].b})
+		}
+	}
 	for i := 1; i < len(ivs); i++ {
 		for j := i; j > 0 && ivs[j].a < ivs[j-1].a; j-- {
 			ivs[j], ivs[j-1] = ivs[j-1], ivs[j]
@@ -212,11 +247,16 @@ func referenceAnswer(set redact.Set, value, raw []byte, complete bool) ([]byte, 
 			}
 		}
 		for k := 0; k < len(runes); k++ {
-			var cv []byte
+			var cv, cv2 []byte
 			for _, r := range runes[k:u] {
 				cv = append(cv, r.conv...)
 			}
-			if k >= u || proper(raw[runes[k].start:]) || proper(cv) {
+			if k < u && units[unitOf[k]].a == k {
+				for _, un := range units[unitOf[k]:unitOf[u]] {
+					cv2 = append(cv2, un.conv...)
+				}
+			}
+			if k >= u || proper(raw[runes[k].start:]) || proper(cv) || proper(cv2) {
 				hold = k
 				break
 			}
@@ -261,11 +301,13 @@ func TestAnswerOutputMatchesAReference(t *testing.T) {
 		var raw []byte
 		for n := 1 + rng.IntN(4); n > 0; n-- {
 			f := forms[rng.IntN(len(forms))]
-			switch rng.IntN(3) {
+			switch rng.IntN(4) {
 			case 1:
 				f = bytes.ReplaceAll(f, fffd, []byte{0xff})
 			case 2:
 				f = bytes.Replace(f, fffd, []byte{0x80}, 1)
+			case 3:
+				f = bytes.ReplaceAll(f, fffd, [][]byte{{0xe2, 0x82}, {0xf0, 0x90, 0x80}, {0xc3}}[rng.IntN(3)])
 			}
 			a := 0
 			if rng.IntN(2) == 0 {
@@ -382,5 +424,52 @@ func TestAnswerOutputTruncatedSequenceInTheValue(t *testing.T) {
 			}
 		}
 		set.Clear()
+	}
+}
+
+// A value holding U+FFFD, written with a truncated sequence in its place
+// that a decoder by maximal subparts makes one U+FFFD (and Go's rule
+// more than one): found, complete and cut at every byte.
+func TestAnswerOutputReplacementWrittenAsASubpart(t *testing.T) {
+	fffd := string(utf8.RuneError)
+	for _, c := range []struct{ value, written string }{
+		{"key-" + fffd + "-s3cret", "key-\xe2\x82-s3cret"},
+		{"key-" + fffd + "-s3cret", "key-\xf0\x90\x80-s3cret"},
+		{fffd + "key-s3cret" + fffd, "\xf4\x8fkey-s3cret\xed\x9f"},
+		// The subpart next to an invalid byte that is not part of it.
+		{"key-" + fffd + fffd + "s3cret", "key-\xe2\x82\xffs3cret"},
+	} {
+		set := redact.NewSet([]byte(c.value))
+		capture := "log: " + c.written
+		got, n, _ := answerOutput(set, []byte(capture), true)
+		if string(got) != "log: "+redact.Mark || n != 1 {
+			t.Errorf("value %q, capture %q: %q, %d", c.value, capture, got, n)
+		}
+		for cut := len("log: ") + 1; cut < len(capture); cut++ {
+			got, _, _ = answerOutput(set, []byte(capture[:cut]), false)
+			if g := string(got); g != "log: " && g != "log: "+redact.Mark {
+				t.Errorf("value %q, capture %q cut at %d: %q", c.value, capture, cut, got)
+			}
+		}
+		set.Clear()
+	}
+}
+
+// A capture whose invalid bytes are each a subpart of their own builds
+// nothing for the second text; one with a longer subpart builds an entry
+// per subpart.
+func TestSubpartMapOnlyWhenLonger(t *testing.T) {
+	b := bytes.Repeat([]byte("\xffa\x80"), 1000)
+	rm := newRuneMap(b)
+	defer rm.clear()
+	if sm := newSubpartMap(b, rm); sm.longer || sm.start != nil || sm.end != nil || sm.shift != nil {
+		t.Errorf("built for no longer subpart: %v, %d", sm.longer, len(sm.start))
+	}
+	b = append(b, "\xe2\x82"...)
+	rm2 := newRuneMap(b)
+	defer rm2.clear()
+	sm := newSubpartMap(b, rm2)
+	if !sm.longer || len(sm.start) != 2001 || cap(sm.start) != 2001 || len(sm.shift) != 2002 || cap(sm.shift) != 2002 {
+		t.Errorf("longer %v, %d subparts (cap %d), %d shifts (cap %d)", sm.longer, len(sm.start), cap(sm.start), len(sm.shift), cap(sm.shift))
 	}
 }

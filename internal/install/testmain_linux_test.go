@@ -27,7 +27,10 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	if len(os.Args) == 2 && os.Args[1] == "policycheck-probe" {
-		os.Exit(probeSandbox("/run/vettid-policycheck/tmp", "/etc/vettid-agent"))
+		os.Exit(probeSandbox("/run/vettid-policycheck/tmp", "/etc/vettid-agent", "/var/lib/vettid-policycheck"))
+	}
+	if len(os.Args) == 5 && os.Args[1] == "copy-self" {
+		os.Exit(copySelf(os.Args[2], os.Args[3], os.Args[4]))
 	}
 	if len(os.Args) == 3 && os.Args[1] == "checker-probe" {
 		os.Exit(probeSandbox("/run/vettid-checker/" + os.Args[2]))
@@ -72,6 +75,21 @@ func probeSandbox(rwDirs ...string) int {
 			fmt.Printf("probe: ro %s ok\n", dir)
 		}
 	}
+	// What /run/systemd holds in the unit: the names, and those of the userdb
+	// folder (the policy check binds it; the checker unit does not).
+	names := func(dir string) string {
+		des, err := os.ReadDir(dir)
+		if err != nil {
+			return "ERR"
+		}
+		var n []string
+		for _, d := range des {
+			n = append(n, d.Name())
+		}
+		return strings.Join(n, ",")
+	}
+	fmt.Printf("probe: systemd names=%s\n", names("/run/systemd"))
+	fmt.Printf("probe: userdb names=%s\n", names("/run/systemd/userdb"))
 	for _, dir := range rwDirs {
 		p, err := try(dir)
 		if err != nil {
@@ -84,4 +102,25 @@ func probeSandbox(rwDirs ...string) int {
 		fmt.Printf("probe: rw %s ok\n", dir)
 	}
 	return bad
+}
+
+// copySelf is what a test runs the copy of this binary for: it says it has
+// started (by making the file ready), waits until the file go is there,
+// and then copies itself to dst with the real program copy, as install
+// does after the person has answered. The test renames another file over
+// the path it was started from in between.
+func copySelf(dst, ready, gofile string) int {
+	if err := os.WriteFile(ready, nil, 0o600); err != nil {
+		fmt.Println("ready:", err)
+		return 1
+	}
+	for i := 0; i < 200; i++ {
+		if _, err := os.Stat(gofile); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	made, err := RealLinux{}.CopyProgram(dst)
+	fmt.Printf("made=%v err=%v\n", made, err)
+	return 0
 }

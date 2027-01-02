@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // Reason is why the accounts check failed: a fixed word, safe to log.
@@ -162,17 +164,39 @@ func parseAccountDB(passwd, group io.Reader) (*accountDB, error) {
 }
 
 func readAccountDB() (*accountDB, error) {
-	p, err := os.Open(passwdPath)
+	p, err := openRegular(passwdPath)
 	if err != nil {
 		return nil, err
 	}
 	defer p.Close()
-	g, err := os.Open(groupPath)
+	g, err := openRegular(groupPath)
 	if err != nil {
 		return nil, err
 	}
 	defer g.Close()
 	return parseAccountDB(p, g)
+}
+
+// openRegular opens an account file without following a link at the end and
+// without blocking on a FIFO, and only a regular file is returned (an error
+// otherwise), so that a file placed there by someone who could replace it is
+// not read as the database.
+func openRegular(path string) (*os.File, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		f.Close()
+		return nil, errors.New("an account file is not a regular file")
+	}
+	return f, nil
 }
 
 func (db *accountDB) userNamed(name string) (pwEntry, bool) {
@@ -270,6 +294,18 @@ func CheckAccounts(n string, cfg ServiceConfig, own uint32) error {
 		return fmt.Errorf("the service's groups can't be read: %w", err)
 	}
 	return checkHeldGroups(db, n, held)
+}
+
+// CheckAccountsFiles is the accounts check for pairing n against the local
+// databases alone, without the groups of the calling process: install makes
+// it after it has made the accounts, as root, whose own groups are not the
+// service's (AGENT-LINUX-RUNTIME §2, "The accounts kept apart").
+func CheckAccountsFiles(n string, cfg ServiceConfig, own uint32) error {
+	db, err := readAccountDB()
+	if err != nil {
+		return fmt.Errorf("the local account databases can't be read: %w", err)
+	}
+	return checkAccounts(db, n, cfg, own)
 }
 
 // checkHeldGroups is an allow-list: the service process may hold only

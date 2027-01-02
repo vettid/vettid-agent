@@ -44,10 +44,72 @@ func TestCgroupSession(t *testing.T) {
 	}
 }
 
+// The cgroup puts a process in a session, in the member's user slice (the
+// service manager's processes), or nowhere (AGENT-LINUX-RUNTIME §11.4 "One
+// polkit question for each kind of subject", point 1).
+func TestCgroupPlace(t *testing.T) {
+	for cg, want := range map[string]Place{
+		"0::/user.slice/user-1000.slice/session-3.scope\n":                       {Session: "3"},
+		"0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n": {UserSlice: true, UID: 1000},
+		"0::/user.slice/user-1001.slice/user@1001.service/x.service\n":           {UserSlice: true, UID: 1001},
+		"0::/system.slice/vettid-checker.service\n":                              {},
+		"0::/\n": {},
+		"0::/user.slice/user-01000.slice/x.service\n":        {}, // not a uid as systemd writes it
+		"0::/user.slice/user-99999999999.slice/x.service\n":  {}, // past a uid
+		"0::/user.slice/user-.slice/x.service\n":             {},
+		"0::/user.slice/user-1000.scope/x.service\n":         {},
+		"0::/user.slice/user-1000.slice/session-3x/.scope\n": {UserSlice: true, UID: 1000},
+	} {
+		got, ok := cgroupPlace(cg)
+		if !ok || got != want {
+			t.Errorf("%q: %+v %v, want %+v", cg, got, ok, want)
+		}
+	}
+	for _, cg := range []string{"", "1:name=systemd:/user.slice/session-3.scope\n"} {
+		if got, ok := cgroupPlace(cg); ok {
+			t.Errorf("%q: %+v, want no unified line", cg, got)
+		}
+	}
+}
+
+func TestSubjectPlace(t *testing.T) {
+	h := fakeProcFS(t, map[int]fakeProc{
+		5: {"1000\t1000\t1000\t1000", "", "0::/user.slice/user-1000.slice/session-3.scope\n", 100},
+		6: {"1000\t1000\t1000\t1000", "", "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n", 101},
+		7: {"1000\t1000\t1000\t1000", "", "0::/system.slice/vettid-checker.service\n", 102},
+		8: {"1000\t1000\t1000\t1000", "", "1:name=systemd:/x\n", 103},
+	})
+	for _, c := range []struct {
+		p    Proc
+		want Place
+	}{
+		{Proc{PID: 5, Start: 100}, Place{Session: "3"}},
+		{Proc{PID: 6, Start: 101}, Place{UserSlice: true, UID: 1000}},
+		{Proc{PID: 7, Start: 102}, Place{}},
+	} {
+		if got, err := h.SubjectPlace(c.p); err != nil || got != c.want {
+			t.Errorf("%+v: %+v %v, want %+v", c.p, got, err, c.want)
+		}
+	}
+	for name, p := range map[string]Proc{
+		"a pid that is another process now": {PID: 5, Start: 999},
+		"no such process":                   {PID: 99, Start: 1},
+		"no unified cgroup line":            {PID: 8, Start: 103},
+	} {
+		if got, err := h.SubjectPlace(p); err == nil {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
 type fakeProc struct {
 	uids, state, cgroup string
 	start               int
 }
+
+// testWaitCmdline is the waiting program's command line as the rig's hop
+// starts it: the program, then its arguments, each ended by NUL.
+const testWaitCmdline = "/usr/local/bin/vettid-agent\x00checker\x00--hop-wait\x00"
 
 func fakeProcFS(t *testing.T, procs map[int]fakeProc) *SysHost {
 	t.Helper()
@@ -65,6 +127,8 @@ func fakeProcFS(t *testing.T, procs map[int]fakeProc) *SysHost {
 			"status": "Name:\tx\nUid:\t" + p.uids + "\nGid:\t1\t1\t1\t1\n",
 			"stat":   fmt.Sprintf("%d (a) b) %s 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 1 1", pid, state, p.start),
 			"cgroup": p.cgroup,
+			// the waiting program once it is executed
+			"cmdline": testWaitCmdline,
 		}
 		for n, c := range files {
 			if err := os.WriteFile(filepath.Join(d, n), []byte(c), 0o644); err != nil {
@@ -205,7 +269,6 @@ func TestWaiterOK(t *testing.T) {
 		"NoNewPrivs missing": func(w *waiterFS) { w.nnp = "" },
 		"a capability":       func(w *waiterFS) { w.capEff = "0000000000000001" },
 		"another uid":        func(w *waiterFS) { w.uids = "1000\t1000\t0\t1000" },
-		"another program":    func(w *waiterFS) { w.exeIsOther = true },
 		"in a session":       func(w *waiterFS) { w.childCgroup = "0::/user.slice/user-1000.slice/session-3.scope\n" },
 		"in the user manager": func(w *waiterFS) {
 			w.childCgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n"
@@ -220,6 +283,13 @@ func TestWaiterOK(t *testing.T) {
 		if w.host(t).waiterOK(40, 1000) {
 			t.Errorf("%s: the child is accepted", name)
 		}
+	}
+	// the program is not compared: another program in the same place is
+	// accepted (it would need CAP_SYS_PTRACE; see waiterOK)
+	other := goodWaiterFS()
+	other.exeIsOther = true
+	if !other.host(t).waiterOK(40, 1000) {
+		t.Error("a child running another program is refused")
 	}
 	// the child's cgroup read later, as Placed does it
 	h := goodWaiterFS().host(t)

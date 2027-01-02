@@ -529,6 +529,16 @@ func TestClockErrorIsNotChecked(t *testing.T) {
 // The folder descriptors and the inotify descriptor are close-on-exec, so
 // none reaches a run.
 func TestDescriptorsAreCloexecDuringTheWait(t *testing.T) {
+	// Inotify descriptors that other tests of the process (an earlier round
+	// of -count, say) have left open are not this test's.
+	before := map[string]bool{}
+	if ents, err := os.ReadDir("/proc/self/fd"); err == nil {
+		for _, de := range ents {
+			if target, err := os.Readlink("/proc/self/fd/" + de.Name()); err == nil && target == "anon_inode:inotify" {
+				before[de.Name()] = true
+			}
+		}
+	}
 	e := newCenv(t)
 	e.client.wait = 600 * time.Millisecond
 	done := make(chan struct{})
@@ -552,7 +562,7 @@ func TestDescriptorsAreCloexecDuringTheWait(t *testing.T) {
 		switch {
 		case strings.HasPrefix(target, e.root):
 			kind = "folder"
-		case target == "anon_inode:inotify":
+		case target == "anon_inode:inotify" && !before[de.Name()]:
 			kind = "inotify"
 		default:
 			continue
@@ -786,7 +796,7 @@ func TestAClearPassIsClearAtTheCheckerAndStillHeldAtTheHelper(t *testing.T) {
 // A detail comes through only with the held-groups code that names a
 // process: with another code, or on another kind of result, the helper drops
 // it, and one that is not what SafeDetail gives is made safe.
-func TestAcceptKeepsADetailOnlyForGroupsDiffer(t *testing.T) {
+func TestAcceptKeepsADetailOnlyForGroupsDifferAndRuleReaches(t *testing.T) {
 	e := newCenv(t)
 	id := strings.Repeat("a", 32)
 	mk := func(mod func(*checker.Result)) []byte {
@@ -805,9 +815,23 @@ func TestAcceptKeepsADetailOnlyForGroupsDiffer(t *testing.T) {
 	}{
 		"groups_differ": {func(*checker.Result) {}, "pid 7 (sleep)"},
 		"groups_proc":   {func(r *checker.Result) { r.NotChecked = []string{checker.CodeGroupsProc} }, ""},
-		"another code":  {func(r *checker.Result) { r.NotChecked = []string{checker.CodeBus} }, ""},
-		"two codes":     {func(r *checker.Result) { r.NotChecked = []string{checker.CodeGroupsDiffer, checker.CodeBus} }, ""},
-		"made safe":     {func(r *checker.Result) { r.Detail = "pid 7 (a\nb)" }, "pid 7 (a?b)"},
+		"groups_source": {func(r *checker.Result) {
+			r.NotChecked = []string{checker.CodeGroupsSource}
+			r.Detail = "sss:/var/lib/sss/mc/group"
+		}, "sss:/var/lib/sss/mc/group"},
+		"groups_db":    {func(r *checker.Result) { r.NotChecked = []string{checker.CodeGroupsDB} }, ""},
+		"another code": {func(r *checker.Result) { r.NotChecked = []string{checker.CodeBus} }, ""},
+		"two codes":    {func(r *checker.Result) { r.NotChecked = []string{checker.CodeGroupsDiffer, checker.CodeBus} }, ""},
+		"made safe":    {func(r *checker.Result) { r.Detail = "pid 7 (a\nb)" }, "pid 7 (a?b)"},
+		"rule_reaches_process": {func(r *checker.Result) {
+			r.NotChecked, r.Detail = []string{checker.CodeRuleReachesProcess}, "/etc/polkit-1/rules.d/50-a.rules:2"
+		}, "/etc/polkit-1/rules.d/50-a.rules:2"},
+		"rule_reaches_process, made safe": {func(r *checker.Result) {
+			r.NotChecked, r.Detail = []string{checker.CodeRuleReachesProcess}, "/etc/a\x1b.rules:2"
+		}, "/etc/a?.rules:2"},
+		"rule_reaches_process and another": {func(r *checker.Result) {
+			r.NotChecked = []string{checker.CodeRuleReachesProcess, checker.CodeBus}
+		}, ""},
 	} {
 		out, ok := e.client.accept(id, testBoot, mk(c.mod))
 		if !ok || out.Detail != c.want {

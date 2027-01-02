@@ -252,6 +252,41 @@ func TestHoldPinsThePath(t *testing.T) {
 // entries; other entries, the same member and OWNER RIGHTS entries set by
 // hand, and the protection stay; and Remove takes exactly the share's
 // entries out, of the folder and of what is inside.
+// A removal given one run account's SID only takes that one's entries
+// off, and the member's, and leaves the other's as they are, on the folder
+// and inside it; given the other then, it takes the rest off.
+func TestRemoveOneRunnerKnown(t *testing.T) {
+	a := testAccounts(t)
+	dir := filepath.Join(realTemp(t), "shared")
+	mkdirs(t, dir)
+	child := filepath.Join(dir, "a.txt")
+	writeFile(t, child)
+	f := hold(t, dir)
+	if _, err := f.Apply(a, true); err != nil {
+		t.Fatal(err)
+	}
+	one := a
+	one.Runners[1] = nil
+	if _, err := f.Remove(one); err != nil {
+		t.Fatalf("Remove, slot 2 not known: %v", err)
+	}
+	for _, p := range []string{dir, child} {
+		if s := sddl(t, p); strings.Contains(s, testRunner1) || !strings.Contains(s, testRunner2) {
+			t.Errorf("%s after Remove of slot 1 only: %s", p, s)
+		}
+	}
+	two := a
+	two.Runners[0] = nil
+	if _, err := f.Remove(two); err != nil {
+		t.Fatalf("Remove, slot 1 not known: %v", err)
+	}
+	for _, p := range []string{dir, child} {
+		if s := sddl(t, p); strings.Contains(s, testRunner1) || strings.Contains(s, testRunner2) {
+			t.Errorf("%s after both: %s", p, s)
+		}
+	}
+}
+
 func TestApplyAndRemove(t *testing.T) {
 	a := testAccounts(t)
 	dir := filepath.Join(realTemp(t), "shared")

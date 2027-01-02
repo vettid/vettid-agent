@@ -29,7 +29,7 @@ func realDpkg(t *testing.T) *PkgChecker {
 
 func TestRootPkgManagerIsDpkg(t *testing.T) {
 	c := realDpkg(t)
-	b, err := c.Manager()
+	b, err := c.Manager(context.Background())
 	if err != nil || b.Name() != "dpkg" {
 		t.Fatalf("%v %v", b, err)
 	}
@@ -38,8 +38,15 @@ func TestRootPkgManagerIsDpkg(t *testing.T) {
 // Polkit's own files and the allowed helpers of a stock machine check clean:
 // polkitd's program, every `.policy` file under /usr/share (yes or not), and
 // each allowed helper that is installed.
+//
+// A `.policy` file that is a link into /etc/alternatives (Debian's firewalld,
+// once installed) is judged by the file it leads to, not by the link, which
+// update-alternatives makes and no package lists: the path unit is taken to
+// watch /etc/alternatives, as install always writes it.
 func TestRootPkgStockFilesCheckClean(t *testing.T) {
 	c := realDpkg(t)
+	c.AltWatched = func() bool { return true }
+	dirs := actionsDirs(DefaultInputs())
 	var in []PkgInput
 	for _, p := range PolkitdPrograms {
 		in = append(in, PkgInput{Path: p, Kind: PkgHelper})
@@ -47,7 +54,7 @@ func TestRootPkgStockFilesCheckClean(t *testing.T) {
 	ents, _ := os.ReadDir("/usr/share/polkit-1/actions")
 	for _, e := range ents {
 		if strings.HasSuffix(e.Name(), ".policy") {
-			in = append(in, PkgInput{Path: path.Join("/usr/share/polkit-1/actions", e.Name()), Kind: PkgPolicy})
+			in = append(in, PkgInput{Path: path.Join("/usr/share/polkit-1/actions", e.Name()), Kind: PkgPolicy, LinkDirs: dirs})
 		}
 	}
 	for _, h := range HelperPrograms() {
@@ -75,10 +82,12 @@ func TestRootPkgStockFilesCheckClean(t *testing.T) {
 
 func TestRootPkgStockPolicyPartHasNoFinding(t *testing.T) {
 	c := realDpkg(t)
+	c.AltWatched = func() bool { return true } // install's unit has the line where /etc/alternatives is there
 	p := c.PackagePolicy(stubBase, DefaultInputs(), HelperPrograms())(context.Background())
-	if p.Result != ResultNotChecked || len(p.Admin) != 0 || len(p.Reported) != 0 || len(p.NotChecked) != 1 || p.NotChecked[0] != CodePolicyCheck {
+	if p.Result != ResultClear || len(p.Admin) != 0 || len(p.Reported) != 0 || len(p.NotChecked) != 0 {
 		t.Fatalf("%+v", p)
 	}
+	p.BootID, p.Written = testBootID, 1 // the writer's stamps
 	af := AdminFile{V: 1, Result: ResultNotChecked, Policy: p}
 	af.Parts = AdminParts{Groups: UnbuiltPart("groups", 0), Kubernetes: UnbuiltPart("kubernetes", 0), Pam: UnbuiltPart("pam", 0), Snapd: UnbuiltPart("snapd", 0), Sudo: UnbuiltPart("sudo", 0)}
 	if _, err := af.Canon().Marshal(); err != nil {
@@ -120,7 +129,7 @@ func TestRootPkgMergedUsrAliasesPassOnTheRealDatabase(t *testing.T) {
 			continue // not a link here
 		}
 		n++
-		m, err := c.Backends[0].Lookup([]string{a})
+		m, err := c.Backends[0].Lookup(context.Background(), []string{a})
 		if err != nil {
 			t.Fatal(err)
 		}

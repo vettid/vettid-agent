@@ -131,11 +131,26 @@ func ReadServiceConfig(n string) (ServiceConfig, error) {
 }
 
 func readServiceConfigAt(path string, want configWant) (ServiceConfig, error) {
-	var c ServiceConfig
 	b, err := readRootFileAt(path, want, true, 0o640, maxConfig)
 	if err != nil {
-		return c, err
+		return ServiceConfig{}, err
 	}
+	return decodeServiceConfig(b, path)
+}
+
+// DecodeServiceConfig reads the text of a configuration file as the service
+// does (strict keys, no unknown field, nothing after the object, the
+// values checked), for install to check what it is about to write. Nothing
+// in a refusal's text names a value.
+func DecodeServiceConfig(b []byte) (ServiceConfig, error) {
+	if len(b) > maxConfig {
+		return ServiceConfig{}, errors.New("the configuration is too large")
+	}
+	return decodeServiceConfig(b, "service.json")
+}
+
+func decodeServiceConfig(b []byte, path string) (ServiceConfig, error) {
+	var c ServiceConfig
 	if err := strictKeys(b); err != nil {
 		return ServiceConfig{}, fmt.Errorf("%s is not valid configuration", path)
 	}

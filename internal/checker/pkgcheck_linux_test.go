@@ -170,7 +170,7 @@ func (f *fakeSys) checker() *PkgChecker {
 	if _, err := os.Lstat(filepath.Join(f.root, polkitdPath)); err != nil {
 		f.install("polkitd", polkitdPath, "polkitd")
 	}
-	return &PkgChecker{Root: f.root, Backends: []PkgBackend{f.dpkg()}, Polkitd: []string{polkitdPath}}
+	return &PkgChecker{Root: f.root, Backends: []PkgBackend{f.dpkg()}, Polkitd: []string{polkitdPath}, AltOwner: uint32(os.Getuid()), AltWatched: func() bool { return true }}
 }
 
 func (f *fakeSys) check(in ...PkgInput) []PkgFile {
@@ -234,7 +234,7 @@ type fakeBackend struct {
 func (b *fakeBackend) Name() string                   { return b.name }
 func (b *fakeBackend) WaitLock(context.Context) error { return nil }
 func (b *fakeBackend) LockFree() error                { return b.lockAfter }
-func (b *fakeBackend) Lookup(ps []string) (map[string]PkgEntry, error) {
+func (b *fakeBackend) Lookup(_ context.Context, ps []string) (map[string]PkgEntry, error) {
 	if b.none {
 		return nil, ErrPkgNone
 	}
@@ -415,12 +415,18 @@ func TestPkgLockHolder(t *testing.T) {
 	if p == "" {
 		return
 	}
-	fd, err := unix.Open(p, unix.O_RDWR|unix.O_CREAT, 0o644)
+	// VETTID_TEST_PKG_LOCK_READ=1: a read lock on a file opened for reading,
+	// as any user can take one on a world-readable lock file
+	flags, typ := unix.O_RDWR|unix.O_CREAT, int16(unix.F_WRLCK)
+	if os.Getenv("VETTID_TEST_PKG_LOCK_READ") == "1" {
+		flags, typ = unix.O_RDONLY, int16(unix.F_RDLCK)
+	}
+	fd, err := unix.Open(p, flags, 0o644)
 	if err != nil {
 		fmt.Println("error", err)
 		os.Exit(1)
 	}
-	fl := unix.Flock_t{Type: unix.F_WRLCK}
+	fl := unix.Flock_t{Type: typ}
 	if err := unix.FcntlFlock(uintptr(fd), unix.F_SETLK, &fl); err != nil {
 		fmt.Println("error", err)
 		os.Exit(1)
@@ -557,13 +563,13 @@ func TestPkgNoManagerOrMany(t *testing.T) {
 		"unreadable one":     {[]PkgBackend{&fakeBackend{name: "a", entries: owned}, &fakeBackend{name: "b", err: errUnread}}, errUnread},
 	} {
 		c := &PkgChecker{Root: f.root, Backends: tc.bs, Polkitd: []string{polkitdPath}}
-		if _, err := c.Manager(); !errors.Is(err, tc.want) {
+		if _, err := c.Manager(context.Background()); !errors.Is(err, tc.want) {
 			t.Errorf("%s: %v, want %v", name, err, tc.want)
 		}
 	}
 	// No polkitd program at all.
 	c := &PkgChecker{Root: f.root, Backends: []PkgBackend{&fakeBackend{name: "a", entries: owned}}, Polkitd: []string{"/nowhere"}}
-	if _, err := c.Manager(); !errors.Is(err, ErrPkgNoManager) {
+	if _, err := c.Manager(context.Background()); !errors.Is(err, ErrPkgNoManager) {
 		t.Errorf("%v", err)
 	}
 }

@@ -31,8 +31,9 @@ type Outcome struct {
 	// helper's checker (0: not set). It orders results that were computed at
 	// different times, which a clock can't (the protocol's `gen`).
 	Gen uint64
-	// Detail is the process the not-checked reason of the held-groups scan
-	// is about (its pid and program), for the member's text.
+	// Detail is what the not-checked reason is about, for the member's text:
+	// the process of the held-groups scan (its pid and program) or the rules
+	// file and line of rule_reaches_process.
 	Detail string
 }
 

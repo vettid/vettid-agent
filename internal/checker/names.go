@@ -11,6 +11,7 @@ import (
 	"errors"
 	"path"
 	"regexp"
+	"strconv"
 )
 
 // BaseDir is the folder of the pairings' checker folders (§2).
@@ -92,7 +93,42 @@ const (
 	CodeGroupsDiffer = "checker:groups_differ" // a process of the member holds groups other than the group database gives
 	CodeGroupsProc   = "checker:groups_proc"   // /proc could not be scanned as §11.4 requires
 	CodeGroupsDB     = "checker:groups_db"     // the member's groups could not be read from the group database
+	// CodeGroupsSource is a group source other than the local group file, a
+	// change in the sources during the scan, or an unreadable nsswitch.conf
+	// (§11.4, "Group sources"). The spec's text for the code name follows in
+	// a later AGENT-LINUX-RUNTIME round.
+	CodeGroupsSource = "checker:groups_source"
 )
+
+// The reason codes of the hop to the member's service manager (C7g2a;
+// AGENT-LINUX-RUNTIME §11.4; "checker:<name>", chosen; not in the spec). A
+// code says what could not be checked and never carries a name, a pid, a
+// path or a text from the bus or from the hop.
+const (
+	CodeHop     = "checker:hop"      // the hop unit could not be started, failed or ended before the waiting process was found
+	CodeHopTime = "checker:hop_time" // the hop did not finish within its time
+	// CodeHopPid: the waiting unit's cgroup.procs is not one line of one pid
+	// in the allowed form, or the process it names is not a process of this
+	// member's manager.
+	CodeHopPid = "checker:hop_pid"
+	// CodeHopPidCount: no pid in the waiting unit's cgroup.procs within the
+	// bound, or more than one (C7g2b1).
+	CodeHopPidCount = "checker:hop_pid_count"
+	// CodeHopSubject is any failure of the manager subject alone (C7g2b1):
+	// the hop, or a check of its process before or after the question. It
+	// comes with the hop's own code when there is one. The display session
+	// that can't be read is CodeLogind instead (the subject alone is lost).
+	CodeHopSubject = "checker:hop_subject"
+)
+
+// CodeRuleReachesProcess is a rules file polkitd may load that is not our
+// own, not listed for that property and not parsed to its end by the strict
+// grammar, or whose name begins with "." or "#": a polkit rule that can tell
+// the member's processes, or two moments, apart (AGENT-LINUX-RUNTIME §11.4,
+// "Rules that reach the process"; AGENT-LINUX-CHECKER §3.2 step 3). The
+// result's detail is ReachDetail's text. Chosen; not in the spec's list of
+// codes beyond this name.
+const CodeRuleReachesProcess = "checker:rule_reaches_process"
 
 // ReasonGrant is the administrator reason of a polkit grant (§11.4): its
 // name is the action's id, its last 40 bytes when longer (chosen; not in the
@@ -134,10 +170,12 @@ type Result struct {
 	Reasons    []string `json:"reasons"`
 	NotChecked []string `json:"not_checked"`
 	Polkit     string   `json:"polkit"`
-	// Detail is the process a held-groups code is about (its pid and
-	// program, SafeDetail text), for the member's refusal text: written for
-	// groups_differ and groups_proc, and kept by the helper only for
-	// groups_differ; absent for every other result. Not part of the code.
+	// Detail is what a code is about, for the member's refusal text, in
+	// SafeDetail's alphabet: the process of a held-groups code (its pid and
+	// program; written for groups_differ and groups_proc), or the first
+	// rules file and line of rule_reaches_process (ReachDetail). The helper
+	// keeps it only for groups_differ and rule_reaches_process; absent for
+	// every other result. Not part of the code.
 	Detail string `json:"detail,omitempty"`
 	// ManagerPID and ManagerStart are the member's user manager as the
 	// checker read it over the bus while it scanned the groups the member
@@ -325,9 +363,12 @@ const MaxDetail = 96
 // letters, digits, space and ._()-:/ , every other byte a "?", at most
 // MaxDetail bytes. A program's name comes from the member's own process, so
 // it is never taken as it is.
-func SafeDetail(s string) string {
+func SafeDetail(s string) string { return safeBytes(s, MaxDetail) }
+
+// safeBytes is SafeDetail with the bound max.
+func safeBytes(s string, max int) string {
 	b := make([]byte, 0, len(s))
-	for i := 0; i < len(s) && len(b) < MaxDetail; i++ {
+	for i := 0; i < len(s) && len(b) < max; i++ {
 		c := s[i]
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
@@ -338,6 +379,31 @@ func SafeDetail(s string) string {
 		}
 	}
 	return string(b)
+}
+
+// ReachDetail is the detail of rule_reaches_process: <path>:<line> of the
+// first failing rules file, or <path> alone for a failure of the file as a
+// whole (line 0), in SafeDetail's alphabet, at most MaxDetail bytes with the
+// line, the path cut from the left first and then beginning with "..."
+// (AGENT-LINUX-RUNTIME §11.4).
+func ReachDetail(path string, line int) string {
+	suffix := ""
+	if line > 0 {
+		suffix = ":" + strconv.Itoa(line)
+	}
+	p := safeBytes(path, len(path))
+	if keep := MaxDetail - len(suffix); keep <= 0 {
+		p = ""
+	} else if len(p) > keep {
+		// cut on the left: it begins with "...", so that a file name's own
+		// words can't pass for ours, and the whole still fits
+		if keep < 3 {
+			p = p[len(p)-keep:]
+		} else {
+			p = "..." + p[len(p)-(keep-3):]
+		}
+	}
+	return p + suffix
 }
 
 // SafeName makes a program's name safe for a detail: SafeDetail's alphabet
@@ -352,4 +418,54 @@ func SafeName(s string) string {
 		}
 	}
 	return string(b)
+}
+
+// userdbFolders hold the drop-in records systemd's userdb reads (§11.4,
+// "Group sources").
+var userdbFolders = []string{"/etc/userdb", "/run/userdb", "/run/host/userdb", "/usr/lib/userdb", "/usr/local/lib/userdb"}
+
+// GroupSourceWatch are the folders the policy check's path unit watches for
+// the group sources (§2, §11.4 "Group sources"): the five userdb folders,
+// the services of systemd's userdb, nscd's folders and sssd's.
+var GroupSourceWatch = append(append([]string{}, userdbFolders...),
+	homedFolder, "/run/systemd/userdb", "/run/nscd", "/var/run/nscd", "/etc/sssd", "/etc/sssd/conf.d", "/var/lib/sss/mc", "/var/lib/sss/pipes")
+
+// homedFolder holds systemd-homed's identities: a record there with the
+// member's own name adds its memberOf (§11.4, "Group sources").
+const (
+	homedFolder       = "/var/lib/systemd/home"
+	homedRecordSuffix = ".identity"
+)
+
+// PolicyAskFile is the helper's record of its requests for a pass, in the
+// pairing's state/ folder (§3.6).
+const PolicyAskFile = "policycheck.json"
+
+// PolicyAsk is state/policycheck.json (§3.6): the boot it was written in, and
+// the time of the first and of the last request, in CLOCK_BOOTTIME
+// nanoseconds. First is 0 when the first request's time has restarted or no
+// request was made. The layout is chosen (not in the spec).
+type PolicyAsk struct {
+	Boot  string `json:"boot"`
+	First int64  `json:"first"`
+	Last  int64  `json:"last"`
+}
+
+// Marshal is the file's content.
+func (a PolicyAsk) Marshal() ([]byte, error) { return json.Marshal(a) }
+
+// ParsePolicyAsk reads policycheck.json: canonical bytes only, with times
+// that are not negative and a last request no earlier than the first
+// (or 0 for both).
+func ParsePolicyAsk(b []byte) (PolicyAsk, error) {
+	var a PolicyAsk
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&a); err != nil {
+		return PolicyAsk{}, ErrBadResult
+	}
+	if canon, err := a.Marshal(); err != nil || !bytes.Equal(canon, b) || !bootIDRE.MatchString(a.Boot) || a.First < 0 || a.Last < a.First {
+		return PolicyAsk{}, ErrBadResult
+	}
+	return a, nil
 }

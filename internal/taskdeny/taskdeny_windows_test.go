@@ -302,8 +302,16 @@ func TestAddToRoots(t *testing.T) {
 	if err := checkTreeIn(guest, []string{root}); !errors.Is(err, ErrMissing) {
 		t.Errorf("checkTreeIn before: %v", err)
 	}
-	if err := addTo(guest, 0, []string{root}); err != nil {
+	if n, err := countIn(guest, []string{root}); err != nil || n != 0 {
+		t.Errorf("countIn before: %d, %v", n, err)
+	}
+	if err := addTo(guest, 0, []string{root}, false); err != nil {
 		t.Fatalf("addTo: %v", err)
+	}
+	// The root, and each file and folder under it its list lets the
+	// account change.
+	if n, err := countIn(guest, []string{root}); err != nil || n < 2 {
+		t.Errorf("countIn after: %d, %v", n, err)
 	}
 	if err := checkTreeIn(guest, []string{root}); err != nil {
 		t.Errorf("checkTreeIn after: %v", err)
@@ -314,11 +322,33 @@ func TestAddToRoots(t *testing.T) {
 	if err := removeFrom(guest, []string{root}); err != nil {
 		t.Errorf("removeFrom: %v", err)
 	}
+	if n, err := countIn(guest, []string{root}); err != nil || n != 0 {
+		t.Errorf("countIn after removeFrom: %d, %v", n, err)
+	}
 	unchanged(lists)
 
 	root, lists = tree(t, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FW;;;%G)(A;;SD;;;%G)", guest)
-	if err := addTo(guest, 0, []string{root}); err == nil || !strings.Contains(err.Error(), "could still change the task folder") {
+	if err := addTo(guest, 0, []string{root}, false); err == nil || !strings.Contains(err.Error(), "could still change the task folder") {
 		t.Errorf("addTo, a root it may delete: %v", err)
+	}
+	unchanged(lists)
+
+	// Keeping: what it made stays, so an account that stays keeps it;
+	// Remove takes it off by the SID.
+	root, lists = tree(t, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FW;;;%G)(A;;SD;;;%G)", guest)
+	if err := addTo(guest, 0, []string{root}, true); err == nil || !strings.Contains(err.Error(), "the entries already made stay, for the undo") {
+		t.Errorf("addTo keeping, a root it may delete: %v", err)
+	}
+	if n, err := entries(root, guest); err != nil || n == 0 {
+		t.Errorf("the root after a refused add, keeping: %d entries for the account, %v", n, err)
+	}
+	// Again: the top entry is there already, so it is refused before
+	// making one, and says nothing of entries made.
+	if err := addTo(guest, 0, []string{root}, true); err == nil || !strings.Contains(err.Error(), "could still change the task folder") || strings.Contains(err.Error(), "already made") {
+		t.Errorf("addTo keeping, refused before any entry: %v", err)
+	}
+	if err := removeFrom(guest, []string{root}); err != nil {
+		t.Errorf("removeFrom: %v", err)
 	}
 	unchanged(lists)
 }
@@ -408,7 +438,7 @@ func TestAddRemove(t *testing.T) {
 func TestRemoveNullListItem(t *testing.T) {
 	guest := localGuest(t)
 	root, _ := tree(t, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FW;;;%G)", guest)
-	if err := addTo(guest, 0, []string{root}); err != nil {
+	if err := addTo(guest, 0, []string{root}, false); err != nil {
 		t.Fatalf("addTo: %v", err)
 	}
 	task := filepath.Join(root, "Microsoft", "Windows", "task")

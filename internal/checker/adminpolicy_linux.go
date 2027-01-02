@@ -8,9 +8,10 @@ package checker
 // check and the allowed helper programs' digests are PackagePolicy's
 // (pkgpolicy_linux.go, which wraps this); the subgid scan is
 // subgidscan_linux.go's and its verdict is the part's "subgid_scan"; the
-// member's service-manager subject is not built, so the part says "not
-// checked" with the spec's code external:policycheck, and (UnbuiltPolicy
-// alone) holds no files.
+// part PolicyBase gives is open: it holds no code for what it did not find
+// wrong, and PkgRound.Apply decides whether it is clear (decideClear). The
+// member's service-manager subject is the checker oneshot's, not this part's
+// (§11.4, "C7h"). PolicyBase alone holds no files.
 
 import (
 	"bytes"
@@ -24,6 +25,9 @@ import (
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
+
+// policyClock is the clock of the policy check's bounds (tests count its reads).
+var policyClock = Boottime
 
 // Paths of the two files whose digests the policy part records (§11.5).
 const (
@@ -102,27 +106,40 @@ const (
 	CodeNoNsswitch = CodeNoDigest + "nsswitch"
 )
 
-// UnbuiltPolicy is the policy check as built: it reads D, the scan of
-// polkit's rules and D again, and the two digests of the files, and answers
-// "not checked" with external:policycheck for the rest (and with the codes of
-// the digest's own failures, §3.2's, when one can't be read). It is never
-// clear.
-func UnbuiltPolicy(in Inputs, subgid, nsswitch string) func(context.Context) AdminPolicy {
-	return UnbuiltPolicyWith(in, subgid, nsswitch, polkitscan.OSSource{})
+// PolicyBase is the first part of the policy check: it reads D, the scan of
+// polkit's rules and D again, and the two digests of the files, and the group
+// sources' digest, and answers with the codes of the digest's own failures
+// (§3.2's) when one can't be read. What it gives is open: its result is "not
+// checked" with no code where nothing was found wrong, which is not a part
+// the format can hold. PkgRound.Apply finishes it (the package check, the
+// build, and the one place that decides clear, decideClear), so nothing but
+// Apply's answer is written.
+func PolicyBase(in Inputs, subgid, nsswitch string) func(context.Context) AdminPolicy {
+	return PolicyBaseWith(in, subgid, nsswitch, polkitscan.OSSource{})
 }
 
-// UnbuiltPolicyWith is UnbuiltPolicy with the source of the rules given
+// PolicyBaseWith is PolicyBase with the source of the rules given
 // (tests). The verdict of the scan is read between two readings of D, as the
 // checker's pass reads it: D hashes the four rules.d folders (InputsUnder
 // lists them, Inputs.RulesDirs is the same folders), so a verdict that D
 // held still around is a verdict about the content D names. If the two
 // readings differ, if either failed, or if the folders are not the four,
 // the verdict is "undecided".
-func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source) func(context.Context) AdminPolicy {
-	return UnbuiltPolicyScan(in, subgid, nsswitch, src, nil)
+func PolicyBaseWith(in Inputs, subgid, nsswitch string, src polkitscan.Source) func(context.Context) AdminPolicy {
+	return PolicyBaseScan(in, subgid, nsswitch, src, nil)
 }
 
-// UnbuiltPolicyScan is UnbuiltPolicyWith with the subgid scan (§11.4): the
+// fileSumOn is FileSum with a clock of its own on clock; a clock that can't
+// be read at the start is an unread file (the caller's own code).
+func fileSumOn(clock func() (int64, error), p string) (string, error) {
+	now, err := readClock(clock)
+	if err != nil {
+		return "", errUnread
+	}
+	return FileSum(p, now, int64(time.Second))
+}
+
+// PolicyBaseScan is PolicyBaseWith with the subgid scan (§11.4): the
 // scan runs once, on the first call, after the two digests are read, and the
 // answer is the part's "subgid_scan" with those digests (the scanner keeps it,
 // so the oneshot's second check does not scan again and a digest that changed
@@ -131,22 +148,23 @@ func UnbuiltPolicyWith(in Inputs, subgid, nsswitch string, src polkitscan.Source
 // adds its code to the part's not-checked codes (chosen; not in the spec):
 // "subgid_overlap:<group>" with the group's name made safe for a code, or
 // "subgid_<word>" of the reason.
-func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, sc *SubgidScanner) func(context.Context) AdminPolicy {
+func PolicyBaseScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, sc *SubgidScanner) func(context.Context) AdminPolicy {
 	return func(ctx context.Context) AdminPolicy {
-		p := AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked, NotChecked: []string{CodePolicyCheck}},
+		if ctx.Err() != nil {
+			return NotCheckedPolicy(CodePolicyDeadline)
+		}
+		p := AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked},
 			Rules: UndecidedRules(RulesReasonNoDigest), Scan: UndecidedScan(ScanReasonUnset)}
-		start, err := Boottime()
+		// Each read has a clock of its own, whose deadline is made from a
+		// reading taken for that read: a clock that fails after the start
+		// ends that read's bound and no other's. A clock that can't be read
+		// at the start of the digest is the part's "no clock".
+		dnow, err := readClock(policyClock)
 		if err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoClock)
 			return p
 		}
-		now := func() int64 {
-			if t, err := Boottime(); err == nil {
-				return t
-			}
-			return start + int64(time.Hour) // a clock that failed ends the bound
-		}
-		d, m, err := Digest(in, now, int64(time.Second))
+		d, m, err := Digest(in, dnow, int64(time.Second))
 		var slow *SlowError
 		var unread *UnreadableError
 		switch {
@@ -158,16 +176,44 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 			p.NotChecked = append(p.NotChecked, CodeNoRecord)
 		default:
 			p.D, p.M = d, m
-			p.Rules = scanRulesAround(in, src, d, m, now)
+			var reach polkitscan.ReachResult
+			p.Rules, reach = scanRulesAround(ctx, in, src, d, m, policyClock)
+			// A rules file that can reach the process (§11.4, "Rules that
+			// reach the process"): its code, with the first file and line as
+			// the detail. It is made only from a scan that was completed and
+			// read between two readings of D and M that agreed, so it is
+			// bound to them as the verdict is.
+			if p.Rules.Completed() && !reach.OK {
+				p.NotChecked = append(p.NotChecked, CodePolicyRuleReachesProcess)
+				p.Detail = ReachDetail(reach.Path, reach.Line)
+			}
 		}
-		if p.Subgid, err = FileSum(subgid, now, int64(time.Second)); err != nil {
+		if ctx.Err() != nil { // the deadline or a cancel: nothing after it is read
+			return NotCheckedPolicy(CodePolicyDeadline)
+		}
+		if p.Subgid, err = fileSumOn(policyClock, subgid); err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoSubgid)
 		}
-		if p.Nsswitch, err = FileSum(nsswitch, now, int64(time.Second)); err != nil {
+		if p.Nsswitch, err = fileSumOn(policyClock, nsswitch); err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoNsswitch)
 		}
+		// The digest of what decides in the group sources (§11.4, "Group
+		// sources"), recorded for the run-start comparison, which isn't wired
+		// yet. A reading that refuses comes first: it records no digest (a
+		// part that says it could not check holds none), so a digest is never
+		// kept from a reading the rule did not accept.
+		gsr := ReadGroupSources(in.Root, "")
+		if !gsr.Refuse {
+			p.GroupSrc = gsr.Digest // a refusal is the scan's answer below (not checked)
+		}
+		if ctx.Err() != nil {
+			return NotCheckedPolicy(CodePolicyDeadline)
+		}
 		if sc != nil {
-			p.Scan = sc.Verdict(ctx, p.Subgid, p.Nsswitch)
+			p.Scan = sc.VerdictWith(ctx, p.Subgid, p.Nsswitch, gsr)
+			if ctx.Err() != nil { // a cut-short scan is the deadline's, whatever it says
+				return NotCheckedPolicy(CodePolicyDeadline)
+			}
 			switch p.Scan.Verdict {
 			case ScanOverlap:
 				p.NotChecked = append(p.NotChecked, "subgid_overlap:"+admincheck.Name(sc.Group()))
@@ -182,18 +228,66 @@ func UnbuiltPolicyScan(in Inputs, subgid, nsswitch string, src polkitscan.Source
 }
 
 // scanRulesAround scans the rules after D was read as d and reads D again:
-// the verdict stands only if D is d still.
-func scanRulesAround(in Inputs, src polkitscan.Source, d, m string, now func() int64) AdminRules {
+// the verdict stands only if D is d still. It gives the scan's reach result
+// beside it (polkitscan.ScanRulesBoth), which is meaningful only when the
+// verdict is a completed one (AdminRules.Completed); in every other case it
+// is the zero value, which says nothing.
+//
+// ctx is checked before each folder and each file the scan reads (the source
+// is wrapped, as ScanRules takes no context), so a canceled ctx stops the
+// scan at the next one and the verdict is undecided.
+func scanRulesAround(ctx context.Context, in Inputs, src polkitscan.Source, d, m string, clock func() (int64, error)) (AdminRules, polkitscan.ReachResult) {
 	dirs := in.RulesDirs()
 	if !standardRulesDirs(dirs) {
-		return RulesFrom(polkitscan.Undecided, polkitscan.ReasonRead)
+		return UndecidedRules(RulesReasonUnset), polkitscan.ReachResult{} // the folders are not the four: nothing was read
 	}
-	v, r := polkitscan.ScanRules(src, dirs)
+	v, r, reach := polkitscan.ScanRulesBoth(ctxSource{ctx, src}, dirs)
+	if ctx.Err() != nil {
+		return UndecidedRules(RulesReasonCanceled), polkitscan.ReachResult{}
+	}
 	// D and M both held still: a file written and put back while it was
 	// scanned has the same D but not the same M.
+	// The second reading has a clock of its own: the first reading's may
+	// have failed since, and a failed clock ends a reading's bound. A clock
+	// that can't be read is an answer that did not hold still (chosen; not
+	// in the spec).
+	now, err := readClock(clock)
+	if err != nil {
+		return UndecidedRules(RulesReasonChanged), polkitscan.ReachResult{}
+	}
 	again, mAgain, err := Digest(in, now, int64(time.Second))
 	if err != nil || again != d || mAgain != m {
-		return UndecidedRules(RulesReasonChanged)
+		return UndecidedRules(RulesReasonChanged), polkitscan.ReachResult{}
 	}
-	return RulesFrom(v, r)
+	return RulesFrom(v, r), reach
+}
+
+// ctxSource is a polkitscan.Source whose every folder opened and every file
+// read first asks ctx, so a scan stops at the next one after ctx ends.
+type ctxSource struct {
+	ctx context.Context
+	src polkitscan.Source
+}
+
+func (s ctxSource) OpenDir(dir string) (polkitscan.Folder, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := s.src.OpenDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	return ctxFolder{s.ctx, f}, nil
+}
+
+type ctxFolder struct {
+	ctx context.Context
+	polkitscan.Folder
+}
+
+func (f ctxFolder) ReadFile(name string, max int) ([]byte, error) {
+	if err := f.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return f.Folder.ReadFile(name, max)
 }

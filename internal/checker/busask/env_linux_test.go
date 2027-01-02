@@ -6,7 +6,9 @@ package busask
 // waits, requests and results (as the checker package's own tests have).
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/checker"
+	"github.com/vettid/vettid-agent/internal/polkitscan"
 )
 
 // fakeClock is CLOCK_BOOTTIME that moves only when a pass waits.
@@ -41,6 +44,9 @@ type env struct {
 	polk  string
 	clock *fakeClock
 	cfg   checker.Config
+	// sub is the folder below root that holds tmp, req, res and state ("x"
+	// if empty).
+	sub string
 }
 
 func newEnv(t *testing.T) *env {
@@ -66,11 +72,19 @@ func newEnv(t *testing.T) *env {
 		Wall:   time.Now,
 		Inputs: checker.InputsUnder(e.polk),
 		Groups: groupsClean{},
+		// the scan of polkit's rules reads files of the test's own account
+		RulesSource: &fileSource{},
 	}
 	return e
 }
 
-func (e *env) dir(name string) string { return filepath.Join(e.root, "x", name) }
+func (e *env) dir(name string) string {
+	sub := e.sub
+	if sub == "" {
+		sub = "x"
+	}
+	return filepath.Join(e.root, sub, name)
+}
 
 func (e *env) fd(name string) int {
 	e.t.Helper()
@@ -125,6 +139,49 @@ func (e *env) rule(name, content string) string {
 	}
 	return p
 }
+
+// fileSource reads the folders as they are, whoever owns the files (the
+// tests don't run as root).
+type fileSource struct{}
+
+type fileFolder struct{ dir string }
+
+func (s *fileSource) OpenDir(dir string) (polkitscan.Folder, error) {
+	if _, err := os.Stat(dir); err != nil {
+		return nil, polkitscan.ErrAbsent
+	}
+	return fileFolder{dir}, nil
+}
+
+func (f fileFolder) Names() ([]string, error) {
+	ents, err := os.ReadDir(f.dir)
+	var out []string
+	for _, e := range ents {
+		out = append(out, e.Name())
+	}
+	return out, err
+}
+
+func (f fileFolder) ReadFile(name string, max int) ([]byte, error) {
+	b, err := os.ReadFile(filepath.Join(f.dir, name))
+	if err != nil {
+		return nil, errors.Join(polkitscan.ErrAbsent, err)
+	}
+	return asRules(b), nil
+}
+
+// asRules is what the scan reads of a file the tests wrote: a text that holds
+// no rule stands for a rules file that only changes the digests, and is read as
+// a comment, which the strict grammar passes.
+func asRules(b []byte) []byte {
+	if bytes.Contains(b, []byte("polkit.")) {
+		return b
+	}
+	return []byte("// " + strings.ReplaceAll(string(b), "\n", " ") + "\n")
+}
+
+func (f fileFolder) Check() error { return nil }
+func (f fileFolder) Close() error { return nil }
 
 // settled keeps the record of a pass that long ago saw polkit's inputs as
 // they are now, so the next pass need not wait.

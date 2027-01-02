@@ -4,6 +4,7 @@ package busask
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -353,6 +354,69 @@ func TestDecodeUint32Prop(t *testing.T) {
 		if _, err := decodeUint32Prop(roundTrip(t, body...)); !errors.Is(err, ErrBadReply) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+type displayRow struct {
+	ID   string
+	Path dbus.ObjectPath
+}
+
+func TestDecodeDisplayProp(t *testing.T) {
+	for name, c := range map[string]struct {
+		row  displayRow
+		want string
+	}{
+		"a session": {displayRow{"c2", "/org/freedesktop/login1/session/_3c2"}, "c2"},
+		"none":      {displayRow{"", "/"}, ""},
+	} {
+		if got, err := decodeDisplayProp(roundTrip(t, dbus.MakeVariant(c.row))); err != nil || got != c.want {
+			t.Errorf("%s: %q %v", name, got, err)
+		}
+	}
+	for name, body := range map[string][]any{
+		"an id with no path": {dbus.MakeVariant(displayRow{"c2", "/"})},
+		"a path with no id":  {dbus.MakeVariant(displayRow{"", "/org/freedesktop/login1/session/_3c2"})},
+		"a path elsewhere":   {dbus.MakeVariant(displayRow{"c2", "/org/freedesktop/login1/user/_1000"})},
+		"a bad id":           {dbus.MakeVariant(displayRow{"c 2", "/org/freedesktop/login1/session/_3c2"})},
+		"a string":           {dbus.MakeVariant("c2")},
+		"not a variant":      {displayRow{"", "/"}},
+		"none":               nil,
+		"a struct of three":  {dbus.MakeVariant(struct{ A, B, C string }{"c2", "", ""})},
+	} {
+		if _, err := decodeDisplayProp(roundTrip(t, body...)); !errors.Is(err, ErrBadReply) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestDecodeSeatProp(t *testing.T) {
+	for name, c := range map[string]struct {
+		row  displayRow
+		want string
+	}{
+		"a seat": {displayRow{"seat0", "/org/freedesktop/login1/seat/seat0"}, "seat0"},
+		"none":   {displayRow{"", "/"}, ""},
+	} {
+		if got, err := decodeSeatProp(roundTrip(t, dbus.MakeVariant(c.row))); err != nil || got != c.want {
+			t.Errorf("%s: %q %v", name, got, err)
+		}
+	}
+	for name, body := range map[string][]any{
+		"an id with no path": {dbus.MakeVariant(displayRow{"seat0", "/"})},
+		"a path with no id":  {dbus.MakeVariant(displayRow{"", "/org/freedesktop/login1/seat/seat0"})},
+		"a path elsewhere":   {dbus.MakeVariant(displayRow{"seat0", "/org/freedesktop/login1/session/_31"})},
+		"a string":           {dbus.MakeVariant("seat0")},
+		"not a variant":      {displayRow{"", "/"}},
+		"none":               nil,
+	} {
+		if _, err := decodeSeatProp(roundTrip(t, body...)); !errors.Is(err, ErrBadReply) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// the session's path is the one the list gave
+	if _, err := (&dbusBus{}).SessionSeat(context.Background(), Session{ID: "1", Path: "/elsewhere"}); !errors.Is(err, ErrBadReply) {
+		t.Errorf("a path that is no session's: %v", err)
 	}
 }
 

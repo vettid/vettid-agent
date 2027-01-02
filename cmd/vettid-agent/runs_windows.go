@@ -128,10 +128,11 @@ type runOutcome struct {
 	Stopped  bool
 	WaitErr  error
 	// OwnStop: the run was stopped by the end of the context it was
-	// started under (launch's ctx) while the service's run context still
-	// ran: before its launch, while it ran, or while its standard input
-	// was written. Which context that is, and so why it ended, is the
-	// caller's to say. Processes is how many processes the run's job held
+	// started under (launch's ctx), before its launch, while it ran, or
+	// while its standard input was written: that context ended while the
+	// service's run context still ran, or the member's abort ended it
+	// first, even if the service's stop began after (serviceSlots.ownStop).
+	// Which context that is, and so why it ended, is the caller's to say. Processes is how many processes the run's job held
 	// when its end began (runstart.EndResult.Processes, or Error's for a
 	// refusal after the resume; -1 not known, 0 for a run not launched),
 	// and EndConfirmed says the job's end is confirmed (or nothing was
@@ -139,6 +140,12 @@ type runOutcome struct {
 	OwnStop      bool
 	Processes    int
 	EndConfirmed bool
+	// RefusalSettled: for a refusal after Start (Err a *runstart.Error),
+	// its cleanup was finished when Done returned, as Done read it under
+	// the slots' lock; false when Done did not say so (pending, the safe
+	// answer). The refusal's own Pending is not read after Done: Tidy's
+	// Finish may clear it meanwhile.
+	RefusalSettled bool
 	// LinkRead says the held working folder has been read after the job
 	// ended (Done's runstart.EndResult): until then BecameLink, Tag and
 	// LinkErr say nothing, and the folder is not known clean (a refusal
@@ -309,7 +316,7 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		unusable = ss.endChecked(pr.gen, slot, "")
 		_, derr := ss.done(pr.lease, nil, nil, unusable)
 		o.Stopped, o.Err = true, errors.Join(errors.New("the service is stopping"), derr)
-		o.OwnStop = ctx.Err() != nil && ss.runCtx.Err() == nil
+		o.OwnStop = ss.ownStop(ctx)
 		o.EndConfirmed = true // nothing was launched
 		return o
 	}
@@ -346,12 +353,12 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		// input was written (Spec.Stop) by its own context's end is
 		// stopped as a running one is. A refusal of its own is not, even
 		// if that context ends during the cleanup.
-		o.OwnStop = re != nil && re.Started && re.StopCut && ctx.Err() != nil && ss.runCtx.Err() == nil
+		o.OwnStop = re != nil && re.Started && re.StopCut && ss.ownStop(ctx)
 		if errors.Is(err, runstart.ErrStoppedBeforeResume) {
 			// A stop during the set-up, as one just before the launch:
 			// nothing of the program ran.
 			o.Stopped = true
-			o.OwnStop = ctx.Err() != nil && ss.runCtx.Err() == nil
+			o.OwnStop = ss.ownStop(ctx)
 		}
 		unusable = errors.Join(unusable, ss.taskHoldOf(err, slot))
 		// The held folder's read comes through Done: made in Start, or
@@ -365,6 +372,7 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 			// From Done, which may have finished the refusal's cleanup,
 			// read under the slots' lock.
 			o.Processes, o.EndConfirmed = res.Processes, res.JobEnded
+			o.RefusalSettled = res.RefusalSettled
 		}
 		if reading.Load() {
 			// The starter closed the outputs it gave: the readers end, and
@@ -392,7 +400,7 @@ func (ss *serviceSlots) launch(ctx context.Context, h holder, pr preparedRun, ti
 		go func() { readErr <- readOutput(r.Stderr) }()
 	}
 	o.apply(waitRun(ctx, ss.runCtx, runWait(r), waitStep, r.Deadline))
-	o.OwnStop = o.Stopped && ctx.Err() != nil && ss.runCtx.Err() == nil
+	o.OwnStop = o.Stopped && ss.ownStop(ctx)
 	res, derr := ss.done(pr.lease, r, nil, unusable)
 	o.Processes, o.EndConfirmed = res.Processes, res.JobEnded
 	if !o.Exited && res.Exited {
@@ -430,15 +438,17 @@ const maxAnswerOutput = 64 << 10
 // most maxRunOutput; complete says it is all the program wrote). Each
 // position is a position in raw:
 //  1. the whole occurrences of set's forms in raw as read, and in raw
-//     as UTF-8 (each invalid byte replaced with U+FFFD, which can
-//     complete a value that holds U+FFFD), each widened to whole
-//     characters of raw, and those that overlap joined: each is one
-//     mark, counted once;
+//     as UTF-8 two ways: each invalid byte replaced with U+FFFD (Go's
+//     rule), and each maximal ill-formed subpart replaced with one
+//     (Unicode §3.9, as .NET, Python, Rust and browsers do), either of
+//     which can complete a value that holds U+FFFD; each widened to
+//     whole characters of raw (a subpart's every byte), and those that
+//     overlap joined: each is one mark, counted once;
 //  2. when not complete, the start of what is unresolved at the end:
 //     the earliest of a UTF-8 sequence raw ends before finishing, and the
 //     longest end that could begin an occurrence (redact.Set.PartialTail)
-//     of raw, or of the converted text before that sequence, moved back
-//     to a character's start. Plain bytes
+//     of raw, or of either converted text before that sequence, moved
+//     back to a character's start. Plain bytes
 //     from it on are withheld; marks are kept wherever they are;
 //  3. the plain bytes between marks as UTF-8, the marks as redact.Mark,
 //     and the whole cut at a character's end to at most maxAnswerOutput
@@ -475,6 +485,21 @@ func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool)
 			}
 		}
 	}
+	// By maximal subparts: another text only where a subpart is longer
+	// than a byte.
+	sm := newSubpartMap(raw, rm)
+	defer sm.clear()
+	var conv2 []byte
+	if sm.longer {
+		conv2 = sm.convert(raw)
+		defer clear(conv2)
+		convSpans, _ := set.Spans(conv2, len(conv2))
+		for _, sp := range convSpans {
+			if sp.Mark {
+				marks = append(marks, redact.Span{Start: sm.source(sp.Start), End: sm.sourceEnd(sp.End), Mark: true})
+			}
+		}
+	}
 	marks = joinMarks(marks)
 
 	hold := len(raw)
@@ -489,6 +514,14 @@ func answerOutput(set redact.Set, raw []byte, complete bool) ([]byte, int, bool)
 			cu := u + 2*rm.invalidBefore(u)
 			if l := set.PartialTail(conv[:cu]); l > 0 {
 				hold = min(hold, rm.source(cu-l))
+			}
+		}
+		// The same by maximal subparts: one ends at or before u, whose
+		// lead byte continues none.
+		if sm.longer {
+			cu := sm.convPos(u)
+			if l := set.PartialTail(conv2[:cu]); l > 0 {
+				hold = min(hold, sm.source(cu-l))
 			}
 		}
 		hold = rm.startAtOrBefore(hold)
@@ -647,6 +680,104 @@ func (rm runeMap) appendConv(dst, b []byte, from, to int) []byte {
 		i += w
 	}
 	return dst
+}
+
+// subpartMap relates positions in b to b as UTF-8 where each maximal
+// ill-formed subpart (Unicode §3.9) is one U+FFFD: its every byte is an
+// invalid byte of rm, a character of its own there.
+type subpartMap struct {
+	rm     runeMap
+	n      int
+	start  []int // each subpart's start in b, ascending
+	end    []int // and its end
+	shift  []int // len(start)+1: how much longer the text is than b before each subpart (and after the last)
+	longer bool  // a subpart is longer than one byte
+}
+
+func newSubpartMap(b []byte, rm runeMap) subpartMap {
+	sm := subpartMap{rm: rm, n: len(b)}
+	// Only a subpart longer than a byte makes another text: none, and
+	// nothing is built.
+	count := 0
+	for k := 0; k < len(rm.invalid); count++ {
+		i := rm.invalid[k]
+		n := redact.IllFormedSubpart(b[i:])
+		sm.longer = sm.longer || n > 1
+		for k < len(rm.invalid) && rm.invalid[k] < i+n {
+			k++
+		}
+	}
+	if !sm.longer {
+		return sm
+	}
+	sm.start, sm.end, sm.shift = make([]int, 0, count), make([]int, 0, count), make([]int, 1, count+1)
+	for k := 0; k < len(rm.invalid); {
+		i := rm.invalid[k]
+		n := redact.IllFormedSubpart(b[i:])
+		sm.start = append(sm.start, i)
+		sm.end = append(sm.end, i+n)
+		sm.shift = append(sm.shift, sm.shift[len(sm.shift)-1]+utf8.RuneLen(utf8.RuneError)-n)
+		for k < len(rm.invalid) && rm.invalid[k] < i+n {
+			k++
+		}
+	}
+	return sm
+}
+
+// clear clears where b's subparts are.
+func (sm subpartMap) clear() {
+	clear(sm.start)
+	clear(sm.end)
+	clear(sm.shift)
+}
+
+// convPos is the position in the text of position i of b, a
+// character's start outside any subpart, or a subpart's start.
+func (sm subpartMap) convPos(i int) int {
+	k, _ := slices.BinarySearch(sm.start, i)
+	return i + sm.shift[k]
+}
+
+// unitAt is the subpart whose U+FFFD holds the text's byte c, or -1, and
+// the number of subparts that start before c.
+func (sm subpartMap) unitAt(c int) (int, int) {
+	k := sort.Search(len(sm.start), func(k int) bool { return sm.start[k]+sm.shift[k] > c })
+	if k > 0 && c < sm.start[k-1]+sm.shift[k-1]+utf8.RuneLen(utf8.RuneError) {
+		return k - 1, k
+	}
+	return -1, k
+}
+
+// source is the start of the character or subpart of b that the text's
+// byte c comes from.
+func (sm subpartMap) source(c int) int {
+	u, k := sm.unitAt(c)
+	if u >= 0 {
+		return sm.start[u]
+	}
+	return sm.rm.startAtOrBefore(c - sm.shift[k])
+}
+
+// sourceEnd is the end of the character or subpart of b that the text's
+// byte before e (> 0) comes from.
+func (sm subpartMap) sourceEnd(e int) int {
+	u, k := sm.unitAt(e - 1)
+	if u >= 0 {
+		return sm.end[u]
+	}
+	return sm.rm.startAtOrAfter(e - sm.shift[k])
+}
+
+// convert is the text, in a buffer of exactly its size.
+func (sm subpartMap) convert(b []byte) []byte {
+	out := make([]byte, 0, len(b)+sm.shift[len(sm.shift)-1])
+	pos := 0
+	for k, s := range sm.start {
+		out = append(out, b[pos:s]...)
+		out = utf8.AppendRune(out, utf8.RuneError)
+		pos = sm.end[k]
+	}
+	return append(out, b[pos:]...)
 }
 
 // unfinishedRune is where a UTF-8 sequence that b ends before finishing

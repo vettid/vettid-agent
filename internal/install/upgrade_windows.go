@@ -68,9 +68,6 @@ type Upgraded struct {
 	Later []string
 	// Ended counts the run accounts' processes ended.
 	Ended int
-	// Recorded: the record of the run accounts' SIDs was written now (an
-	// install from before it).
-	Recorded bool
 	// Shortcuts are the Start menu shortcuts written again.
 	Shortcuts []string
 	// Regranted: a repair gave the service's account back its one right,
@@ -242,6 +239,10 @@ func Upgrade(o UpgradeOptions) (Upgraded, error) {
 		switch {
 		case errors.Is(serr, errShortcutUnchecked):
 			u.Note = joinNote(u.Note, fmt.Sprintf("A Start menu shortcut was written again, but the check that only an administrator can change it failed (%v).", serr))
+		case programsRefusal(serr):
+			// (chosen; not in the spec)
+			// A repair runs only from the installed program.
+			u.Note = joinNote(u.Note, "The Start menu shortcuts were not written again. "+programsGuidance(serr)+" Then write them again from the installed program, "+filepath.Join(u.ProgramDir, programName)+", with vettid-agent install --repair --name "+o.Name+". A repair gives the run accounts new passwords and ends runs in progress.")
 		case serr != nil:
 			u.Note = joinNote(u.Note, fmt.Sprintf("The Start menu shortcuts could not be written again (%v).", serr))
 		}
@@ -342,17 +343,6 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	if err := adminOnlyFolders(u.ProgramDir); err != nil {
 		return stop("the program folder: %w", err)
 	}
-	// A domain member's own token, checked by the installed program, in
-	// the folder just checked: here for a repair, which runs from that
-	// program; for an upgrade, by the new program once it is in place
-	// (step 4), with the old files put back if it refuses.
-	if o.repair {
-		note, err := checkMemberToken(m, filepath.Join(u.ProgramDir, programName))
-		u.Note = joinNote(u.Note, note)
-		if err != nil {
-			return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, &memberRefused{err})
-		}
-	}
 	sids := map[int]*windows.SID{}
 	for slot := 1; slot <= runner.Slots; slot++ {
 		name, err := runner.Name(n, slot)
@@ -364,7 +354,7 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 		case err != nil:
 			return stop("the run account %s could not be looked up: %w", name, err)
 		case !ok:
-			return stop("the run account %s is not there", name)
+			return stop("%w", &needsReinstall{fmt.Sprintf("the run account %s is not there. Nothing was changed. Run uninstall, then install and pair again", name)})
 		}
 		sids[slot] = sid
 		p, err := runnerProblems(name)
@@ -386,14 +376,23 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 	if o.SendRunners == nil {
 		return stop("no way to hand the service the new passwords")
 	}
-	// A record missing (an install from before it) is written once the
-	// hold is there: the checks change nothing.
-	needRecord := false
-	switch err := checkSIDRecord(u.ProgramDir, sids); {
-	case errors.Is(err, errNoRecord):
-		needRecord = true
-	case err != nil:
+	// The record must vouch for both run accounts: one missing,
+	// unreadable or with one of them only is refused, never written from
+	// the names (option b, GC #36358).
+	if err := checkSIDRecord(u.ProgramDir, sids); err != nil {
 		return stop("%w", err)
+	}
+	// A domain member's own token, checked by the installed program, in
+	// the folder checked above: here for a repair, which runs from that
+	// program; for an upgrade, by the new program once it is in place
+	// (step 4), with the old files put back if it refuses. After the
+	// record's check: this one makes and starts a service of its own.
+	if o.repair {
+		note, err := checkMemberToken(m, filepath.Join(u.ProgramDir, programName))
+		u.Note = joinNote(u.Note, note)
+		if err != nil {
+			return stop("the member account %s (%s) no longer passes install's checks: %w", m.Name, m.SID, &memberRefused{err})
+		}
 	}
 
 	// The start as found, before anything changes it: kept in the hold
@@ -427,12 +426,6 @@ func upgradeLocked(o UpgradeOptions, cfg string, u *Upgraded) (err error) {
 			keepHold = false
 		}
 		return e
-	}
-	if needRecord {
-		if err := recordWrite(u.ProgramDir, sids); err != nil {
-			return release(stop("writing the record of the run accounts' SIDs: %w", err))
-		}
-		u.Recorded = true
 	}
 
 	// 3. The service not to be started part way, stopped, and the runs'

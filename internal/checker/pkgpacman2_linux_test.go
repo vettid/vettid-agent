@@ -300,7 +300,7 @@ func TestPacmanQqoAnswerForms(t *testing.T) {
 			a.fs.write("/usr/lib/h", "AAAA")
 			a.qoRaw["/usr/lib/h"] = tc.ans
 			p := a.pacman()
-			m, err := p.Lookup([]string{"/usr/lib/h"})
+			m, err := p.Lookup(context.Background(), []string{"/usr/lib/h"})
 			if tc.none && (err != nil || len(m) != 0) {
 				t.Fatalf("%v %v", m, err)
 			}
@@ -338,7 +338,7 @@ func TestPacmanQVersionAnswerForms(t *testing.T) {
 func TestPacmanUncleanPathsAreNotAsked(t *testing.T) {
 	a := newFakeArch(t)
 	p := a.pacman()
-	m, err := p.Lookup([]string{"/usr/lib/../x", "rel", "/usr/lib//x", "/usr/lib/x/", "/usr/lib/c\x01", "", "/usr/./x"})
+	m, err := p.Lookup(context.Background(), []string{"/usr/lib/../x", "rel", "/usr/lib//x", "/usr/lib/x/", "/usr/lib/c\x01", "", "/usr/./x"})
 	if err != nil || len(m) != 0 {
 		t.Fatalf("%v %v", m, err)
 	}
@@ -348,7 +348,7 @@ func TestPacmanUncleanPathsAreNotAsked(t *testing.T) {
 		}
 	}
 	// a clean one is
-	if _, err := p.Lookup([]string{"/usr/lib/x"}); err != nil {
+	if _, err := p.Lookup(context.Background(), []string{"/usr/lib/x"}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(strings.Join(a.log, "|"), "-Qqo /usr/lib/x") {
@@ -379,11 +379,11 @@ func TestPacmanLocalEntryLimit(t *testing.T) {
 	ents, _ := os.ReadDir(filepath.Join(a.fs.root, a.dbRel, "local"))
 	n := len(ents) // the version file counts
 	p.LocalLimit = n
-	if _, err := p.Lookup([]string{"/usr/lib/h"}); err != nil {
+	if _, err := p.Lookup(context.Background(), []string{"/usr/lib/h"}); err != nil {
 		t.Fatalf("at the limit: %v", err)
 	}
 	p.LocalLimit = n - 1
-	if _, err := p.Lookup([]string{"/usr/lib/h"}); err == nil || errors.Is(err, ErrPkgNone) {
+	if _, err := p.Lookup(context.Background(), []string{"/usr/lib/h"}); err == nil || errors.Is(err, ErrPkgNone) {
 		t.Fatalf("past the limit: %v", err)
 	}
 }
@@ -433,7 +433,7 @@ func TestRootPacmanFilesOfAnotherOwner(t *testing.T) {
 		a := newFakeArch(t)
 		p := a.pacman()
 		chown(filepath.Join(a.fs.root, "usr/bin/pacman"))
-		if _, err := p.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
+		if _, err := p.Lookup(context.Background(), []string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
 			t.Fatalf("%v", err)
 		}
 	})
@@ -441,7 +441,7 @@ func TestRootPacmanFilesOfAnotherOwner(t *testing.T) {
 		a := newFakeArch(t)
 		p := a.pacman()
 		chown(filepath.Join(a.fs.root, "usr/bin/pacman-conf"))
-		if _, err := p.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
+		if _, err := p.Lookup(context.Background(), []string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
 			t.Fatalf("%v", err)
 		}
 	})
@@ -482,14 +482,14 @@ func TestPacmanRunnerOverflowWithAFailingExit(t *testing.T) {
 	script("pacman-conf", "echo /var/lib/pacman/\n")
 	script("pacman", "head -c 3000000 /dev/zero | tr '\\0' a\necho \"error: No package owns $2\" >&2\nexit 1\n")
 	p := &Pacman{Root: root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx}
-	if m, err := p.Lookup([]string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
+	if m, err := p.Lookup(context.Background(), []string{"/usr/lib/x"}); err == nil || errors.Is(err, ErrPkgNone) {
 		t.Fatalf("%v %v", m, err)
 	}
 	// stderr too
 	// just past the bound, so the program is done writing when the reader gives up
 	script("pacman", "echo \"error: No package owns $2\" >&2\nhead -c 1048600 /dev/zero | tr '\\0' a >&2\nexit 1\n")
 	p = &Pacman{Root: root, Owner: uint32(os.Getuid()), Now: Boottime, Sleep: sleepCtx}
-	m, err := p.Lookup([]string{"/usr/lib/x"})
+	m, err := p.Lookup(context.Background(), []string{"/usr/lib/x"})
 	if err == nil || errors.Is(err, ErrPkgNone) {
 		t.Fatalf("stderr: %v %v", m, err)
 	}
@@ -502,7 +502,7 @@ func TestPacmanEmptyLocalFolder(t *testing.T) {
 	p := a.pacman()
 	os.Remove(filepath.Join(a.fs.root, a.dbRel, "local/ALPM_DB_VERSION"))
 	a.fs.write("/usr/lib/x", "x")
-	m, err := p.Lookup([]string{"/usr/lib/x"})
+	m, err := p.Lookup(context.Background(), []string{"/usr/lib/x"})
 	if err != nil || len(m) != 0 {
 		t.Fatalf("%v %v", m, err)
 	}
@@ -624,7 +624,7 @@ func TestPacmanEntryAllowlistThroughTheReader(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer unix.Close(lfd)
-			ix, err := p.readLocal(lfd, map[string]bool{"/usr/lib/f": true})
+			ix, err := p.readLocal(context.Background(), lfd, map[string]bool{"/usr/lib/f": true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -677,7 +677,7 @@ func TestPacmanDescThatDisagreesWithItsFolder(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer unix.Close(lfd)
-			ix, err := p.readLocal(lfd, map[string]bool{"/usr/lib/f": true})
+			ix, err := p.readLocal(context.Background(), lfd, map[string]bool{"/usr/lib/f": true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -706,7 +706,7 @@ func TestPacmanZeroByteFilesIsAcceptedAndZeroByteDescIsNot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unix.Close(lfd)
-	ix, err := p.readLocal(lfd, map[string]bool{"/usr/lib/f": true})
+	ix, err := p.readLocal(context.Background(), lfd, map[string]bool{"/usr/lib/f": true})
 	if err != nil || ix.filesBad != "" {
 		t.Fatalf("a zero-byte files list was refused: %q %v", ix.filesBad, err)
 	}
@@ -727,7 +727,7 @@ func TestPacmanZeroByteFilesIsAcceptedAndZeroByteDescIsNot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unix.Close(lfd2)
-	ix, err = p.readLocal(lfd2, map[string]bool{"/usr/lib/f": true})
+	ix, err = p.readLocal(context.Background(), lfd2, map[string]bool{"/usr/lib/f": true})
 	if err != nil || ix.filesBad != "" || len(ix.byName["base"]) != 0 || len(ix.bad) != 1 {
 		t.Fatalf("%q %v %v %v", ix.filesBad, err, ix.byName, ix.bad)
 	}

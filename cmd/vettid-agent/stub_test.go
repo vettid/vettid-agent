@@ -186,6 +186,7 @@ func TestStubWithoutService(t *testing.T) {
 		{"no channel", nil, channel.ErrNoService, mcp.CodeServiceNotRunning, mcp.NoService().Text, ""},
 		{"squatted", nil, channel.ErrNotService, mcp.CodeServiceNotRunning, mcp.NoService().Text, ""},
 		{"another user", nil, channel.ErrAccessDenied, mcp.CodeNotAllowed, mcp.TextAccessDenied, ""},
+		{"configuration refused to this account", fmt.Errorf("%w: work.json can't be opened by this account", channel.ErrAccessDenied), nil, mcp.CodeNotAllowed, mcp.TextAccessDenied, ""},
 		{"not the member", nil, channel.ErrNotAllowed, mcp.CodeNotAllowed, mcp.TextNotTheMember, ""},
 		{"administrator member", nil, channel.ErrMemberIsAdmin, mcp.CodeMemberIsAdmin, mcp.TextMemberIsAdmin, ""},
 		{"versions differ", nil, channel.ErrVersionsDiffer, mcp.CodeVersionsDiffer, mcp.TextVersionsDiffer, ""},
@@ -472,6 +473,17 @@ func TestChannelCommands(t *testing.T) {
 		var out, errOut bytes.Buffer
 		if rc := run(c.args, &out, &errOut); rc != 1 || out.Len() != 0 || !strings.Contains(errOut.String(), c.want) {
 			t.Errorf("%v with %v: exit %d, stdout %q, stderr %q", c.args, c.err, rc, out.String(), errOut.String())
+		}
+	}
+	// A configuration file this account may not read: the same refusal,
+	// not "not running".
+	{
+		f := withFakeService(t)
+		f.pipeErr = fmt.Errorf("%w: work.json can't be opened by this account", channel.ErrAccessDenied)
+		var out, errOut bytes.Buffer
+		if rc := run([]string{"status", "--name", "work"}, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), mcp.TextAccessDenied) ||
+			strings.Contains(errOut.String(), mcp.NoService().Text) || len(f.cfgs) != 0 {
+			t.Errorf("configuration refused: exit %d, stderr %q, dials %d", rc, errOut.String(), len(f.cfgs))
 		}
 	}
 	// A service that leaves without an exit code is a failure.

@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vettid/vettid-agent/internal/admincheck"
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // The scan's constants. The batch of 4,096 gids and the two minutes for the
@@ -143,11 +144,19 @@ type SubgidScanner struct {
 	Getent GetentFunc
 	// Limit is the time for the whole scan; 0 is SubgidScanLimit.
 	Limit time.Duration
+	// GroupsRoot is the folder the group sources are read under ("" is the
+	// system's: tests give another).
+	GroupsRoot string
+	// GroupsUserdb is the folder of systemd's userdb sockets ("" is the real
+	// one under GroupsRoot; the run helper gives its view of it,
+	// ReadGroupSources).
+	GroupsUserdb string
 
 	mu     sync.Mutex
 	done   bool
 	sub    string // the digests the answer was read under
 	nss    string
+	gsrc   string // and the group sources' digest the caller read
 	res    AdminScan
 	detail string
 	group  string
@@ -158,7 +167,8 @@ func NewSubgidScanner(uid uint32) *SubgidScanner {
 	return &SubgidScanner{UID: uid, Passwd: "/etc/passwd", Subgid: SubgidPath, Nsswitch: NsswitchPath}
 }
 
-// Detail names the range and the group of an overlap, and is empty for any
+// Detail names the range and the group of an overlap, or the group source
+// that refused the scan (§11.4, "Group sources"), and is empty for any
 // other answer. It is for a log or the member's status, never for the file
 // (a group's name is a file's text).
 func (s *SubgidScanner) Detail() string {
@@ -179,31 +189,67 @@ func (s *SubgidScanner) Group() string {
 // scan. A later call gives the kept answer if it is given the same digests
 // and "undecided: changed" if not (the files changed between the checks), so
 // a verdict never stands for files it did not read.
+//
+// The answer is also bound to the group sources (§11.4, "Group sources"):
+// Verdict reads them as it is called, and VerdictWith takes the reading the
+// caller made, so a call that finds them changed gets "changed" too.
 func (s *SubgidScanner) Verdict(ctx context.Context, sub, nss string) AdminScan {
+	return s.VerdictWith(ctx, sub, nss, ReadGroupSources(s.GroupsRoot, s.GroupsUserdb))
+}
+
+// VerdictWith is Verdict with the group sources the caller read before the
+// scan. A refusal in that reading is the answer (undecided, the source in
+// Detail) and nothing is kept; otherwise the answer is clean only if the
+// caller's digest, the scan's reading before and its reading after all agree,
+// so the digest recorded is always the state the scan stood on.
+func (s *SubgidScanner) VerdictWith(ctx context.Context, sub, nss string, gs GroupSources) AdminScan {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if gs.Refuse {
+		s.detail = gs.Detail
+		return UndecidedScan(ScanReasonGroupsSource)
+	}
 	if s.done {
-		if sub != s.sub || nss != s.nss {
+		if sub != s.sub || nss != s.nss || gs.Digest != s.gsrc {
 			return UndecidedScan(ScanReasonChanged)
 		}
 		return s.res
 	}
-	s.done, s.sub, s.nss = true, sub, nss
-	s.res = s.scan(ctx, sub, nss)
+	s.done, s.sub, s.nss, s.gsrc = true, sub, nss, gs.Digest
+	s.res = s.scan(ctx, sub, nss, gs.Digest)
 	return s.res
 }
 
-func bootNow() func() int64 {
-	start, err := Boottime()
+// subgidClock is the clock of the bounds of the subgid and nsswitch.conf reads
+// (tests replace it).
+var subgidClock = Boottime
+
+// bootNow is a clock for FileSum and FileSumRead, whose deadline is made from
+// its first reading, on the subgid clock (see readClock).
+func bootNow() (func() int64, error) { return readClock(subgidClock) }
+
+// readClock is a clock for one bounded read (FileSum, FileSumRead or Digest),
+// whose deadline is made from its first reading. A clock that can't be read at
+// the start gives an error, so the read is not made and the answer is "not
+// checked"; a clock that fails during the read gives the start plus an hour,
+// which ends the bound. Each read takes its own, so a failure of one read's
+// clock does not set the deadline of another.
+func readClock(clock func() (int64, error)) (func() int64, error) {
+	start, err := clock()
+	if err != nil {
+		return nil, err
+	}
+	first := true
 	return func() int64 {
-		if err != nil {
-			return 1 << 62 // no clock: every bound is over
+		if first { // the deadline is made from the start that was read
+			first = false
+			return start
 		}
-		if t, err := Boottime(); err == nil {
+		if t, err := clock(); err == nil {
 			return t
 		}
-		return start + int64(time.Hour)
-	}
+		return start + int64(time.Hour) // past the deadline: the bound is over
+	}, nil
 }
 
 // LoadSubgid reads /etc/subgid once, digests those bytes as FileSum does and
@@ -215,7 +261,11 @@ func bootNow() func() int64 {
 // accepts or scans are the ones its digest names, with no second read for a
 // change to slip between (chosen; not in the spec).
 func LoadSubgid(subgid, passwd string, uid uint32) (SubgidState, error) {
-	sum, b, _, err := FileSumRead(subgid, bootNow(), int64(time.Second), MaxSubgid)
+	now, err := bootNow()
+	if err != nil {
+		return SubgidState{}, subgidErr(ScanReasonUnread, "the file can't be read")
+	}
+	sum, b, _, err := FileSumRead(subgid, now, int64(time.Second), MaxSubgid)
 	if err != nil {
 		return SubgidState{}, subgidErr(ScanReasonUnread, "the file can't be read")
 	}
@@ -227,7 +277,8 @@ func LoadSubgid(subgid, passwd string, uid uint32) (SubgidState, error) {
 	}
 	var acc *admincheck.Accounts
 	if hasLine {
-		pw, err := readBounded(passwd, MaxSubgid)
+		readlog.Accounts(passwd) // name, uid and gid of each line: the accounts the ranges are matched to
+		pw, err := ReadRegularBounded(passwd, MaxSubgid)
 		if err != nil {
 			return SubgidState{}, subgidErr(ScanReasonUnread, "the account file can't be read")
 		}
@@ -242,7 +293,24 @@ func LoadSubgid(subgid, passwd string, uid uint32) (SubgidState, error) {
 	return SubgidState{Sum: sum, Ranges: r}, nil
 }
 
-func (s *SubgidScanner) scan(ctx context.Context, sub, nss string) AdminScan {
+// scan is scanFiles between two readings of the group sources (§11.4, "Group
+// sources"): getent asks every source, so /etc/group must be the only one. A
+// source that isn't is undecided (its name goes to Detail), and so is a change
+// in them during the scan.
+func (s *SubgidScanner) scan(ctx context.Context, sub, nss, gsrc string) AdminScan {
+	var res AdminScan
+	gs, changed := aroundGroupSources(s.GroupsRoot, s.GroupsUserdb, func() { res = s.scanFiles(ctx, sub, nss) })
+	switch {
+	case gs.Refuse:
+		s.detail = gs.Detail
+		return UndecidedScan(ScanReasonGroupsSource)
+	case changed || gs.Digest != gsrc:
+		return UndecidedScan(ScanReasonChanged)
+	}
+	return res
+}
+
+func (s *SubgidScanner) scanFiles(ctx context.Context, sub, nss string) AdminScan {
 	if sub == "" || nss == "" {
 		return UndecidedScan(ScanReasonNoDigest)
 	}
@@ -270,7 +338,11 @@ func (s *SubgidScanner) scan(ctx context.Context, sub, nss string) AdminScan {
 		// getent reads nsswitch.conf itself, so that digest is made again
 		// after the scan; /etc/subgid needs no second look, as the scan is of
 		// the bytes its digest was made from.
-		nss2, err := FileSum(s.Nsswitch, bootNow(), int64(time.Second))
+		now, err := bootNow()
+		if err != nil {
+			return UndecidedScan(ScanReasonChanged)
+		}
+		nss2, err := FileSum(s.Nsswitch, now, int64(time.Second))
 		if err != nil || nss2 != nss {
 			return UndecidedScan(ScanReasonChanged)
 		}

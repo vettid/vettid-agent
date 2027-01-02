@@ -154,21 +154,31 @@ func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
 
 	// What the sandbox is given, as systemd reads it; what it does is
 	// TestRootCheckerPolicyCheckSandboxUnderRun's.
-	if got := show(t, PolicyCheckServiceUnit, "ReadWritePaths"); got != "/etc/vettid-agent /run/vettid-policycheck" {
+	if got := show(t, PolicyCheckServiceUnit, "ReadWritePaths"); got != "/etc/vettid-agent /run/vettid-policycheck /var/lib/vettid-policycheck -/var/lib/rpm -/usr/lib/sysimage/rpm" {
 		t.Errorf("ReadWritePaths=%q", got)
 	}
 	req := "/run/vettid-policycheck/req"
 	hex := func(c string) string { return strings.Repeat(c, 32) }
 	invocation := func() string { return show(t, PolicyCheckServiceUnit, "InvocationID") }
 	pathsActive := func() bool {
-		return show(t, PolicyCheckReqPathUnit, "ActiveState") == "active" && show(t, PolicyCheckPathUnit, "ActiveState") == "active"
+		for _, u := range policyCheckUnits[1:] {
+			if u != PolicyCheckTimerUnit && show(t, u, "ActiveState") != "active" {
+				return false
+			}
+		}
+		return true
 	}
 	idle := func() bool {
 		return len(listDir(t, req)) == 0 && show(t, PolicyCheckServiceUnit, "ActiveState") == "inactive"
 	}
-	if invocation() != "" {
-		t.Fatal("the service has run before any request")
-	}
+	// install starts one pass itself (§3.6) when it adds the units; its
+	// program here is the real path, which is not there, so it ends failed:
+	// what is waited for is a start after it.
+	waitFor(t, "the pass install started is over", 20*time.Second, func() bool {
+		st := show(t, PolicyCheckServiceUnit, "ActiveState")
+		return st == "inactive" || st == "failed"
+	})
+	started := invocation()
 
 	// A request, as the helper writes it (§3.1): to tmp/, renamed into
 	// req/. The path unit starts the oneshot, which empties req/.
@@ -183,7 +193,7 @@ func TestRootCheckerPolicyCheckEmptiesRequestsUnderItsUnit(t *testing.T) {
 		}
 	}
 	write(hex("a"))
-	waitFor(t, "the request is emptied by the service", 20*time.Second, func() bool { return invocation() != "" && idle() })
+	waitFor(t, "the request is emptied by the service", 20*time.Second, func() bool { return invocation() != started && idle() })
 	first := invocation()
 	if show(t, PolicyCheckServiceUnit, "Result") != "success" || show(t, PolicyCheckServiceUnit, "ExecMainStatus") != "0" {
 		t.Errorf("the service: result %s, status %s", show(t, PolicyCheckServiceUnit, "Result"), show(t, PolicyCheckServiceUnit, "ExecMainStatus"))
@@ -312,10 +322,30 @@ func TestRootCheckerPolicyCheckSandboxUnderRun(t *testing.T) {
 	}
 	// Each of the probe's checks must have been made (its line is in the
 	// journal), so a probe that silently did less fails here.
-	for _, want := range []string{"ro /run/systemd", "ro /run/polkit-1/rules.d", "ro /run/lock", "ro /run", "rw /run/vettid-policycheck", "rw /etc/vettid-agent"} {
+	for _, want := range []string{"ro /run/systemd", "ro /run/polkit-1/rules.d", "ro /run/lock", "ro /run", "rw /run/vettid-policycheck", "rw /etc/vettid-agent", "rw /var/lib/vettid-policycheck"} {
 		if !strings.Contains(string(logs), "probe: "+want+" ok") {
 			t.Errorf("no %q in the probe's output", want)
 		}
+	}
+	// What the unit sees of /run/systemd: the empty tmpfs with the userdb
+	// folder it reads, and nothing of systemd's private or Manager sockets
+	// (systemd 257 adds an empty "incoming" mount point).
+	var sysNames, dbNames string
+	for _, l := range strings.Split(string(logs), "\n") {
+		if v, ok := strings.CutPrefix(l, "probe: systemd names="); ok {
+			sysNames = v
+		}
+		if v, ok := strings.CutPrefix(l, "probe: userdb names="); ok {
+			dbNames = v
+		}
+	}
+	for _, n := range strings.Split(sysNames, ",") {
+		if n != "" && n != "userdb" && n != "incoming" {
+			t.Errorf("/run/systemd in the policy check's view holds %q (all: %s)", n, sysNames)
+		}
+	}
+	if _, err := os.Lstat("/run/systemd/userdb"); err == nil && (!strings.Contains(sysNames, "userdb") || !strings.Contains(dbNames, "io.systemd.DynamicUser")) {
+		t.Errorf("the policy check does not see the userdb folder: %q, %q", sysNames, dbNames)
 	}
 }
 

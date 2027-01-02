@@ -28,9 +28,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // The programs, at fixed absolute paths.
@@ -122,27 +125,138 @@ func (l *limitedBuf) Write(d []byte) (int, error) {
 // runProgram is the production PacmanRun: no PATH, no locale but C, no
 // standard input, the root folder as the working folder.
 func runProgram(ctx context.Context, prog string, args ...string) ([]byte, []byte, int, error) {
+	return runProgramWith(ctx, maxPacmanOut, []string{"LC_ALL=C", "PATH=/usr/bin"}, prog, args...)
+}
+
+// runProgramWith is runProgram with the environment and the most bytes of
+// each output given (the rpm backend's answers are longer).
+//
+// The program runs in a process group of its own, and the whole group is
+// killed when ctx ends (before the program is reaped, so the number is still
+// the group's), so a child it started does not outlive a cancel. The group is also ended when the program exits, before it is
+// reaped (as RunGetent does, so the group id can't have gone to another
+// process); a program that leaves a process holding its output open for more
+// than WaitDelay after it exited is an error, whatever its exit code was,
+// because its answer can't be known to be whole.
+func runProgramWith(ctx context.Context, maxOut int, env []string, prog string, args ...string) ([]byte, []byte, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, pacmanRunTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, prog, args...) // #nosec G204: prog is one of the two fixed paths
-	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/bin"}
+	cmd := exec.CommandContext(ctx, prog, args...) // #nosec G204: prog is one of the fixed paths
+	cmd.Env = env
 	cmd.Dir = "/"
-	out, errb := &limitedBuf{max: maxPacmanOut}, &limitedBuf{max: maxPacmanOut}
-	cmd.Stdout, cmd.Stderr = out, errb
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 2 * time.Second
-	err := cmd.Run()
+	out, errb := &limitedBuf{max: maxOut}, &limitedBuf{max: maxOut}
+	// The outputs are read from pipes of our own, so that the end of the
+	// program and the end of its output are told apart.
+	var pipes [2]struct{ r, w *os.File }
+	for i := range pipes {
+		r, w, err := os.Pipe()
+		if err != nil {
+			for _, p := range pipes[:i] {
+				p.r.Close()
+				p.w.Close()
+			}
+			return nil, nil, -1, err
+		}
+		pipes[i].r, pipes[i].w = r, w
+	}
+	cmd.Stdout, cmd.Stderr = pipes[0].w, pipes[1].w
+	if err := cmd.Start(); err != nil {
+		for _, p := range pipes {
+			p.r.Close()
+			p.w.Close()
+		}
+		return nil, nil, -1, err
+	}
+	pipes[0].w.Close()
+	pipes[1].w.Close()
+	var wg sync.WaitGroup
+	var copyErr [2]error
+	for i, dst := range []*limitedBuf{out, errb} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := copyPipe(dst, pipes[i].r); err != nil {
+				copyErr[i] = err
+				pipes[i].r.Close() // a write past the limit: the program gets EPIPE
+			}
+		}()
+	}
+	readersDone := make(chan struct{})
+	go func() { wg.Wait(); close(readersDone) }()
+	closeReads := func() {
+		for _, p := range pipes {
+			p.r.Close()
+		}
+	}
+	pid := cmd.Process.Pid
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		var info unix.Siginfo
+		for {
+			if err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil); err != unix.EINTR {
+				return
+			}
+		}
+	}()
+	select {
+	case <-exited:
+	case <-ctx.Done():
+	}
+	// After the program exited its output must end within WaitDelay.
+	stuck := false
+	if ctx.Err() == nil {
+		select {
+		case <-readersDone:
+		case <-time.After(cmd.WaitDelay):
+			stuck = true
+		case <-ctx.Done():
+		}
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	<-exited
+	werr := cmd.Wait()
+	if ctx.Err() != nil {
+		closeReads()
+		return nil, nil, -1, ctx.Err()
+	}
+	if stuck {
+		closeReads()
+		return nil, nil, -1, errPacmanStuck
+	}
+	select { // the group is dead, so the pipes end
+	case <-readersDone:
+	case <-time.After(3 * time.Second):
+	}
+	closeReads()
 	if out.over || errb.over { // output that was cut is never an answer, whatever the exit
 		return nil, nil, -1, errPacmanOut
 	}
+	// A read of a pipe that failed cuts the output short as well. Our own
+	// limit (above) and our own close of the pipe are not that.
+	for _, e := range copyErr {
+		if e != nil && !errors.Is(e, errPacmanOut) && !errors.Is(e, os.ErrClosed) {
+			return nil, nil, -1, fmt.Errorf("%w: %v", errPacmanRead, e)
+		}
+	}
 	var ee *exec.ExitError
 	switch {
-	case err == nil:
+	case werr == nil:
 		return out.b.Bytes(), errb.b.Bytes(), 0, nil
-	case errors.As(err, &ee) && ee.ExitCode() >= 0:
+	case errors.As(werr, &ee) && ee.ExitCode() >= 0:
 		return out.b.Bytes(), errb.b.Bytes(), ee.ExitCode(), nil
 	}
-	return nil, nil, -1, err
+	return nil, nil, -1, werr
 }
+
+var errPacmanRead = errors.New("a program's output could not be read to its end")
+
+// copyPipe copies a program's output (tests replace it).
+var copyPipe = func(dst io.Writer, src io.Reader) (int64, error) { return io.Copy(dst, src) }
+
+var errPacmanStuck = errors.New("a program left a process holding its output open")
 
 // chainAbsent says a folder chain's open failed because a level is not there.
 // Only ENOENT is that: a link (ENOTDIR under O_NOFOLLOW|O_DIRECTORY), a file
@@ -150,15 +264,13 @@ func runProgram(ctx context.Context, prog string, args ...string) ([]byte, []byt
 // absent database.
 func chainAbsent(err error) bool { return errors.Is(err, unix.ENOENT) }
 
-// Limit: the context given to WaitLock does not reach a pacman that is
-// running (Lookup has no context), so a cancel waits for the program's own
-// timeout.
-func (p *Pacman) run(prog string, args ...string) ([]byte, []byte, int, error) {
+// run runs prog under ctx: a canceled ctx kills the child at once.
+func (p *Pacman) run(ctx context.Context, prog string, args ...string) ([]byte, []byte, int, error) {
 	f := p.Run
 	if f == nil {
 		f = runProgram
 	}
-	return f(context.Background(), p.real(prog), args...)
+	return f(ctx, p.real(prog), args...)
 }
 
 // findProg says whether the program at prog is there and fit to run as root:
@@ -190,7 +302,7 @@ func (p *Pacman) findProg(prog string) (bool, error) {
 // prepare finds the programs and DBPath, once. No pacman is ErrPkgNone; a
 // pacman with no pacman-conf, or a DBPath that is not a clean absolute path,
 // is an error.
-func (p *Pacman) prepare() error {
+func (p *Pacman) prepare(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.ready {
@@ -210,7 +322,7 @@ func (p *Pacman) prepare() error {
 	if !found {
 		return fmt.Errorf("%w: pacman-conf is not there", errUnread)
 	}
-	out, _, code, err := p.run(pacmanConfProg, "DBPath")
+	out, _, code, err := p.run(ctx, pacmanConfProg, "DBPath")
 	if err != nil || code != 0 {
 		return fmt.Errorf("%w: pacman-conf DBPath failed", errUnread)
 	}
@@ -235,8 +347,8 @@ func (p *Pacman) lockText() string { return path.Join(p.dbLog, pacmanLockName) }
 
 // lockHeld says whether <DBPath>/db.lck is there: its presence is the lock
 // (of whatever kind it is).
-func (p *Pacman) lockHeld() (bool, error) {
-	if err := p.prepare(); err != nil {
+func (p *Pacman) lockHeld(ctx context.Context) (bool, error) {
+	if err := p.prepare(ctx); err != nil {
 		return false, err
 	}
 	dfd, err := p.chain(p.dbRel...).Open()
@@ -261,8 +373,8 @@ func (p *Pacman) lockHeld() (bool, error) {
 // the text names the file (a lock file a crashed pacman left stays for
 // good); a clock that can't be read is a lock that can't be waited for.
 func (p *Pacman) WaitLock(ctx context.Context) error {
-	if err := p.prepare(); err != nil {
-		return err
+	if err := p.prepare(ctx); err != nil {
+		return ctxOr(ctx, err)
 	}
 	clockErr := func(err error) error {
 		return fmt.Errorf("%w: no clock: %v: %s", ErrPkgLocked, err, p.lockText())
@@ -271,10 +383,16 @@ func (p *Pacman) WaitLock(ctx context.Context) error {
 	if err != nil {
 		return clockErr(err)
 	}
+	limit := lockLimit(ctx, p.LockWait)
+	defer func() { // the pass's one wait for the lock is spent as it is waited
+		if now, err := p.Now(); err == nil {
+			lockCharge(ctx, time.Duration(now-start))
+		}
+	}()
 	for {
-		held, err := p.lockHeld()
+		held, err := p.lockHeld(ctx)
 		if err != nil {
-			return err
+			return ctxOr(ctx, err)
 		}
 		if !held {
 			return nil
@@ -283,10 +401,10 @@ func (p *Pacman) WaitLock(ctx context.Context) error {
 		if err != nil {
 			return clockErr(err)
 		}
-		if now-start >= int64(p.LockWait) {
-			return fmt.Errorf("%w: %s is there", ErrPkgLocked, p.lockText())
+		if now-start >= int64(limit) {
+			return fmt.Errorf("%w: %s is there", &PkgLockedError{File: p.lockText()}, p.lockText())
 		}
-		if err := p.Sleep(ctx, p.Poll); err != nil {
+		if err := p.Sleep(ctx, min(p.Poll, time.Duration(int64(limit)-(now-start)))); err != nil {
 			return err
 		}
 	}
@@ -294,12 +412,14 @@ func (p *Pacman) WaitLock(ctx context.Context) error {
 
 // LockFree probes db.lck once.
 func (p *Pacman) LockFree() error {
-	held, err := p.lockHeld()
+	// Asked only after a Lookup that succeeded (prepare has run, so nothing
+	// is run here); the context is the background's.
+	held, err := p.lockHeld(context.Background())
 	if err != nil {
 		return err
 	}
 	if held {
-		return fmt.Errorf("%w: %s is there", ErrPkgLocked, p.lockText())
+		return fmt.Errorf("%w: %s is there", &PkgLockedError{File: p.lockText()}, p.lockText())
 	}
 	return nil
 }
@@ -319,8 +439,8 @@ func pacmanName(s string) bool {
 
 // ownersOf asks `pacman -Qqo`: the packages that list the path, none for a
 // path no package lists. Anything else is an error.
-func (p *Pacman) ownersOf(file string) ([]string, error) {
-	out, errb, code, err := p.run(pacmanProg, "-Qqo", file)
+func (p *Pacman) ownersOf(ctx context.Context, file string) ([]string, error) {
+	out, errb, code, err := p.run(ctx, pacmanProg, "-Qqo", file)
 	if err != nil {
 		return nil, fmt.Errorf("%w: pacman -Qqo", errUnread)
 	}
@@ -362,8 +482,8 @@ func unownedMessage(errb []byte, file string) bool {
 }
 
 // installedVersion asks `pacman -Q <name>`: the version installed.
-func (p *Pacman) installedVersion(name string) (string, error) {
-	out, _, code, err := p.run(pacmanProg, "-Q", name)
+func (p *Pacman) installedVersion(ctx context.Context, name string) (string, error) {
+	out, _, code, err := p.run(ctx, pacmanProg, "-Q", name)
 	if err != nil || code != 0 {
 		return "", fmt.Errorf("%w: pacman -Q", errUnread)
 	}
@@ -558,12 +678,13 @@ func parseDesc(b []byte) (name, version string, err error) {
 
 // readLocal reads every entry's desc: the local database folder is
 // searched by %NAME%, never by what a folder is called.
-func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
+func (p *Pacman) readLocal(ctx context.Context, lfd int, want map[string]bool) (*localIndex, error) {
 	dup, err := unix.Dup(lfd)
 	if err != nil {
 		return nil, errUnread
 	}
 	f := os.NewFile(uintptr(dup), "")
+	readlog.DirAt(lfd)
 	limit := maxPacmanLocal
 	if p.LocalLimit > 0 {
 		limit = p.LocalLimit
@@ -576,6 +697,9 @@ func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 	sort.Strings(names)
 	ix := &localIndex{byName: map[string][]localEntry{}, claims: map[string]map[string]bool{}}
 	for _, n := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if n == pacmanLocalVersionFile {
 			continue
 		}
@@ -608,8 +732,8 @@ func (p *Pacman) readLocal(lfd int, want map[string]bool) (*localIndex, error) {
 		var b, fb []byte
 		var derr, ferr error
 		if ferr = checkLevel(efd, p.Owner); ferr == nil {
-			fb, ferr = ReadOwnedFileAt(efd, "files", maxPacmanFiles, p.Owner, -1, 0o644)
-			b, derr = ReadOwnedFileAt(efd, "desc", maxPacmanDesc, p.Owner, -1, 0o644)
+			fb, ferr = readRecordAt(efd, "files", maxPacmanFiles, p.Owner, -1, 0o644)
+			b, derr = readRecordAt(efd, "desc", maxPacmanDesc, p.Owner, -1, 0o644)
 		}
 		unix.Close(efd)
 		if pacmanAllowlist {
@@ -711,8 +835,18 @@ type mtreeRec struct {
 // folder's times change during the read, the database changed (a whole
 // install and remove can fall between the two lock probes): the same result
 // as a lock taken during the read.
-func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
-	if err := p.prepare(); err != nil {
+func (p *Pacman) Lookup(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
+	m, err := p.lookupDB(ctx, paths)
+	// A canceled ctx is the answer, whatever else went wrong or was
+	// swallowed on the way (a package in doubt, a child that was killed).
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, cerr
+	}
+	return m, err
+}
+
+func (p *Pacman) lookupDB(ctx context.Context, paths []string) (map[string]PkgEntry, error) {
+	if err := p.prepare(ctx); err != nil {
 		return nil, err
 	}
 	lfd, err := p.chain(append(append([]string(nil), p.dbRel...), "local")...).Open()
@@ -727,7 +861,7 @@ func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
 	if unix.Fstat(lfd, &before) != nil {
 		return nil, errUnread
 	}
-	out, err := p.lookup(lfd, paths)
+	out, err := p.lookup(ctx, lfd, paths)
 	if err != nil {
 		return nil, err
 	}
@@ -740,7 +874,7 @@ func (p *Pacman) Lookup(paths []string) (map[string]PkgEntry, error) {
 	return out, nil
 }
 
-func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
+func (p *Pacman) lookup(ctx context.Context, lfd int, paths []string) (map[string]PkgEntry, error) {
 	asked := map[string][]string{} // path: what -Qqo printed (none for no owner)
 	want := map[string]bool{}
 	for _, f := range paths {
@@ -749,7 +883,10 @@ func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
 		if !path.IsAbs(f) || path.Clean(f) != f || !plainText(f) {
 			continue
 		}
-		own, err := p.ownersOf(f)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		own, err := p.ownersOf(ctx, f)
 		if err != nil {
 			return nil, err
 		}
@@ -760,7 +897,7 @@ func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
 	if len(want) == 0 {
 		return out, nil
 	}
-	ix, err := p.readLocal(lfd, want)
+	ix, err := p.readLocal(ctx, lfd, want)
 	if err != nil {
 		return nil, err
 	}
@@ -821,7 +958,10 @@ func (p *Pacman) lookup(lfd int, paths []string) (map[string]PkgEntry, error) {
 	}
 	sort.Strings(pkgNames)
 	for _, n := range pkgNames {
-		recs[n] = p.readPackage(lfd, ix, n, byPkg[n])
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		recs[n] = p.readPackage(ctx, lfd, ix, n, byPkg[n])
 	}
 	for f, own := range owners {
 		if doubt[f] {
@@ -844,8 +984,8 @@ func contains(l []string, s string) bool {
 
 // readPackage returns the records of the wanted paths in the package's
 // mtree, or nil for a package in doubt.
-func (p *Pacman) readPackage(lfd int, ix *localIndex, name string, want map[string]bool) map[string]*mtreeRec {
-	installed, err := p.installedVersion(name)
+func (p *Pacman) readPackage(ctx context.Context, lfd int, ix *localIndex, name string, want map[string]bool) map[string]*mtreeRec {
+	installed, err := p.installedVersion(ctx, name)
 	if err != nil {
 		return nil
 	}
@@ -861,7 +1001,7 @@ func (p *Pacman) readPackage(lfd int, ix *localIndex, name string, want map[stri
 	if checkLevel(efd, p.Owner) != nil {
 		return nil
 	}
-	gz, err := ReadOwnedFileAt(efd, "mtree", maxPacmanMtreeGz, p.Owner, -1, 0o644)
+	gz, err := readRecordAt(efd, "mtree", maxPacmanMtreeGz, p.Owner, -1, 0o644)
 	if err != nil {
 		return nil // no mtree, or not a file fit to read
 	}

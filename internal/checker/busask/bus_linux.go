@@ -17,10 +17,12 @@ package busask
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/godbus/dbus/v5"
@@ -32,6 +34,9 @@ import (
 // DBUS_SYSTEM_BUS_ADDRESS is not read by a root service.
 const SystemBusAddress = "unix:path=/run/dbus/system_bus_socket"
 
+// systemBusAddress is SystemBusAddress; a seam of the tests.
+var systemBusAddress = SystemBusAddress
+
 const (
 	polkitName   = "org.freedesktop.PolicyKit1"
 	polkitPath   = "/org/freedesktop/PolicyKit1/Authority"
@@ -42,19 +47,88 @@ const (
 	propsGet     = "org.freedesktop.DBus.Properties.Get"
 	sessionPfx   = "/org/freedesktop/login1/session/"
 	userPfx      = "/org/freedesktop/login1/user/"
+	seatPfx      = "/org/freedesktop/login1/seat/"
 	tmpAuthKey   = "polkit.temporary_authorization_id"
 )
 
 // dbusBus is the Bus over one connection.
-type dbusBus struct{ c *dbus.Conn }
+type dbusBus struct {
+	c    *dbus.Conn
+	addr string
+}
 
 // OpenSystemBus connects, authenticates and says Hello, all under ctx: when
 // ctx ends the connection closes and every blocked call returns.
+//
+// The one call that sends a descriptor, polkitd's CheckAuthorization with a
+// pidfd as the subject, uses a connection of its own that lives for that call
+// (withDescriptors); every other connection doesn't negotiate descriptor
+// passing, this one included. The hop's start passes none.
 func OpenSystemBus(ctx context.Context) (Bus, error) {
-	conn, err := dbus.Dial(SystemBusAddress, dbus.WithContext(ctx))
+	b, err := openBusAt(ctx, systemBusAddress, false)
 	if err != nil {
 		return nil, err
 	}
+	return b, nil
+}
+
+// openBusAt connects to the bus at the address, authenticates as this
+// process's effective uid and says Hello, all under ctx. Without fds the
+// connection is made with dbus.NewConn, which never negotiates descriptor
+// passing, so the bus delivers none to it (and a call of ours can't send
+// one); with fds it is made with dbus.Dial, which negotiates it.
+func openBusAt(ctx context.Context, addr string, fds bool) (*dbusBus, error) {
+	if fds {
+		conn, err := dbus.Dial(addr, dbus.WithContext(ctx))
+		if err != nil {
+			return nil, err
+		}
+		return authBus(conn, addr)
+	}
+	path, ok := strings.CutPrefix(addr, "unix:path=")
+	if !ok || path == "" || strings.ContainsAny(path, ",;") {
+		return nil, errors.New("not a unix bus address")
+	}
+	nc, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := dbus.NewConn(nc, dbus.WithContext(ctx))
+	if err != nil {
+		nc.Close()
+		return nil, err
+	}
+	return authBus(conn, addr)
+}
+
+// onShortConn is set by tests to see each connection withDescriptors makes.
+var onShortConn func(*dbusBus)
+
+// onShortEnd is set by tests to see how long each such connection lived.
+var onShortEnd func(time.Duration)
+
+// withDescriptors makes fn's one call on a connection of its own that
+// negotiates descriptor passing, and closes it as soon as fn returns (or ctx
+// ends, which closes it too).
+func (b *dbusBus) withDescriptors(ctx context.Context, fn func(*dbusBus) ([]any, error)) ([]any, error) {
+	s, err := openBusAt(ctx, b.addr, true)
+	if err != nil {
+		return nil, err
+	}
+	begun := time.Now()
+	defer func() {
+		s.Close()
+		if onShortEnd != nil {
+			onShortEnd(time.Since(begun))
+		}
+	}()
+	if onShortConn != nil {
+		onShortConn(s)
+	}
+	return fn(s)
+}
+
+func authBus(conn *dbus.Conn, addr string) (*dbusBus, error) {
 	if err := conn.Auth([]dbus.Auth{dbus.AuthExternal(strconv.Itoa(os.Geteuid()))}); err != nil {
 		conn.Close()
 		return nil, err
@@ -63,7 +137,7 @@ func OpenSystemBus(ctx context.Context) (Bus, error) {
 		conn.Close()
 		return nil, err
 	}
-	return &dbusBus{c: conn}, nil
+	return &dbusBus{c: conn, addr: addr}, nil
 }
 
 func (b *dbusBus) Close() { b.c.Close() }
@@ -224,6 +298,110 @@ func (b *dbusBus) UserActive(ctx context.Context, uid uint32) (bool, error) {
 	return state == "active", nil
 }
 
+// SessionSeat reads the Session's Seat property, `(so)`: the id and path of
+// its seat, or "" and "/" for none (§11.4 "One polkit question for each kind
+// of subject", point 1).
+func (b *dbusBus) SessionSeat(ctx context.Context, s Session) (string, error) {
+	if !strings.HasPrefix(s.Path, sessionPfx) {
+		return "", ErrBadReply
+	}
+	body, err := b.call(ctx, loginName, s.Path, propsGet, dbus.FlagNoAutoStart, "org.freedesktop.login1.Session", "Seat")
+	if err != nil {
+		return "", vanished(err, ErrNoSuchSession)
+	}
+	return decodeSeatProp(body)
+}
+
+// decodeSeatProp is Properties.Get's reply for the Session's Seat: the seat's
+// id and path, or "" and "/" for none.
+func decodeSeatProp(body []any) (string, error) {
+	if len(body) != 1 {
+		return "", ErrBadReply
+	}
+	v, ok := body[0].(dbus.Variant)
+	if !ok {
+		return "", ErrBadReply
+	}
+	r, ok := v.Value().([]any)
+	if !ok || len(r) != 2 {
+		return "", ErrBadReply
+	}
+	id, ok1 := r[0].(string)
+	path, ok2 := r[1].(dbus.ObjectPath)
+	if !ok1 || !ok2 {
+		return "", ErrBadReply
+	}
+	if id == "" {
+		if path != "/" {
+			return "", ErrBadReply
+		}
+		return "", nil
+	}
+	if !okString(id) || !strings.HasPrefix(string(path), seatPfx) || !path.IsValid() || len(path) > 256 {
+		return "", ErrBadReply
+	}
+	return id, nil
+}
+
+// UserDisplay reads the User's Display property (the session logind names
+// as the member's display session) of the member's logind user. A uid logind
+// doesn't know is signed in nowhere, "" too.
+func (b *dbusBus) UserDisplay(ctx context.Context, uid uint32) (string, error) {
+	body, err := b.call(ctx, loginName, loginPath, loginManager+".GetUser", dbus.FlagNoAutoStart, uid)
+	if err != nil {
+		if errors.Is(err, ErrNoSuchUser) {
+			return "", nil
+		}
+		return "", err
+	}
+	if len(body) != 1 {
+		return "", ErrBadReply
+	}
+	p, ok := body[0].(dbus.ObjectPath)
+	if !ok || !strings.HasPrefix(string(p), userPfx) || !dbus.ObjectPath(p).IsValid() {
+		return "", ErrBadReply
+	}
+	body, err = b.call(ctx, loginName, string(p), propsGet, dbus.FlagNoAutoStart, "org.freedesktop.login1.User", "Display")
+	if err != nil {
+		if err = vanished(err, ErrNoSuchUser); errors.Is(err, ErrNoSuchUser) {
+			return "", nil
+		}
+		return "", err
+	}
+	return decodeDisplayProp(body)
+}
+
+// decodeDisplayProp is Properties.Get's reply for the User's Display, `(so)`:
+// the session's id and path, or "" and "/" for none.
+func decodeDisplayProp(body []any) (string, error) {
+	if len(body) != 1 {
+		return "", ErrBadReply
+	}
+	v, ok := body[0].(dbus.Variant)
+	if !ok {
+		return "", ErrBadReply
+	}
+	r, ok := v.Value().([]any)
+	if !ok || len(r) != 2 {
+		return "", ErrBadReply
+	}
+	id, ok1 := r[0].(string)
+	path, ok2 := r[1].(dbus.ObjectPath)
+	if !ok1 || !ok2 {
+		return "", ErrBadReply
+	}
+	if id == "" {
+		if path != "/" {
+			return "", ErrBadReply
+		}
+		return "", nil
+	}
+	if !okSessionID(id) || !strings.HasPrefix(string(path), sessionPfx) || !path.IsValid() || len(path) > 256 {
+		return "", ErrBadReply
+	}
+	return id, nil
+}
+
 func (b *dbusBus) EnumerateActions(ctx context.Context) (map[string]admincheck.Action, error) {
 	body, err := b.call(ctx, polkitName, polkitPath, polkitIface+".EnumerateActions", dbus.FlagNoAutoStart, "")
 	if err != nil {
@@ -256,8 +434,18 @@ func (b *dbusBus) CheckAuthorization(ctx context.Context, s Subject, action stri
 		}
 	}
 	// flags 0: no user interaction; cancellation id "": none.
-	body, err := b.call(ctx, polkitName, polkitPath, polkitIface+".CheckAuthorization", dbus.FlagNoAutoStart,
-		sv, action, map[string]string{}, uint32(0), "")
+	check := func(c *dbusBus) ([]any, error) {
+		return c.call(ctx, polkitName, polkitPath, polkitIface+".CheckAuthorization", dbus.FlagNoAutoStart,
+			sv, action, map[string]string{}, uint32(0), "")
+	}
+	var body []any
+	var err error
+	if s.Pidfd != nil {
+		// the one call that sends a descriptor: a connection of its own
+		body, err = b.withDescriptors(ctx, check)
+	} else {
+		body, err = check(b)
+	}
 	runtime.KeepAlive(s.Pidfd)
 	if err != nil {
 		return CheckReply{}, err

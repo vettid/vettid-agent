@@ -48,6 +48,18 @@ jobs:
         run: go mod verify
       - name: go vet
         run: go vet ./...
+      # The differential tests build only behind their tags.
+      - name: go vet with the differential tags
+        if: runner.os == 'Linux'
+        run: go vet -tags pacmandiff,rpmdiff,nssdiff ./internal/checker
+      # The Linux install's checks are built only behind the tag linuxinstall
+      # (A5.6 install, part 1): vetted and tested with it as well.
+      - name: go vet with the linuxinstall tag
+        if: runner.os == 'Linux'
+        run: go vet -tags linuxinstall ./cmd/vettid-agent/ ./internal/install/
+      - name: go test with the linuxinstall tag
+        if: runner.os == 'Linux'
+        run: go test -tags linuxinstall -count=1 -timeout 10m ./cmd/vettid-agent/ ./internal/install/
       # The runner's user is an administrator, for whom every folder can be
       # changed, so internal/run's on-disk access checks skip in "go test".
       # Here the package's tests run again as a new standard user, and the
@@ -102,6 +114,9 @@ jobs:
             }
             elseif (-not (Select-String -Path $out -Pattern '--- PASS: TestAccessCheckIsReal' -Quiet)) {
               $failed = "TestAccessCheckIsReal did not pass"
+            }
+            elseif (-not (Select-String -Path $out -Pattern '--- PASS: TestAdminOnlyLevelUnchecked' -Quiet)) {
+              $failed = "TestAdminOnlyLevelUnchecked did not pass"
             }
           } finally {
             try { Remove-LocalUser -Name $name } catch { Write-Warning "removing ${name}: $_" }
@@ -216,8 +231,8 @@ jobs:
           VETTID_AGENT_TEST_OTHER_USER: "1"
         run: |
           set -o pipefail
-          go test -count=1 -v -run "TestReal" ./internal/share | tee "$RUNNER_TEMP/share.txt"
-          for t in TestRealReadOnlyShare TestRealWriteThenReadOnly TestRealInheritedWriteDenied TestRealWalkLinks TestRealHeldFolderMadeASymlink TestRealOwnEntriesDenied TestRealOwnerAndListTogether TestRealRunnerOwnedFolderRefused TestRealHandleKeptAcrossReadOnly TestRealHoldWithoutWriteDAC; do
+          go test -count=1 -v -run "TestReal|TestRemoveOneRunnerKnown" ./internal/share | tee "$RUNNER_TEMP/share.txt"
+          for t in TestRemoveOneRunnerKnown TestRealReadOnlyShare TestRealWriteThenReadOnly TestRealInheritedWriteDenied TestRealWalkLinks TestRealHeldFolderMadeASymlink TestRealOwnEntriesDenied TestRealOwnerAndListTogether TestRealRunnerOwnedFolderRefused TestRealHandleKeptAcrossReadOnly TestRealHoldWithoutWriteDAC; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/share.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The installer's member checks (AGENT-PLAN A5.5): a throwaway standard
@@ -239,19 +254,30 @@ jobs:
         shell: bash
         env:
           VETTID_AGENT_TEST_OTHER_USER: "1"
+          # Only here: the real installs and uninstalls (A5.5's rare cases).
+          VETTID_AGENT_TEST_REAL_INSTALL: "1"
         run: |
           set -o pipefail
           go test -count=1 -v ./internal/install | tee "$RUNNER_TEMP/install.txt"
           for t in TestCheckMemberTestUsers TestCheckAccountReal TestCheckUAC TestCheckAccount \
                    TestAdministratorsWellKnownMember TestInDomain TestResolveMember TestRefusal \
                    TestInstallRollbackReal TestInstallLock TestProgramStepRollback TestConfigStepRollback TestInstallLockKeepsOtherFile TestRemoveTree TestRemoveTreeOverwrite TestSIDRecordReal \
-                   TestSettleOldInUse TestUpgradeOrder TestUpgradeInheritedHold TestUpgradePublishHalf TestUpgradeHoldNotRemoved TestUninstallRecordAncestor TestUninstallSecondLookupErr \
+                   TestSettleOldInUse TestUpgradeOrder TestUpgradeInheritedHold TestUpgradePublishHalf TestUpgradeHoldNotRemoved TestUninstallRecordAncestor TestUninstallSecondLookupErr TestUninstallSIDSnapshot TestUninstallRecordDiffers \
                    TestDropOldInUse TestUninstallUpgradeLeftovers TestUpgradeAnswered TestRepair \
                    TestLinkRoundTrip TestLinkShellReads TestParseLinkMalformed TestUpgradeShortcuts TestUninstallShortcuts TestRealStepsSource \
-                   TestShortcutChecksRefuse TestUninstallShortcutsFolderRefused TestRemoveShortcutsMadeFolder TestMakeShortcutsKeepsExisting TestShortcutsParentReal TestRefreshShortcutsCheckFails \
+                   TestShortcutChecksRefuse TestUninstallShortcutsFolderRefused TestRemoveShortcutsMadeFolder TestMakeShortcutsKeepsExisting TestShortcutsParentReal TestRefreshShortcutsCheckFails TestProgramsRefusalTexts TestShortcutsParentPlace TestShortcutsFolderMissing \
+                   TestInstallPreflight TestShortcutsParentNamesHighest TestMissingFolderHRESULT \
                    TestRepairChecks TestStartAsFound TestStartNotSetBackKeepsHold TestHoldState TestRepairRefusedAfterMixedRetry \
                    TestStartDisabledAcrossAttempts TestSettleLeftoversNotScheduled TestRepairRefusedOnBadHold TestHoldUpdateFails \
-                   TestStartDefaultedHold TestHoldFilesReal TestRepairRegrants TestShareLock TestReadSharesNone TestSharesLeftFile; do
+                   TestStartDefaultedHold TestHoldFilesReal TestRepairRegrants TestShareLock TestReadSharesNone TestSharesLeftFile \
+                   TestSIDRecordHeldOpen TestUpgradeRecordUntrusted TestTaskDenyStep TestRunnerStep TestUninstallRecord TestUninstallNoRecordLeavesAccounts \
+                   TestUninstallRecordOneSlot TestUninstallGoneByNameCleaned TestUninstallThenInstall TestUninstallRenamedAtRemoval TestUninstallRightsLeft \
+                   TestUninstallRecordedLookupFails TestUninstallRecordNextRemoved TestUninstallUntouchedKeepsNothing TestUninstallShareUntouchedAccount \
+                   TestUninstallShareUnreachableKeepsNoKeys TestUninstallGoneAccountNoShares TestUninstallLeft \
+                   TestUpgradeRecordHeld TestUninstallFoldersNamed TestUninstallShareOnlyUnknownEntry \
+                   TestUninstallStopNamesChanged TestUninstallGoneRightsLeft TestUninstallReplacedAtRemoval TestUninstallReplacedThenFree \
+                   TestUninstallReal TestUninstallRealRenamed TestUninstallRealReplaced TestUninstallRealNoRecord TestUninstallRealRecordOfOne \
+                   TestUninstallRealChain TestUpgradeRealRecordUntrusted; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The launcher (AGENT-PLAN A3.10c; AGENT-SEPARATE-ACCOUNT §3 (b)-(f)):
@@ -361,9 +387,24 @@ jobs:
           # -tags runtest: the run helper's polkit half is a clear fake (the real one
           # reads the policy checker's result file, a later part); without it the
           # helper refuses every run as "not checked: external:polkit".
-          CGO_ENABLED=0 go test -tags runtest -c -o "$RUNNER_TEMP/service.test" ./cmd/vettid-agent
+          # TestRootServicePolicyCheckRealPass runs a real pass, which records
+          # the agent's build and reads polkit's stock rules:
+          # - the binary is stamped as a release build is (scripts/build-release
+          #   gives "vettid-agent-release/<version>/<commit>"), with this
+          #   checkout's commit and "untagged": a test binary has no version
+          #   control stamp of its own, so it would record no build and the
+          #   policy part could not be clear;
+          # - the runner's image leaves /usr/share writable by other accounts,
+          #   so polkit's stock rules files there are
+          #   writable by all and the scan rightly calls them untrusted. On this
+          #   runner only, polkit's folder and files are made as a distribution
+          #   ships them (the bus step below does it again after it installs
+          #   polkitd). Later steps run on the same runner.
+          if [ -d /usr/share/polkit-1 ]; then sudo chmod -R go-w /usr/share/polkit-1; fi
+          stamp="vettid-agent-release/untagged/$(git rev-parse HEAD)"
+          CGO_ENABLED=0 go test -tags runtest -ldflags "-X github.com/vettid/vettid-agent/cmd/vettid-agent.releaseStamp=$stamp" -c -o "$RUNNER_TEMP/service.test" ./cmd/vettid-agent
           sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootService' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/service-root.txt"
-          for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal; do
+          for t in TestRootServiceStartsAndServes TestRootServiceIdleStopAndRestart TestRootServiceAccountsRefusal TestRootServiceConfigRefused TestRootServiceConfigUIDsDiffer TestRootServiceByHandRefuses TestRootServiceJournalHoldsNoValues TestRootServiceStubShowsRefusal TestRootServiceHeldGroupRefusal TestRootServicePolicyCheckRealPass TestRootServicePolicyCheckStuckRequestDoesNotLoop; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/service-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
       # The run helper on Linux as root (AGENT-PLAN A5.6, part 3): the real
@@ -382,11 +423,25 @@ jobs:
           for t in TestRootRunHelperRunsAsARunner TestRootRunHelperRunRootAndSecretArePrivate TestRootRunHelperEndsDaemonsAndRemovesFiles TestRootRunHelperTimeLimit TestRootRunHelperUncleanSlotStaysOut TestRootRunHelperRetriesAnUncleanSlot TestRootRunHelperRefusesStrangers TestRootRunHelperRefusesBadStarts TestRootRunHelperStartLimit TestRootRunHelperKeyringsAreCleared TestRootRunHelperKeyringRightsAreReset TestRootRunHelperRunIsReadOnlyUnderRun TestRootRunHelperRefusesARunRootThatIsNotATmpfs TestRootRunHelperMemberHomeMustBeClosed TestRootRunHelperCannotSetLinger TestRootRunHelperCannotReachTheBus TestRootRunHelperChecksSudoRules TestRootRunHelperFirstCheckAdmitsTools TestRootRunHelperHiddenInputsAreNotChecked TestRootRunHelperRemovesSysVObjects TestRootRunHelperSessionKeyringIsPerRun \
                    TestRootRunHelperHiddenPathShowsThroughEndsTheRun TestRootRunHelperHiddenTransientSocketOnTheList TestRootRunHelperHiddenDbusMadeAgain TestRootRunHelperHiddenDaemonReexec TestRootRunHelperHiddenNewSocketJudgedOnTheEvent TestRootRunHelperHiddenNewSocketAtTheRunStart TestRootRunHelperHiddenKeptSocketRefusesNothing TestRootRunHelperHiddenVarlinkFileStates TestRootRunHelperHiddenResolvedRestart TestRootRunHelperHiddenKillFailsAndPidsEndTheRun TestRootRunHelperHiddenUnkillableRunMakesTheHelperFail TestRootRunHelperHiddenRunEndingAtTheMomentIsTold TestRootRunHelperHiddenEndWithAFailedCleanup TestRootRunHelperHiddenLastCheckFindsANewSocket TestRootRunHelperHiddenLastCheckNotWholeRefusesWithoutLatch TestRootRunHelperHiddenVarlinkAbsentRefuses "TestRootRunHelperHiddenVarlinkAbsentRefuses/absent" "TestRootRunHelperHiddenVarlinkAbsentRefuses/written" \
                    TestRootRunHelperHeldGroupsRefuseARunStart TestRootRunHelperHeldGroupsRefuseAProxyOpening \
+                   TestRootRunHelperSystemdFolderIsTheTmpfs TestRootRunHelperUserdbViewIsOnlyTheHelpers TestRootRunHelperUserdbViewNotWholeRefuses "TestRootRunHelperUserdbViewNotWholeRefuses/no_bind" "TestRootRunHelperUserdbViewNotWholeRefuses/mode_0755" "TestRootRunHelperUserdbViewNotWholeRefuses/whole" \
+                   "TestRootRunHelperResolverCopiesFollowTheFilesWithNoRestart/files" "TestRootRunHelperResolverCopiesFollowTheFilesWithNoRestart/link" TestRootRunHelperCopyFolderModeAndWhatRunsCanDoWithIt TestRootRunHelperResolverUnsafeFileIsLeftOutAndLogged TestRootRunHelperNoResolverFolderRunsGoOn TestRootRunHelperUnresolvableOwnNameIsNotChecked \
+                   TestRootRunHelperRunCannotReachTheView TestRootRunHelperRunResolvesThroughTheKeptSocket TestRootRunHelperKeptSocketThatIsALinkRefusesTheRun TestRootRunHelperTwoPairingsKeepTheirOwnViews TestRootRunHelperKilledAndStartedAgainServes \
                    "TestRootRunHelperRefusals/a_member_in_a_refusing_group" "TestRootRunHelperRefusals/core_handler:_apport" "TestRootRunHelperRefusals/core_handler:_an_unknown_handler" "TestRootRunHelperRefusals/core_handler:_a_socket" \
                    "TestRootRunHelperRefusals/core_handler:_systemd-coredump" "TestRootRunHelperRefusals/core_handler:_a_file_pattern" "TestRootRunHelperRefusals/a_pinned_program_in_a_folder_the_member_can_change"; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -E -- '--- SKIP: TestRootRunHelperHiddenVarlinkAbsentRefuses' "$RUNNER_TEMP/runhelper-root.txt"; then echo "::error::the absent varlink.json root test skipped"; exit 1; fi
+          # The tests that need a resolver, or none, are not skipped here: this
+          # runner runs systemd-resolved (VETTID_TEST_REQUIRE_RESOLVED).
+          if grep -E -- '--- SKIP: TestRootRunHelper(Resolver(CopiesFollowTheFilesWithNoRestart|UnsafeFileIsLeftOutAndLogged)|CopyFolderMode|NoResolverFolder|UnresolvableOwnName|RunResolvesThroughTheKeptSocket|KeptSocketThatIsALinkRefusesTheRun|SystemdFolderIsTheTmpfs|UserdbView|RunCannotReachTheView|TwoPairings|KilledAndStarted)' "$RUNNER_TEMP/runhelper-root.txt"; then echo "::error::a resolver or view root test skipped"; exit 1; fi
+          # The hidden-path tests again in the form they take where SELinux
+          # enforces (the sockets hidden by a mount from outside, not by the
+          # unit's InaccessiblePaths=, which an enforcing policy may refuse):
+          # this runner has no SELinux, so the form is asked for.
+          sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_REQUIRE_RESOLVED=1 VETTID_TEST_HIDE_BY_MOUNT=1 "$RUNNER_TEMP/service.test" -test.run '^TestRootRunHelperHidden' -test.count=1 -test.v -test.timeout=900s | tee "$RUNNER_TEMP/runhelper-root-mount.txt"
+          for t in TestRootRunHelperHiddenPathShowsThroughEndsTheRun TestRootRunHelperHiddenTransientSocketOnTheList TestRootRunHelperHiddenDbusMadeAgain TestRootRunHelperHiddenDaemonReexec TestRootRunHelperHiddenNewSocketJudgedOnTheEvent TestRootRunHelperHiddenNewSocketAtTheRunStart TestRootRunHelperHiddenKeptSocketRefusesNothing TestRootRunHelperHiddenVarlinkFileStates TestRootRunHelperHiddenResolvedRestart TestRootRunHelperHiddenKillFailsAndPidsEndTheRun TestRootRunHelperHiddenUnkillableRunMakesTheHelperFail TestRootRunHelperHiddenRunEndingAtTheMomentIsTold TestRootRunHelperHiddenEndWithAFailedCleanup; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-root-mount.txt" || { echo "::error::$t did not pass in the mount form"; exit 1; }
+          done
           # The connector's retry on a fresh helper (a unit test, not root; only
           # the runtest build has the fake helper's client), which a plain
           # `go test ./...` does not build.
@@ -410,13 +465,13 @@ jobs:
           sudo mkdir -p /usr/local/libexec
           sudo chown root /usr/local/libexec
           sudo chmod 0755 /usr/local/libexec
-          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps|RunDirEndKeeps|^TestRootResultMustBeRoots$|^TestRootDeviceInPlaceOfTheResult$|^TestRootStartCheck$|^TestRootHeldGroups' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/runhelper.test" -test.run 'RunRoot|RunDir|Secret|Cleanup|Cleaner|RemoveRetries|MakeRunDirKeeps|RunDirEndKeeps|^TestRootResultMustBeRoots$|^TestRootDeviceInPlaceOfTheResult$|^TestRootStartCheck$|^TestRootHeldGroups|^TestRootAskOnFolders$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/runhelper-unit-root.txt"
           for t in TestRunRootNeedsATmpfs TestRunRootRefusals TestRunDirMakeAndRemove TestSecretIsOverwrittenWhereverItWent TestSecretTooBigOrShort TestRemoveRetriesAFailedOverwrite TestMakeRunDirKeepsAFolderItCouldNotRemove TestRunDirEndKeepsTheFolderAndTheReasons \
                    TestRootResultMustBeRoots TestRootDeviceInPlaceOfTheResult TestRootStartCheck \
-                   TestRootHeldGroupsManagerNamedByTheCheckerIsExempt TestRootHeldGroupsSubsetScanNamesTheManager TestRootHeldGroupsRestartedManagerIsNotAPass TestRootHeldGroupsReusedPidIsNotAPass TestRootHeldGroupsProductionHoldStillSaysPolicyCheck; do
+                   TestRootHeldGroupsManagerNamedByTheCheckerIsExempt TestRootHeldGroupsSubsetScanNamesTheManager TestRootHeldGroupsRestartedManagerIsNotAPass TestRootHeldGroupsReusedPidIsNotAPass TestRootHeldGroupsProductionHoldStillSaysPolicyCheck TestRootAskOnFolders; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/runhelper-unit-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
-          if grep -E -- '--- SKIP: (TestRootResultMustBeRoots|TestRootDeviceInPlaceOfTheResult|TestRootStartCheck|TestRootHeldGroups[A-Za-z]*) ' "$RUNNER_TEMP/runhelper-unit-root.txt"; then echo "::error::a result-reading root test skipped"; exit 1; fi
+          if grep -E -- '--- SKIP: (TestRootResultMustBeRoots|TestRootDeviceInPlaceOfTheResult|TestRootStartCheck|TestRootHeldGroups[A-Za-z]*|TestRootAskOnFolders) ' "$RUNNER_TEMP/runhelper-unit-root.txt"; then echo "::error::a result-reading root test skipped"; exit 1; fi
           # The checker's own root tests (AGENT-LINUX-CHECKER §3.1, §3.2), and the
           # scan of the groups the member holds (AGENT-LINUX-RUNTIME §11.4, §11.5):
           # throwaway accounts and groups, made and removed by the tests.
@@ -448,11 +503,17 @@ jobs:
         run: |
           set -o pipefail
           sudo apt-get install -y --no-install-recommends polkitd
+          # The runner's image is built with /usr/share opened to every
+          # account (chmod -R 777), so polkit's stock rules files there are
+          # writable by all and the scan rightly calls them untrusted. On
+          # this runner only, polkit's folder and files are made as a
+          # distribution ships them. Later steps run on the same runner.
+          sudo chmod -R go-w /usr/share/polkit-1
           sudo systemctl start polkit.service
           sudo useradd --create-home --shell /bin/bash vtchk
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/busask.test" ./internal/checker/busask
-          sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_CHECKER_MEMBER=vtchk VETTID_TEST_CHECKER_TIMING=1 "$RUNNER_TEMP/busask.test" -test.run '^TestRoot' -test.skip '^TestRootAskSeatSession$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/busask-root.txt"
-          for t in TestRootAskNoSession TestRootAskInSession TestRootAskPolkitStopped TestRootAskLogindStopped TestRootAskSessionOpenedDuringThePass TestRootActionsMatchPkaction TestRootAskLingeringMember TestRootPassTiming TestRootAskSessionEndsBetweenListAndClass TestRootAskWaiterKilledDuringThePass TestRootWaiterProcess TestRootPolkitRestartedDuringThePass TestRootAskWaiterMovedDuringThePass TestRootPassRuleGrantIsAdmin TestRootWaiterSetsNoNewPrivsItself TestRootUserManagerPID; do
+          sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_CHECKER_MEMBER=vtchk VETTID_TEST_CHECKER_TIMING=1 "$RUNNER_TEMP/busask.test" -test.run '^TestRoot' -test.skip '^TestRootAskSeatSession$' -test.count=1 -test.v -test.timeout=900s | tee "$RUNNER_TEMP/busask-root.txt"
+          for t in TestRootAskNoSession TestRootAskInSession TestRootAskPolkitStopped TestRootAskLogindStopped TestRootAskSessionOpenedDuringThePass TestRootActionsMatchPkaction TestRootAskLingeringMember TestRootPassTiming TestRootAskSessionEndsBetweenListAndClass TestRootAskWaiterKilledDuringThePass TestRootWaiterProcess TestRootPolkitRestartedDuringThePass TestRootAskWaiterMovedDuringThePass TestRootPassRuleGrantIsAdmin TestRootWaiterSetsNoNewPrivsItself TestRootUserManagerPID TestRootRunWithTheManagerSubjectWritesAClearResult TestRootManagerSubjectIsAsked TestRootManagerSubjectMatchesItsKind TestRootManagerSubjectIsJudged TestRootPassTimingManager TestRootStartWaiterAndPassInCheckerUnit TestRootReadHop TestRootUserDisplay TestRootHopHostileWaiters; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/busask-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/busask-root.txt"; then echo "::error::a checker bus root test skipped"; exit 1; fi
@@ -476,6 +537,61 @@ jobs:
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-root.txt" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -- '--- SKIP' "$RUNNER_TEMP/install-root.txt"; then echo "::error::a checker units root test skipped"; exit 1; fi
+      # The real probes of install's checks (A5.6 install, part 1), as root on
+      # this runner: VETTID_TEST_LINUX_CI=1 makes the test enforce what the
+      # runner must meet (Linux 5.14 or later, cgroup v2, systemd 252 or
+      # later, a private /dev/mqueue, a package manager, vm.memfd_noexec below
+      # 2, a noswap probe that can be made, no mount or folder left behind);
+      # polkit, a TPM 2.0 and the core handler are logged only. The step
+      # fails unless the test passed (not skipped).
+      - name: install's real probes as root
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/install-probes.test" ./internal/install
+          sudo VETTID_TEST_LINUX_ROOT=1 VETTID_TEST_LINUX_CI=1 "$RUNNER_TEMP/install-probes.test" -test.run '^(TestRootRealProbes|TestRootNoSwapProbeIsolates)$' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/install-probes-root.txt"
+          for t in TestRootRealProbes TestRootNoSwapProbeIsolates; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-probes-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          if grep -- '--- SKIP' "$RUNNER_TEMP/install-probes-root.txt"; then echo "::error::the real probes test skipped"; exit 1; fi
+      # The policy check's watches on a real systemd (AGENT-LINUX-RUNTIME §2,
+      # §11.4 "What the watches don't see"): one path unit for each watched
+      # path, so that with most of those paths absent a replaced helper (a
+      # rename and a rewrite), /etc/subgid renamed over and rewritten,
+      # `sed -i` on /etc/nsswitch.conf, a user removed with its subgid range
+      # and a retargeted alternatives link each start the service, a burst of
+      # 300 changes leaves every watch unit active, and an upgrade removes the
+      # single path unit of earlier builds. The step fails unless each of
+      # them passed (not skipped).
+      - name: policy-check watches as root, on the real systemd
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/install-watch.test" ./internal/install
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/install-watch.test" -test.run '^TestRootPolicyWatch' -test.count=1 -test.v -test.timeout=300s | tee "$RUNNER_TEMP/install-watch-root.txt"
+          for t in TestRootPolicyWatchEveryChangeStartsThePass TestRootPolicyWatchRetargetedAlternativesLink TestRootPolicyWatchBurstLeavesEveryUnitActive TestRootPolicyWatchNamesAreSystemdsAndWatchTheirPath TestRootPolicyWatchUpgradeRemovesTheSingleUnit; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-watch-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          if grep -- '--- SKIP' "$RUNNER_TEMP/install-watch-root.txt"; then echo "::error::a policy-check watch root test skipped"; exit 1; fi
+      # What install makes on Linux (AGENT-PLAN A5.6 install, part 2;
+      # AGENT-LINUX-RUNTIME §2): the real accounts, folders, files and the
+      # pairing's lock made and taken away as root, a failure that takes away
+      # what the run made and leaves what was there, the lock in a pairing
+      # folder that is there already, and a policy-check pass that ends over
+      # the lock install made and does not without it. The step fails unless
+      # each passed (not skipped).
+      - name: install's accounts, folders and lock as root
+        if: runner.os == 'Linux'
+        run: |
+          set -o pipefail
+          # The access list cases need setfacl; a skipped case fails the step.
+          command -v setfacl >/dev/null || sudo apt-get install -y acl
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/install-make.test" ./internal/install
+          sudo VETTID_TEST_LINUX_ROOT=1 "$RUNNER_TEMP/install-make.test" -test.run '^(TestRootMakeLinux|TestRootLockInAnExistingFolder|TestRootPassEndsOverTheLockInstallMade|TestRootMaker)' -test.count=1 -test.v -test.timeout=900s | tee "$RUNNER_TEMP/install-make-root.txt"
+          for t in TestRootMakeLinuxMakesAndTakesAway TestRootMakeLinuxRollsBackAndLeavesWhatWasThere TestRootMakeLinuxExistingPairingFolderAndAccounts TestRootLockInAnExistingFolder TestRootPassEndsOverTheLockInstallMade TestRootMakerRefusesUnsafeFolders TestRootMakerCopiesTheProgram TestRootMakerCopiesTheRunningFileNotThePath TestRootMakerRefusesALinkToTheSameProgram TestRootMakerNeverReplacesAFileThatAppears TestRootMakerTakesAwayAfterAFailedStepAndNamesWhatIsLeft TestRootMakerConfigFoldersFollowTheReadersRule TestRootMakerRefusesAccessListsOnFolders TestRootMakerInstallLock TestRootMakerRemoveLock TestRootMakerAccountToolsAreReadBack TestRootMakerAccountToolsAreNotReachedByASignalToTheGroup TestRootMakerRunPathsAreJudgedByTheServiceRules TestRootMakeLinuxKeepsWhatFilesAreLeftAndNamesAHeldLock TestRootMakeLinuxWaitsForNoOne; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/install-make-root.txt" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          if grep -- '--- SKIP' "$RUNNER_TEMP/install-make-root.txt"; then echo "::error::an install make root test skipped"; exit 1; fi
       # The connector's data key on Linux (AGENT-PLAN A5.6, part 2): the real
       # units loading a key sealed by systemd-creds to the host key, the
       # elevated pair's and forget's key steps with the real uid drop of
@@ -630,9 +746,14 @@ jobs:
           grep -q -- "--- PASS: TestTestRunAdmit " "$RUNNER_TEMP/testrunadmit.txt" || { echo "::error::TestTestRunAdmit did not pass"; exit 1; }
           # The service's slots and runner passwords at its start, and the
           # elevated status's records check.
-          go test -count=1 -v -run 'TestRunOwnStopCountsProcesses$|TestRunOwnStopBeforeLaunch$|TestRunOwnStopDuringStdinWrite$|TestToolRunServiceStopNotLoggedAsAdmin$|TestToolRunNoIDNotLoggedAsAdmin$|TestToolRunLateBeforeKeepLogsID$|TestToolRunAdminLineAfterLinkClosed$|TestStatusRunsOffOnlyInAgentAccount$|TestServiceStatusPairedNoRunsOff$|TestToolRunCallAnswerRule$|TestToolRunExpiryAfterDrop$|TestToolRunKeepRefusedWipesValue$|TestToolRunMemberAbortEndsRun$|TestMemberRunCtx$|TestHostAdminSeenEndsAll$|TestHostAdminRefusalEndsRuns$|TestOnRefusedTellsOnlyAdmin$|TestToolRunOutlivesItsCall$|TestToolRunAnsweredInItsCall$|TestHostLinkClosedForAdminMember$|TestHostLinkLateWatcherLeavesReplacement$|TestHostLinkDropSeesWhatCameMeanwhile$|TestHostLinkDropOnlyItsOwn$|TestHostLinkEndsWithItsConnection$|TestHostLinkForgetEndsAttachedStub$|TestHostLinkAttachedStubKeepsIt$|TestHostLinkAttachWhileClosing$|TestRunStatusOtherCaller$|TestArmRunSecretRemovalPanics$|TestToolRunKeptForItsCaller$|TestToolRunKeptExpires$|TestHostLinkOutlivesStub$|TestHostLinkClosesWithStub$|TestHostLinkEndsAtForget$|TestHostLinkEndsAtStop$|TestHostAdminOpsReadNoRun$|TestRunStdinStopAtTheCallsEnd$|TestArmRunPanicGivesBack$|TestArmRunSecondPanicGivesBack$|TestRunWaitsUntilTheDeadline$|TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestRunReadsOutputsBeforeStartReturns$|TestRunRefusedAfterOutput$|TestAnswerOutput|TestReadOutputOwnBuffer$|TestToValidUTF8Exact$|TestRunCompleteOnlyWithJobEmpty$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$|TestChannelCommands$|TestStatusUpgradeHold$|TestGitStatEntriesFollowTheSwitch$|TestGitLease|TestGitProcRefusalEndsBeforeOutputs$|TestRunStoppedBeforeResume$|TestGitCloseAfterAStartNotEnded$|TestGitSpecPanicReleasesTheLock$|TestGitArmingPanicClearsItsMark$|TestGitCleanRefusalThenPanicFreesTheSlot$|TestGitSetupStopsWithTheService$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
+          go test -count=1 -v -run 'TestRunOwnStopCountsProcesses$|TestRunOwnStopBeforeLaunch$|TestRunOwnStopBeforeResume$|TestRunOwnStopDuringStdinWrite$|TestRunRefusalWithoutDonesWord$|TestToolRunAnswerUsesDonesPending$|TestToolRunServiceStopNotLoggedAsAdmin$|TestToolRunNoIDNotLoggedAsAdmin$|TestToolRunLateBeforeKeepLogsID$|TestToolRunAdminLineAfterLinkClosed$|TestStatusRunsOffOnlyInAgentAccount$|TestServiceStatusPairedNoRunsOff$|TestToolRunCallAnswerRule$|TestToolRunExpiryAfterDrop$|TestToolRunKeepRefusedWipesValue$|TestToolRunMemberAbortEndsRun$|TestMemberRunCtx$|TestHostAdminSeenEndsAll$|TestHostAdminRefusalEndsRuns$|TestOnRefusedTellsOnlyAdmin$|TestToolRunOutlivesItsCall$|TestToolRunAnsweredInItsCall$|TestHostLinkClosedForAdminMember$|TestHostLinkLateWatcherLeavesReplacement$|TestHostLinkDropSeesWhatCameMeanwhile$|TestHostLinkDropOnlyItsOwn$|TestHostLinkEndsWithItsConnection$|TestHostLinkForgetEndsAttachedStub$|TestHostLinkAttachedStubKeepsIt$|TestHostLinkAttachWhileClosing$|TestRunStatusOtherCaller$|TestArmRunSecretRemovalPanics$|TestToolRunKeptForItsCaller$|TestToolRunKeptExpires$|TestHostLinkOutlivesStub$|TestHostLinkClosesWithStub$|TestHostLinkEndsAtForget$|TestHostLinkEndsAtStop$|TestHostAdminOpsReadNoRun$|TestRunStdinStopAtTheCallsEnd$|TestArmRunPanicGivesBack$|TestArmRunSecondPanicGivesBack$|TestRunWaitsUntilTheDeadline$|TestOpenSlots|TestTick$|TestRecordsHeld$|TestHostRunners$|TestHostStatusSlots$|TestStartRunRefusals$|TestRunLogonOutcome$|TestRunHeldThroughStart$|TestRunSlotOwnRefusals$|TestRunOutput$|TestWaitRun$|TestRunStoppedBeforeLaunch$|TestRunOpenFails$|TestOutcomeApply$|TestRunFolderRead$|TestRunAttemptLeft$|TestRunFilesHandedIn$|TestRunFilesRefusedBeforeStart$|TestRunReadsOutputsBeforeStartReturns$|TestRunRefusedAfterOutput$|TestAnswerOutput|TestReadOutputOwnBuffer$|TestToValidUTF8Exact$|TestRunCompleteOnlyWithJobEmpty$|TestCopyBackRedactsAfterTheRead$|TestHostRunnersRestored$|TestClearTaskHoldChecks$|TestUpgradeHold$|TestRunUpgrade$|TestRunRepair$|TestChannelCommands$|TestStatusUpgradeHold$|TestGitStatEntriesFollowTheSwitch$|TestGitLease|TestGitProcRefusalEndsBeforeOutputs$|TestRunStoppedBeforeResume$|TestGitCloseAfterAStartNotEnded$|TestGitSpecPanicReleasesTheLock$|TestGitArmingPanicClearsItsMark$|TestGitCleanRefusalThenPanicFreesTheSlot$|TestGitSetupStopsWithTheService$' ./cmd/vettid-agent | tee "$RUNNER_TEMP/cmdslots.txt"
           for t in TestRunOwnStopCountsProcesses TestRunOwnStopCountsProcesses/member_abort TestRunOwnStopCountsProcesses/service_stop TestRunOwnStopCountsProcesses/count_not_read TestRunOwnStopCountsProcesses/end_not_confirmed \
-                   TestRunOwnStopBeforeLaunch TestRunOwnStopDuringStdinWrite TestRunOwnStopDuringStdinWrite/cut_by_the_abort "TestRunOwnStopDuringStdinWrite/cut,_end_not_confirmed" "TestRunOwnStopDuringStdinWrite/refused,_no_abort" TestRunOwnStopDuringStdinWrite/refused_before_the_resume \
+                   "TestRunOwnStopCountsProcesses/abort,_then_the_stop" "TestRunOwnStopCountsProcesses/the_stop,_then_an_abort" \
+                   TestRunOwnStopBeforeLaunch TestRunOwnStopBeforeLaunch/abort "TestRunOwnStopBeforeLaunch/abort,_then_the_stop" "TestRunOwnStopBeforeLaunch/the_stop,_then_the_abort" \
+                   TestRunOwnStopBeforeResume TestRunOwnStopBeforeResume/abort "TestRunOwnStopBeforeResume/abort,_then_the_stop" "TestRunOwnStopBeforeResume/the_stop,_then_the_abort" \
+                   TestRunRefusalWithoutDonesWord TestToolRunAnswerUsesDonesPending "TestToolRunAnswerUsesDonesPending/pending_at_Done,_finished_since" TestToolRunAnswerUsesDonesPending/finished_at_Done \
+                   TestRunOwnStopDuringStdinWrite TestRunOwnStopDuringStdinWrite/cut_by_the_abort "TestRunOwnStopDuringStdinWrite/cut,_end_not_confirmed" "TestRunOwnStopDuringStdinWrite/refused,_no_abort" TestRunOwnStopDuringStdinWrite/refused_before_the_resume \
+                   "TestRunOwnStopDuringStdinWrite/cut_by_the_abort,_then_the_stop" "TestRunOwnStopDuringStdinWrite/the_stop,_then_the_abort" \
                    TestToolRunServiceStopNotLoggedAsAdmin TestToolRunNoIDNotLoggedAsAdmin TestToolRunLateBeforeKeepLogsID TestToolRunAdminLineAfterLinkClosed TestStatusRunsOffOnlyInAgentAccount TestServiceStatusPairedNoRunsOff TestToolRunCallAnswerRule TestToolRunExpiryAfterDrop TestToolRunKeepRefusedWipesValue TestToolRunMemberAbortEndsRun TestMemberRunCtx TestHostAdminSeenEndsAll TestHostAdminRefusalEndsRuns TestOnRefusedTellsOnlyAdmin TestToolRunOutlivesItsCall TestToolRunAnsweredInItsCall TestHostLinkClosedForAdminMember TestHostLinkLateWatcherLeavesReplacement TestHostLinkDropSeesWhatCameMeanwhile TestHostLinkDropOnlyItsOwn TestHostLinkEndsWithItsConnection TestHostLinkForgetEndsAttachedStub TestHostLinkAttachedStubKeepsIt TestHostLinkAttachWhileClosing TestRunStatusOtherCaller TestArmRunSecretRemovalPanics \
                    TestToolRunKeptForItsCaller TestToolRunKeptExpires TestHostLinkOutlivesStub TestHostLinkClosesWithStub TestHostLinkEndsAtForget TestHostLinkEndsAtStop TestHostAdminOpsReadNoRun \
                    TestRunStdinStopAtTheCallsEnd "TestRunStdinStopAtTheCallsEnd/the_call's_end" "TestRunStdinStopAtTheCallsEnd/the_service's_stop" TestArmRunPanicGivesBack TestArmRunSecondPanicGivesBack TestRunWaitsUntilTheDeadline \
@@ -943,6 +1064,133 @@ jobs:
           grep -q '^PASS pacman-real: polkit=true explicit=[1-9][0-9]* image=[1-9][0-9][0-9][0-9]* ' "$RUNNER_TEMP/pacman-real-polkit.txt" || { echo "::error::no PASS line with counts"; exit 1; }
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/pacman-real-polkit.txt"; then echo "::error::a test skipped"; exit 1; fi
           grep '^WALK\|^READER\|^REFUSED\|^IMAGE' "$RUNNER_TEMP/pacman-real-polkit.txt"
+
+  # The group sources rule against the real glibc (AGENT-LINUX-RUNTIME §11.4,
+  # "Group sources"; internal/checker/groupsources_diff_linux_test.go, build
+  # tag nssdiff): generated nsswitch.conf texts with made-up module words are
+  # bind-mounted over /etc/nsswitch.conf in a private mount namespace, and
+  # `getent group`, `getent initgroups` and `getent passwd` run with
+  # LD_DEBUG=libs. The test fails if glibc looks for a module that the rule
+  # passed. It runs as root on the runner (glibc). The first step fails
+  # unless it prints its PASS line with counts, and a skip fails it. The
+  # second step switches to a stand-in rule that reads the group: line only
+  # (a test-only variable) and fails the job unless the differential then
+  # FAILS: the differential must be able to see a bypass.
+  nss-differential:
+    name: nss differential (glibc)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: build the checker's test binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/nss-diff"
+          CGO_ENABLED=0 go test -tags nssdiff -c -o "$RUNNER_TEMP/nss-diff/diff.test" ./internal/checker
+      - name: differential against glibc
+        run: |
+          set -o pipefail
+          sudo env VETTID_TEST_NSS_DIFF=1 "$RUNNER_TEMP/nss-diff/diff.test" -test.run '^TestNssDifferential$' -test.v | tee "$RUNNER_TEMP/nss-diff.txt"
+          grep -q -- '^--- PASS: TestNssDifferential ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::the differential did not pass"; exit 1; }
+          grep -q '^PASS glibc-differential: hand=[1-9][0-9]* fuzz=[1-9][0-9]* mutated=[1-9][0-9]* loaded=[1-9][0-9]* passed=[1-9][0-9]* same=[1-9][0-9]* .*crashed=[0-9][0-9]*' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::no PASS line with counts"; exit 1; }
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/nss-diff.txt"; then echo "::error::a test skipped"; exit 1; fi
+      - name: the differential fails with a rule that reads the group line only
+        run: |
+          set +e
+          sudo env VETTID_TEST_NSS_DIFF=1 VETTID_TEST_NSS_DIFF_BLIND=1 "$RUNNER_TEMP/nss-diff/diff.test" -test.run '^TestNssDifferential$' -test.v > "$RUNNER_TEMP/nss-diff-blind.txt" 2>&1
+          set -e
+          if grep -q '^PASS glibc-differential:' "$RUNNER_TEMP/nss-diff-blind.txt"; then echo "::error::the differential passed with a blind rule"; exit 1; fi
+          grep -q -- '^--- FAIL: TestNssDifferential ' "$RUNNER_TEMP/nss-diff-blind.txt" || { echo "::error::the differential did not fail as a test"; exit 1; }
+          grep -q 'glibc looked for' "$RUNNER_TEMP/nss-diff-blind.txt" || { echo "::error::it failed for another reason"; exit 1; }
+
+  # The same differential on the glibc of three other distributions, in
+  # privileged containers (the test binds files over /etc/nsswitch.conf,
+  # /etc/passwd and /etc/group in a mount namespace of its own): Debian 13,
+  # Fedora 45 and AlmaLinux 10. Each must print its PASS line with counts, and
+  # a skip fails it.
+  nss-differential-images:
+    name: nss differential (${{ matrix.image }})
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:13", "fedora:45", "almalinux:10"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: build the checker's test binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/nss-diff"
+          CGO_ENABLED=0 go test -tags nssdiff -c -o "$RUNNER_TEMP/nss-diff/diff.test" ./internal/checker
+      - name: differential against glibc
+        run: |
+          set -o pipefail
+          # unshare and mount come with util-linux, which a minimal image may
+          # lack; on an apt image libnss-systemd is installed too (the second
+          # property needs the systemd module to see a hit lost after it).
+          docker run --rm --privileged -v "$RUNNER_TEMP/nss-diff:/work:ro" -e VETTID_TEST_NSS_DIFF=1 \
+            ${{ matrix.image }} sh -c '{ if command -v apt-get >/dev/null; then apt-get -qq update && apt-get -qq install -y --no-install-recommends util-linux libnss-systemd; elif ! command -v unshare >/dev/null; then dnf -y -q install util-linux-core; fi; } >&2 && exec /work/diff.test -test.run "^TestNssDifferential$" -test.v' | tee "$RUNNER_TEMP/nss-diff.txt"
+          grep -q -- '^--- PASS: TestNssDifferential ' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::the differential did not pass"; exit 1; }
+          grep -q '^PASS glibc-differential: hand=[1-9][0-9]* fuzz=[1-9][0-9]* mutated=[1-9][0-9]* loaded=[1-9][0-9]* passed=[1-9][0-9]* same=[1-9][0-9]* .*crashed=[0-9][0-9]*' "$RUNNER_TEMP/nss-diff.txt" || { echo "::error::no PASS line with counts"; exit 1; }
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/nss-diff.txt"; then echo "::error::a test skipped"; exit 1; fi
+
+  # The rpm backend against the real rpm of a throwaway container, on two
+  # rpm generations (AGENT-LINUX-RUNTIME §11.4;
+  # internal/checker/pkgrpm_real_linux_test.go, build tag rpmdiff): Fedora 45
+  # (rpm 6.1) and AlmaLinux 10.3 (rpm 4.19, as RHEL 10 and its rebuilds have;
+  # no :json there). The images are pinned by version, and the job fails if
+  # the rpm in one is not the generation named. The test binary runs as root
+  # with firewalld installed (whose .policy path is a link: a %ghost one in
+  # some packagings, an ordinary one in others) and rpm-build: a file changed after install is "changed", a %ghost
+  # file is not checked, FirewallD's link counts as listed by its package, a
+  # `.policy` file no package owns is unowned, a sample of the image agrees
+  # with `rpm -Va` on size and digest (and at least 95 percent of the sampled
+  # files that have a digest are "ok", so a run that is mostly "not checked"
+  # fails; files with %verify(not filedigest), %ghost files and files with no
+  # digest are counted apart, as "excluded", and are not in that share), and a package whose
+  # file names hold a space, a quote, a backslash and the like is read as it
+  # is. Each step fails unless it prints its PASS line, and a skip fails it.
+  rpm-real:
+    name: rpm real (${{ matrix.image }})
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: "fedora:45"
+            rpm: "6"
+          - image: "almalinux:10.3"
+            rpm: "4.19"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: build the checker's test binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/rpm-real"
+          CGO_ENABLED=0 go test -tags rpmdiff -c -o "$RUNNER_TEMP/rpm-real/real.test" ./internal/checker
+      - name: the real rpm database
+        run: |
+          set -o pipefail
+          docker run --rm -v "$RUNNER_TEMP/rpm-real:/work:ro" -e VETTID_TEST_RPM_REAL=1 -e VETTID_TEST_RPM_REAL_FIREWALLD=1 -e VETTID_TEST_RPM_REAL_BUILD=1 \
+            "${{ matrix.image }}" sh -c 'dnf -y install --setopt=install_weak_deps=False firewalld polkit rpm-build >/dev/null && /work/real.test -test.run "^(TestRpmRealDatabase|TestRpmRealOddNames)$" -test.v -test.timeout 30m' | tee "$RUNNER_TEMP/rpm-real.txt"
+          f="$RUNNER_TEMP/rpm-real.txt"
+          grep -q -- '^--- PASS: TestRpmRealDatabase ' "$f" || { echo "::error::the real-database test did not pass"; exit 1; }
+          grep -q -- '^--- PASS: TestRpmRealOddNames ' "$f" || { echo "::error::the odd-names test did not pass"; exit 1; }
+          grep -q '^RPM RPM version ${{ matrix.rpm }}\.' "$f" || { echo "::error::the image's rpm is not the generation ${{ matrix.rpm }}"; grep '^RPM ' "$f"; exit 1; }
+          line="$(grep '^PASS rpm-real: ' "$f" | tail -n 1)"
+          re='^PASS rpm-real: firewalld=true sample=([0-9]+) withdigest=([0-9]+) excluded=([0-9]+) agree=([0-9]+) changed=([0-9]+) ok=([0-9]+)$'
+          [[ "$line" =~ $re ]] || { echo "::error::no PASS line with counts"; exit 1; }
+          sample="${BASH_REMATCH[1]}" withdigest="${BASH_REMATCH[2]}" excluded="${BASH_REMATCH[3]}" agree="${BASH_REMATCH[4]}" changed="${BASH_REMATCH[5]}" ok="${BASH_REMATCH[6]}"
+          (( sample >= 100 && withdigest >= 100 && withdigest + excluded == sample && agree >= 1 && changed >= 3 )) || { echo "::error::the counts are too small: $line"; exit 1; }
+          (( ok * 100 >= withdigest * 95 )) || { echo "::error::fewer than 95 percent of the sampled files with a digest are ok: $line"; exit 1; }
+          grep -q '^PASS rpm-real-names: names=[1-9][0-9]*$' "$f" || { echo "::error::no PASS line for the names"; exit 1; }
+          if grep -q -- '--- SKIP' "$f"; then echo "::error::a test skipped"; exit 1; fi
+          grep '^RPM \|^CASE \|^IMAGE ' "$f"
 
   # The subgid reader against the real newgidmap and getent
   # (AGENT-LINUX-RUNTIME §11.4; internal/checker/subgid_diff_linux_test.go):

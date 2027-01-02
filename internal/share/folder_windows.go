@@ -293,6 +293,9 @@ func finalPath(h windows.Handle) (string, error) {
 
 // Accounts are the SIDs a share's entries are for.
 type Accounts struct {
+	// Runners: for a removal (Remove, Entries) one may be nil, a run
+	// account whose SID is not known: its entries are left as they are,
+	// never guessed.
 	Runners [2]*windows.SID
 	Member  *windows.SID
 }
@@ -323,7 +326,20 @@ func ParseAccounts(runners []string, member string) (Accounts, error) {
 }
 
 func (a Accounts) runner(s *windows.SID) bool {
-	return s.Equals(a.Runners[0]) || s.Equals(a.Runners[1])
+	for _, r := range a.Runners {
+		if r != nil && s.Equals(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// someRunner is a runner SID given: the first one not nil.
+func (a Accounts) someRunner() *windows.SID {
+	if a.Runners[0] != nil {
+		return a.Runners[0]
+	}
+	return a.Runners[1]
 }
 
 // Apply writes the share's entries to the folder's list through the held
@@ -603,7 +619,7 @@ func dropShare(es []ace, a Accounts) ([]ace, bool, error) {
 // those, no such account is no, and any other failure is an error. A
 // variable for tests.
 var otherRunner = func(sid *windows.SID, a Accounts) (bool, error) {
-	if !sameMachine(sid, a.Runners[0]) {
+	if r := a.someRunner(); r == nil || !sameMachine(sid, r) {
 		return false, nil
 	}
 	acct, _, use, err := sid.LookupAccount("")

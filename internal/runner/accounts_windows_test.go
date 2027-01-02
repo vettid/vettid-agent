@@ -356,7 +356,7 @@ func TestDomainControllerRefused(t *testing.T) {
 			}
 			if found {
 				t.Errorf("the gate let %s be made", name)
-				if err := removeByName(name, nil); err != nil {
+				if _, err := removeByName(name, nil); err != nil {
 					t.Errorf("removing %s: %v", name, err)
 				}
 			}
@@ -560,7 +560,7 @@ func TestRemoveMade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = removeByName(name, nil) })
+	t.Cleanup(func() { _, _ = removeByName(name, nil) })
 	before, _, err := localUser(name)
 	if err != nil {
 		t.Fatal(err)
@@ -583,6 +583,17 @@ func TestRemoveMade(t *testing.T) {
 	}
 	if _, found, err := localUser(name); err != nil || found {
 		t.Errorf("removed: found %v, %v", found, err)
+	}
+	// Its rights stay, for the caller to take off by its SID once it is
+	// known to name no account.
+	if got, err := rights(sid); err != nil || len(got) == 0 {
+		t.Errorf("its rights, after the removal: %v, %v", got, err)
+	}
+	if err := RemoveAllRights(sid); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := rights(sid); err != nil || len(got) > 0 {
+		t.Errorf("its rights, taken off: %v, %v", got, err)
 	}
 	if err := RemoveMade(n, 1, sid); err != nil {
 		t.Errorf("already gone: %v", err)

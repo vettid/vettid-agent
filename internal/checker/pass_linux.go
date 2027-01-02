@@ -145,7 +145,9 @@ type pass struct {
 }
 
 // now reads the clock; a failure is remembered (the pass answers not
-// checked) and the last good reading is returned.
+// checked) and the last good reading is returned, which is for the pass's own
+// comparisons: a bounded read takes its own clock (passReadClock), since a
+// time that repeats would never end its bound.
 func (p *pass) now() int64 {
 	v, err := p.c.Clock.Now()
 	if err != nil {
@@ -218,17 +220,36 @@ func Run(c Config) {
 			ans = notChecked(code)
 			break
 		}
+		// The scan of polkit's rules is made first, after the first reading
+		// and before the questions (AGENT-LINUX-RUNTIME §11.4 "One polkit
+		// question for each kind of subject", point 3): one question for each
+		// kind of subject is allowed only where no rule can reach the process.
+		// It gives both answers from one walk: the group verdict (the subset
+		// rule needs it) and whether a rule can reach the process. No time
+		// left counts as Undecided for the first, and as not allowed for the
+		// second; the pass says late below.
+		scanV, scanR, reach := p.scanRules(deadline)
 		left := deadline - p.now()
 		if p.clockErr != nil {
 			ans = notChecked(CodeNoClock)
 			break
 		}
 		if left <= 0 {
-			ans = notChecked(CodeLate) // no budget left to ask in
+			// No budget left to ask in. If what the scan read changed while it
+			// read, that is said, as when the budget ends during the
+			// questions: a rules file that never settles is "changed".
+			ans = notChecked(CodeLate)
+			if again, serr := p.snapshot(); p.clockErr == nil && serr == nil && again != snap {
+				ans = notChecked(CodeChanged)
+			}
 			break
 		}
 		actx, cancel := context.WithTimeout(context.Background(), time.Duration(left))
-		ans = c.Asker.Ask(actx, uid)
+		if ka, ok := c.Asker.(KindAsker); ok {
+			ans = ka.AskKinds(actx, uid, reach.OK)
+		} else {
+			ans = c.Asker.Ask(actx, uid)
+		}
 		cancel()
 		// The scan of the groups the member holds (AGENT-LINUX-RUNTIME
 		// §11.5; AGENT-LINUX-CHECKER §3.2 step 3) decides a clear answer
@@ -237,7 +258,9 @@ func Run(c Config) {
 		// anything the scan can't be sure of, makes it not checked with the
 		// scan's own code. An admin answer stays admin (it says more than was
 		// asked: chosen; the note says every answer, §11.4) and another
-		// not-checked answer keeps its own codes.
+		// not-checked answer keeps its own codes. The same walk of polkit's
+		// rules also answers whether a rule can reach the process: if one
+		// can, a clear answer is not checked with rule_reaches_process.
 		if ans.Result == ResultClear {
 			sleft := deadline - p.now()
 		scanning:
@@ -248,22 +271,25 @@ func Run(c Config) {
 				// No time to scan in: never clear without the scan.
 				ans = notChecked(CodeLate)
 			default:
-				// The subset rule needs the scan of polkit's rules, run
-				// here, after the first reading and before the second, so a rules
-				// change after it makes the answer not checked. No time left
-				// counts as Undecided: the exact rule.
+				// The scan of polkit's rules was made before the questions,
+				// after the first reading and before the second, so a rules
+				// change after it makes the answer not checked; its group
+				// verdict (the subset rule needs it) and whether a rule can
+				// reach the process (AGENT-LINUX-RUNTIME §11.4) are used here.
+				// No time left counted as Undecided for the first: the exact
+				// rule, and as late below.
 				subset := false
 				ss, canSubset := c.Groups.(SubsetGroupScan)
+				v, r := scanV, scanR
 				if canSubset {
-					v, r := p.scanRules(deadline)
 					subset = v == polkitscan.None
 					// Said once per pass, and again only when it changes.
 					if said := polkitscan.Describe(v, r); !subset && c.Logf != nil && said != p.rulesSaid {
 						c.Logf("the scan of polkit's rules: %s", said)
 						p.rulesSaid = said
 					}
-					sleft = deadline - p.now()
 				}
+				sleft = deadline - p.now()
 				if p.clockErr != nil {
 					ans = notChecked(CodeNoClock)
 					break scanning
@@ -283,9 +309,19 @@ func Run(c Config) {
 					code, detail = c.Groups.Scan(sctx, uid)
 				}
 				scancel()
-				if code == "" {
+				switch {
+				case code == "" && !reach.OK:
+					// A rule that can reach the process: not checked, naming the
+					// first file and line. A held-groups finding, which the
+					// member can fix, keeps its own code and detail.
+					ans = Answer{Result: ResultNotChecked, NotChecked: []string{CodeRuleReachesProcess}, Polkit: ans.Polkit,
+						Detail: ReachDetail(reach.Path, reach.Line)}
+					if c.Logf != nil {
+						c.Logf("the scan of polkit's rules: %s %s", reach.Reason, ans.Detail)
+					}
+				case code == "":
 					ans.ManagerPID, ans.ManagerStart = mgr.PID, mgr.Start
-				} else {
+				default:
 					ans = Answer{Result: ResultNotChecked, NotChecked: []string{code}, Polkit: ans.Polkit, Detail: SafeDetail(detail)}
 					if c.Logf != nil {
 						c.Logf("the scan of the groups the member holds: %s %s", code, ans.Detail)
@@ -348,10 +384,16 @@ func Run(c Config) {
 }
 
 // scanRules is the scan of polkit's rules over the folders the digest
-// covers. With no time left it is Undecided.
-func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason) {
+// covers: the group verdict and the answer to whether a rule can reach the
+// process. With no time left, or folders other than the four, it is Undecided
+// and refuses (the pass then says late where no time is left).
+func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason, polkitscan.ReachResult) {
+	// A refusal that blames no file: no path, so no detail.
+	refused := func() (polkitscan.Verdict, polkitscan.Reason, polkitscan.ReachResult) {
+		return polkitscan.Undecided, polkitscan.ReasonRead, polkitscan.ReachResult{Reason: polkitscan.ReasonRead}
+	}
 	if p.now() >= deadline {
-		return polkitscan.Undecided, polkitscan.ReasonRead
+		return refused()
 	}
 	var src polkitscan.Source = polkitscan.OSSource{}
 	if p.c.RulesSource != nil {
@@ -363,13 +405,13 @@ func (p *pass) scanRules(deadline int64) (polkitscan.Verdict, polkitscan.Reason)
 	// out (chosen; not in the spec).
 	dirs := p.c.Inputs.RulesDirs()
 	if !standardRulesDirs(dirs) {
-		return polkitscan.Undecided, polkitscan.ReasonRead
+		return refused()
 	}
-	v, r := polkitscan.ScanRules(src, dirs)
+	v, r, reach := polkitscan.ScanRulesBoth(src, dirs)
 	if p.now() >= deadline {
-		return polkitscan.Undecided, polkitscan.ReasonRead
+		return refused()
 	}
-	return v, r
+	return v, r, reach
 }
 
 // standardRulesDirs says whether dirs are exactly the four rules.d folders
@@ -387,7 +429,22 @@ func notChecked(code string) Answer {
 
 // snapshot reads D, M and polkitd's identity now.
 func (p *pass) snapshot() (snapshot, error) {
-	d, m, err := Digest(p.c.Inputs, p.now, p.c.DigestBound)
+	// The digest reads the clock on its own, so that a clock that fails
+	// during the read ends the read's bound at once (p.now would repeat its
+	// last time); the failure is the pass's too, so the answer is no_clock.
+	now, err := passReadClock(func() (int64, error) {
+		v, err := p.c.Clock.Now()
+		if err != nil {
+			p.clockErr = err
+			return 0, err
+		}
+		p.lastNow = v
+		return v, nil
+	})
+	if err != nil {
+		return snapshot{}, err
+	}
+	d, m, err := Digest(p.c.Inputs, now, p.c.DigestBound)
 	if err != nil {
 		return snapshot{}, err
 	}
@@ -518,10 +575,18 @@ func listNames(dirfd int) []string {
 // quarantine is where this pass's entries that can't be removed go.
 func (p *pass) quarantine() []string { return []string{StateName, QuarantineName} }
 
+// unlinkat and renameat are the calls that remove an entry and move it to the
+// quarantine; tests replace them to make either fail.
+var (
+	unlinkat = unix.Unlinkat
+	renameat = unix.Renameat
+)
+
 // discardIn removes name beneath dirfd (a folder recursively, never
 // following a link), or, if it can't be removed, renames
 // it into the folder quarantine names below ch (the policy-check pass shares
-// it, with its own folder).
+// it, with its own folder). It does not say whether the entry is gone: a
+// caller that needs to know looks at dirfd, as EmptyPolicyRequests does.
 func discardIn(ch Chain, quarantine []string, dirfd int, name string) {
 	if removeEntry(dirfd, name, 0) {
 		return
@@ -535,11 +600,11 @@ func discardIn(ch Chain, quarantine []string, dirfd int, name string) {
 	if err != nil {
 		return
 	}
-	_ = unix.Renameat(dirfd, name, q, id)
+	_ = renameat(dirfd, name, q, id)
 }
 
 func removeEntry(dirfd int, name string, depth int) bool {
-	err := unix.Unlinkat(dirfd, name, 0)
+	err := unlinkat(dirfd, name, 0)
 	switch {
 	case err == nil || errors.Is(err, unix.ENOENT):
 		return true
@@ -564,7 +629,7 @@ func removeTree(dirfd int, name string, depth int) bool {
 		}
 	}
 	unix.Close(fd)
-	return ok && unix.Unlinkat(dirfd, name, unix.AT_REMOVEDIR) == nil
+	return ok && unlinkat(dirfd, name, unix.AT_REMOVEDIR) == nil
 }
 
 // answer is §3.2 step 5: each listed request gets tmp/res-<id>, renamed to

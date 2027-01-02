@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,7 +70,12 @@ func TestHelperScanDecidesAClearResult(t *testing.T) {
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (a?b) gid 4" || len(r.Admin) != 0 {
 		t.Errorf("differs: %+v", r)
 	}
-	// What the checker's scan says for /proc or the database is not
+	// groups_source names the group source (§11.4, "Group sources"), made safe.
+	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, checker.CodeGroupsSource, "sss:/var/lib/sss/mc/gr\np"))(fullScan())
+	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsSource}) || r.Detail != "sss:/var/lib/sss/mc/gr?p" {
+		t.Errorf("groups_source: %+v", r)
+	}
+	// What the checker's scan says for /proc or the budget is not
 	// detailed to the member.
 	for _, code := range []string{checker.CodeGroupsProc, checker.CodeGroupsDB, checker.CodeBudget} {
 		r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, fakeScan(&seen, code, "pid 7 (x)"))(fullScan())
@@ -122,11 +128,34 @@ func TestHelperScanOverrunIsBudget(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the scan was given no time limit")
 	}
-	// The real scan, with a context that has ended, says the same.
+	// The real scan, with a context that has ended, says the same. It reads
+	// the group sources under a root of its own (an ordinary user can't read
+	// every folder of a stock install).
+	root := t.TempDir()
+	os.MkdirAll(root+"/etc", 0o755)
+	os.WriteFile(root+"/etc/nsswitch.conf", []byte("passwd: files\ngroup: files\n"), 0o644)
+	groupsRoot = root
+	defer func() { groupsRoot = "" }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if code, _ := scanGroups(ctx, uint32(os.Getuid()), managerFrom(0, 0), 0); code != checker.CodeBudget && code != checker.CodeGroupsDB && code != checker.CodeGroupsProc {
+	// (The view of the userdb folder is judged first, and there is none here.)
+	if code, _ := scanGroups("work")(ctx, uint32(os.Getuid()), managerFrom(0, 0), 0); code != checker.CodeBudget && code != checker.CodeGroupsDB && code != checker.CodeGroupsProc && code != checker.CodeGroupsSource {
 		t.Errorf("the real scan with no time: %q", code)
+	}
+}
+
+// The helper's scan reads its own view, never the real folder: with no view
+// the answer is groups_source with the view's detail, whatever nsswitch.conf
+// says (here the files only) and whatever the real /run/systemd/userdb holds.
+func TestHelperScanIsGivenItsViewNotTheRealFolder(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(root+"/etc", 0o755)
+	os.WriteFile(root+"/etc/nsswitch.conf", []byte("passwd: files\ngroup: files\n"), 0o644)
+	groupsRoot = root
+	defer func() { groupsRoot = "" }()
+	code, detail := scanGroups("vtnoview")(withScanLeft(context.Background(), time.Second), uint32(os.Getuid()), managerFrom(0, 0), 0)
+	if code != checker.CodeGroupsSource || detail != checker.DetailUserdbViewMissing {
+		t.Errorf("a helper with no view: %q %q", code, detail)
 	}
 }
 
@@ -233,11 +262,11 @@ func TestManagerPIDNeedsTheStartTime(t *testing.T) {
 func TestHelperScanComesBeforeThePolicyHold(t *testing.T) {
 	var seen scanSeen
 	clear := extOf(admincheck.ExternalResult{})
-	r := productionExternal(clear, 1001, fakeScan(&seen, "", ""))(fullScan())
+	r := productionExternal(clear, 1001, fakeScan(&seen, "", ""), passPart)(fullScan())
 	if !slices.Equal(r.NotChecked, []string{CodePolicyCheck}) || seen.calls != 1 {
 		t.Errorf("clean: %+v", r)
 	}
-	r = productionExternal(clear, 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)"))(fullScan())
+	r = productionExternal(clear, 1001, fakeScan(&seen, checker.CodeGroupsDiffer, "pid 7 (x)"), passPart)(fullScan())
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) || r.Detail != "pid 7 (x)" {
 		t.Errorf("differs: %+v", r)
 	}
@@ -262,5 +291,34 @@ func TestHelperScanCleanAfterTheDeadlineIsBudget(t *testing.T) {
 	r = withGroupScan(extOf(admincheck.ExternalResult{}), 1001, late)(withScanLeft(context.Background(), 30*time.Millisecond))
 	if !slices.Equal(r.NotChecked, []string{checker.CodeGroupsDiffer}) {
 		t.Errorf("a late finding: %+v", r)
+	}
+}
+
+// A clear admin.json does not lift the helper's own hold: with the policy
+// part clear (the checker's answer is clear too), every request, start or
+// check, is still refused with external:policycheck, until the list in
+// AGENT-LINUX-RUNTIME §11.4 "Before `external:policycheck` is lifted" is done.
+func TestHelperHoldStaysWhileAdminJSONIsClear(t *testing.T) {
+	d := strings.Repeat("a", 64)
+	clearPart := checker.AdminPart{Made: 1, Result: checker.ResultClear}
+	f := checker.AdminFile{V: 1, Made: 1, Result: checker.ResultClear,
+		Policy: checker.AdminPolicy{AdminPart: clearPart, D: d, M: d, Subgid: d, Nsswitch: d, GroupSrc: d, Build: "v/c", BootID: "11111111-1111-1111-1111-111111111111", Written: 1,
+			Rules: checker.AdminRules{Verdict: checker.RulesNone}, Scan: checker.AdminScan{Verdict: checker.ScanClean}},
+		Parts: checker.AdminParts{Groups: clearPart, Kubernetes: clearPart, Pam: clearPart, Snapd: clearPart, Sudo: clearPart}}
+	b, err := f.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := checker.ParseAdmin(b)
+	if err != nil || got.Result != checker.ResultClear || got.Policy.Result != checker.ResultClear {
+		t.Fatalf("the file is meant to be clear: %v %+v", err, got)
+	}
+	clear := extOf(admincheck.ExternalResult{})
+	for name, ctx := range map[string]context.Context{"start": withKind(fullScan(), askStart), "check": withKind(fullScan(), askCheck)} {
+		var seen scanSeen
+		r := productionExternal(clear, 1001, fakeScan(&seen, "", ""), passPart)(ctx)
+		if !slices.Equal(r.NotChecked, []string{CodePolicyCheck}) || len(r.Admin) != 0 || seen.calls != 1 {
+			t.Errorf("%s: %+v", name, r)
+		}
 	}
 }

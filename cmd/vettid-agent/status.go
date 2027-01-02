@@ -76,6 +76,16 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		if c := statusUpgradeHold(*name, stdout, stderr); c > code {
 			code = c
 		}
+		// The policy check's watch units that are not active (Linux, from
+		// root's account).
+		if c := statusPolicyWatch(stdout, stderr); c > code {
+			code = c
+		}
+		// An entry of the policy check's requests that no pass could remove
+		// (Linux, from root's account).
+		if c := statusPolicyReq(*name, stdout); c > code {
+			code = c
+		}
 		// A member-check service an install left (Windows).
 		if c := statusMemberCheckLeft(stdout, stderr); c > code {
 			code = c

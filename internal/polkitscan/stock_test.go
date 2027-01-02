@@ -10,6 +10,10 @@ import (
 // The stock rules.d files of Ubuntu 24.04 and Fedora 45 (testdata/stock/SOURCE.md),
 // and what the whitelist alone says of the ones it can't read.
 var stockStrict = map[string]Reason{
+	"debian-13/gdm3/20-gdm.rules":                                               ReasonParse,
+	"fedora-44/gnome-initial-setup/20-gnome-initial-setup.rules":                ReasonParse,
+	"fedora-44/gdm/20-gdm.rules":                                                ReasonRegex,
+	"fedora-44/polkit-pkla-compat/49-polkit-pkla-compat.rules":                  ReasonRegex,
 	"fedora-45/gdm/20-gdm.rules":                                                ReasonRegex,
 	"fedora-45/gnome-initial-setup/20-gnome-initial-setup.rules":                ReasonParse,
 	"fedora-45/plasma-setup/plasma-setup-polkit.rules":                          ReasonAlias,
@@ -19,12 +23,24 @@ var stockStrict = map[string]Reason{
 	"ubuntu-24.04/gnome-initial-setup/20-gnome-initial-setup.rules":             ReasonParse,
 	"ubuntu-24.04/polkitd-pkla/49-polkit-pkla-compat.rules":                     ReasonRegex,
 	"ubuntu-24.04/unity-greeter/01-unity-greeter.rules":                         ReasonParse,
+	"ubuntu-26.04/gdm3/20-gdm.rules":                                            ReasonRegex,
+	"ubuntu-26.04/gnome-initial-setup/20-gnome-initial-setup.rules":             ReasonParse,
 }
 
-// The files not on the list among them: undecided with the list too.
+// A file whose bytes are those of another fixture's listed entry (the same
+// package text on another release) is accepted under that entry's name.
+var stockListedAs = map[string]string{
+	"fedora-44/gdm/20-gdm.rules":                               "fedora-45/gdm",
+	"fedora-44/polkit-pkla-compat/49-polkit-pkla-compat.rules": "fedora-45/polkit-pkla-compat",
+	"ubuntu-26.04/gdm3/20-gdm.rules":                           "fedora-45/gdm",
+}
+
+// The files listed for reaching the process only: the group scan reads them
+// as if unlisted, so they are undecided with the list too.
 var stockNotListed = map[string]bool{
-	"fedora-45/gdm/20-gdm.rules":                                 true,
-	"fedora-45/gnome-initial-setup/20-gnome-initial-setup.rules": true,
+	"fedora-44/gnome-initial-setup/20-gnome-initial-setup.rules":    true,
+	"fedora-45/gnome-initial-setup/20-gnome-initial-setup.rules":    true,
+	"ubuntu-26.04/gnome-initial-setup/20-gnome-initial-setup.rules": true,
 }
 
 // Fedora's firewalld ships the rules of a desktop as a ".choice" file and its
@@ -80,7 +96,11 @@ func TestStockFiles(t *testing.T) {
 				t.Errorf("%s: %s", rel, Describe(lv, lr))
 			}
 		case hard:
-			if lv != None || !strings.HasPrefix(string(lr), listedPrefix+filepath.ToSlash(filepath.Dir(rel))) {
+			name := filepath.ToSlash(filepath.Dir(rel))
+			if as, ok := stockListedAs[rel]; ok {
+				name = as
+			}
+			if lv != None || !strings.HasPrefix(string(lr), listedPrefix+name) {
 				t.Errorf("%s with the list: %s", rel, Describe(lv, lr))
 			}
 		default:
@@ -125,8 +145,16 @@ func TestListedTable(t *testing.T) {
 			t.Errorf("%s: incomplete", e.Name)
 		}
 	}
-	if len(Listed) != 7 {
+	if len(Listed) != 12 {
 		t.Errorf("%d entries", len(Listed))
+	}
+	// the three initial-setup texts of GNOME 50 and 51 return auth_admin
+	// under a group: for reaching the process only; the others for both
+	for _, e := range Listed {
+		reachOnly := strings.HasSuffix(e.Name, "gnome-initial-setup") && !strings.HasPrefix(e.Name, "ubuntu-24.04")
+		if !e.Vouches(PropReach) || e.Vouches(PropAbsence) == reachOnly {
+			t.Errorf("%s: properties %d", e.Name, e.Props)
+		}
 	}
 	// one changed byte is no longer listed
 	b := stockText(t, "fedora-45/upower/org.freedesktop.upower.rules")

@@ -12,6 +12,17 @@ package runhelper
 // them with inotify. A path that shows through, or a socket on neither list
 // that would be hidden, latches: the helper then refuses everything as "not
 // checked" and ends the runs (server_linux.go).
+//
+// The unit puts an empty tmpfs over /run/systemd, and binds back, each by
+// itself, what runs need (JournalBound: the journal's three sockets, the copy folder shown as
+// the resolver's folder, and the resolver's sockets that install kept), and
+// the folder of the empty nodes themselves (AGENT-LINUX-RUNTIME §6). So what is
+// under /run/systemd and not bound is not there, and "not there" is how it is
+// hidden: /run/systemd/private, io.systemd.Manager and userdb are checked to be
+// absent (or one of the nodes), and a path the file lists as hidden that shows
+// is a path that shows through. The nodes are read at the start from the bound
+// folder; with none readable, a hidden path that is there is "not checked"
+// (HiddenNodes), as it was.
 
 import (
 	"context"
@@ -66,6 +77,8 @@ const watchMask = unix.IN_CREATE | unix.IN_MOVED_TO | unix.IN_DELETE_SELF | unix
 type HiddenConfig struct {
 	Dbus     string // /run/dbus
 	Private  string // /run/systemd/private
+	Manager  string // /run/systemd/io.systemd.Manager
+	Userdb   string // /run/systemd/userdb
 	Systemd  string // /run/systemd
 	SockNode string // /run/systemd/inaccessible/sock
 	DirNode  string // /run/systemd/inaccessible/dir
@@ -94,6 +107,8 @@ func (c *HiddenConfig) defaults() {
 	set(&c.Dbus, "/run/dbus")
 	set(&c.Systemd, VarlinkSystemd)
 	set(&c.Private, path.Join(c.Systemd, "private"))
+	set(&c.Manager, path.Join(c.Systemd, "io.systemd.Manager"))
+	set(&c.Userdb, path.Join(c.Systemd, "userdb"))
 	set(&c.SockNode, path.Join(c.Systemd, "inaccessible/sock"))
 	set(&c.DirNode, path.Join(c.Systemd, "inaccessible/dir"))
 	if c.Exempt == nil {
@@ -162,7 +177,13 @@ func NewHiddenGuard(cfg HiddenConfig) *HiddenGuard {
 		}
 		g.nodes = append(g.nodes, identOf(&st))
 	}
-	g.hidden = []string{cfg.Dbus, cfg.Private}
+	// The unit's tmpfs over /run/systemd leaves none of the three paths
+	// under it there, and the walk below never finds what the tmpfs covers:
+	// "absent" is how they are hidden, and anything there, that is not one of
+	// the nodes, means the unit is not the one the helper expects (an old
+	// unit, with the folder showing) and is a path that shows through. They
+	// are listed so that the judging of sockets leaves them alone.
+	g.hidden = []string{cfg.Dbus, cfg.Private, cfg.Manager, cfg.Userdb}
 	for _, p := range g.hidden {
 		g.listed[p] = true
 	}
@@ -170,8 +191,10 @@ func NewHiddenGuard(cfg HiddenConfig) *HiddenGuard {
 		g.listed[k.Path] = true
 	}
 	for _, h := range cfg.File.Hidden {
+		if !g.listed[h.Path] {
+			g.hidden = append(g.hidden, h.Path)
+		}
 		g.listed[h.Path] = true
-		g.hidden = append(g.hidden, h.Path)
 	}
 	for _, e := range cfg.Exempt {
 		g.listed[e] = true

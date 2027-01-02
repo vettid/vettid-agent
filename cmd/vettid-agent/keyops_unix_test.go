@@ -84,7 +84,8 @@ func newOpsRig(state string) *opsRig {
 				}
 				return nil
 			},
-			Tool: func() (string, error) { return "/usr/bin/systemd-creds", nil },
+			Tool:    func() (string, error) { return "/usr/bin/systemd-creds", nil },
+			Systemd: func() int { return 257 },
 			Exec: func(_ context.Context, _ string, args, _ []string, stdin []byte) ([]byte, []byte, int, error) {
 				if args[0] == "has-tpm2" {
 					r.log = append(r.log, "has-tpm2")

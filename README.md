@@ -199,7 +199,10 @@ being built. Its parts in this version:
   belongs to the service before it sends anything. Without the service
   it still answers the MCP client, with every tool saying that the
   connector service is not running (`service_not_running`), or that the
-  service is another version (`versions_differ`).
+  service is another version (`versions_differ`). To an account that
+  may not use the pairing it answers `not_allowed`: "This account can't
+  open this pairing's connector service: only the member it belongs to
+  can, and an administrator running as administrator."
 - `vettid-agent pair --name NAME`, `status --name NAME` and
   `forget --name NAME` send their request to that service and show its
   answer. `pair` and `forget` need an administrator; `status` does not.
@@ -467,6 +470,19 @@ What may be left, and is named when it is:
   run uninstall again after a restart;
 - a program file in use (for example by the member's MCP client), which
   Windows removes at the next restart.
+
+**Accounts left as they are.** Uninstall removes only the run accounts
+that the install's record of their SIDs (`runners.sid` in the program
+folder) vouches for. An account with a run account's name that the
+record doesn't vouch for (no record, a record that can't be trusted, or
+another SID), and a run account renamed since, are not touched: not
+deleted, not disabled, and nothing taken off their SIDs. Uninstall
+removes everything else, names each such account last with what to do,
+and exits with status 3. It also exits with 3 when the record can't be
+trusted, or when shared folders may keep entries it can't attribute;
+it names those folders. Exit status 1 means something else was left
+(listed on standard error); 0 means all was removed. While an account
+has a run account's name, installing the pairing again is refused.
 
 Not named: a `VettID` folder in the Start menu that was moved or renamed
 keeps its shortcuts, since uninstall looks for that folder only by its

@@ -42,7 +42,7 @@ func newScanFx(t *testing.T, subgid string) *scanFx {
 	if subgid != "" {
 		fx.write("subgid", subgid)
 	}
-	fx.sc = &SubgidScanner{UID: 1000, Passwd: fx.path("passwd"), Subgid: fx.path("subgid"), Nsswitch: fx.path("nsswitch.conf"), Getent: fx.getent}
+	fx.sc = &SubgidScanner{UID: 1000, Passwd: fx.path("passwd"), Subgid: fx.path("subgid"), Nsswitch: fx.path("nsswitch.conf"), Getent: fx.getent, GroupsRoot: passRoot(t)}
 	return fx
 }
 
@@ -84,7 +84,7 @@ func (fx *scanFx) getent(ctx context.Context, args []string) ([]byte, int, error
 
 func (fx *scanFx) digests() (string, string) {
 	fx.t.Helper()
-	now := bootNow()
+	now := testBootNow()
 	a, err1 := FileSum(fx.path("subgid"), now, int64(time.Second))
 	b, err2 := FileSum(fx.path("nsswitch.conf"), now, int64(time.Second))
 	if err1 != nil || err2 != nil {
@@ -736,7 +736,7 @@ func TestLoadSubgid(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err = LoadSubgid(fx.path("subgid"), fx.path("passwd"), 1000)
-	sum, _ := FileSum(fx.path("subgid"), bootNow(), int64(time.Second))
+	sum, _ := FileSum(fx.path("subgid"), testBootNow(), int64(time.Second))
 	if err != nil || st.Sum != sum || FormatRanges(st.Ranges) != "300:2" {
 		t.Errorf("link: %+v %v", st, err)
 	}

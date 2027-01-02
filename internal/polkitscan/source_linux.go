@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vettid/vettid-agent/internal/readlog"
 )
 
 // OSSource reads the real folders. Nothing is followed: a folder is opened
@@ -64,6 +66,7 @@ func (f *osFolder) Close() error { return unix.Close(f.fd) }
 
 // Names implements Folder.
 func (f *osFolder) Names() ([]string, error) {
+	readlog.Dir(f.path)
 	// a duplicate: Readdirnames on a File would close the descriptor on Close
 	nfd, err := unix.FcntlInt(uintptr(f.fd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
@@ -125,6 +128,7 @@ func (f *osFolder) ReadFile(name string, max int) ([]byte, error) {
 		return nil, err
 	}
 	dfd := f.fd
+	readlog.File(f.path + "/" + name)
 	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC
 	fd, err := unix.Openat(dfd, name, flags, 0)
 	switch {
@@ -137,6 +141,7 @@ func (f *osFolder) ReadFile(name string, max int) ([]byte, error) {
 		if rerr != nil || n >= len(buf) || !plainName(string(buf[:n])) {
 			return nil, ErrSymlink
 		}
+		readlog.File(f.path + "/" + string(buf[:n]))
 		fd, err = unix.Openat(dfd, string(buf[:n]), flags, 0)
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ELOOP) {
 			return nil, ErrSymlink // dangling, or a link to a link

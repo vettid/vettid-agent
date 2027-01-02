@@ -163,13 +163,23 @@ type linuxRuns struct {
 	// has no policy checker yet (external:polkit), which a minute's wait
 	// does not change.
 	noChecker bool
+	// ownName: the newest not-checked result has sudo:own_name among its
+	// reasons (this computer can't find its own name), for the refusal's text.
+	ownName bool
+	// partWhat is what the newest not-checked result's code of the run
+	// helper's comparison of the policy part is about ("" when it has none),
+	// and partStill says the helper reported five minutes since its first
+	// request for a new pass (partnotchecked_linux.go).
+	partWhat  string
+	partStill bool
 	// checkerCode is the checker's own failure the newest not-checked
 	// result names ("checker:timeout"...), for the refusal's text; those
 	// results start no minute's wait (the checker is asked again at the next
 	// run, AGENT-LINUX-CHECKER §3.3, chosen).
 	checkerCode string
-	// checkerDetail is the process the held-groups code is about (its pid
-	// and program), as the helper sent it.
+	// checkerDetail is what the held-groups code (a process: its pid and
+	// program) or rule_reaches_process (a rules file and line) is about, as
+	// the helper sent it.
 	checkerDetail string
 	now           func() time.Time // the clock; tests replace it
 	client        *runhelper.Client
@@ -263,8 +273,20 @@ func (lr *linuxRuns) notCheckedText() string {
 	if lr.noChecker {
 		return textAdminNotAvailable
 	}
+	if lr.partWhat != "" {
+		return textPartNotChecked(lr.partWhat, lr.partStill, lr.n)
+	}
+	if lr.ownName {
+		return textAdminOwnName
+	}
 	if lr.checkerCode == checker.CodeGroupsDiffer {
 		return textGroupsDiffer(lr.checkerDetail)
+	}
+	if lr.checkerCode == checker.CodeGroupsSource {
+		return textGroupsSource(lr.checkerDetail)
+	}
+	if lr.checkerCode == checker.CodeRuleReachesProcess {
+		return textRuleReaches(lr.checkerDetail)
 	}
 	if lr.checkerCode != "" {
 		if t, ok := checkerTexts[lr.checkerCode]; ok {
@@ -326,7 +348,16 @@ func checkerFailure(reasons []string) (string, bool) {
 // of it lands: the policy checker's (external:polkit, external:policycheck)
 // and the checker's own (no_bus, groups_unchecked). Waiting a minute changes
 // nothing about those, so the text says the check is not available.
+//
+// The codes of the run helper's comparison of the policy part
+// (external:part_*) count too, for as long as external:policycheck stands:
+// no run is cleared in this build whatever the comparison says, so a
+// difference is not one a retry in a minute would change. When the hold is
+// lifted they are real "not checked" answers and leave this list.
 func buildHold(r string) bool {
+	if strings.HasPrefix(r, runhelper.CodePartPrefix) {
+		return true
+	}
 	switch r {
 	case admincheck.NExternal + ":polkit", admincheck.NExternal + ":" + admincheck.NPolicyCheck,
 		checker.CodeNoBus, checker.CodeGroupsUnchecked:
@@ -387,6 +418,49 @@ func textGroupsDiffer(detail string) string {
 	return t + ", so this run or proxy is refused. Sign out and in again, or end that process, and try again."
 }
 
+// textGroupsSource is the refusal for a group source other than the local group
+// file (AGENT-LINUX-RUNTIME §11.4, "Group sources"): the first names the
+// source from the detail, the second is for a refusal with none to name (no
+// group: line, an unreadable file, an unknown action, a change during the
+// read). Both texts are a proposal,
+// for approval; the code name's spec text follows in a later AGENT-LINUX-RUNTIME round.
+func textGroupsSource(detail string) string {
+	// The run helper's view of systemd's userdb folder is not there, or has no
+	// io.systemd.DynamicUser (the unit was just started or changed): the same
+	// text as for no source to name, which says to try again. A view or a
+	// folder that is not root's or has the wrong mode needs the administrator.
+	switch detail {
+	case checker.DetailUserdbViewUnsafe:
+		return textGroupsSourceViewUnsafe
+	case checker.DetailUserdbViewMissing, checker.DetailUserdbNoDynamicUser:
+		detail = ""
+	}
+	if d := checker.SafeDetail(detail); d != "" {
+		return "The administrator check can't be done because this computer may also take group memberships from \"" + d + "\". Only the local group file is supported, so this run or proxy is refused. This is not your doing. Tell your administrator."
+	}
+	return "The administrator check can't be done because it couldn't be shown that this computer takes group memberships only from the local group file, so this run or proxy is refused. This is not your doing. Try again in a minute. If it stays, tell your administrator."
+}
+
+// textGroupsSourceViewUnsafe is the refusal for a view of the userdb folder
+// that isn't set up safely (NEW text; chosen; not in the spec).
+const textGroupsSourceViewUnsafe = "The administrator check can't be done because a folder it reads isn't set up safely on this computer, so this run or proxy is refused. This is not your doing. Tell your administrator."
+
+// textRuleReaches is the refusal for polkit rules that can't be shown to
+// treat all of this account's programs alike (AGENT-LINUX-RUNTIME §11.4,
+// "Rules that reach the process": the text names the rules file and line, says
+// it is not the member's doing, and that a file of the distribution can be
+// reported so that it can be listed). The detail is the file's path and the
+// line ("<path>:<line>", or the path alone), made safe again here, and
+// shown in quotation marks so a file name's own words can't pass for ours.
+// It is never the file's text.
+func textRuleReaches(detail string) string {
+	t := "The administrator check can't be done because of the polkit rules on this computer."
+	if d := checker.SafeDetail(detail); d != "" {
+		t = "The administrator check can't be done because of the polkit rules in \"" + d + "\"."
+	}
+	return t + " It couldn't show that they treat all of this account's programs alike, so this run or proxy is refused. This is not your doing. Tell your administrator. If a file there came with this computer's Linux distribution, your administrator can report it to VettID so that it can be listed."
+}
+
 // Texts of the administrator check (NEW; chosen; not in the spec).
 const (
 	// textServiceAdmin is said when the connector's or a runner's account
@@ -394,6 +468,9 @@ const (
 	textServiceAdmin = "Runs and proxies are off: the connector's account or a run account of this pairing holds a sudo or doas rule, or is in a group that gives an administrator's rights. Tell your administrator."
 	// textAdminNotChecked is said when the check could not be completed;
 	// the next run or proxy checks again, at most once a minute.
+	// textAdminOwnName is said when sudo can't find this computer's name
+	// (sudo:own_name); the text was approved with the merge.
+	textAdminOwnName      = "The administrator check can't be done because this computer can't find its own name on the network, so this run or proxy is refused. This is not your doing. Ask your administrator to add this computer's name to /etc/hosts."
 	textAdminNotAvailable = "This computer's administrator check is not available in this build, so runs and proxies are refused."
 	textAdminNotChecked   = "A check of this computer's administrator settings could not be completed, so this run or proxy is refused. Try again in a minute."
 )
@@ -440,10 +517,15 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 			// The checker's own failure: no minute's wait, so one timeout
 			// does not refuse every run for a minute.
 			lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = time.Time{}, false, code, m.Detail
+			lr.ownName = false
+			lr.partWhat, lr.partStill = "", false
 		} else {
+			lr.ownName = slices.Contains(m.Reasons, admincheck.NSudo+":"+admincheck.WhyOwnName)
 			lr.notCheckedAt = lr.now()
 			lr.noChecker = slices.ContainsFunc(m.Reasons, buildHold)
 			lr.checkerCode, lr.checkerDetail = "", ""
+			what, still, _ := partNotChecked(m.Reasons)
+			lr.partWhat, lr.partStill = what, still
 		}
 		if len(svc) > 0 {
 			lr.svcAdmin = svc
@@ -467,6 +549,8 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		lr.softOrd = ord
 		lr.mu.Lock()
 		lr.svcAdmin, lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = nil, time.Time{}, false, "", ""
+		lr.ownName = false
+		lr.partWhat, lr.partStill = "", false
 		lr.mu.Unlock()
 	case runhelper.AdminAdmin:
 		if !member && !soft {
@@ -506,6 +590,8 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		if soft {
 			lr.softOrd = ord
 			lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = time.Time{}, false, "", ""
+			lr.ownName = false
+			lr.partWhat, lr.partStill = "", false
 		}
 		lr.mu.Unlock()
 		if member && lr.onAdmin != nil {
@@ -749,9 +835,14 @@ var textHelperCodes = map[string]string{
 	runhelper.CodeNotSupported:   "the request uses something the run helper does not carry out yet",
 	runhelper.CodeSlotOutOfUse:   "the run slot is out of use",
 	runhelper.CodeCoreHandler:    "this computer's crash handler (core_pattern) is one the run helper refuses",
+	runhelper.CodeKeptSocket:     textKeptSocket,
 	runhelper.CodeHiddenPath:     "a path this computer hides from runs showed through, so the run was ended; try again",
 	runhelper.CodeHelperNotReady: "the run helper could not start: something it checks (the accounts, its folders, its program or the cgroups) is not as install makes it",
 }
+
+// textKeptSocket is said when a socket the unit keeps for runs, to look up
+// internet addresses, is there and is not a socket.
+const textKeptSocket = "something this computer's runs use to find internet addresses isn't set up safely, so no run is made; tell your administrator"
 
 // textHelperLimit is said when systemd has stopped the helper's units for
 // being started too often (NEW text; chosen; not in the spec).
