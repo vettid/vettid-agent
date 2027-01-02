@@ -291,9 +291,13 @@ func TestPolicyCheckWaitEndsBeforeTheServiceLimit(t *testing.T) {
 // root's.
 func TestStatusPolicyReq(t *testing.T) {
 	root := t.TempDir()
-	oldHost, oldElev := statusWatchHost, statusWatchElevated
-	t.Cleanup(func() { statusWatchHost, statusWatchElevated = oldHost, oldElev })
+	if err := os.Chmod(root, 0o700); err != nil { // the walk starts here
+		t.Fatal(err)
+	}
+	oldHost, oldElev, oldOwner := statusWatchHost, statusWatchElevated, statusReqOwner
+	t.Cleanup(func() { statusWatchHost, statusWatchElevated, statusReqOwner = oldHost, oldElev, oldOwner })
 	statusWatchHost = install.Host{Root: root}
+	statusReqOwner = uint32(os.Geteuid())
 	statusWatchElevated = func() bool { return true }
 	write := func(codes ...string) {
 		t.Helper()

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -142,11 +143,18 @@ type pass struct {
 	lastNow   int64
 	clockErr  error  // the clock could not be read: nothing is guessed
 	mem       Record // the record this pass last made, for a file that can't be kept
+	// listed is what the pass last listed in req/ (at most maxListed names),
+	// and stuck the entries of it that are still there after the removal and
+	// the quarantine.
+	listed []string
+	stuck  []string
+	// unopenable is the refusal of req/ that ended the pass at its start.
+	unopenable *Refusal
 }
 
 // now reads the clock; a failure is remembered (the pass answers not
 // checked) and the last good reading is returned, which is for the pass's own
-// comparisons: a bounded read takes its own clock (passReadClock), since a
+// comparisons: a bounded read takes its own clock (readClock), since a
 // time that repeats would never end its bound.
 func (p *pass) now() int64 {
 	v, err := p.c.Clock.Now()
@@ -167,19 +175,59 @@ type snapshot struct {
 	unreadable bool // polkitd's identity could not be read, with a route or in doubt
 }
 
-// Run is one pass.
+// Run is one pass. A pass that leaves entries of req/ stuck, or whose req/
+// the walk refuses, waits before it ends (ReqWait): the path unit starts the
+// pass again at once for as long as req/ is not empty. The unit has no
+// TimeoutStartSec of its own (a oneshot's is infinity), so the wait is the
+// minute alone.
 func Run(c Config) {
 	c.defaults()
+	p := runPass(c)
+	if len(p.stuck) == 0 && p.unopenable == nil {
+		return
+	}
+	now := func() time.Time {
+		v, err := c.Clock.Now()
+		if err != nil {
+			return time.Unix(1<<40, 0) // no clock: the wait is over
+		}
+		return time.Unix(0, v)
+	}
+	ReqWait{
+		Chain: func() Chain { return c.Chain }, Stuck: p.stuck, Unopenable: p.unopenable != nil,
+		Total: ReqWaitTotal, Step: ReqWaitStep, Now: now,
+		Sleep:   func(d time.Duration) { c.Clock.Sleep(int64(d)) },
+		Request: RequestPairingPass, Logf: c.Logf,
+	}.Run()
+}
+
+// runPass is the pass itself, without the wait.
+func runPass(c Config) *pass {
 	if cl, ok := c.Asker.(io.Closer); ok {
 		defer cl.Close() // the bus connection ends with the pass
 	}
 	p := &pass{c: c, owner: c.Chain.Owner, req: -1, tmp: -1, res: -1, st: -1}
 	deadline := p.now() + c.Budget
-	var err error
-	if p.req, err = c.Chain.Open(ReqName); err != nil {
-		return // nothing can be emptied or answered
+	fd, refused := c.Chain.open([]string{ReqName})
+	if refused == nil {
+		p.req = fd
+		defer unix.Close(p.req)
+		if _, err := listNamesFn(p.req); err != nil {
+			refused = &Refusal{Path: path.Join(append(append([]string{c.Chain.Start}, c.Chain.Rel...), ReqName)...), Kind: RefusedList, Err: err}
+		}
 	}
-	defer unix.Close(p.req)
+	if refused.Unopenable() {
+		// Nothing can be emptied or answered, and no result can say so: no
+		// request is read. The pass says it once and waits.
+		p.unopenable = refused
+		if c.Logf != nil {
+			c.Logf("the requests folder %s is refused (%s), so no request is answered; the pass waits up to a minute for it to be repaired", refused.Path, refused.Reason())
+		}
+		return p
+	}
+	if refused != nil {
+		return p // not there: nothing can be emptied or answered
+	}
 	for _, f := range []struct {
 		fd   *int
 		have *bool
@@ -381,6 +429,7 @@ func Run(c Config) {
 	if p.haveTmp {
 		p.cleanTmp()
 	}
+	return p
 }
 
 // scanRules is the scan of polkit's rules over the folders the digest
@@ -432,7 +481,7 @@ func (p *pass) snapshot() (snapshot, error) {
 	// The digest reads the clock on its own, so that a clock that fails
 	// during the read ends the read's bound at once (p.now would repeat its
 	// last time); the failure is the pass's too, so the answer is no_clock.
-	now, err := passReadClock(func() (int64, error) {
+	now, err := readClock(func() (int64, error) {
 		v, err := p.c.Clock.Now()
 		if err != nil {
 			p.clockErr = err
@@ -531,13 +580,19 @@ func (p *pass) writeRecord(r Record) {
 // listReq lists req/ (§3.1, §3.2 step 2): the valid requests, in name
 // order; everything else is removed unanswered, or quarantined.
 func (p *pass) listReq() []string {
-	return listRequests(p.c.Chain, p.quarantine(), p.req, p.owner)
+	names := listNames(p.req)
+	p.listed = names[:min(len(names), maxListed)]
+	return requestsIn(p.c.Chain, p.quarantine(), p.req, p.owner, names)
 }
 
 // listRequests is listReq for any request folder (the policy-check pass
 // shares it with its own quarantine folder).
 func listRequests(ch Chain, quarantine []string, reqfd int, owner uint32) []string {
-	names := listNames(reqfd)
+	return requestsIn(ch, quarantine, reqfd, owner, listNames(reqfd))
+}
+
+// requestsIn is listRequests for the names already listed.
+func requestsIn(ch Chain, quarantine []string, reqfd int, owner uint32, names []string) []string {
 	var ids []string
 	for i, name := range names {
 		if i >= maxListed {
@@ -559,17 +614,28 @@ func listRequests(ch Chain, quarantine []string, reqfd int, owner uint32) []stri
 	return ids
 }
 
-// listNames lists a folder by its descriptor, sorted.
+// listNames lists a folder by its descriptor, sorted; what it could not list
+// it leaves out (listNamesErr says if the listing failed).
 func listNames(dirfd int) []string {
+	names, _ := listNamesFn(dirfd)
+	return names
+}
+
+// listNamesFn is listNamesErr; tests replace it to make the listing fail.
+var listNamesFn = listNamesErr
+
+// listNamesErr lists a folder by its descriptor, sorted, and says if the
+// listing failed (the names read before it are still returned).
+func listNamesErr(dirfd int) ([]string, error) {
 	fd, err := unix.Openat(dirfd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	f := os.NewFile(uintptr(fd), "")
 	defer f.Close()
-	names, _ := f.Readdirnames(-1)
+	names, err := f.Readdirnames(-1)
 	sort.Strings(names)
-	return names
+	return names, err
 }
 
 // quarantine is where this pass's entries that can't be removed go.
@@ -632,10 +698,32 @@ func removeTree(dirfd int, name string, depth int) bool {
 	return ok && unlinkat(dirfd, name, unix.AT_REMOVEDIR) == nil
 }
 
-// answer is §3.2 step 5: each listed request gets tmp/res-<id>, renamed to
-// res/<id>, and its request removed. A request that can't be answered is
-// removed too, so req/ is emptied of it.
+// answer is §3.2 step 5: each listed request is removed (or, if it can't be,
+// moved to the quarantine, as any entry is), and gets tmp/res-<id>, renamed
+// to res/<id>. A request that can't be answered is removed too, so req/ is
+// emptied of it.
+//
+// The removal comes before the answers (chosen; not in the spec, which has
+// the answer made first), so that an entry that is still there after it is
+// known when the answers are made: each answer then carries the not-checked
+// code req_stuck:<id> (CodeReqStuck; "other" for a name that is not a
+// request's id) of every such entry, in this pairing's results only, and the
+// pass waits before it ends. A result is never made clear by that; an admin
+// answer stays, as it says more.
 func (p *pass) answer(ids []string, a Answer, uid uint32, boot string, canAnswer bool) {
+	for _, id := range ids {
+		discardIn(p.c.Chain, p.quarantine(), p.req, id)
+	}
+	for _, name := range p.listed {
+		var st unix.Stat_t
+		if unix.Fstatat(p.req, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil {
+			p.stuck = append(p.stuck, name)
+		}
+	}
+	if len(p.stuck) != 0 && p.c.Logf != nil {
+		p.c.Logf("%d entries of req/ can be neither removed nor moved to the quarantine (%s); each pass waits up to a minute before it ends",
+			len(p.stuck), strings.Join(StuckCodes(p.stuck), " "))
+	}
 	for _, id := range ids {
 		if canAnswer {
 			made := p.now()
@@ -644,15 +732,31 @@ func (p *pass) answer(ids []string, a Answer, uid uint32, boot string, canAnswer
 				// is the last good reading.
 				a = notChecked(CodeNoClock)
 			}
-			r := Result{ID: id, UID: uid, Boot: boot, Made: made, Result: a.Result,
-				Reasons: a.Reasons, NotChecked: a.NotChecked, Polkit: a.Polkit, Detail: a.Detail,
-				ManagerPID: a.ManagerPID, ManagerStart: a.ManagerStart}
+			out := a
+			if len(p.stuck) != 0 {
+				out = withStuckCodes(a, StuckCodes(p.stuck))
+			}
+			r := Result{ID: id, UID: uid, Boot: boot, Made: made, Result: out.Result,
+				Reasons: out.Reasons, NotChecked: out.NotChecked, Polkit: out.Polkit, Detail: out.Detail,
+				ManagerPID: out.ManagerPID, ManagerStart: out.ManagerStart}
 			if b, err := r.Marshal(); err == nil {
 				_ = WriteFileAt(p.tmp, "res-"+id, p.res, id, b)
 			}
 		}
-		_ = unix.Unlinkat(p.req, id, 0)
 	}
+}
+
+// withStuckCodes is the answer with codes among its not-checked codes: a
+// clear answer is then not checked (and keeps no manager), an admin answer
+// stays as it is.
+func withStuckCodes(a Answer, codes []string) Answer {
+	if a.Result == ResultAdmin {
+		return a
+	}
+	a.Result = ResultNotChecked
+	a.ManagerPID, a.ManagerStart = 0, 0
+	a.NotChecked = append(append([]string(nil), a.NotChecked...), codes...)
+	return a
 }
 
 // cleanRes removes the results made more than 60 seconds ago (a helper that

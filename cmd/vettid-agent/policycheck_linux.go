@@ -35,9 +35,20 @@ func policyCheckWith(args []string, stderr io.Writer, env func() *checker.PassEn
 		return 2
 	}
 	start := policyStuckNow()
-	stuck := checker.EmptyPolicyRequests(policyChain(), start)
+	ch := policyChain()
+	// A requests folder the walk refuses, or that can't be listed, can't be
+	// emptied and is not read: the pass says so in every part and waits (chosen;
+	// not in the spec), as for an entry it can't remove.
+	refused := checker.ProbeReq(ch)
+	unopenable := refused.Unopenable()
+	stuck := checker.EmptyPolicyRequests(ch, start)
 	e := env()
-	if len(stuck) != 0 {
+	switch {
+	case unopenable:
+		fmt.Fprintf(stderr, "policycheck: the requests folder %s is refused (%s), so no request is read and the result stays not checked; each pass waits up to a minute before it ends\n",
+			refused.Path, refused.Reason())
+		e.Base = checker.WithStuckCodes(e.Base, []string{checker.CodeReqUnopenable})
+	case len(stuck) != 0:
 		// Once for the pass: the entries, the folder and what to do. The part
 		// of each pairing says it too, for the elevated status.
 		fmt.Fprintf(stderr, "policycheck: %d entries of %s can be neither removed nor moved to %s (%s); remove them as root\n",
@@ -45,8 +56,8 @@ func policyCheckWith(args []string, stderr io.Writer, env func() *checker.PassEn
 		e.Base = checker.WithStuckCodes(e.Base, checker.StuckCodes(stuck))
 	}
 	e.Run(context.Background())
-	if len(stuck) != 0 {
-		waitStuck(stuck, start, stderr)
+	if unopenable || len(stuck) != 0 {
+		waitStuck(stuck, unopenable, start, stderr)
 	}
 	return 0
 }
@@ -67,6 +78,9 @@ var policyChain = checker.ProdPolicyChain
 //   - when no stuck entry is left: req/ is then empty, so nothing would start
 //     the next pass and admin.json would keep the req_stuck code, and the wait
 //     writes a request (RequestPolicyPass) for the pass to run and clear it;
+//   - for a refused req/ (req_unopenable), when the walk is accepted again and
+//     the listing works: a folder made again is empty and starts no pass, so
+//     a request is written too (checker.ReqWait);
 //   - at the pass's start plus the service's TimeoutStartSec less a margin,
 //     so that a pass that lasted long and its wait stay inside the limit.
 //
@@ -90,23 +104,14 @@ const (
 )
 
 // waitStuck is the wait of a pass that started at start and left the entries
-// stuck in req/.
-func waitStuck(stuck []string, start time.Time, stderr io.Writer) {
-	end := start.Add(policyServiceLimit - policyStuckMargin)
-	for waited := time.Duration(0); ; waited += policyStuckStep {
-		ch := policyChain()
-		if checker.HasOtherRequests(ch, stuck) {
-			return
-		}
-		if !checker.StuckLeft(ch, stuck) {
-			if err := checker.RequestPolicyPass(ch); err != nil {
-				fmt.Fprintf(stderr, "policycheck: the stuck entries are gone, but a request for a new pass could not be written: %v\n", err)
-			}
-			return
-		}
-		if waited >= policyStuckWait || !policyStuckNow().Before(end) {
-			return
-		}
-		policyStuckSleep(policyStuckStep)
-	}
+// stuck in req/, or found req/ refused (checker.ReqWait).
+func waitStuck(stuck []string, unopenable bool, start time.Time, stderr io.Writer) {
+	checker.ReqWait{
+		Chain: func() checker.Chain { return policyChain() }, Stuck: stuck, Unopenable: unopenable,
+		Total: policyStuckWait, Step: policyStuckStep,
+		End: start.Add(policyServiceLimit - policyStuckMargin),
+		Now: policyStuckNow, Sleep: policyStuckSleep,
+		Request: checker.RequestPolicyPass,
+		Logf:    func(f string, a ...any) { fmt.Fprintf(stderr, "policycheck: "+f+"\n", a...) },
+	}.Run()
 }

@@ -13,7 +13,7 @@ import (
 // clock's; a clock that can't be read at the start gives an error, and one that
 // fails afterwards gives the start plus an hour, for every later reading, not
 // the last good time.
-func TestPassReadClock(t *testing.T) {
+func TestReadClock(t *testing.T) {
 	ticks := []int64{100, 105, 110}
 	fail := false
 	clock := func() (int64, error) {
@@ -24,7 +24,7 @@ func TestPassReadClock(t *testing.T) {
 		ticks = ticks[1:]
 		return v, nil
 	}
-	now, err := passReadClock(clock)
+	now, err := readClock(clock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestPassReadClock(t *testing.T) {
 			t.Errorf("a reading that fails: %d, want the start plus an hour", got)
 		}
 	}
-	if _, err := passReadClock(clock); err == nil {
+	if _, err := readClock(clock); err == nil {
 		t.Error("a clock that can't be read at the start")
 	}
 }
