@@ -111,3 +111,21 @@ func TestCheckLinuxRefusesBytesThatAreNotUTF8(t *testing.T) {
 		t.Errorf("valid UTF-8: %d %q %+v", code, errOut, plan)
 	}
 }
+
+// A run path whose link leads to a name that is not UTF-8 is refused too: the
+// path with its links resolved is what is stored. Nothing is made, and the
+// value is not printed.
+func TestCheckLinuxRefusesAResolvedRunPathThatIsNotUTF8(t *testing.T) {
+	f := goodSys()
+	f.runPathReal = map[string]string{"/opt/link": "/opt/re\xffal"}
+	plan, code, out, errOut := check(f, "", append(append([]string{}, base...), "--run-path", "/opt/ok", "--run-path", "/opt/link")...)
+	if plan != nil || code != 2 || out != "" || errOut != "vettid-agent install: --run-path: give each folder as text in UTF-8\n" {
+		t.Errorf("%d %q %q", code, out, errOut)
+	}
+	if strings.ContainsAny(errOut, "\xff") || strings.Contains(errOut, "real") {
+		t.Errorf("the value was printed: %q", errOut)
+	}
+	if len(f.runPathCall) != 1 || len(f.ran) != 0 {
+		t.Errorf("checked %v, ran %v", f.runPathCall, f.ran)
+	}
+}

@@ -954,3 +954,53 @@ func TestRootMakeLinuxWaitsForNoOne(t *testing.T) {
 		}
 	}
 }
+
+// A signal to the whole process group of install, such as a Ctrl-C, does not
+// reach the tool that takes an account away: it finishes, and the account is
+// gone.
+func TestRootMakerAccountToolsAreNotReachedByASignalToTheGroup(t *testing.T) {
+	const n = "vtmk8"
+	r := rootMakeTest(t, n)
+	defer r.remove(n)
+	name := channel.ConnectorUser(n)
+	if _, _, err := r.sys.AddUser(name); err != nil {
+		t.Fatal(err)
+	}
+	userdel, err := r.sys.tool(userdelPaths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signalGroupDuringTool(t, func(dir string) (string, func() bool) {
+		script := filepath.Join(dir, "userdel")
+		body := "#!/bin/sh\n: > " + filepath.Join(dir, "started") + "\nsleep 1\nexec " + userdel + " " + name + "\n"
+		if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return script, func() bool { return !inFiles(t, name) }
+	})
+}
+
+// The --run-path check is the service's: a folder that is root's with no
+// group or other write passes, though the caller (root) could write in it,
+// and one the member owns does not (AGENT-PLAN §4.9).
+func TestRootMakerRunPathsAreJudgedByTheServiceRules(t *testing.T) {
+	if os.Getenv("VETTID_TEST_LINUX_ROOT") != "1" || os.Geteuid() != 0 {
+		t.Skip("root tests: run as root with VETTID_TEST_LINUX_ROOT=1")
+	}
+	base := rootBase(t)
+	d := subdir(t, base, "bin")
+	want, err := filepath.EvalSymlinks(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := RealLinux{}.CheckRunPaths([]string{d})
+	if err != nil || !slices.Equal(got, []string{want}) {
+		t.Fatalf("a folder of root's: %v %v", got, err)
+	}
+	if err := os.Chown(d, 12345, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (RealLinux{}).CheckRunPaths([]string{d}); err == nil || !strings.Contains(err.Error(), "only an administrator can change") {
+		t.Errorf("a folder of another owner: %v", err)
+	}
+}

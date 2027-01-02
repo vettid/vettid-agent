@@ -657,3 +657,87 @@ func TestMakeChecksWhatItWillWriteBeforeMakingFiles(t *testing.T) {
 		t.Errorf("left: %s", left)
 	}
 }
+
+// A member that could not be taken out of the group is not named as left when
+// the group was taken away after it: the membership went with the group.
+func TestMakeDoesNotNameAMembershipWhoseGroupWasTakenAway(t *testing.T) {
+	grp := "vettid-m-" + h
+	for name, tc := range map[string]struct {
+		fail     string
+		wantLeft []string
+	}{
+		"the member can't be taken out": {"RemoveFromGroup alice " + grp, nil},
+		"and the group can't either":    {"RemoveGroup " + grp, []string{"alice in " + grp, grp}},
+	} {
+		m := newFakeMaker()
+		m.fail["CheckApart"] = errors.New("apart")
+		m.fail[tc.fail] = errors.New("busy")
+		if tc.wantLeft != nil {
+			m.fail["RemoveFromGroup alice "+grp] = errors.New("busy")
+		}
+		_, err := MakeLinux(goodPlan(), m)
+		var me *MakeError
+		if !errors.As(err, &me) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !slices.Equal(me.Left, tc.wantLeft) {
+			t.Errorf("%s: left %v, want %v", name, me.Left, tc.wantLeft)
+		}
+	}
+	// The same when adding the member failed and left it in.
+	m := newFakeMaker()
+	m.fail["AddToGroup alice "+grp] = &LeftError{Err: errors.New("late"), Left: []string{"alice in " + grp}}
+	_, err := MakeLinux(goodPlan(), m)
+	var me *MakeError
+	if !errors.As(err, &me) || len(me.Left) != 0 {
+		t.Errorf("a member left in by a failed add, group taken away: %v", err)
+	}
+	m = newFakeMaker()
+	m.fail["AddToGroup alice "+grp] = &LeftError{Err: errors.New("late"), Left: []string{"alice in " + grp}}
+	m.fail["RemoveGroup "+grp] = errors.New("busy")
+	_, err = MakeLinux(goodPlan(), m)
+	if !errors.As(err, &me) || !slices.Equal(me.Left, []string{"alice in " + grp, grp}) {
+		t.Errorf("both left: %v", err)
+	}
+}
+
+// Every name and error in the text is escaped: a control character is never
+// written to the terminal as it is.
+func TestMakeEscapesEachNameAndError(t *testing.T) {
+	// The error and what is left.
+	got := MakeRefusal(&MakeError{Step: "s", Err: errors.New("e\x1b[2J"), Left: []string{"a\x1bb", "c"}})
+	want := `The connector could not s (e\x1b[2J), and could not take away all it had made: a\x1bb, c. Take these away by hand, as an administrator, before running this again.`
+	if got != want {
+		t.Errorf("text %q", got)
+	}
+	// The member's name in the step that adds it, and in what is left.
+	grp := "vettid-m-" + h
+	plan := goodPlan()
+	plan.MemberName = "al\x1bice"
+	m := newFakeMaker()
+	m.fail["AddToGroup "+plan.MemberName+" "+grp] = errors.New("no")
+	_, err := MakeLinux(plan, m)
+	var me *MakeError
+	if !errors.As(err, &me) || me.Step != `add al\x1bice to the group `+grp {
+		t.Errorf("step: %v", err)
+	}
+	m = newFakeMaker()
+	m.fail["CheckApart"] = errors.New("apart")
+	m.fail["RemoveFromGroup "+plan.MemberName+" "+grp] = errors.New("busy")
+	m.fail["RemoveGroup "+grp] = errors.New("busy")
+	_, err = MakeLinux(plan, m)
+	if !errors.As(err, &me) || !slices.Equal(me.Left, []string{`al\x1bice in ` + grp, grp}) {
+		t.Errorf("left: %v", err)
+	}
+}
+
+// A computer without the account tools stops the run before anything is made.
+func TestMakeStopsWhenTheToolsAreMissing(t *testing.T) {
+	m := newFakeMaker()
+	m.fail["CheckTools"] = errors.New("useradd is not on this computer")
+	_, err := MakeLinux(goodPlan(), m)
+	var me *MakeError
+	if !errors.As(err, &me) || me.Step != "find the programs that make accounts" || len(m.calls) != 2 {
+		t.Errorf("%v %v", err, m.calls)
+	}
+}
