@@ -568,22 +568,22 @@ var (
 // discardIn removes name beneath dirfd (a folder recursively, never
 // following a link), or, if it can't be removed, renames
 // it into the folder quarantine names below ch (the policy-check pass shares
-// it, with its own folder). It says whether the entry is gone from dirfd by
-// either.
-func discardIn(ch Chain, quarantine []string, dirfd int, name string) bool {
+// it, with its own folder). It does not say whether the entry is gone: a
+// caller that needs to know looks at dirfd, as EmptyPolicyRequests does.
+func discardIn(ch Chain, quarantine []string, dirfd int, name string) {
 	if removeEntry(dirfd, name, 0) {
-		return true
+		return
 	}
 	q, err := ch.Open(quarantine...)
 	if err != nil {
-		return false
+		return
 	}
 	defer unix.Close(q)
 	id, err := NewID()
 	if err != nil {
-		return false
+		return
 	}
-	return renameat(dirfd, name, q, id) == nil
+	_ = renameat(dirfd, name, q, id)
 }
 
 func removeEntry(dirfd int, name string, depth int) bool {

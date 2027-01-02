@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,8 +46,11 @@ func stuckEnv(t *testing.T) (dir string, waits *[]time.Duration, env func() *che
 			PairingChain: func(string) checker.Chain { return missing },
 			Boot:         func() (string, error) { return "", errors.New("no boot id") },
 			BootNow:      func() (int64, error) { return 0, errors.New("no clock") },
-			Round:        func(context.Context) *checker.PkgRound { return nil },
-			Logf:         func(string, ...any) {},
+			Base: func(*checker.Pairing) func(context.Context) checker.AdminPolicy {
+				return func(context.Context) checker.AdminPolicy { return checker.AdminPolicy{} }
+			},
+			Round: func(context.Context) *checker.PkgRound { return nil },
+			Logf:  func(string, ...any) {},
 		}
 	}
 }
@@ -71,8 +75,14 @@ func TestPolicyCheckWaitsWhenItCannotEmptyTheFolder(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(filepath.Join(bad, "sub"), 0o700) })
 	var errb bytes.Buffer
-	if got := policyCheckWith(nil, &errb, env); got != 0 {
+	var pe *checker.PassEnv
+	if got := policyCheckWith(nil, &errb, func() *checker.PassEnv { pe = env(); return pe }); got != 0 {
 		t.Errorf("exit %d", got)
+	}
+	// the codes are in the pass's own base, which makes each pairing's part
+	want := []string{"req_stuck:" + strings.Repeat("7", 32)}
+	if got := pe.Base(&checker.Pairing{Name: "alpha"})(context.Background()).NotChecked; !slices.Equal(got, want) {
+		t.Errorf("the pass's base: %v, want %v", got, want)
 	}
 	if len(*waits) != 3 {
 		t.Errorf("waits %v, want three steps of %v", *waits, policyStuckStep)
@@ -83,8 +93,11 @@ func TestPolicyCheckWaitsWhenItCannotEmptyTheFolder(t *testing.T) {
 	// emptied: no wait
 	_ = os.Chmod(filepath.Join(bad, "sub"), 0o700)
 	*waits = nil
-	if got := policyCheckWith(nil, &errb, env); got != 0 || len(*waits) != 0 {
+	if got := policyCheckWith(nil, &errb, func() *checker.PassEnv { pe = env(); return pe }); got != 0 || len(*waits) != 0 {
 		t.Errorf("exit %d, waits %v", got, *waits)
+	}
+	if got := pe.Base(&checker.Pairing{Name: "alpha"})(context.Background()).NotChecked; len(got) != 0 {
+		t.Errorf("the pass's base with nothing stuck: %v", got)
 	}
 }
 
