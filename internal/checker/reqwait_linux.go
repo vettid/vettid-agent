@@ -79,7 +79,8 @@ func (r *Refusal) Reason() string {
 //     would stay, and a request is written for the pass to run and clear it;
 //   - for a refused req/: when the walk is accepted and the listing works:
 //     a folder made again is empty and starts no pass either, so a request is
-//     written; when the folder is not there: nothing starts a pass from it;
+//     written (a folder that is removed meanwhile is waited for: the fix of a
+//     link is to remove it and make the folders again, in two commands);
 //   - after Total, and at End.
 type ReqWait struct {
 	Chain func() Chain
@@ -107,9 +108,8 @@ func (w ReqWait) Run() {
 				w.request(ch, "the requests folder is accepted again")
 				return
 			}
-			if !r.Unopenable() {
-				return
-			}
+			// A folder that is not there is waited for too: the fix of a link
+			// is to remove it and make the folders again, in two commands.
 		} else {
 			if HasOtherRequests(ch, w.Stuck) {
 				return

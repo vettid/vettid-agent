@@ -388,3 +388,39 @@ func TestProbeReqListingFailure(t *testing.T) {
 		t.Errorf("%+v", r)
 	}
 }
+
+// A link's fix removes it and then makes the folder again: a folder that is
+// gone during the wait is waited for, and the request is written when it is
+// back.
+func TestPassWaitsThroughARemovedRequestFolder(t *testing.T) {
+	e, hc, _ := waitEnv(t)
+	real := filepath.Join(e.root, "real")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(e.dir("req")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, e.dir("req")); err != nil {
+		t.Fatal(err)
+	}
+	hc.onSleep = func(n int) {
+		switch n {
+		case 2:
+			if err := os.Remove(e.dir("req")); err != nil {
+				t.Error(err)
+			}
+		case 4:
+			if err := os.Mkdir(e.dir("req"), 0o700); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	Run(e.cfg)
+	if hc.n != 4 {
+		t.Errorf("waited %d steps, want 4", hc.n)
+	}
+	if n := e.names("req"); len(n) != 1 {
+		t.Errorf("req/: %v", n)
+	}
+}
