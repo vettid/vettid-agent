@@ -41,15 +41,15 @@ func newAskWorld() *askWorld {
 
 func (w *askWorld) sched() *askSchedule {
 	return &askSchedule{
-		boot:   func() (string, error) { return w.boot, w.bootErr },
-		now:    func() (int64, error) { return w.now, w.nowErr },
+		boot: func() (string, error) { return w.boot, w.bootErr },
+		now:  func() (int64, error) { return w.now, w.nowErr },
 		record: func() (checker.PassRecord, error) {
 			if w.onRec != nil {
 				w.onRec()
 			}
 			return w.rec, w.recErr
 		},
-		load:   func() (checker.PolicyAsk, bool) { return w.file, w.fileOK },
+		load: func() (checker.PolicyAsk, bool) { return w.file, w.fileOK },
 		store: func(a checker.PolicyAsk) error {
 			w.stores++
 			if w.storeEr != nil {
