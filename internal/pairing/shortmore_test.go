@@ -191,7 +191,7 @@ func TestPairShortCodeSaveFails(t *testing.T) {
 func TestPairShortCodeKeepsLinkTexts(t *testing.T) {
 	t.Run("rejected", func(t *testing.T) {
 		e := newEnv(t)
-		e.v.Decide = func(string) pairtest.Decision { return pairtest.Reject }
+		e.v.SetDecide(func(string) pairtest.Decision { return pairtest.Reject })
 		err := e.pair(context.Background(), e.shortCode(""), shortOpts(e, "example.com"))
 		if !errors.Is(err, ErrRejected) || err.Error() != TextRejected {
 			t.Fatalf("got %v", err)
@@ -200,7 +200,7 @@ func TestPairShortCodeKeepsLinkTexts(t *testing.T) {
 	t.Run("timed out", func(t *testing.T) {
 		e := newEnv(t)
 		Window = 3 * time.Second // newEnv restores it
-		e.v.Decide = func(string) pairtest.Decision { return pairtest.Hold }
+		e.v.SetDecide(func(string) pairtest.Decision { return pairtest.Hold })
 		err := e.pair(context.Background(), e.shortCode(""), shortOpts(e, "example.com"))
 		if !errors.Is(err, ErrExpired) || err.Error() != TextExpired {
 			t.Fatalf("got %v", err)

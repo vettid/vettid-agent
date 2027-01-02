@@ -157,7 +157,7 @@ func fakeAgentVault(t *testing.T, v *pairtest.Vault) <-chan string {
 	itemBody := func(id string) []byte {
 		return []byte(`{"item_id":"` + id + `","name":"Example","category":"login","fields":[{"field_id":"password","label":"Password","kind":"password","value":"` + toolValue + `"}]}`)
 	}
-	v.OnRequest = func(id, typ string, body []byte) {
+	v.SetOnRequest(func(id, typ string, body []byte) {
 		if typ != "agent.request" {
 			return
 		}
@@ -182,7 +182,7 @@ func fakeAgentVault(t *testing.T, v *pairtest.Vault) <-chan string {
 			mac := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
 			_, _ = v.SendResponse(id, typ, []byte(`{"item_id":"`+b.ItemID+`","field_id":"`+b.FieldID+`","action":"hmac-sha256","result":"`+mac+`"}`), "")
 		}
-	}
+	})
 	return held
 }
 
@@ -450,7 +450,7 @@ func TestMCPSecondInstance(t *testing.T) {
 func TestMCPHeldRecheck(t *testing.T) {
 	v := newVault(t)
 	dir := pairedDir(t, v)
-	v.GrantListError = "owner_check_required"
+	v.SetGrantListError("owner_check_required")
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	withTestMCP(t, v, inR)
@@ -601,7 +601,7 @@ func TestMCPSignalUnreadStdoutFile(t *testing.T) {
 func TestMCPRunAsksTheVaultNothing(t *testing.T) {
 	v := newVault(t)
 	dir := pairedDir(t, v)
-	v.GrantListError = "owner_check_required"
+	v.SetGrantListError("owner_check_required")
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	withTestMCP(t, v, inR)

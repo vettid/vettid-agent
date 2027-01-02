@@ -242,7 +242,7 @@ func TestOverVault(t *testing.T) {
 	// (a higher number: the vault revoked gid(2) since) replaces the set
 	// without confirming it (the vault lists none); Present's own list,
 	// with the same number, confirms.
-	v.GrantSeq = 7
+	v.SetGrantSeq(7)
 	run(nil, nil, func(o *opened) {
 		if in := o.m.ConnectionInfo(); len(in.Grants) != 1 || in.GrantsConfirmed {
 			t.Errorf("info at start: %+v", in)

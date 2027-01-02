@@ -85,7 +85,7 @@ func TestOverVault(t *testing.T) {
 	var mu sync.Mutex
 	var reqs []got
 	var mode string
-	v.OnRequest = func(id, typ string, body []byte) {
+	v.SetOnRequest(func(id, typ string, body []byte) {
 		mu.Lock()
 		reqs = append(reqs, got{id, typ})
 		m := mode
@@ -93,11 +93,11 @@ func TestOverVault(t *testing.T) {
 		if typ != "agent.request" || m != "refer" {
 			return
 		}
-		// Well past the answer below (about 5 s after the send), so it
-		// comes within the approval's time.
+		// Well past the answers below (the latest about 12 s after the
+		// send), so they come within the approval's time.
 		exp := time.Now().Add(30 * time.Second).UTC().Format(time.RFC3339Nano)
 		_, _ = v.SendEvent("approval.waiting", []byte(`{"approval_id":"01JB2Z6V9K3M4N5P6Q7R8S9APP","request_id":"`+id+`","exp":"`+exp+`"}`))
-	}
+	})
 	agentReqs := func() []string {
 		mu.Lock()
 		defer mu.Unlock()
@@ -232,7 +232,9 @@ func TestOverVault(t *testing.T) {
 	res.Result.Wipe()
 
 	// Referred, its first deposit taken with the answer lost and the
-	// relay client's next attempts refused: one copy, one approval.
+	// relay client's next attempts refused: one copy, one approval. The
+	// answer comes after the connection's failedHold (10 s), so only the
+	// vault's approval.waiting keeps the copy waiting for it.
 	before := len(agentReqs())
 	mu.Lock()
 	mode = "refer"
@@ -251,7 +253,7 @@ func TestOverVault(t *testing.T) {
 	if err != nil || !out.Pending || !out.Waiting {
 		t.Fatalf("Get after a lost answer: %+v, %v", out, err)
 	}
-	time.Sleep(3200 * time.Millisecond) // past Attempt: still one copy
+	time.Sleep(11500 * time.Millisecond) // past Attempt and failedHold: still one copy
 	if ids := agentReqs()[before:]; len(ids) != 1 || ids[0] != out.RequestID {
 		t.Fatalf("copies after a lost answer: %v", ids)
 	}

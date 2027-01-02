@@ -106,7 +106,7 @@ func TestStartProbeOverVault(t *testing.T) {
 			t.Errorf("Ensure with a session: %v", err)
 		}
 	})
-	v.GrantListError = "session_required"
+	v.SetGrantListError("session_required")
 	run(func(c *vaultconn.Conn, m *access.Manager) {
 		if a := c.Access(); a.SessionID != "s1" {
 			t.Fatalf("saved session not loaded: %+v", a)
