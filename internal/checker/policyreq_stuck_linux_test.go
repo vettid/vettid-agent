@@ -116,12 +116,31 @@ func TestEmptyPolicyRequestsReportsWhatNeitherRemovalNorQuarantineMoves(t *testi
 	})
 }
 
+// An entry is named only if its name is a request's id; any other name, as one
+// that the checker's own naming would lowercase or trim to another file's, is
+// "other".
+func TestStuckCodesNameOnlyARequestID(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	for _, n := range []string{"ABC.so", "...so", "abc", strings.ToUpper(id), id + ".so", ".."} {
+		eq(t, n, StuckCodes([]string{n}), []string{"req_stuck:other"})
+	}
+	eq(t, "an id", StuckCodes([]string{id}), []string{"req_stuck:" + id})
+	eq(t, "StuckName", []string{StuckName(id), StuckName("ABC.so")}, []string{id, "other"})
+}
+
 // The stuck entries' codes are in name order, without repeats, at most four,
 // and each is a code admin.json takes.
 func TestStuckCodes(t *testing.T) {
 	got := StuckCodes([]string{strings.Repeat("b", 32), "with space", strings.Repeat("a", 32), "odd\x01"})
 	eq(t, "codes", got, []string{"req_stuck:" + strings.Repeat("a", 32), "req_stuck:" + strings.Repeat("b", 32), "req_stuck:other"})
-	eq(t, "at most four", StuckCodes([]string{"f", "e", "d", "c", "b", "a"}), []string{"req_stuck:a", "req_stuck:b", "req_stuck:c", "req_stuck:d"})
+	var ids, want []string
+	for _, c := range "fedcba" {
+		ids = append(ids, strings.Repeat(string(c), 32))
+	}
+	for _, c := range "abcd" {
+		want = append(want, "req_stuck:"+strings.Repeat(string(c), 32))
+	}
+	eq(t, "at most four", StuckCodes(ids), want)
 	for _, c := range got {
 		if !codeRE.MatchString(c) {
 			t.Errorf("%q is not a code", c)

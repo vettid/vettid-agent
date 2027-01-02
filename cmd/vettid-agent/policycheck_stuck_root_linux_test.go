@@ -9,7 +9,8 @@ package main
 // as install writes it, with the test binary as the program and a wait of 12
 // seconds (the product's is a minute), started by a path unit of the same
 // text under test names. The pass must wait, name the entry in the pairing's
-// part, and leave the units working once the entry is gone. The entry's
+// part, start a new pass by itself once the entry is gone (which writes the
+// part again without the code), and leave the units working. The entry's
 // attribute is always taken off again. Run as root with
 // VETTID_TEST_LINUX_ROOT=1.
 
@@ -129,12 +130,31 @@ func TestRootServicePolicyCheckStuckRequestDoesNotLoop(t *testing.T) {
 		t.Errorf("status: %d %q", c, out.String())
 	}
 
-	// root takes the entry away: the pass that is waiting ends, the service
-	// is not started again, and the path unit still watches
+	// root takes the entry away: the pass that is waiting sees it gone, writes
+	// a request and ends, and the path unit starts the next pass by itself,
+	// which writes the part again without the code (with req/ empty and no
+	// request, nothing would start it, and the code would stay)
+	before := starts()
 	e.cmd("chattr", "-i", entry)
 	if err := os.Remove(entry); err != nil {
 		t.Fatal(err)
 	}
+	waitFor(t, "a new pass, started by itself", 20*time.Second, func() bool { return starts() > before })
+	stuckCode := func() bool {
+		b, err := os.ReadFile(filepath.Join(e.cfgDir, checker.AdminName))
+		if err != nil {
+			return true
+		}
+		f, err := checker.ParseAdmin(b)
+		return err != nil || slices.Contains(f.Policy.NotChecked, checker.CodeReqStuck+":"+id)
+	}
+	waitFor(t, "admin.json without req_stuck", 30*time.Second, func() bool { return !stuckCode() })
+	out.Reset()
+	if c := statusPolicyReq(e.name, &out); c != 0 || out.Len() != 0 {
+		t.Errorf("status after the new pass: %d %q", c, out.String())
+	}
+	// then the service ends, is not started again with req/ empty, and the
+	// path unit still watches
 	waitFor(t, "the pass to end", 30*time.Second, func() bool { return show(svc, "ActiveState") == "inactive" })
 	after := starts()
 	time.Sleep(5 * time.Second)

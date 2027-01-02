@@ -3,8 +3,10 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 
@@ -48,12 +50,26 @@ func statusPolicyReq(n string, stdout io.Writer) int {
 			continue
 		}
 		code = 1
-		if name == "other" {
-			fmt.Fprintf(stdout, "The policy check could not remove an entry of %s, or move it to %s/quarantine, so its result stays not checked and each pass waits a minute before it ends. Look at the folder with `ls -la %s` and remove the entry as root; if that is refused, run `chattr -R -i -a` on it first.\n", req, install.PolicyCheckDir, shellQuote(req))
+		if !checker.ValidID(name) { // "other", or a code that no pass wrote: no name is put in a command
+			fmt.Fprintf(stdout, "The policy check could not remove an entry of %s, or move it to %s/quarantine, so its result stays not checked and each pass waits a minute before it ends; a check asked for meanwhile can wait up to that minute. Look at the folder with `ls -la %s` and remove the entry as root; if that is refused, run `chattr -R -i -a` on it first. %s\n", req, install.PolicyCheckDir, shellQuote(req), statusReqAdvice(req))
 			continue
 		}
 		p := shellQuote(req + "/" + name)
-		fmt.Fprintf(stdout, "The policy check could not remove the entry %s of %s, or move it to %s/quarantine, so its result stays not checked and each pass waits a minute before it ends. Remove it as root: `rm -rf %s`; if that is refused, run `chattr -R -i -a %s` first.\n", name, req, install.PolicyCheckDir, p, p)
+		// The entry was removed after the pass last ended: the pass that
+		// waited for that has written a request, so a new check is due.
+		if _, err := os.Lstat(statusWatchHost.Root + req + "/" + name); errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintf(stdout, "The entry %s of %s, which the policy check could not remove, is gone now, so a new check is due; the result stays not checked until it has run.\n", name, req)
+			continue
+		}
+		fmt.Fprintf(stdout, "The policy check could not remove the entry %s of %s, or move it to %s/quarantine, so its result stays not checked and each pass waits a minute before it ends; a check asked for meanwhile can wait up to that minute. Remove it as root: `rm -rf %s`; if that is refused, run `chattr -R -i -a %s` first. %s\n", name, req, install.PolicyCheckDir, p, p, statusReqAdvice(req))
 	}
 	return code
+}
+
+// statusReqAdvice is the line for when removal is still refused after
+// `chattr`: the attribute may be on the folder itself, /run may be read only,
+// or the entry may be a mount point, and none of that is the entry's.
+func statusReqAdvice(req string) string {
+	q := shellQuote(req)
+	return fmt.Sprintf("If removal is still refused, look at `lsattr -d %s` and at the mounts with `findmnt -T %s`.", q, q)
 }

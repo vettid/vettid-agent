@@ -14,12 +14,11 @@ package checker
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/vettid/vettid-agent/internal/admincheck"
 )
 
 // PolicyCheckRel is the shared policy-check folder, as a chain's elements.
@@ -36,8 +35,8 @@ func ProdPolicyChain() Chain {
 
 // CodeReqStuck is the not-checked code of an entry that the pass could
 // neither remove from req/ nor move to quarantine/, with the entry's name
-// after the colon ("req_stuck:<name>"; "other" for a name that is not plain
-// text): chosen; not in the spec, which has the entry removed or quarantined
+// after the colon ("req_stuck:<name>"; "other" for a name that is not a
+// request's id): chosen; not in the spec, which has the entry removed or quarantined
 // and says nothing of one that can be neither (AGENT-LINUX-CHECKER §3.1,
 // §3.5).
 const CodeReqStuck = "req_stuck"
@@ -45,13 +44,25 @@ const CodeReqStuck = "req_stuck"
 // maxStuckCodes is how many entries the codes name; the rest are not named.
 const maxStuckCodes = 4
 
+// StuckName is how a code and the commands that follow from it name an entry
+// of req/: by the name itself if it is a request's id (32 lowercase
+// hexadecimal digits), else "other". Nothing else is a name the commands can
+// safely carry: a lowercased or trimmed name would name a file that is not
+// there, and a name such as "..." would name the folder above.
+func StuckName(n string) string {
+	if ValidID(n) {
+		return n
+	}
+	return "other"
+}
+
 // StuckCodes are the not-checked codes for the entries of req/ that are
 // still there after the pass's removal and quarantine, in name order and
 // without repeats.
 func StuckCodes(names []string) []string {
 	var codes []string
 	for _, n := range names {
-		c := CodeReqStuck + ":" + admincheck.Name(n)
+		c := CodeReqStuck + ":" + StuckName(n)
 		if !slices.Contains(codes, c) {
 			codes = append(codes, c)
 		}
@@ -90,6 +101,25 @@ func HasOtherRequests(ch Chain, names []string) bool {
 	defer unix.Close(req)
 	for _, n := range listNames(req) {
 		if !slices.Contains(names, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// StuckLeft says whether any of names, the entries EmptyPolicyRequests
+// returned, is still in req/ of the folder named by ch. An entry that can't be
+// looked at, or a req/ that can't be opened, counts as still there: nothing
+// is decided on a guess.
+func StuckLeft(ch Chain, names []string) bool {
+	req, err := ch.Open(ReqName)
+	if err != nil {
+		return true
+	}
+	defer unix.Close(req)
+	for _, n := range names {
+		var st unix.Stat_t
+		if err := unix.Fstatat(req, n, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
 			return true
 		}
 	}
