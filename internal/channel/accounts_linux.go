@@ -296,6 +296,18 @@ func CheckAccounts(n string, cfg ServiceConfig, own uint32) error {
 	return checkHeldGroups(db, n, held)
 }
 
+// CheckAccountsFiles is the accounts check for pairing n against the local
+// databases alone, without the groups of the calling process: install makes
+// it after it has made the accounts, as root, whose own groups are not the
+// service's (AGENT-LINUX-RUNTIME §2, "The accounts kept apart").
+func CheckAccountsFiles(n string, cfg ServiceConfig, own uint32) error {
+	db, err := readAccountDB()
+	if err != nil {
+		return fmt.Errorf("the local account databases can't be read: %w", err)
+	}
+	return checkAccounts(db, n, cfg, own)
+}
+
 // checkHeldGroups is an allow-list: the service process may hold only
 // the gid of the connector's own group (vettid-c-<h>), as its real gid,
 // its effective gid and its supplementary groups. Any other gid refuses,
