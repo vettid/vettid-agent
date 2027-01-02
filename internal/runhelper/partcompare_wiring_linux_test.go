@@ -57,6 +57,18 @@ func TestProdPartPaths(t *testing.T) {
 	if pp.Root != "" || pp.Userdb != ViewUserdb("work") || pp.Clock != nil {
 		t.Errorf("%+v", pp)
 	}
+	// The helper's requests for a pass: the pairing's own folders and the
+	// shared policy-check folder, so the production comparison has a
+	// schedule (without either, it would never ask).
+	if !reflect.DeepEqual(pp.Pairing, checker.ProdChain("work")) || reflect.DeepEqual(pp.Pairing, checker.ProdChain("other")) {
+		t.Errorf("the pairing's folders: %+v", pp.Pairing)
+	}
+	if !reflect.DeepEqual(pp.Policy, checker.ProdPolicyChain()) {
+		t.Errorf("the policy-check folder: %+v", pp.Policy)
+	}
+	if e := newPartEnv("work", 1000, "b", pp); e.sched == nil {
+		t.Error("the production comparison has no schedule of requests")
+	}
 	// The part's group is the named pairing's connector group.
 	oldGID := connectorGID
 	t.Cleanup(func() { connectorGID = oldGID })
