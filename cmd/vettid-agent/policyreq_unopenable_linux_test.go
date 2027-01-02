@@ -314,10 +314,13 @@ func TestStatusNamesAPairingsRefusedRequestFolder(t *testing.T) {
 	tf := "`systemd-tmpfiles --create '" + install.TmpfilesDir + "/" + install.CheckerTmpfiles("alpha") + "'`"
 	chmodT(t, req, 0o772)
 	n := statusPolicyReq("alpha", &out)
-	for _, w := range []string{"Pairing alpha's requests folder /run/vettid-checker/alpha/req is refused at /run/vettid-checker/alpha/req: it is open to its group or to others for writing", "Repair it with " + tf} {
+	for _, w := range []string{"Pairing alpha's requests folder /run/vettid-checker/alpha/req is refused at /run/vettid-checker/alpha/req: it is open to its group or to others for writing, so no request is answered and each pass waits", "Repair it with " + tf} {
 		if !strings.Contains(out.String(), w) {
 			t.Errorf("missing %q in %q", w, out.String())
 		}
+	}
+	if strings.Contains(out.String(), "result stays not checked") {
+		t.Errorf("a pairing's refused folder writes no result: %q", out.String())
 	}
 	if n != 1 {
 		t.Errorf("exit %d", n)

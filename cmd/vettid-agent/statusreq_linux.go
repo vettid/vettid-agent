@@ -156,8 +156,14 @@ func statusReqRefusal(stdout io.Writer, what string, ch checker.Chain, n, unit s
 	if level == "" {
 		level = "/"
 	}
-	fmt.Fprintf(stdout, "%s %s is refused at %s: %s, so the result stays not checked and each pass waits a minute before it ends. %s\n",
-		what, statusReqPath(ch), level, r.Reason(), statusRefusalFix(r.Kind, level, n, unit))
+	// A pairing's pass answers no request from a refused folder, so it writes
+	// no result; the policy check writes its parts not checked.
+	effect := "the result stays not checked"
+	if unit == "" {
+		effect = "no request is answered"
+	}
+	fmt.Fprintf(stdout, "%s %s is refused at %s: %s, so %s and each pass waits a minute before it ends. %s\n",
+		what, statusReqPath(ch), level, r.Reason(), effect, statusRefusalFix(r.Kind, level, n, unit))
 	return 1
 }
 
