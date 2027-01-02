@@ -372,3 +372,19 @@ func TestChainRefusalNamesTheLevelAndTheCause(t *testing.T) {
 		t.Error("a slash at the end")
 	}
 }
+
+// ProbeReq says a req/ that can't be listed is refused, with the folder's own
+// path, and one that lists is not.
+func TestProbeReqListingFailure(t *testing.T) {
+	e := newEnv(t)
+	if r := ProbeReq(e.chain); r != nil {
+		t.Fatalf("a good folder: %+v", r)
+	}
+	old := listNamesFn
+	listNamesFn = func(int) ([]string, error) { return nil, unix.EIO }
+	t.Cleanup(func() { listNamesFn = old })
+	r := ProbeReq(e.chain)
+	if r == nil || r.Kind != RefusedList || r.Path != e.dir("req") || !r.Unopenable() {
+		t.Errorf("%+v", r)
+	}
+}

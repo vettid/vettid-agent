@@ -107,7 +107,7 @@ const (
 // stuck in req/, or found req/ refused (checker.ReqWait).
 func waitStuck(stuck []string, unopenable bool, start time.Time, stderr io.Writer) {
 	checker.ReqWait{
-		Chain: policyChain, Stuck: stuck, Unopenable: unopenable,
+		Chain: func() checker.Chain { return policyChain() }, Stuck: stuck, Unopenable: unopenable,
 		Total: policyStuckWait, Step: policyStuckStep,
 		End: start.Add(policyServiceLimit - policyStuckMargin),
 		Now: policyStuckNow, Sleep: policyStuckSleep,
