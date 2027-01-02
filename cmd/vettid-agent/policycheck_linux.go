@@ -6,9 +6,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/vettid/vettid-agent/internal/checker"
+	"github.com/vettid/vettid-agent/internal/install"
 )
 
 // runPolicyCheck is `vettid-agent policycheck` (the shared policy-check
@@ -32,7 +34,45 @@ func policyCheckWith(args []string, stderr io.Writer, env func() *checker.PassEn
 		fmt.Fprintln(stderr, "Usage: vettid-agent policycheck (started by systemd only)")
 		return 2
 	}
-	checker.EmptyPolicyRequests(checker.ProdPolicyChain(), time.Now())
-	env().Run(context.Background())
+	stuck := checker.EmptyPolicyRequests(policyChain(), time.Now())
+	e := env()
+	if len(stuck) != 0 {
+		// Once for the pass: the entries, the folder and what to do. The part
+		// of each pairing says it too, for the elevated status.
+		fmt.Fprintf(stderr, "policycheck: %d entries of %s can be neither removed nor moved to %s (%s); remove them as root\n",
+			len(stuck), install.PolicyCheckDir+"/req", install.PolicyCheckDir+"/quarantine", strings.Join(checker.StuckCodes(stuck), " "))
+		e.Base = checker.WithStuckCodes(e.Base, checker.StuckCodes(stuck))
+	}
+	e.Run(context.Background())
+	if len(stuck) != 0 {
+		waitStuck(stuck)
+	}
 	return 0
+}
+
+// policyChain is the policy-check folder as the pass walks it; tests replace
+// it.
+var policyChain = checker.ProdPolicyChain
+
+// The pass that could not empty req/ waits before it ends (chosen; not in the
+// spec). The path unit starts the pass again the moment it ends while req/ is
+// not empty, and a pass lasts seconds, so its trigger limit (AGENT-LINUX-
+// CHECKER §3.5) is never reached and a limit hit would stop every check: the
+// wait keeps the starts to one in policyStuckWait, a minute, the rate the
+// helpers ask at. It is made in steps of policyStuckStep and ends early when a
+// request comes that is not one of the stuck entries, so that the next pass,
+// which is started at once, serves it. Tests replace the sleep.
+var (
+	policyStuckWait  = 60 * time.Second
+	policyStuckStep  = time.Second
+	policyStuckSleep = time.Sleep
+)
+
+func waitStuck(stuck []string) {
+	for waited := time.Duration(0); waited < policyStuckWait; waited += policyStuckStep {
+		policyStuckSleep(policyStuckStep)
+		if checker.HasOtherRequests(policyChain(), stuck) {
+			return
+		}
+	}
 }

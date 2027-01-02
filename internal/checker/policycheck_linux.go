@@ -79,6 +79,23 @@ func WithStuckCodes(base func(p *Pairing) func(context.Context) AdminPolicy, cod
 	}
 }
 
+// HasOtherRequests says whether req/ of the folder named by ch holds an entry
+// that is not among names (the stuck ones EmptyPolicyRequests returned): a
+// request that came after, which the next pass is to serve.
+func HasOtherRequests(ch Chain, names []string) bool {
+	req, err := ch.Open(ReqName)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(req)
+	for _, n := range listNames(req) {
+		if !slices.Contains(names, n) {
+			return true
+		}
+	}
+	return false
+}
+
 // EmptyPolicyRequests empties req/ of the policy-check folder named by ch:
 // each entry is removed or, if it can't be, quarantined (§3.1), a valid
 // request too, since no result is waited for; then tmp/ is cleaned of entries
