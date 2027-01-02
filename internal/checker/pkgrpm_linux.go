@@ -363,8 +363,10 @@ type rpmFingerprint struct {
 // rpmdb.sqlite in place at its end and leaves the write-ahead log empty, which
 // counts as absent. That needs two writes in one tick with this look between
 // them. A transaction that overlaps the read is seen by the lock, probed after
-// the read, and what is left can only mix two states of one installed package
-// (AGENT-LINUX-RUNTIME §11.4, "How the package records are read").
+// the read. What is left is harmless: a package's records are one header,
+// asked for by its full name and checked against it, and the file is hashed
+// against them, so at worst a second package that also claims the path is
+// missed (AGENT-LINUX-RUNTIME §11.4, "How the package records are read").
 func (r *Rpm) fingerprint(dfd int) ([]rpmFingerprint, error) {
 	var out []rpmFingerprint
 	any := false
