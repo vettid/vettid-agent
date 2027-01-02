@@ -159,7 +159,7 @@ func TestPairShortCodeSavedBeforeInit(t *testing.T) {
 	e := newEnv(t)
 	code := e.shortCode("")
 	var seen atomic.Value
-	e.v.OnInit = func() { seen.Store(stateFileExists(e.dir)) }
+	e.v.SetOnInit(func() { seen.Store(stateFileExists(e.dir)) })
 	if err := e.pair(context.Background(), code, shortOpts(e, "example.com")); err != nil {
 		t.Fatalf("Pair: %v", err)
 	}

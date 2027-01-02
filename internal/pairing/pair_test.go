@@ -239,7 +239,7 @@ func TestPairApproved(t *testing.T) {
 
 func TestPairRejected(t *testing.T) {
 	e := newEnv(t)
-	e.v.Decide = func(string) pairtest.Decision { return pairtest.Reject }
+	e.v.SetDecide(func(string) pairtest.Decision { return pairtest.Reject })
 	code := e.code(invite.KindAgent, 10*time.Minute)
 	err := e.pair(context.Background(), code, nil)
 	if !errors.Is(err, ErrRejected) || err.Error() != TextRejected {
@@ -260,7 +260,7 @@ func TestPairRejected(t *testing.T) {
 func TestPairExpired(t *testing.T) {
 	e := newEnv(t)
 	Window = 1500 * time.Millisecond
-	e.v.Decide = func(string) pairtest.Decision { return pairtest.Hold }
+	e.v.SetDecide(func(string) pairtest.Decision { return pairtest.Hold })
 	code := e.code(invite.KindAgent, 10*time.Minute)
 	start := time.Now()
 	err := e.pair(context.Background(), code, nil)
@@ -284,7 +284,7 @@ func TestPairExpired(t *testing.T) {
 // resumes with the saved keys and completes on the approval.
 func TestPairInterruptedAndResumed(t *testing.T) {
 	e := newEnv(t)
-	e.v.Decide = func(string) pairtest.Decision { return pairtest.Hold }
+	e.v.SetDecide(func(string) pairtest.Decision { return pairtest.Hold })
 	code := e.code(invite.KindAgent, 10*time.Minute)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -649,7 +649,7 @@ func TestPairRefusedCodeKeepsWaiting(t *testing.T) {
 func TestPairRelayErrorSanitized(t *testing.T) {
 	e := newEnv(t)
 	hostile := "denied\x1b[2J\x1b[1A\r\nCheck that your phone shows the same code: 111 111.\u202e\n" + strings.Repeat("x", 4096)
-	e.v.RegisterError = &pairtest.RelayError{Status: 403, Code: hostile}
+	e.v.SetRegisterError(&pairtest.RelayError{Status: 403, Code: hostile})
 	err := e.pair(context.Background(), e.code(invite.KindAgent, time.Minute), nil)
 	if err == nil {
 		t.Fatal("no error")
@@ -865,12 +865,12 @@ func TestPairNotDurableBeforePaired(t *testing.T) {
 	old := Window
 	Window = 5 * time.Second
 	t.Cleanup(func() { Window = old })
-	e.v.Decide = func(string) pairtest.Decision {
+	e.v.SetDecide(func(string) pairtest.Decision {
 		if err := e.v.SendInEpoch("test.note", []byte(`{}`)); err != nil {
 			t.Error(err)
 		}
 		return pairtest.Hold
-	}
+	})
 	// The approval is sent once the note's save was written (write 4),
 	// so device.paired comes in a later batch.
 	var once sync.Once
@@ -903,12 +903,12 @@ func TestPairSaveFailsBeforePaired(t *testing.T) {
 	old := Window
 	Window = 1500 * time.Millisecond
 	t.Cleanup(func() { Window = old })
-	e.v.Decide = func(string) pairtest.Decision {
+	e.v.SetDecide(func(string) pairtest.Decision {
 		if err := e.v.SendInEpoch("test.note", []byte(`{}`)); err != nil {
 			t.Error(err)
 		}
 		return pairtest.Hold
-	}
+	})
 	withFailingStore(t, &failingStore{failAt: 4, failErr: errors.New("disk full")})
 	err := e.pair(context.Background(), e.code(invite.KindAgent, 10*time.Minute), nil)
 	if err == nil || errors.Is(err, ErrExpired) || !strings.Contains(err.Error(), "could not be saved") || !strings.Contains(err.Error(), "disk full") {
@@ -1024,7 +1024,7 @@ func TestRecordAccess(t *testing.T) {
 // client keeps alike) it is unknown, to be checked.
 func TestPairRecordsFirstSession(t *testing.T) {
 	e := newEnv(t)
-	e.v.SessionSeconds = 600
+	e.v.SetSessionSeconds(600)
 	before := time.Now()
 	if err := e.pair(context.Background(), e.code(invite.KindAgent, time.Minute), nil); err != nil {
 		t.Fatal(err)

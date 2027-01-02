@@ -76,13 +76,13 @@ func TestHeldCallAnsweredByTheFirstCopy(t *testing.T) {
 	for _, newer := range []bool{true, false} {
 		t.Run(fmt.Sprintf("newer token %v", newer), func(t *testing.T) {
 			e := newPaired(t)
-			e.v.OnRequest = func(id, typ string, _ []byte) {
+			e.v.SetOnRequest(func(id, typ string, _ []byte) {
 				if typ == "test.req" {
 					if _, err := e.v.SendResponse(id, typ, []byte(`{"ok":1}`), ""); err != nil {
 						t.Error(err)
 					}
 				}
-			}
+			})
 			o := e.open(nil)
 			stop := o.run()
 			defer stop()
@@ -141,13 +141,13 @@ func TestFailedSendTakesTheVaultsAnswer(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, vault answers %v", tc.name, answers), func(t *testing.T) {
 				e := newPaired(t)
 				if answers {
-					e.v.OnRequest = func(id, typ string, _ []byte) {
+					e.v.SetOnRequest(func(id, typ string, _ []byte) {
 						if typ == "test.req" {
 							if _, err := e.v.SendResponse(id, typ, []byte(`{"ok":1}`), ""); err != nil {
 								t.Error(err)
 							}
 						}
-					}
+					})
 				}
 				o := e.open(nil)
 				stop := o.run()
@@ -191,7 +191,7 @@ func TestFailedSendTakesTheVaultsAnswer(t *testing.T) {
 // answerAfter makes e's vault answer each test.req after d (0: at once),
 // with approval.waiting first if approval is set.
 func answerAfter(t *testing.T, e *env, d time.Duration, approval bool) {
-	e.v.OnRequest = func(id, typ string, _ []byte) {
+	e.v.SetOnRequest(func(id, typ string, _ []byte) {
 		if typ != "test.req" {
 			return
 		}
@@ -207,7 +207,7 @@ func answerAfter(t *testing.T, e *env, d time.Duration, approval bool) {
 				t.Error(err)
 			}
 		}()
-	}
+	})
 }
 
 // TestHeldCallWaitsForTheVault: a deposit taken with its answer lost and
@@ -258,13 +258,13 @@ func TestHeldCallWaitsForTheVault(t *testing.T) {
 				answerAfter(t, e, 300*time.Millisecond, false)
 			case "clean Poll, then collects fail", "long back-off":
 				// Answered when collects work again, below.
-				e.v.OnRequest = func(id, typ string, _ []byte) {
+				e.v.SetOnRequest(func(id, typ string, _ []byte) {
 					if typ == "test.req" {
 						mu.Lock()
 						reqID = id
 						mu.Unlock()
 					}
-				}
+				})
 			default:
 				answerAfter(t, e, 0, false)
 			}
@@ -344,8 +344,9 @@ func TestHeldCallWaitsForTheVault(t *testing.T) {
 
 // TestHeldCallEndsBeforeALongWait: a call held after a failed deposit
 // ends with its error at once, not after the wait, when a wait longer
-// than failedHold lies ahead: a relay's retry_after on collects, or a
-// pause after a failed save.
+// than callHold lies ahead: a relay's retry_after on collects, or a
+// pause after a failed save (longer than callHold here only, since the
+// tests shorten callHold; in use a save pause never is).
 func TestHeldCallEndsBeforeALongWait(t *testing.T) {
 	shortFailedHold(t, 500*time.Millisecond)
 	for _, tc := range []string{"collect retry_after", "save pause"} {
@@ -452,7 +453,7 @@ func TestHeldCallAnsweredAfterItsOnceMore(t *testing.T) {
 	e := newPaired(t)
 	var mu sync.Mutex
 	var ids []string
-	e.v.OnRequest = func(id, typ string, _ []byte) {
+	e.v.SetOnRequest(func(id, typ string, _ []byte) {
 		if typ != "test.req" {
 			return
 		}
@@ -467,7 +468,7 @@ func TestHeldCallAnsweredAfterItsOnceMore(t *testing.T) {
 				}
 			}
 		}
-	}
+	})
 	o := e.open(nil)
 	stop := o.run()
 	defer stop()
@@ -646,7 +647,7 @@ func TestStartedRefusedTwoWaits(t *testing.T) {
 	deviceRefused = func(*client.Device) error { return fmt.Errorf("%w: test", client.ErrRefused) }
 	t.Cleanup(func() { deviceRefused = old })
 	e := newPaired(t)
-	e.v.CollectError = &pairtest.RelayError{Status: 503, Code: "unavailable", RetryAfter: 1000}
+	e.v.SetCollectError(&pairtest.RelayError{Status: 503, Code: "unavailable", RetryAfter: 1000})
 	o := e.open(nil)
 	start := time.Now()
 	if err := o.runUntilEnd(t); !errors.Is(err, ErrRefused) {
@@ -679,7 +680,7 @@ func TestClearedRefusalBeforeTheWait(t *testing.T) {
 	}
 	t.Cleanup(func() { deviceRefused = old })
 	e := newPaired(t)
-	e.v.CollectError = &pairtest.RelayError{Status: 503, Code: "unavailable"}
+	e.v.SetCollectError(&pairtest.RelayError{Status: 503, Code: "unavailable"})
 	var collected atomic.Int64 // when the first collect was made (ns)
 	e.rt = func(base http.RoundTripper) http.RoundTripper {
 		return rtFunc(func(r *http.Request) (*http.Response, error) {
@@ -795,7 +796,10 @@ func TestRoundHeldCallEndsBeforeTheRelaysWait(t *testing.T) {
 	o := e.open(nil)
 	stop := o.run()
 	defer stop()
-	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	// test.req is the deposit the revoked token refuses first; otherwise
+	// the hook's 429 could come before it, and it would meet the relay's
+	// wait instead of the open round.
+	startDeposits(t, e)
 	var once sync.Once
 	e.v.SetOnRevoked(func() {
 		once.Do(func() {

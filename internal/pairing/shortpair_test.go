@@ -123,7 +123,7 @@ func TestPairShortCodeRefused(t *testing.T) {
 func TestPairShortCodeAfterRedeem(t *testing.T) {
 	e := newEnv(t)
 	code := e.shortCode("")
-	e.v.InitError = &pairtest.RelayError{Status: 400, Code: "bad_request"}
+	e.v.SetInitError(&pairtest.RelayError{Status: 400, Code: "bad_request"})
 	err := e.pair(context.Background(), code, shortOpts(e, "example.com"))
 	if !errors.Is(err, ErrCodeDidntWork) {
 		t.Fatalf("Pair: %v", err)
@@ -155,7 +155,7 @@ func TestPairShortCodeInterrupted(t *testing.T) {
 			}
 		}
 		if during {
-			e.v.OnRedeem = cancel
+			e.v.SetOnRedeem(cancel)
 		}
 		err := e.pair(ctx, code, adjust)
 		cancel()
