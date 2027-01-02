@@ -737,7 +737,7 @@ func TestMakeStopsWhenTheToolsAreMissing(t *testing.T) {
 	m.fail["CheckTools"] = errors.New("useradd is not on this computer")
 	_, err := MakeLinux(goodPlan(), m)
 	var me *MakeError
-	if !errors.As(err, &me) || me.Step != "find the programs that make accounts" || len(m.calls) != 2 {
+	if !errors.As(err, &me) || me.Step != "find the programs that make accounts" || !slices.Equal(m.calls, []string{"LockInstall", "CheckTools", "UnlockInstall"}) {
 		t.Errorf("%v %v", err, m.calls)
 	}
 }
