@@ -225,11 +225,17 @@ func (s *SubgidScanner) VerdictWith(ctx context.Context, sub, nss string, gs Gro
 var subgidClock = Boottime
 
 // bootNow is a clock for FileSum and FileSumRead, whose deadline is made from
-// its first reading. A clock that can't be read at the start gives an error,
-// so the read is not made and the answer is "not checked"; a clock that fails
-// during the read gives the start plus an hour, which ends the bound.
-func bootNow() (func() int64, error) {
-	start, err := subgidClock()
+// its first reading, on the subgid clock (see readClock).
+func bootNow() (func() int64, error) { return readClock(subgidClock) }
+
+// readClock is a clock for one bounded read (FileSum, FileSumRead or Digest),
+// whose deadline is made from its first reading. A clock that can't be read at
+// the start gives an error, so the read is not made and the answer is "not
+// checked"; a clock that fails during the read gives the start plus an hour,
+// which ends the bound. Each read takes its own, so a failure of one read's
+// clock does not set the deadline of another.
+func readClock(clock func() (int64, error)) (func() int64, error) {
+	start, err := clock()
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +245,7 @@ func bootNow() (func() int64, error) {
 			first = false
 			return start
 		}
-		if t, err := subgidClock(); err == nil {
+		if t, err := clock(); err == nil {
 			return t
 		}
 		return start + int64(time.Hour) // past the deadline: the bound is over
