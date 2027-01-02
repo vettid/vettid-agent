@@ -26,6 +26,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -160,7 +161,8 @@ type Options struct {
 	// it. Without it the member loaded from Record is kept as it was.
 	Grants Part
 
-	// HTTP, Now and PollWait go to the client (nil and zero: its
+	// HTTP, Now and PollWait go to the client (HTTP nil: a client
+	// limited to httpTimeout; Now and PollWait nil and zero: the client's
 	// defaults; PollWait bounds how long a Request waits before it is
 	// sent).
 	HTTP     *http.Client
@@ -238,6 +240,35 @@ type call struct {
 	// and it goes once more after the next Poll (sendCall). ended: its
 	// caller was answered; nothing more is sent to it or for it.
 	retried, ended bool
+	// failed (under mu: the caller reads it when it stops waiting): its
+	// deposit failed after an attempt that may have been taken, with this
+	// error. The call waits in pending for the vault's answer to that
+	// copy until a Poll goes through once failedHold has passed (endHeld).
+	// Run's goroutine only: failedAt, when it failed.
+	failed   error
+	failedAt time.Time
+}
+
+// setFailed sets or clears cl.failed.
+func (cl *call) setFailed(err error) {
+	cl.mu.Lock()
+	cl.failed = err
+	cl.mu.Unlock()
+}
+
+// failedNow is cl.failed as of now: a relay's wait counts from its
+// absolute end (RelayWait.Until), so Wait is what is left of it.
+func (cl *call) failedNow(now time.Time) error {
+	cl.mu.Lock()
+	err := cl.failed
+	cl.mu.Unlock()
+	var rw *RelayWait
+	if errors.As(err, &rw) {
+		w := *rw
+		w.Wait = max(w.Until.Sub(now), 0)
+		return &w
+	}
+	return err
 }
 
 // startSend and endSend bracket a deposit of cl.
@@ -408,6 +439,10 @@ type Conn struct {
 	// retry: calls whose send met an open round (§8.6), sent once more
 	// after the next Poll (they join held then).
 	retry []*call
+	// unanswered: calls whose failed deposit may have been taken, waiting
+	// for the vault's answer (call.failed); they wait in pending too,
+	// which Run's end ends.
+	unanswered []*call
 	// saveFails counts consecutive failed saves (an episode); retry is
 	// the pause after the next failure.
 	saveFails     int
@@ -481,10 +516,18 @@ func New(o Options) (*Conn, error) {
 	return c, nil
 }
 
-// tallied is hc (nil: the vault client's default) with its transport
+// httpTimeout is the connector's limit on one exchange with the relay
+// (one attempt of a deposit or a collect), when Options.HTTP doesn't set
+// the client: room for the longest long poll the relay allows (25 s,
+// RELAY-PROTOCOL §6.3; the connector asks for PollWait, 2 s by default)
+// and a slow link.
+// Without a limit, one hung connection would hold Run for good.
+const httpTimeout = 60 * time.Second
+
+// tallied is hc (nil: a client with httpTimeout) with its transport
 // wrapped in tallyTransport.
 func tallied(hc *http.Client) *http.Client {
-	c := &http.Client{Timeout: 60 * time.Second} // the vault client's default
+	c := &http.Client{Timeout: httpTimeout}
 	if hc != nil {
 		cp := *hc
 		c = &cp
@@ -697,6 +740,12 @@ var (
 	// refusedPoll bounds the Poll after a send was refused, which saves
 	// the refusal before Run stops.
 	refusedPoll = 2 * time.Second
+	// failedHold is how long a call whose failed deposit may have been
+	// taken waits at least for the vault's answer to that copy (endHeld).
+	// A few Polls at the client's 2 s PollWait, a slow collect and the
+	// vault's own handling fit in it; it stays short next to a request's
+	// own wait, so that the agent isn't kept long when the copy was lost.
+	failedHold = 10 * time.Second
 	// collectLogEvery: while collects keep failing, a reminder is logged
 	// at most this often.
 	collectLogEvery = time.Minute
@@ -818,6 +867,10 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			c.setRefused(false)
 			startedRefused = false
 		}
+		// After the Poll's answers and the reasons to stop above, so that a
+		// held call ends with ErrRefusedAfterSend or ErrStopped when that
+		// is why.
+		c.endHeld(perr == nil && c.persistErr == nil, false)
 		drainOver := drainCut
 		switch {
 		case c.persistErr != nil:
@@ -832,6 +885,12 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 			d := backoff(retryBase, retryMax, c.saveFails)
 			if rerr != nil && startedRefused {
 				d = min(d, max(drainLeft(), 0))
+			}
+			if d > callHold {
+				// Longer than a relay's wait the connector still waits out
+				// with a request held; the client's own back-off stays
+				// shorter.
+				c.endHeld(false, true)
 			}
 			pause(ctx, d)
 		case perr != nil && !drainCut:
@@ -848,6 +907,10 @@ func (c *Conn) Run(ctx context.Context) (err error) {
 				if drainOver = drainEnds(d, drainLeft()); drainOver {
 					break
 				}
+			}
+			if d > callHold {
+				// As before a pause.
+				c.endHeld(false, true)
 			}
 			c.waitCollect(ctx, d, perr)
 		}
@@ -1168,11 +1231,18 @@ func (c *Conn) takeCalls(ctx context.Context) {
 		c.noteRound()
 	}
 	for {
+		// While a call held after a failed deposit waits for a Poll, one
+		// call of the queue goes per turn, so that sends don't put the
+		// Poll off.
+		held := len(c.unanswered) > 0
 		select {
 		case cl := <-c.calls:
 			c.sendCall(ctx, cl)
 			c.noteRound()
 		default:
+			return
+		}
+		if held || len(c.unanswered) > 0 {
 			return
 		}
 	}
@@ -1249,21 +1319,82 @@ func (c *Conn) sendCall(ctx context.Context, cl *call) {
 	}
 	if err != nil {
 		c.sendFailed(ctx, err)
+		var ferr error
 		switch w := relayRetryAfter(err); {
 		case c.refused:
 			cl.fail(ErrRefused)
+			return
 		case w > 0:
-			cl.fail(&RelayWait{Type: cl.typ, Until: c.o.Now().Add(w), Wait: w, Code: errCode(err)})
+			ferr = &RelayWait{Type: cl.typ, Until: c.o.Now().Add(w), Wait: w, Code: errCode(err)}
 		case cl.vaultMayHave():
-			cl.end(result{err: fmt.Errorf("could not send %s to the vault: %s: %w", cl.typ, errCode(err), ErrUnanswered)})
+			ferr = fmt.Errorf("could not send %s to the vault: %s: %w", cl.typ, errCode(err), ErrUnanswered)
 		default:
-			cl.end(result{err: fmt.Errorf("could not send %s to the vault: %s", cl.typ, errCode(err))})
+			ferr = fmt.Errorf("could not send %s to the vault: %s", cl.typ, errCode(err))
 		}
+		if !cl.vaultMayHave() {
+			cl.fail(ferr)
+			return
+		}
+		// An earlier attempt may have been taken, its answer lost: the
+		// vault's answer to that copy may come soon. The call waits for it
+		// under its inner id, so that the request isn't made again under a
+		// new one (a second use, perhaps a second approval), and ends with
+		// this error only if none came (endHeld).
+		cl.setFailed(ferr)
+		cl.failedAt = time.Now()
+		c.addPending(cl)
+		c.unanswered = append(c.unanswered, cl)
 		return
 	}
 	c.noteRelay(nil)
 	c.log.Info("sent", "type", cl.typ, "id", id)
 	c.addPending(cl)
+}
+
+// endHeld ends the calls whose failed deposit may have been taken and
+// that no answer ended: after a Poll that went through without an error
+// (clean) once failedHold has passed since the failure, or at once (now:
+// a wait longer than callHold lies ahead, or the caller left). A failed
+// Poll never ends them by time: the answer may come in the next one. They
+// end marked, and a relay's wait in their error counts from its end.
+func (c *Conn) endHeld(clean, now bool) {
+	keep := c.unanswered[:0]
+	for _, cl := range c.unanswered {
+		if cl.ended {
+			continue
+		}
+		if now || cl.ctx.Err() != nil || (clean && time.Since(cl.failedAt) >= failedHold) {
+			cl.fail(cl.failedNow(c.o.Now()))
+			if c.pending[cl.id] == cl {
+				delete(c.pending, cl.id)
+			}
+			continue
+		}
+		keep = append(keep, cl)
+	}
+	clear(c.unanswered[len(keep):])
+	c.unanswered = keep
+}
+
+// approvalWaiting takes an approval.waiting event: one for the inner id
+// of a call held after a failed deposit proves that the vault has it, so
+// the call waits on as one sent (VAULT-MESSAGING §6.8).
+func (c *Conn) approvalWaiting(body []byte) {
+	var b struct {
+		RequestID string `json:"request_id"`
+	}
+	if json.Unmarshal(body, &b) != nil || b.RequestID == "" {
+		return
+	}
+	for i, cl := range c.unanswered {
+		if cl.id == b.RequestID && !cl.ended {
+			// Its failed error stays for a caller that stops waiting: a
+			// relay's wait in it still holds for any copy after.
+			c.unanswered = slices.Delete(c.unanswered, i, i+1)
+			c.log.Info("a failed send is waiting for approval: the vault has it", "type", cl.typ)
+			return
+		}
+	}
 }
 
 // addPending makes cl wait for the response to its inner id; a call
@@ -1307,6 +1438,9 @@ func (c *Conn) dispatch() {
 		c.log.Info("event", "type", in.Type, "id", in.ID)
 		if in.Type == "device.unlinked" {
 			continue // acted on in persist
+		}
+		if in.Type == "approval.waiting" {
+			c.approvalWaiting(in.Body)
 		}
 		if c.o.OnEvent != nil {
 			c.o.OnEvent(Event{ID: in.ID, Type: in.Type, Body: in.Body})
@@ -1383,12 +1517,14 @@ func (c *Conn) RequestWithID(ctx context.Context, id, typ string, body json.RawM
 }
 
 // NewID returns a fresh inner id (a ULID) for RequestWithID.
-func (c *Conn) NewID() (string, error) {
-	now := time.Now
-	if c.o.Now != nil { // nil only in a Conn not made by New
-		now = c.o.Now
+func (c *Conn) NewID() (string, error) { return envelope.NewULID(c.now()) }
+
+// now is Options.Now, or time.Now in a Conn not made by New.
+func (c *Conn) now() time.Time {
+	if c.o.Now == nil {
+		return time.Now()
 	}
-	return envelope.NewULID(now())
+	return c.o.Now()
 }
 
 func (c *Conn) request(ctx context.Context, id, typ string, body json.RawMessage) (*Response, error) {
@@ -1429,7 +1565,15 @@ func (c *Conn) request(ctx context.Context, id, typ string, body json.RawMessage
 	case <-ctx.Done():
 		cl.giveUp()
 		cl.waitSend()
-		return nil, cl.marked(ctx.Err())
+		err := ctx.Err()
+		var rw *RelayWait
+		if f := cl.failedNow(c.now()); errors.As(f, &rw) {
+			// Held after a failed deposit the relay asked to wait for: the
+			// wait goes with the caller's error, so that no copy goes out
+			// before it ends.
+			err = fmt.Errorf("%w (%w)", err, rw)
+		}
+		return nil, cl.marked(err)
 	case <-c.stopped:
 		select {
 		case r := <-cl.done:

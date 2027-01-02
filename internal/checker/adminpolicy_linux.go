@@ -129,6 +129,16 @@ func PolicyBaseWith(in Inputs, subgid, nsswitch string, src polkitscan.Source) f
 	return PolicyBaseScan(in, subgid, nsswitch, src, nil)
 }
 
+// fileSumOn is FileSum with a clock of its own on clock; a clock that can't
+// be read at the start is an unread file (the caller's own code).
+func fileSumOn(clock func() (int64, error), p string) (string, error) {
+	now, err := readClock(clock)
+	if err != nil {
+		return "", errUnread
+	}
+	return FileSum(p, now, int64(time.Second))
+}
+
 // PolicyBaseScan is PolicyBaseWith with the subgid scan (§11.4): the
 // scan runs once, on the first call, after the two digests are read, and the
 // answer is the part's "subgid_scan" with those digests (the scanner keeps it,
@@ -145,18 +155,16 @@ func PolicyBaseScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, s
 		}
 		p := AdminPolicy{AdminPart: AdminPart{Result: ResultNotChecked},
 			Rules: UndecidedRules(RulesReasonNoDigest), Scan: UndecidedScan(ScanReasonUnset)}
-		start, err := policyClock()
+		// Each read has a clock of its own, whose deadline is made from a
+		// reading taken for that read: a clock that fails after the start
+		// ends that read's bound and no other's. A clock that can't be read
+		// at the start of the digest is the part's "no clock".
+		dnow, err := readClock(policyClock)
 		if err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoClock)
 			return p
 		}
-		now := func() int64 {
-			if t, err := policyClock(); err == nil {
-				return t
-			}
-			return start + int64(time.Hour) // a clock that failed ends the bound
-		}
-		d, m, err := Digest(in, now, int64(time.Second))
+		d, m, err := Digest(in, dnow, int64(time.Second))
 		var slow *SlowError
 		var unread *UnreadableError
 		switch {
@@ -169,7 +177,7 @@ func PolicyBaseScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, s
 		default:
 			p.D, p.M = d, m
 			var reach polkitscan.ReachResult
-			p.Rules, reach = scanRulesAround(ctx, in, src, d, m, now)
+			p.Rules, reach = scanRulesAround(ctx, in, src, d, m, policyClock)
 			// A rules file that can reach the process (§11.4, "Rules that
 			// reach the process"): its code, with the first file and line as
 			// the detail. It is made only from a scan that was completed and
@@ -183,10 +191,10 @@ func PolicyBaseScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, s
 		if ctx.Err() != nil { // the deadline or a cancel: nothing after it is read
 			return NotCheckedPolicy(CodePolicyDeadline)
 		}
-		if p.Subgid, err = FileSum(subgid, now, int64(time.Second)); err != nil {
+		if p.Subgid, err = fileSumOn(policyClock, subgid); err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoSubgid)
 		}
-		if p.Nsswitch, err = FileSum(nsswitch, now, int64(time.Second)); err != nil {
+		if p.Nsswitch, err = fileSumOn(policyClock, nsswitch); err != nil {
 			p.NotChecked = append(p.NotChecked, CodeNoNsswitch)
 		}
 		// The digest of what decides in the group sources (§11.4, "Group
@@ -228,7 +236,7 @@ func PolicyBaseScan(in Inputs, subgid, nsswitch string, src polkitscan.Source, s
 // ctx is checked before each folder and each file the scan reads (the source
 // is wrapped, as ScanRules takes no context), so a canceled ctx stops the
 // scan at the next one and the verdict is undecided.
-func scanRulesAround(ctx context.Context, in Inputs, src polkitscan.Source, d, m string, now func() int64) (AdminRules, polkitscan.ReachResult) {
+func scanRulesAround(ctx context.Context, in Inputs, src polkitscan.Source, d, m string, clock func() (int64, error)) (AdminRules, polkitscan.ReachResult) {
 	dirs := in.RulesDirs()
 	if !standardRulesDirs(dirs) {
 		return UndecidedRules(RulesReasonUnset), polkitscan.ReachResult{} // the folders are not the four: nothing was read
@@ -239,6 +247,14 @@ func scanRulesAround(ctx context.Context, in Inputs, src polkitscan.Source, d, m
 	}
 	// D and M both held still: a file written and put back while it was
 	// scanned has the same D but not the same M.
+	// The second reading has a clock of its own: the first reading's may
+	// have failed since, and a failed clock ends a reading's bound. A clock
+	// that can't be read is an answer that did not hold still (chosen; not
+	// in the spec).
+	now, err := readClock(clock)
+	if err != nil {
+		return UndecidedRules(RulesReasonChanged), polkitscan.ReachResult{}
+	}
 	again, mAgain, err := Digest(in, now, int64(time.Second))
 	if err != nil || again != d || mAgain != m {
 		return UndecidedRules(RulesReasonChanged), polkitscan.ReachResult{}

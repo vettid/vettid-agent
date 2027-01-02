@@ -57,6 +57,11 @@ const (
 //   - an item.get whose first copy goes unanswered (a locked vault): it
 //     is sent again under the same inner id, and that copy's answer is
 //     returned;
+//   - a referred item.get whose first deposit the relay takes with its
+//     answer lost, the next attempts refused (503): the connection holds
+//     the call, approval.waiting shows the vault has it, and the one
+//     approval's answer is returned; the vault got one copy, so one
+//     approval was asked;
 //   - the state file, decrypted, never holds the item's value.
 func TestOverVault(t *testing.T) {
 	v, err := pairtest.New()
@@ -225,6 +230,45 @@ func TestOverVault(t *testing.T) {
 		t.Fatalf("Status: %+v, %v", res, err)
 	}
 	res.Result.Wipe()
+
+	// Referred, its first deposit taken with the answer lost and the
+	// relay client's next attempts refused: one copy, one approval.
+	before := len(agentReqs())
+	mu.Lock()
+	mode = "refer"
+	mu.Unlock()
+	refusedBefore := v.DepositsRefused()
+	v.SetLoseAnswers(1, "agent.request", func() {
+		v.SetDepositError(&pairtest.RelayError{Status: 503, Code: "unavailable"})
+		go func() {
+			for v.DepositsRefused() < refusedBefore+2 {
+				time.Sleep(5 * time.Millisecond)
+			}
+			v.SetDepositError(nil)
+		}()
+	})
+	out, err = reqc.Get(context.Background(), item, nil)
+	if err != nil || !out.Pending || !out.Waiting {
+		t.Fatalf("Get after a lost answer: %+v, %v", out, err)
+	}
+	time.Sleep(3200 * time.Millisecond) // past Attempt: still one copy
+	if ids := agentReqs()[before:]; len(ids) != 1 || ids[0] != out.RequestID {
+		t.Fatalf("copies after a lost answer: %v", ids)
+	}
+	if _, err := v.SendResponse(out.RequestID, "agent.request", itemBody, ""); err != nil {
+		t.Fatal(err)
+	}
+	wait("the result after a lost answer", func() bool {
+		res, err = reqc.Status(context.Background(), out.RequestID)
+		return err != nil || !res.Pending
+	})
+	if err != nil || res.Result == nil {
+		t.Fatalf("Status after a lost answer: %+v, %v", res, err)
+	}
+	res.Result.Wipe()
+	if n := len(agentReqs()) - before; n != 1 {
+		t.Fatalf("the vault got %d copies (approvals asked), want 1", n)
+	}
 
 	// A batch after the answers, so that their batch's save is behind
 	// us; then stop and read the state file back.

@@ -368,7 +368,13 @@ func TestPassFinishedResultIsWrittenAfterTheDeadline(t *testing.T) {
 	// the results are worked out well inside the pass's time; the hook then
 	// waits for the deadline itself, whatever the speed of the computer
 	p.env.BeforeWrites = func(ctx context.Context) { <-ctx.Done() }
+	// the late end never comes: both writes are made under it, however slow
+	// the disk is
+	le := p.ownLateEnd()
 	sum := p.run()
+	if len(le.ends()) == 0 {
+		t.Error("no write was made under the late end")
+	}
 	for _, n := range []string{"alpha", "bravo"} {
 		got, ok := p.admin(n)
 		if !ok || got.Result != ResultClear {
