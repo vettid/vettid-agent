@@ -391,3 +391,43 @@ func TestReadAccountDBRefusesWhatIsNotARegularFile(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckAccountsFilesIgnoresTheCallersGroups(t *testing.T) {
+	n := "work"
+	b := newDB(n)
+	dir := t.TempDir()
+	pw, gr := dir+"/passwd", dir+"/group"
+	if err := os.WriteFile(pw, []byte(strings.Join(b.passwd, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gr, []byte(strings.Join(b.group, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldP, oldG, oldH := passwdPath, groupPath, heldGroups
+	defer func() { passwdPath, groupPath, heldGroups = oldP, oldG, oldH }()
+	passwdPath, groupPath = pw, gr
+	// The caller (root, at install) holds group 0: the service's check of
+	// held groups would refuse, this one does not look at them.
+	heldGroups = func() ([]uint32, error) { return []uint32{0}, nil }
+	if err := CheckAccountsFiles(n, goodCfg(), 990); err != nil {
+		t.Errorf("good databases: %v", err)
+	}
+	if got := reasonOf(CheckAccounts(n, goodCfg(), 990)); got != ReasonServiceGroups {
+		t.Errorf("the service's own check: %q", got)
+	}
+	// It still judges the databases: the member in the connector's group.
+	b.replace(&b.group, ConnectorUser(n)+":", ConnectorUser(n)+":x:990:alice")
+	if err := os.WriteFile(gr, []byte(strings.Join(b.group, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := reasonOf(CheckAccountsFiles(n, goodCfg(), 990)); got != ReasonMemberInConnector {
+		t.Errorf("a member in the connector's group: %q", got)
+	}
+	// Databases that can't be read are an error of another kind than a
+	// refusal of the accounts.
+	passwdPath = dir + "/missing"
+	var ae *AccountsError
+	if err := CheckAccountsFiles(n, goodCfg(), 990); err == nil || errors.As(err, &ae) {
+		t.Errorf("unreadable databases: %v", err)
+	}
+}

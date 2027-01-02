@@ -40,6 +40,11 @@ type fakeSys struct {
 	noswap    bool
 	noswapErr error
 	ran       []string
+	// CheckRunPaths: the error, the links resolved (path to real path), and
+	// the calls.
+	runPathErr  error
+	runPathReal map[string]string
+	runPathCall [][]string
 }
 
 const goodPasswd = "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n"
@@ -115,6 +120,20 @@ func (f *fakeSys) Output(prog string, args ...string) (string, int, error) {
 func (f *fakeSys) TrialSeal(n string) error     { f.sealed++; f.sealName = n; return f.seal }
 func (f *fakeSys) PrivateMqueue() (bool, error) { return f.mq, f.mqErr }
 func (f *fakeSys) NoSwap() (bool, error)        { return f.noswap, f.noswapErr }
+func (f *fakeSys) CheckRunPaths(paths []string) ([]string, error) {
+	f.runPathCall = append(f.runPathCall, paths)
+	if f.runPathErr != nil {
+		return nil, f.runPathErr
+	}
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		out[i] = p
+		if r, ok := f.runPathReal[p]; ok {
+			out[i] = r
+		}
+	}
+	return out, nil
+}
 
 func (f *fakeSys) set(p, s string) *fakeSys { f.files[p] = s; return f }
 

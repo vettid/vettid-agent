@@ -181,7 +181,7 @@ func mustCode(t *testing.T, w *partWorld, want string) {
 func TestPartCompareClearPassesToTheHold(t *testing.T) {
 	w := newPartWorld(t)
 	code, kept := w.env().compare(context.Background())
-	if code != "" || kept != (partKept{BootID: pcBoot, SameBoot: true}) {
+	if code != "" || kept != (partKept{BootID: pcBoot, SameBoot: true, note: noteSettled}) {
 		t.Fatalf("%q %+v", code, kept)
 	}
 	clear := extOf(admincheck.ExternalResult{Reported: []string{"r"}})
@@ -220,7 +220,7 @@ func TestPartCompareOtherBootIsKept(t *testing.T) {
 	p.BootID = pcOtherBoot
 	w.file = adminBytes(t, p)
 	code, kept := w.env().compare(context.Background())
-	if code != "" || kept != (partKept{BootID: pcOtherBoot, SameBoot: false}) {
+	if code != "" || kept != (partKept{BootID: pcOtherBoot, SameBoot: false, note: noteSettled}) {
 		t.Errorf("%q %+v", code, kept)
 	}
 	// A boot id that can't be read is refused, never taken for another
