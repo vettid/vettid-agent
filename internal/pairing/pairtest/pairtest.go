@@ -315,6 +315,78 @@ func (v *Vault) answerStatusLocked(re, oc string) error {
 	return err
 }
 
+// SetOnRequest is OnRequest, set under the lock, so a test may call it while a
+// device runs.
+func (v *Vault) SetOnRequest(f func(id, typ string, body []byte)) {
+	v.mu.Lock()
+	v.OnRequest = f
+	v.mu.Unlock()
+}
+
+// SetDropDeposits is DropDeposits, set under the lock, so a test may call it while a
+// device runs.
+func (v *Vault) SetDropDeposits(drop bool) {
+	v.mu.Lock()
+	v.DropDeposits = drop
+	v.mu.Unlock()
+}
+
+// SetStatusSession is StatusSession, set under the lock, so a test may call it while a
+// device runs.
+func (v *Vault) SetStatusSession(raw string) {
+	v.mu.Lock()
+	v.StatusSession = raw
+	v.mu.Unlock()
+}
+
+// SetDecide is Decide, set under the lock, so a test may call it while a
+// device runs.
+func (v *Vault) SetDecide(f func(sas string) Decision) {
+	v.mu.Lock()
+	v.Decide = f
+	v.mu.Unlock()
+}
+
+// SetRegisterError is RegisterError, set under the lock, so a test may call it while a
+// device runs.
+func (v *Vault) SetRegisterError(e *RelayError) {
+	v.mu.Lock()
+	v.RegisterError = e
+	v.mu.Unlock()
+}
+
+// SetSessionSeconds is SessionSeconds, set under the lock, so a test may call it while a
+// device runs.
+func (v *Vault) SetSessionSeconds(n int) {
+	v.mu.Lock()
+	v.SessionSeconds = n
+	v.mu.Unlock()
+}
+
+// SetInitError is InitError, set under the lock, so a test may call it while a
+// device runs.
+func (v *Vault) SetInitError(e *RelayError) {
+	v.mu.Lock()
+	v.InitError = e
+	v.mu.Unlock()
+}
+
+// SetOnRedeem is OnRedeem, set under the lock, so a test may call it while a
+// device runs.
+func (v *Vault) SetOnRedeem(f func()) {
+	v.mu.Lock()
+	v.OnRedeem = f
+	v.mu.Unlock()
+}
+
+// SetOnInit is OnInit, set under the lock, so a test may call it while a
+// device runs.
+func (v *Vault) SetOnInit(f func()) {
+	v.mu.Lock()
+	v.OnInit = f
+	v.mu.Unlock()
+}
+
 // SetGrantSeq sets the grant_seq the agent's leash.grant.list answer
 // carries, under the vault's lock (GrantSeq, for a vault in use).
 func (v *Vault) SetGrantSeq(seq uint64) {

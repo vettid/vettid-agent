@@ -36,13 +36,13 @@ func TestRefusedDepositStopsWithItsCaller(t *testing.T) {
 			e := newPaired(t)
 			var mu sync.Mutex
 			got := 0
-			e.v.OnRequest = func(_, typ string, _ []byte) {
+			e.v.SetOnRequest(func(_, typ string, _ []byte) {
 				if typ == "test.req" {
 					mu.Lock()
 					got++
 					mu.Unlock()
 				}
-			}
+			})
 			o := e.open(nil)
 			stop := o.run()
 			defer stop()
@@ -211,13 +211,13 @@ func TestNothingDepositedAfterRun(t *testing.T) {
 	e := newPaired(t)
 	var mu sync.Mutex
 	got := 0
-	e.v.OnRequest = func(_, typ string, _ []byte) {
+	e.v.SetOnRequest(func(_, typ string, _ []byte) {
 		if typ == "test.req" {
 			mu.Lock()
 			got++
 			mu.Unlock()
 		}
-	}
+	})
 	o := e.open(nil)
 	stop := o.run()
 	eventually(t, "a first contact", func() bool { return !o.conn.LastContact().IsZero() })

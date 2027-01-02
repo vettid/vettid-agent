@@ -74,7 +74,7 @@ func TestStartedRefusedDrainNotHeldByRetryAfter(t *testing.T) {
 	deviceRefused = func(*client.Device) error { return fmt.Errorf("%w: test", client.ErrRefused) }
 	t.Cleanup(func() { deviceRefused = old })
 	e := newPaired(t)
-	e.v.CollectError = &pairtest.RelayError{Status: 429, Code: "rate_limited", RetryAfter: 3600}
+	e.v.SetCollectError(&pairtest.RelayError{Status: 429, Code: "rate_limited", RetryAfter: 3600})
 	o := e.open(nil)
 	c0 := collects(e.v)
 	start := time.Now()
@@ -174,7 +174,7 @@ func TestDrainEnds(t *testing.T) {
 // own backoff is short.
 func TestStatusWaitsTheRelaysRetryAfter(t *testing.T) {
 	e := newPaired(t)
-	e.v.DepositError = &pairtest.RelayError{Status: 429, Code: "rate_limited", RetryAfter: 3600}
+	e.v.SetDepositError(&pairtest.RelayError{Status: 429, Code: "rate_limited", RetryAfter: 3600})
 	deposits := func() int {
 		n := 0
 		for _, r := range e.v.Requests() {

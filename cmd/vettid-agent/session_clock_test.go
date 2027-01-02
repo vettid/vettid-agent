@@ -76,7 +76,7 @@ func TestSessionStartsSuspectAndWatchesClock(t *testing.T) {
 func TestSessionGrantsTakeVaultWord(t *testing.T) {
 	v := newVault(t)
 	dir := pairedDir(t, v)
-	v.StatusSession = `{"session_id":"s-ahead","expires_at":"` + time.Now().Add(-10*time.Minute).UTC().Format(time.RFC3339) + `"}`
+	v.SetStatusSession(`{"session_id":"s-ahead","expires_at":"` + time.Now().Add(-10*time.Minute).UTC().Format(time.RFC3339) + `"}`)
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	withTestMCP(t, v, inR)

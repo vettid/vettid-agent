@@ -557,7 +557,7 @@ func TestSaveFailureBounded(t *testing.T) {
 // is retried after a short pause, not after StatusEvery.
 func TestStatusRetriedAtStart(t *testing.T) {
 	e := newPaired(t)
-	e.v.DepositError = &pairtest.RelayError{Status: 400, Code: "bad_request"}
+	e.v.SetDepositError(&pairtest.RelayError{Status: 400, Code: "bad_request"})
 	o := e.open(nil)
 	stop := o.run()
 	defer stop()
@@ -682,7 +682,7 @@ func TestUnlinkedWipes(t *testing.T) {
 // text and nothing is wiped.
 func TestTokenRevokedStops(t *testing.T) {
 	e := newPaired(t)
-	e.v.DepositError = &pairtest.RelayError{Status: 403, Code: "token_revoked"}
+	e.v.SetDepositError(&pairtest.RelayError{Status: 403, Code: "token_revoked"})
 	o := e.openOld(nil)
 	start := time.Now()
 	if err := o.runUntilEnd(t); !errors.Is(err, ErrRefused) {
@@ -817,7 +817,7 @@ func TestAccessReappliedAfterFailedSave(t *testing.T) {
 // the mailbox: the connector keeps collecting, finds it and wipes.
 func TestTokenRevokedThenUnlinked(t *testing.T) {
 	e := newPaired(t)
-	e.v.DepositError = &pairtest.RelayError{Status: 403, Code: "token_revoked"}
+	e.v.SetDepositError(&pairtest.RelayError{Status: 403, Code: "token_revoked"})
 	if _, err := e.v.SendEvent("device.unlinked", []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -1137,13 +1137,13 @@ func TestRequestWithID(t *testing.T) {
 	e := newPaired(t)
 	var mu sync.Mutex
 	var ids []string
-	e.v.OnRequest = func(id, typ string, body []byte) {
+	e.v.SetOnRequest(func(id, typ string, body []byte) {
 		if typ == "test.req" {
 			mu.Lock()
 			ids = append(ids, id)
 			mu.Unlock()
 		}
-	}
+	})
 	o := e.open(nil)
 	stop := o.run()
 	defer stop()
@@ -1805,7 +1805,7 @@ func TestDepositUnanswered(t *testing.T) {
 	stop := o.run()
 	defer stop()
 	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
-	e.v.DropDeposits = true
+	e.v.SetDropDeposits(true)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	if _, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`)); !errors.Is(err, ErrUnanswered) {

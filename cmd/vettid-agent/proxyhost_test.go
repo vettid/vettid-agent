@@ -277,11 +277,11 @@ func TestProxyLinkWiring(t *testing.T) {
 	})
 	t.Run("owner_check_required answer", func(t *testing.T) {
 		v := newVault(t)
-		v.OnRequest = func(id, typ string, _ []byte) {
+		v.SetOnRequest(func(id, typ string, _ []byte) {
 			if typ == "agent.request" {
 				_, _ = v.SendResponse(id, typ, nil, "owner_check_required")
 			}
-		}
+		})
 		ph := startProxyHost(t, v, 0, nil)
 		tp := ph.last()
 		p := injectOpen(tp, liveSession(t, tp))
@@ -377,11 +377,11 @@ func TestProxyLinkMore(t *testing.T) {
 	})
 	t.Run("session_required answer", func(t *testing.T) {
 		v := newVault(t)
-		v.OnRequest = func(id, typ string, _ []byte) {
+		v.SetOnRequest(func(id, typ string, _ []byte) {
 			if typ == "agent.request" {
 				_, _ = v.SendResponse(id, typ, nil, "session_required")
 			}
-		}
+		})
 		ph := startProxyHost(t, v, 0, nil)
 		tp := ph.last()
 		p := injectOpen(tp, liveSession(t, tp))
@@ -471,11 +471,11 @@ func TestProxyLinkMore(t *testing.T) {
 		// the proxies are checked at once (nothing else would check them
 		// before the watch's tick).
 		v := newVault(t)
-		v.OnRequest = func(id, typ string, _ []byte) {
+		v.SetOnRequest(func(id, typ string, _ []byte) {
 			if typ == "device.session.request" {
 				_, _ = v.SendResponse(id, typ, nil, "owner_check_required")
 			}
-		}
+		})
 		ph := startProxyHost(t, v, 0, nil)
 		tp := ph.last()
 		liveSession(t, tp)
@@ -629,14 +629,14 @@ func TestProxyLinkVoids(t *testing.T) {
 			t.Cleanup(func() { mcpRequestOptions = old })
 			v := newVault(t)
 			ids := make(chan string, 4)
-			v.OnRequest = func(id, typ string, _ []byte) {
+			v.SetOnRequest(func(id, typ string, _ []byte) {
 				if typ != "agent.request" {
 					return
 				}
 				ids <- id
 				exp := time.Now().Add(5 * time.Minute).UTC().Format(time.RFC3339Nano)
 				_, _ = v.SendEvent("approval.waiting", []byte(`{"approval_id":"ap1","request_id":"`+id+`","exp":"`+exp+`"}`))
-			}
+			})
 			ph := startProxyHost(t, v, 0, nil)
 			tp := ph.last()
 			liveSession(t, tp)
