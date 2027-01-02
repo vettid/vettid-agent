@@ -100,32 +100,34 @@ func askOnRealFolders(t *testing.T, base string, owner uint32) {
 		t.Fatalf("%q %+v %v", b, a2, err)
 	}
 	// The restarted window does not make the next check ask inside the
-	// minute after the last request.
+	// minute after the last request, though the pass has emptied req/.
+	reqDir := filepath.Join(base, "pc", "req")
+	if err := os.Remove(filepath.Join(reqDir, names[0])); err != nil {
+		t.Fatal(err)
+	}
 	newAskSchedule(pairing, policy, state).Ask()
-	if n := dirNames(t, filepath.Join(base, "pc", "req")); len(n) != 1 || n[0] != names[0] {
+	if n := dirNames(t, reqDir); len(n) != 0 {
 		t.Errorf("req/ inside the minute: %v", n)
 	}
-	// A minute after the last request with the window restarted, a request
-	// that waits in req/ is enough: no second is written.
+	// A minute after the last request, with the window restarted, the next
+	// check asks at once.
 	now2, _ := checker.Boottime()
 	old := checker.PolicyAsk{Boot: boot, Last: now2 - 2*minNs}
 	if err := newAskSchedule(pairing, policy, state).store(old); err != nil {
 		t.Fatal(err)
 	}
 	newAskSchedule(pairing, policy, state).Ask()
-	if n := dirNames(t, filepath.Join(base, "pc", "req")); len(n) != 1 || n[0] != names[0] {
-		t.Errorf("req/ with a request waiting: %v", n)
+	n1 := dirNames(t, reqDir)
+	if len(n1) != 1 || !checker.ValidID(n1[0]) {
+		t.Fatalf("req/ after the restart: %v", n1)
 	}
-	// Once the pass has emptied req/, the next check asks at once.
+	// While that request waits in req/, another ask writes no second one.
 	if err := newAskSchedule(pairing, policy, state).store(old); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(base, "pc", "req", names[0])); err != nil {
-		t.Fatal(err)
-	}
 	newAskSchedule(pairing, policy, state).Ask()
-	if n := dirNames(t, filepath.Join(base, "pc", "req")); len(n) != 1 || n[0] == names[0] || !checker.ValidID(n[0]) {
-		t.Errorf("req/ after the restart: %v", n)
+	if n := dirNames(t, reqDir); len(n) != 1 || n[0] != n1[0] {
+		t.Errorf("req/ with a request waiting: %v", n)
 	}
 }
 
