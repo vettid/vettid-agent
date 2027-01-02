@@ -166,6 +166,12 @@ type linuxRuns struct {
 	// ownName: the newest not-checked result has sudo:own_name among its
 	// reasons (this computer can't find its own name), for the refusal's text.
 	ownName bool
+	// partWhat is what the newest not-checked result's code of the run
+	// helper's comparison of the policy part is about ("" when it has none),
+	// and partStill says the helper reported five minutes since its first
+	// request for a new pass (partnotchecked_linux.go).
+	partWhat  string
+	partStill bool
 	// checkerCode is the checker's own failure the newest not-checked
 	// result names ("checker:timeout"...), for the refusal's text; those
 	// results start no minute's wait (the checker is asked again at the next
@@ -266,6 +272,9 @@ func (e *errNoAnswer) Error() string { return "the run helper did not answer the
 func (lr *linuxRuns) notCheckedText() string {
 	if lr.noChecker {
 		return textAdminNotAvailable
+	}
+	if lr.partWhat != "" {
+		return textPartNotChecked(lr.partWhat, lr.partStill, lr.n)
 	}
 	if lr.ownName {
 		return textAdminOwnName
@@ -509,11 +518,14 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 			// does not refuse every run for a minute.
 			lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = time.Time{}, false, code, m.Detail
 			lr.ownName = false
+			lr.partWhat, lr.partStill = "", false
 		} else {
 			lr.ownName = slices.Contains(m.Reasons, admincheck.NSudo+":"+admincheck.WhyOwnName)
 			lr.notCheckedAt = lr.now()
 			lr.noChecker = slices.ContainsFunc(m.Reasons, buildHold)
 			lr.checkerCode, lr.checkerDetail = "", ""
+			what, still, _ := partNotChecked(m.Reasons)
+			lr.partWhat, lr.partStill = what, still
 		}
 		if len(svc) > 0 {
 			lr.svcAdmin = svc
@@ -538,6 +550,7 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 		lr.mu.Lock()
 		lr.svcAdmin, lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = nil, time.Time{}, false, "", ""
 		lr.ownName = false
+		lr.partWhat, lr.partStill = "", false
 		lr.mu.Unlock()
 	case runhelper.AdminAdmin:
 		if !member && !soft {
@@ -578,6 +591,7 @@ func (lr *linuxRuns) applyAdminFrom(m runhelper.Message, epoch uint64) {
 			lr.softOrd = ord
 			lr.notCheckedAt, lr.noChecker, lr.checkerCode, lr.checkerDetail = time.Time{}, false, "", ""
 			lr.ownName = false
+			lr.partWhat, lr.partStill = "", false
 		}
 		lr.mu.Unlock()
 		if member && lr.onAdmin != nil {

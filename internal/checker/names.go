@@ -436,3 +436,36 @@ const (
 	homedFolder       = "/var/lib/systemd/home"
 	homedRecordSuffix = ".identity"
 )
+
+// PolicyAskFile is the helper's record of its requests for a pass, in the
+// pairing's state/ folder (§3.6).
+const PolicyAskFile = "policycheck.json"
+
+// PolicyAsk is state/policycheck.json (§3.6): the boot it was written in, and
+// the time of the first and of the last request, in CLOCK_BOOTTIME
+// nanoseconds. First is 0 when the first request's time has restarted or no
+// request was made. The layout is chosen (not in the spec).
+type PolicyAsk struct {
+	Boot  string `json:"boot"`
+	First int64  `json:"first"`
+	Last  int64  `json:"last"`
+}
+
+// Marshal is the file's content.
+func (a PolicyAsk) Marshal() ([]byte, error) { return json.Marshal(a) }
+
+// ParsePolicyAsk reads policycheck.json: canonical bytes only, with times
+// that are not negative and a last request no earlier than the first
+// (or 0 for both).
+func ParsePolicyAsk(b []byte) (PolicyAsk, error) {
+	var a PolicyAsk
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&a); err != nil {
+		return PolicyAsk{}, ErrBadResult
+	}
+	if canon, err := a.Marshal(); err != nil || !bytes.Equal(canon, b) || !bootIDRE.MatchString(a.Boot) || a.First < 0 || a.Last < a.First {
+		return PolicyAsk{}, ErrBadResult
+	}
+	return a, nil
+}
