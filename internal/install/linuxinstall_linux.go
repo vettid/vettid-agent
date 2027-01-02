@@ -25,6 +25,7 @@ import (
 	"github.com/vettid/vettid-agent/internal/admincheck"
 	"github.com/vettid/vettid-agent/internal/channel"
 	"github.com/vettid/vettid-agent/internal/checker"
+	runpkg "github.com/vettid/vettid-agent/internal/run"
 	"github.com/vettid/vettid-agent/internal/runhelper"
 	"github.com/vettid/vettid-agent/internal/syscred"
 )
@@ -75,6 +76,13 @@ type LinuxSystem interface {
 	// private mount namespace (AGENT-LINUX-RUNTIME §8). false with no error
 	// is "the option is not known"; any other failure is the error.
 	NoSwap() (bool, error)
+	// CheckRunPaths checks the --run-path folders as the service does at
+	// each start (AGENT-LINUX-RUNTIME §8, AGENT-PLAN §4.9): at most 16, each
+	// an existing folder that only an administrator can change, with every
+	// folder above it, so neither the member nor any other account that
+	// isn't an administrator can. It returns the folders with their links
+	// resolved, which are what is written down.
+	CheckRunPaths(paths []string) ([]string, error)
 }
 
 // LinuxOptions are install's flags.
@@ -84,8 +92,8 @@ type LinuxOptions struct {
 	Yes     bool
 	Upgrade bool
 	NoTPM   bool
-	// RunPath and RunEnv are parsed and kept; their checks come with the
-	// configuration (part 2).
+	// RunPath and RunEnv are the flags as given; CheckLinux checks them and
+	// puts the result in the plan.
 	RunPath []string
 	RunEnv  []string
 }
@@ -95,6 +103,12 @@ type LinuxPlan struct {
 	Options LinuxOptions
 	// MemberUID is the member's uid (zero for --upgrade, which checks nothing here).
 	MemberUID uint32
+	// MemberName is the member's account name, as /etc/passwd has it.
+	MemberName string
+	// RunPath is the --run-path folders, checked, with their links resolved.
+	RunPath []string
+	// RunEnv is the --run-env variables, checked.
+	RunEnv map[string]string
 	// NoSwap says whether the run root's tmpfs takes noswap.
 	NoSwap bool
 	// HostKey says the data key is to be sealed to the host key only
@@ -140,6 +154,13 @@ const (
 	textSwapProbe    = "The connector could not try whether this computer can keep the connector's run folder out of swap (%s). Nothing was installed."
 	textMqueueProbe  = "The connector could not check whether this systemd (%s) gives each service its own message queues (/dev/mqueue): %s. Nothing was installed."
 	textMemfdRead    = "vm.memfd_noexec below 2 (it could not be read)"
+	// textRunEnvForm is the Windows install's text for a --run-env that is
+	// not NAME=VALUE.
+	textRunEnvForm = "--run-env: give each as NAME=VALUE, with a name"
+	// The texts for bytes that are not UTF-8 (chosen; not in the spec). The
+	// value is never printed.
+	textRunPathUTF8 = "--run-path: give each folder as text in UTF-8"
+	textRunEnvUTF8  = "--run-env: give each as text in UTF-8"
 )
 
 const mqueueWhat = "a systemd that gives each service its own message queues (/dev/mqueue); this one (%s) doesn't, so a program run with a secret could leave a message other programs read"
@@ -307,6 +328,43 @@ func CheckLinux(args []string, sys LinuxSystem, stdin io.Reader, stdout, stderr 
 	if o.Upgrade {
 		return &LinuxPlan{Options: o}, 0
 	}
+	// What is written down is text: a name or value that is not valid UTF-8
+	// would be stored changed, so it is refused (the value is not printed).
+	for _, p := range o.RunPath {
+		if !utf8.ValidString(p) {
+			fmt.Fprintf(stderr, "vettid-agent install: %s\n", textRunPathUTF8)
+			return nil, 2
+		}
+	}
+	for _, v := range o.RunEnv {
+		if !utf8.ValidString(v) {
+			fmt.Fprintf(stderr, "vettid-agent install: %s\n", textRunEnvUTF8)
+			return nil, 2
+		}
+	}
+	// The run variables and the run path, checked as the service checks
+	// them at each start (the texts are internal/run's, as on Windows; a
+	// value is never printed).
+	env, err := parseRunEnv(o.RunEnv)
+	if err != nil {
+		fmt.Fprintf(stderr, "vettid-agent install: %s\n", esc(err.Error()))
+		return nil, 2
+	}
+	var runPath []string
+	if len(o.RunPath) > 0 {
+		if runPath, err = sys.CheckRunPaths(o.RunPath); err != nil {
+			fmt.Fprintf(stderr, "vettid-agent install: %s\n", esc(err.Error()))
+			return nil, 2
+		}
+		// The paths with their links resolved are what is stored; a link
+		// may lead to a name that is not UTF-8.
+		for _, p := range runPath {
+			if !utf8.ValidString(p) {
+				fmt.Fprintf(stderr, "vettid-agent install: %s\n", textRunPathUTF8)
+				return nil, 2
+			}
+		}
+	}
 	lk := &looker{sys: sys}
 	// checked runs one check and gives the look that failed, if any, before
 	// the check's own text.
@@ -337,7 +395,7 @@ func CheckLinux(args []string, sys LinuxSystem, stdin io.Reader, stdout, stderr 
 	if text := mqueueRefusal(sys); text != "" {
 		return fail(text)
 	}
-	plan := &LinuxPlan{Options: o, MemberUID: member.UID}
+	plan := &LinuxPlan{Options: o, MemberUID: member.UID, MemberName: member.Name, RunPath: runPath, RunEnv: env}
 	noswap, err := sys.NoSwap()
 	if err != nil {
 		return fail(fmt.Sprintf(textSwapProbe, esc(err.Error())))
@@ -380,6 +438,32 @@ func CheckLinux(args []string, sys LinuxSystem, stdin io.Reader, stdout, stderr 
 		plan.HostKey = host
 	}
 	return plan, 0
+}
+
+// parseRunEnv reads the --run-env flags, each NAME=VALUE, and checks them as
+// the service does (internal/runpkg.CheckRunVars: at most 32, each name once
+// and allowed, each value at most 4,096 bytes with no NUL). An error names a
+// variable, never a value.
+func parseRunEnv(flags []string) (map[string]string, error) {
+	if len(flags) == 0 {
+		return nil, nil
+	}
+	vars := make([]runpkg.Var, 0, len(flags))
+	for _, f := range flags {
+		n, v, ok := strings.Cut(f, "=")
+		if !ok || n == "" {
+			return nil, errors.New(textRunEnvForm)
+		}
+		vars = append(vars, runpkg.Var{Name: n, Value: v})
+	}
+	if err := runpkg.CheckRunVars(vars); err != nil {
+		return nil, err
+	}
+	env := make(map[string]string, len(vars))
+	for _, v := range vars {
+		env[v.Name] = v.Value
+	}
+	return env, nil
 }
 
 // readAccounts reads /etc/passwd and /etc/group directly: the builds are

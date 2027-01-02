@@ -243,3 +243,34 @@ func TestConfigSizeCap(t *testing.T) {
 		t.Errorf("one byte over the cap: %v", err)
 	}
 }
+
+func TestDecodeServiceConfigIsTheServicesOwnParse(t *testing.T) {
+	c, err := DecodeServiceConfig([]byte(goodConfig))
+	if err != nil || c.MemberUID != 1001 || c.ConnectorUID != 990 || c.RunEnv["MY_TOKEN"] != "v1" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	for name, body := range map[string]string{
+		"unknown key":  `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"extra":1}`,
+		"repeated key": `{"member_uid":1001,"member_uid":1002,"connector_uid":990,"runner_uids":[991,992]}`,
+		"root member":  `{"member_uid":0,"connector_uid":990,"runner_uids":[991,992]}`,
+		"trailing":     `{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992]} {}`,
+		"not json":     `nope`,
+	} {
+		if _, err := DecodeServiceConfig([]byte(body)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// A file that is valid but past the bound (white space after the object).
+	big := []byte(goodConfig + strings.Repeat(" ", maxConfig))
+	if _, err := DecodeServiceConfig(big); err == nil {
+		t.Error("a file past the bound was accepted")
+	}
+	if _, err := DecodeServiceConfig(big[:maxConfig]); err != nil {
+		t.Errorf("a file at the bound: %v", err)
+	}
+	// A refusal names no value.
+	_, err = DecodeServiceConfig([]byte(`{"member_uid":1001,"connector_uid":990,"runner_uids":[991,992],"run_env":{"A":"secret-value\u0000"}}`))
+	if err == nil || strings.Contains(err.Error(), "secret-value") {
+		t.Errorf("refusal %v", err)
+	}
+}
