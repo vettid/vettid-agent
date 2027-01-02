@@ -1295,6 +1295,14 @@ func (c *Client) send(e *entry) *vaultconn.Response {
 			if vaultconn.VaultMayHave(err) {
 				deposited = last
 			}
+			// A failed deposit the relay asked to wait for, held by the
+			// connection for the vault's answer when the time ran out: no
+			// copy goes before that wait ends (below).
+			var rw *vaultconn.RelayWait
+			if !errors.As(err, &rw) {
+				break
+			}
+			fallthrough
 		default:
 			// The deposit failed (the relay was unreachable, or asked
 			// this computer to wait): the vault has not seen this copy.

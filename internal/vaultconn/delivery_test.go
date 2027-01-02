@@ -112,13 +112,23 @@ func TestHeldCallAnsweredByTheFirstCopy(t *testing.T) {
 	}
 }
 
+// shortFailedHold sets failedHold to d for the test.
+func shortFailedHold(t *testing.T, d time.Duration) {
+	old := failedHold
+	failedHold = d
+	t.Cleanup(func() { failedHold = old })
+}
+
 // TestFailedSendTakesTheVaultsAnswer: the first attempt of a deposit is
 // taken and its answer lost; the relay client's next attempts fail (a
 // 503, a long 429, a plain 403), so the deposit fails. The call waits
-// for the vault's answer to the copy it has until the next Poll: with
-// one, it takes that answer and the vault got one copy; with none, it
-// ends with the failed send's error, marked ErrDeposited.
+// for the vault's answer to the copy it has: with one, it takes that
+// answer and the vault got one copy; with none, it is still waiting
+// before failedHold and then ends with the failed send's error, marked
+// ErrDeposited: a RelayWait for the 429 (what is left of its wait),
+// ErrUnanswered otherwise.
 func TestFailedSendTakesTheVaultsAnswer(t *testing.T) {
+	shortFailedHold(t, time.Second)
 	for _, tc := range []struct {
 		name string
 		re   pairtest.RelayError
@@ -147,19 +157,218 @@ func TestFailedSendTakesTheVaultsAnswer(t *testing.T) {
 				e.v.SetLoseAnswers(1, "test.req", func() { e.v.SetDepositError(&re) })
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
+				start := time.Now()
 				r, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+				took := time.Since(start)
+				if n := count(e.v.Received(), "test.req"); n != 1 {
+					t.Fatalf("the vault got %d copies, want 1", n)
+				}
 				if answers {
 					if err != nil || !r.OK {
 						t.Fatalf("Request: %+v, %v; want the vault's answer", r, err)
 					}
-				} else if err == nil || !VaultMayHave(err) || errors.Is(err, context.DeadlineExceeded) {
+					return
+				}
+				if err == nil || !VaultMayHave(err) || errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("Request: %v, want the failed send's error, marked", err)
 				}
-				if n := count(e.v.Received(), "test.req"); n != 1 {
-					t.Fatalf("the vault got %d copies, want 1", n)
+				if took < failedHold || took > 5*time.Second {
+					t.Fatalf("ended after %v: want after failedHold (%v), well before the deadline", took, failedHold)
+				}
+				var rw *RelayWait
+				if tc.re.RetryAfter > 0 {
+					if !errors.As(err, &rw) || rw.Wait > time.Hour-failedHold+time.Second || rw.Wait < time.Hour-5*time.Second {
+						t.Fatalf("Request: %v, want a RelayWait with what is left of the hour", err)
+					}
+				} else if !errors.Is(err, ErrUnanswered) {
+					t.Fatalf("Request: %v, want ErrUnanswered", err)
 				}
 			})
 		}
+	}
+}
+
+// answerAfter makes e's vault answer each test.req after d (0: at once),
+// with approval.waiting first if approval is set.
+func answerAfter(t *testing.T, e *env, d time.Duration, approval bool) {
+	e.v.OnRequest = func(id, typ string, _ []byte) {
+		if typ != "test.req" {
+			return
+		}
+		if approval {
+			exp := time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
+			if _, err := e.v.SendEvent("approval.waiting", []byte(`{"approval_id":"01JB2Z6V9K3M4N5P6Q7R8S9APP","request_id":"`+id+`","exp":"`+exp+`"}`)); err != nil {
+				t.Error(err)
+			}
+		}
+		go func() {
+			time.Sleep(d)
+			if _, err := e.v.SendResponse(id, typ, []byte(`{"ok":1}`), ""); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+}
+
+// TestHeldCallWaitsForTheVault: a deposit taken with its answer lost and
+// then failed (503) is held for the vault's answer past failedHold when
+// the vault has shown it has the request (approval.waiting), when no Poll
+// since went through (collects failing, or saves failing), and when the
+// vault answers later than one Poll: the call gets the answer, and the
+// vault got one copy. The collects and saves fail for 3 s.
+func TestHeldCallWaitsForTheVault(t *testing.T) {
+	shortFailedHold(t, 500*time.Millisecond)
+	for _, tc := range []string{"approval.waiting", "collects fail", "saves fail", "slow vault"} {
+		t.Run(tc, func(t *testing.T) {
+			e := newPaired(t)
+			fs := &failingStore{}
+			switch tc {
+			case "approval.waiting":
+				answerAfter(t, e, 2*time.Second, true)
+			case "slow vault":
+				answerAfter(t, e, 300*time.Millisecond, false)
+			default:
+				answerAfter(t, e, 0, false)
+			}
+			o := e.open(func(s Store) Store { fs.Store = s; return fs })
+			stop := o.run()
+			defer stop()
+			eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+			unavailable := &pairtest.RelayError{Status: http.StatusServiceUnavailable, Code: "unavailable"}
+			e.v.SetLoseAnswers(1, "test.req", func() {
+				e.v.SetDepositError(unavailable)
+				switch tc {
+				case "collects fail":
+					// Not retried by the relay client, so each Poll fails.
+					e.v.SetCollectError(&pairtest.RelayError{Status: http.StatusBadRequest, Code: "bad_request"})
+				case "saves fail":
+					fs.mu.Lock()
+					fs.fail = true
+					fs.mu.Unlock()
+				}
+				go func() {
+					// Well past failedHold after the failure (the relay client's
+					// own retries of the deposit take about a second of it),
+					// then the relay and the disk work again.
+					time.Sleep(3 * time.Second)
+					e.v.SetCollectError(nil)
+					fs.mu.Lock()
+					fs.fail = false
+					fs.mu.Unlock()
+				}()
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			r, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+			if err != nil || !r.OK {
+				t.Fatalf("Request: %+v, %v; want the vault's answer", r, err)
+			}
+			if n := count(e.v.Received(), "test.req"); n != 1 {
+				t.Fatalf("the vault got %d copies, want 1", n)
+			}
+		})
+	}
+}
+
+// TestHeldCallEndsBeforeALongWait: a call held after a failed deposit
+// ends with its error at once, not after the wait, when a wait longer
+// than failedHold lies ahead: a relay's retry_after on collects, or a
+// pause after a failed save.
+func TestHeldCallEndsBeforeALongWait(t *testing.T) {
+	shortFailedHold(t, 500*time.Millisecond)
+	for _, tc := range []string{"collect retry_after", "save pause"} {
+		t.Run(tc, func(t *testing.T) {
+			if tc == "save pause" {
+				oldBase, oldMax := retryBase, retryMax
+				retryBase, retryMax = 5*time.Second, 5*time.Second
+				t.Cleanup(func() { retryBase, retryMax = oldBase, oldMax })
+			}
+			e := newPaired(t)
+			fs := &failingStore{}
+			o := e.open(func(s Store) Store { fs.Store = s; return fs })
+			stop := o.run()
+			defer stop()
+			eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+			e.v.SetLoseAnswers(1, "test.req", func() {
+				e.v.SetDepositError(&pairtest.RelayError{Status: http.StatusServiceUnavailable, Code: "unavailable"})
+				if tc == "save pause" {
+					fs.mu.Lock()
+					fs.fail = true
+					fs.mu.Unlock()
+					// A batch to save, so that a save fails.
+					if _, err := e.v.SendEvent("test.ping", []byte(`{}`)); err != nil {
+						t.Error(err)
+					}
+				} else {
+					e.v.SetCollectError(&pairtest.RelayError{Status: http.StatusTooManyRequests, Code: "rate_limited", RetryAfter: 3600})
+				}
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			start := time.Now()
+			_, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+			if !errors.Is(err, ErrUnanswered) || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Request: %v, want the failed send's error", err)
+			}
+			if took := time.Since(start); took > 4*time.Second {
+				t.Fatalf("ended after %v: after the wait", took)
+			}
+		})
+	}
+}
+
+// TestHeldCallRelayWaitOnTheCallersEnd: the failed deposit's last answer
+// was a long 429, and the caller's deadline comes while the call is held:
+// the caller's error carries the relay's wait, what is left of it, so
+// that no copy goes before it ends.
+func TestHeldCallRelayWaitOnTheCallersEnd(t *testing.T) {
+	shortFailedHold(t, 5*time.Second)
+	e := newPaired(t)
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	e.v.SetLoseAnswers(1, "test.req", func() {
+		e.v.SetDepositError(&pairtest.RelayError{Status: http.StatusTooManyRequests, Code: "rate_limited", RetryAfter: 3600})
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	_, err := o.conn.Request(ctx, "test.req", json.RawMessage(`{}`))
+	var rw *RelayWait
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &rw) || !VaultMayHave(err) {
+		t.Fatalf("Request: %v, want the deadline with the relay's wait, marked", err)
+	}
+	if rw.Wait >= time.Hour || rw.Wait < time.Hour-10*time.Second {
+		t.Fatalf("wait %v: want what is left of the hour", rw.Wait)
+	}
+}
+
+// TestNeverTakenEndsAtOnce: a deposit whose attempts were all refused
+// (403) isn't held: it ends at once, unmarked.
+func TestNeverTakenEndsAtOnce(t *testing.T) {
+	shortFailedHold(t, 5*time.Second)
+	e := newPaired(t)
+	o := e.open(nil)
+	stop := o.run()
+	defer stop()
+	eventually(t, "vault.status at start", func() bool { return count(e.v.Received(), "vault.status") >= 1 })
+	e.v.SetDepositError(&pairtest.RelayError{Status: http.StatusForbidden, Code: "forbidden"})
+	start := time.Now()
+	_, err := o.conn.Request(context.Background(), "test.req", json.RawMessage(`{}`))
+	if err == nil || VaultMayHave(err) {
+		t.Fatalf("Request: %v, want an unmarked error", err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("ended after %v: held", took)
+	}
+}
+
+// TestHTTPTimeoutOverTheLongPoll: the connector's limit on one exchange
+// with the relay leaves room for the longest long poll the relay allows
+// (25 s, RELAY-PROTOCOL §6.3) and for the client's default PollWait.
+func TestHTTPTimeoutOverTheLongPoll(t *testing.T) {
+	if httpTimeout < 25*time.Second+10*time.Second {
+		t.Fatalf("httpTimeout %v: no room for a 25 s long poll", httpTimeout)
 	}
 }
 
