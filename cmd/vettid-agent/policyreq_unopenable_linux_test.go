@@ -352,3 +352,31 @@ func TestStatusRefusalFixNamesNoCommandForAnOddPath(t *testing.T) {
 		t.Error("a plain path gets its command")
 	}
 }
+
+// Another owner is repaired by systemd-tmpfiles alone, as a mode is (a
+// measurement on Debian 13 and Ubuntu 26.04 shows both are), at the levels
+// that a file of ours makes; /run and / have no file, and no command.
+func TestStatusRefusalFixForAnotherOwner(t *testing.T) {
+	tf := "`systemd-tmpfiles --create '" + install.TmpfilesDir + "/" + install.PolicyCheckTmpfiles + "'`"
+	for _, level := range []string{"/run/vettid-policycheck", "/run/vettid-policycheck/req"} {
+		for _, k := range []checker.RefusalKind{checker.RefusedOwner, checker.RefusedMode} {
+			got := statusRefusalFix(k, level, "alpha", install.PolicyCheckServiceUnit)
+			if !strings.HasPrefix(got, "Repair it with "+tf+".") || strings.Contains(got, "rm ") {
+				t.Errorf("%s %v: %q", level, k, got)
+			}
+		}
+	}
+	for _, level := range []string{"/run", "/", "/run/vettid-checker/beta"} {
+		got := statusRefusalFix(checker.RefusedOwner, level, "alpha", "")
+		if strings.Contains(got, "systemd-tmpfiles") || strings.Contains(got, "rm ") || !strings.HasPrefix(got, "Look at it with `ls -ld '"+level+"'`") {
+			t.Errorf("%s: %q", level, got)
+		}
+	}
+	// the pairing's own files
+	if got := statusRefusalFix(checker.RefusedOwner, "/run/vettid-checker/alpha", "alpha", ""); !strings.Contains(got, install.CheckerTmpfiles("alpha")) {
+		t.Errorf("%q", got)
+	}
+	if got := statusRefusalFix(checker.RefusedOwner, "/run/vettid-checker", "alpha", ""); !strings.Contains(got, install.CheckerSharedTmpfiles) {
+		t.Errorf("%q", got)
+	}
+}
