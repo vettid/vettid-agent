@@ -25,8 +25,8 @@ const CodeReqUnopenable = "req_unopenable"
 
 // The wait: a pass with such a finding ends no sooner than a minute after
 // it began to wait, in steps that look first, so that the starts stay at the
-// rate the helpers ask at.
-const (
+// rate the helpers ask at. Tests (the root tests' units) shorten them.
+var (
 	ReqWaitTotal = 60 * time.Second
 	ReqWaitStep  = time.Second
 )
